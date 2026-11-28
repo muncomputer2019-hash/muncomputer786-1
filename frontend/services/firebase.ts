@@ -39,7 +39,7 @@ import {
   getDocs,
   getFirestore,
 } from 'firebase/firestore';
-import { FirebaseStorage, getStorage } from 'firebase/storage';
+import type { FirebaseStorage } from 'firebase/storage';
 
 import firebaseAppletConfig from '../../firebase-applet-config.json';
 import {
@@ -73,6 +73,7 @@ const hasValidAppletConfig = Boolean(
 export const TARGET_FIREBASE_PROJECT_ID = 'appmuncomputerorg';
 export const TARGET_FIRESTORE_DATABASE_ID = '(default)';
 export const TARGET_FIRESTORE_LOCATION = 'asia-south1';
+export const ENABLE_FIREBASE_STORAGE = false;
 
 const DEFAULT_FIREBASE_WEB_CONFIG = hasValidAppletConfig
   ? {
@@ -227,15 +228,8 @@ try {
       normalizedDbId && normalizedDbId !== '(default)'
         ? getFirestore(app, normalizedDbId)
         : getFirestore(app);
-    try {
-      const normalizedBucket = resolvedFirebaseConfig.storageBucket.replace(/^gs:\/\//i, '').trim();
-      storageInstance = normalizedBucket
-        ? getStorage(app, `gs://${normalizedBucket}`)
-        : getStorage(app);
-    } catch (storageErr) {
-      console.warn('Firebase Storage initialization warning:', storageErr);
-      storageInstance = null;
-    }
+    // Firebase Storage is intentionally disabled until explicitly activated.
+    storageInstance = null;
   }
 } catch (err) {
   initErrorMsg = err instanceof Error ? err.message : 'Firebase SDK initialization failed.';
@@ -260,7 +254,7 @@ export function isFirebaseConfigured(): boolean {
 }
 
 export function isFirebaseStorageConfigured(): boolean {
-  return Boolean(storageInstance && resolvedFirebaseConfig.storageBucket && !initErrorMsg);
+  return false;
 }
 
 export function hasActiveCloudAuth(user?: User | null): user is User {

@@ -1056,23 +1056,6 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         window.dispatchEvent(new CustomEvent('mun:customer-created', { detail: savedCustomer }));
       }
 
-      const photoFallbackDataUrl = selectedPhoto
-        ? await new Promise<string | undefined>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () =>
-              resolve(typeof reader.result === 'string' ? reader.result : undefined);
-            reader.onerror = () => resolve(undefined);
-            reader.readAsDataURL(selectedPhoto.file);
-          })
-        : undefined;
-
-      if (photoFallbackDataUrl) {
-        setPhotoFallbackMap((prev) => ({
-          ...prev,
-          [savedCustomer.customerId]: photoFallbackDataUrl,
-        }));
-      }
-
       const finalRefNo =
         savedCustomer.referenceNo ||
         allocated.referenceNo ||
@@ -1088,7 +1071,6 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         customerId: savedCustomer.customerId,
         referenceNo: finalRefNo,
         photoDownloadURL: resolveCustomerPhotoCandidate(savedCustomer) || undefined,
-        photoFallbackDataUrl,
       });
     } catch (err) {
       if (createdApiCustomerId) {
@@ -1122,19 +1104,6 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       fileName: photo.fileName,
       onProgress,
     });
-
-    const dataUrl = await new Promise<string | undefined>((resolve) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : undefined);
-      reader.onerror = () => resolve(undefined);
-      reader.readAsDataURL(photo.file);
-    });
-    if (dataUrl) {
-      setPhotoFallbackMap((prev) => ({
-        ...prev,
-        [customer.customerId]: dataUrl,
-      }));
-    }
 
     const verifiedAt = new Date().toISOString();
     const patch: Partial<ErpCustomerItem> = {

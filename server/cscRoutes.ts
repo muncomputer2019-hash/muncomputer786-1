@@ -1102,11 +1102,16 @@ export function registerCscRoutes(
     } else if (!hasOperatorPerm(actor, 'csc.docUpload')) {
       return fail(res, 'Forbidden: missing csc.docUpload permission.', 403);
     }
+    const rawBody = req.body ?? {};
+    if (typeof rawBody.contentBase64 === 'string' && rawBody.contentBase64.trim().length > 0) {
+      return fail(res, 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Base64 document uploads are blocked.', 503);
+    }
     try {
-      const doc = cscStore.uploadDocument(req.body ?? {}, actor.userId);
-      return ok(res, doc, 'Private document uploaded.', 201);
+      const { contentBase64: _omitBase64, ...metadataOnly } = rawBody;
+      const doc = cscStore.uploadDocument(metadataOnly, actor.userId);
+      return ok(res, doc, 'Document metadata recorded.', 201);
     } catch (err) {
-      return fail(res, err instanceof Error ? err.message : 'Document upload failed.', 422);
+      return fail(res, err instanceof Error ? err.message : 'Document metadata save failed.', 422);
     }
   });
 

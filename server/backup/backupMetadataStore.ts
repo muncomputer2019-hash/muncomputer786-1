@@ -90,11 +90,9 @@ export class BackupMetadataStore {
       this.persistencePath = options.persistencePath;
     } else if (process.env.MUN_FIREBASE_BACKUP_PERSISTENCE_PATH) {
       this.persistencePath = process.env.MUN_FIREBASE_BACKUP_PERSISTENCE_PATH;
-    } else if (process.env.NODE_ENV === 'test') {
-      this.persistencePath = null;
     } else {
-      const runtimeDir = process.env.VERCEL ? '/tmp' : path.resolve(process.cwd(), '.data');
-      this.persistencePath = path.join(runtimeDir, 'firebase-backup-metadata.json');
+      // Production backup metadata uses Firestore / Cloud Run rather than /tmp or workspace disk.
+      this.persistencePath = null;
     }
 
     this.config = {

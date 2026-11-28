@@ -284,20 +284,8 @@ export const CustomerPortalPage: React.FC<CustomerPortalPageProps> = ({
               }
               setDocUploading(true);
               try {
-                const readFileAsBase64 = (file: File) =>
-                  new Promise<string>((resolve, reject) => {
-                    const reader = new FileReader();
-                    reader.onload = () => {
-                      const raw = String(reader.result || '');
-                      resolve(raw.includes(',') ? raw.split(',')[1] : raw);
-                    };
-                    reader.onerror = () => reject(new Error('Unable to read selected file.'));
-                    reader.readAsDataURL(file);
-                  });
-                const fallbackBase64 = await readFileAsBase64(docFile);
                 const cloudFile = await uploadAttachmentToFirebaseStorage({
                   file: docFile,
-                  base64: fallbackBase64,
                   folder: `csc-documents/${portal.customer.customerId}/${docOrderId || 'general'}`,
                   fileName: docName || docFile.name,
                   contentType: docFile.type,
@@ -309,7 +297,6 @@ export const CustomerPortalPage: React.FC<CustomerPortalPageProps> = ({
                   docName: docName || docFile.name || 'Supporting Document',
                   mimeType: cloudFile.mimeType || docFile.type || 'application/pdf',
                   fileSizeBytes: cloudFile.fileSizeBytes || docFile.size,
-                  contentBase64: fallbackBase64 || undefined,
                   storageUrl: cloudFile.downloadUrl || undefined,
                   storagePath: cloudFile.storagePath || undefined,
                 });
@@ -378,18 +365,21 @@ export const CustomerPortalPage: React.FC<CustomerPortalPageProps> = ({
                     <span className="truncate">
                       {d.docName} · <span className="font-mono">{d.verificationStatus}</span>
                     </span>
-                    {(d.storageUrl || d.storagePath || d.contentBase64) && (
+                    {(d.storageUrl || d.storagePath) && (
                       <button
                         type="button"
-                        onClick={() =>
-                          downloadCloudAttachment({
-                            storageUrl: d.storageUrl,
-                            storagePath: d.storagePath,
-                            fileName: d.docName,
-                            fallbackBase64: d.contentBase64,
-                            fallbackMimeType: d.mimeType,
-                          })
-                        }
+                        onClick={async () => {
+                          try {
+                            await downloadCloudAttachment({
+                              storageUrl: d.storageUrl,
+                              storagePath: d.storagePath,
+                              fileName: d.docName,
+                              fallbackMimeType: d.mimeType,
+                            });
+                          } catch (err) {
+                            onShowToast('error', 'Download Unavailable', extractFriendlyErrorMessage(err));
+                          }
+                        }}
                         className="inline-flex items-center gap-1 px-2 py-0.5 border border-neutral-300 dark:border-neutral-700 rounded cursor-pointer"
                       >
                         <Download className="h-3 w-3" /> Download

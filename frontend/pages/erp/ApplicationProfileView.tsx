@@ -378,28 +378,15 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
 
   const handleDownloadPrivateDoc = async (docItem: ErpApplicationItem['documents'][0]) => {
     try {
-      const downloadedFromCloud = await downloadCloudAttachment({
+      await downloadCloudAttachment({
         storageUrl: docItem.storageUrl,
         storagePath: docItem.storagePath,
         fileName: docItem.originalName,
         fallbackMimeType: docItem.mimeType,
       });
-      if (downloadedFromCloud) {
-        onShowToast('info', 'Cloud Attachment Downloaded', docItem.originalName);
-        return;
-      }
-      const res = await erpApi.downloadDocument(docItem.fileUuid);
-      const bytes = Uint8Array.from(atob(res.data.contentBase64), (c) => c.charCodeAt(0));
-      const blob = new Blob([bytes], { type: res.data.mimeType });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = res.data.originalName;
-      a.click();
-      URL.revokeObjectURL(url);
-      onShowToast('info', 'Private Download Logged', res.data.originalName);
+      onShowToast('info', 'Cloud Attachment Downloaded', docItem.originalName);
     } catch (err) {
-      onShowToast('error', 'Download Blocked', extractFriendlyErrorMessage(err));
+      onShowToast('error', 'Download Unavailable', extractFriendlyErrorMessage(err));
     }
   };
 
@@ -412,7 +399,6 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
         fileName: file.name,
         contentType: file.type,
       });
-      const contentBase64 = await readFileAsBase64(file);
       let uploadedDoc: ErpApplicationItem['documents'][0] | null = null;
       try {
         const upRes = await erpApi.uploadDocument(app.applicationNo, {
@@ -420,7 +406,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
           category,
           originalName: file.name,
           mimeType: file.type,
-          contentBase64,
+          contentBase64: '',
           fileSizeBytes: cloudFile.fileSizeBytes,
           storageUrl: cloudFile.downloadUrl,
           storagePath: cloudFile.storagePath,
@@ -431,7 +417,6 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
           storageUrl: cloudFile.downloadUrl,
           storagePath: cloudFile.storagePath,
         };
-        delete (cleanedDoc as unknown as Record<string, unknown>).contentBase64;
         uploadedDoc = cleanedDoc;
       } catch (err) {
         const msg = err instanceof Error ? err.message.toLowerCase() : '';

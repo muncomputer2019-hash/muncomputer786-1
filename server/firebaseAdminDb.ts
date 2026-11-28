@@ -4,16 +4,30 @@ import path from 'node:path';
 import type { App, ServiceAccount } from 'firebase-admin/app';
 import type { Firestore } from 'firebase-admin/firestore';
 import type { Storage } from 'firebase-admin/storage';
-import type { AppointmentRecord, AppointmentSettings, ErpCustomer } from './erpTypes.js';
+import type {
+  AppointmentRecord,
+  AppointmentSettings,
+  ErpCustomer,
+  ErpNotificationDispatch,
+} from './erpTypes.js';
+import type { BranchItem } from './phase03Types.js';
+import type {
+  CampaignRateAuditRecord,
+  ReferralEarningRecord,
+  RewardCampaignSettings,
+  RewardLedgerEntry,
+  ScratchCardRecord,
+} from '../shared/rewardsTypes.js';
 import {
   applyPermanentOtpConsentLockToCustomer,
   isCustomerOtpConsentLocked,
 } from './erpStore.js';
 import { AuthChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
 
+export const ENABLE_FIREBASE_STORAGE = false;
+
 type FirebaseAppModule = typeof import('firebase-admin/app');
 type FirebaseFirestoreModule = typeof import('firebase-admin/firestore');
-type FirebaseStorageModule = typeof import('firebase-admin/storage');
 type GoogleAuthLibraryModule = typeof import('google-auth-library');
 
 export const SINGLE_DESIGNATED_ADMIN_EMAIL = 'sarminakhatun482@gmail.com';
@@ -47,7 +61,6 @@ export function isTestRuntimeWithoutEmulator(): boolean {
 const preloadedRuntimeModules: {
   app?: FirebaseAppModule;
   firestore?: FirebaseFirestoreModule;
-  storage?: FirebaseStorageModule;
   googleAuth?: GoogleAuthLibraryModule;
 } = {};
 
@@ -66,11 +79,6 @@ export async function preloadFirebaseAdminModules(): Promise<void> {
       import('firebase-admin/firestore')
         .then((mod) => {
           preloadedRuntimeModules.firestore = mod;
-        })
-        .catch(() => {}),
-      import('firebase-admin/storage')
-        .then((mod) => {
-          preloadedRuntimeModules.storage = mod;
         })
         .catch(() => {}),
       import('google-auth-library')
@@ -97,9 +105,6 @@ function loadRuntimeModule<T>(specifier: string): T {
   }
   if (specifier === 'firebase-admin/firestore' && preloadedRuntimeModules.firestore) {
     return preloadedRuntimeModules.firestore as unknown as T;
-  }
-  if (specifier === 'firebase-admin/storage' && preloadedRuntimeModules.storage) {
-    return preloadedRuntimeModules.storage as unknown as T;
   }
   if (specifier === 'google-auth-library' && preloadedRuntimeModules.googleAuth) {
     return preloadedRuntimeModules.googleAuth as unknown as T;
@@ -358,7 +363,6 @@ export function ensureFirebaseAdminInitialized(): {
   try {
     const fbApp = loadRuntimeModule<typeof import('firebase-admin/app')>('firebase-admin/app');
     const fbFirestore = loadRuntimeModule<typeof import('firebase-admin/firestore')>('firebase-admin/firestore');
-    const fbStorage = loadRuntimeModule<typeof import('firebase-admin/storage')>('firebase-admin/storage');
 
     const existingApps = fbApp.getApps();
     const defaultApp = existingApps.find((a) => a.name === '[DEFAULT]');
@@ -368,25 +372,20 @@ export function ensureFirebaseAdminInitialized(): {
       adminAppInstance = fbApp.initializeApp({
         credential: fbApp.cert(serviceAccount),
         ...(candidateProjectId ? { projectId: candidateProjectId } : {}),
-        ...(resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}),
       });
     } else {
       resolvedAuthMode = 'application_default';
       adminAppInstance = fbApp.initializeApp({
         credential: fbApp.applicationDefault(),
         ...(candidateProjectId ? { projectId: candidateProjectId } : {}),
-        ...(resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}),
       });
     }
 
     firestoreInstance = firestoreDbId
       ? fbFirestore.getFirestore(adminAppInstance, firestoreDbId)
       : fbFirestore.getFirestore(adminAppInstance);
-    try {
-      storageInstance = fbStorage.getStorage(adminAppInstance);
-    } catch {
-      storageInstance = null;
-    }
+    // Firebase Storage remains explicitly disabled (ENABLE_FIREBASE_STORAGE = false)
+    storageInstance = null;
     initialized = true;
     lastInitError = null;
   } catch (err) {
@@ -420,6 +419,42 @@ function formatAdminFirestoreError(area: string, err: unknown): FirestorePersist
   return new FirestorePersistenceError(friendly, 503, serviceDisabled ? 'FIRESTORE_API_DISABLED' : 'FIRESTORE_WRITE_FAILED');
 }
 
+export function logSafeFirestoreSyncError(context: string, err: unknown): void {
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  if (code === 'FIRESTORE_UNCONFIGURED' && !isFirebaseAdminActive()) {
+    return;
+  }
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const safeMsg = rawMsg.replace(
+    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
+    '$1[REDACTED]'
+  );
+  console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
+}
+
+export function trackFirestoreSync(context: string, promise: Promise<unknown>): void {
+  void promise.catch((err) => {
+    logSafeFirestoreSyncError(context, err);
+  });
+}
+
+export async function assertRequiredAdminFirestoreWrite(
+  context: string,
+  writeFn: () => Promise<unknown>
+): Promise<void> {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return;
+  }
+  try {
+    await writeFn();
+  } catch (err) {
+    logSafeFirestoreSyncError(context, err);
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw formatAdminFirestoreError(context, err);
+  }
+}
+
 export async function requireAdminFirestore(area = 'operation'): Promise<Firestore> {
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
@@ -447,6 +482,7 @@ export function getFirebaseAdminFirestore(): Firestore | null {
 }
 
 export function getFirebaseAdminStorage(): Storage | null {
+  if (!ENABLE_FIREBASE_STORAGE) return null;
   return ensureFirebaseAdminInitialized().storage;
 }
 
@@ -599,11 +635,9 @@ export async function fetchFirestoreUserDocWithIdToken(
   }
 }
 
-export function getFirebaseAdminBucket(bucketName?: string) {
-  const storage = getFirebaseAdminStorage();
-  if (!storage) return null;
-  const target = (bucketName || resolvedStorageBucket || '').replace(/^gs:\/\//i, '').trim();
-  return target ? storage.bucket(target) : storage.bucket();
+export function getFirebaseAdminBucket(_bucketName?: string) {
+  if (!ENABLE_FIREBASE_STORAGE) return null;
+  return null;
 }
 
 export function getResolvedFirebaseAdminConfig(): ResolvedFirebaseAdminConfig {
@@ -696,21 +730,7 @@ export async function checkFirebaseConnectionHealth(): Promise<{
     errMsg = formatted.message;
   }
 
-  try {
-    const bucket = getFirebaseAdminBucket(cfg.storageBucket);
-    if (bucket) {
-      await Promise.race([
-        bucket.getFiles({ maxResults: 1, autoPaginate: false }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Storage Admin health probe timed out after 3000ms.')), 3000)
-        ),
-      ]);
-      storageConnected = true;
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    errMsg = errMsg ? `${errMsg}; ${msg}` : msg;
-  }
+  const storageConnected = false;
 
   return {
     adminInitialized: true,
@@ -1473,21 +1493,10 @@ export async function syncFullRuntimeSnapshotToFirebase(state: unknown): Promise
   try {
     const serialized = JSON.stringify(state);
     if (Buffer.byteLength(serialized, 'utf8') > 900_000) {
-      const bucket = getFirebaseAdminBucket();
-      if (bucket) {
-        await bucket.file('system_runtime_state/erp_runtime_v1.json').save(serialized, {
-          contentType: 'application/json',
-          resumable: false,
-        });
-        await firestore.collection('system_runtime_state').doc('erp_runtime_v1').set({
-          storageObjectPath: 'system_runtime_state/erp_runtime_v1.json',
-          updatedAt: new Date().toISOString(),
-        });
-        return true;
-      }
       throw new FirestorePersistenceError(
-        'Runtime snapshot exceeds Firestore 900KB limit and Firebase Storage bucket is unavailable.',
-        503
+        'Runtime snapshot exceeds Firestore 900KB limit and Firebase Storage is disabled (STORAGE_NOT_ENABLED).',
+        503,
+        'STORAGE_NOT_ENABLED'
       );
     }
     await firestore.collection('system_runtime_state').doc('erp_runtime_v1').set({
@@ -1512,13 +1521,6 @@ export async function hydrateFullRuntimeSnapshotFromFirebase<T = Record<string, 
     const data = snap.data() as { payloadJson?: string; storageObjectPath?: string } | undefined;
     if (data?.payloadJson && typeof data.payloadJson === 'string') {
       return JSON.parse(data.payloadJson) as T;
-    }
-    if (data?.storageObjectPath) {
-      const bucket = getFirebaseAdminBucket();
-      if (bucket) {
-        const [buf] = await bucket.file(data.storageObjectPath).download();
-        return JSON.parse(buf.toString('utf8')) as T;
-      }
     }
     return null;
   } catch (err) {
@@ -1723,25 +1725,11 @@ export async function syncReportArchiveBlobToFirebase(
   const safeId = sanitizeKey(storageFileName);
   try {
     if (Buffer.byteLength(encryptedBlob, 'utf8') > 900_000) {
-      const bucket = getFirebaseAdminBucket();
-      if (!bucket) {
-        throw new FirestorePersistenceError(
-          'Report archive exceeds Firestore document size limit and Firebase Storage bucket is unavailable.',
-          503
-        );
-      }
-      const objectPath = `reportArchiveBlobs/${safeId}`;
-      await bucket.file(objectPath).save(encryptedBlob, {
-        contentType: 'text/plain',
-        resumable: false,
-      });
-      await firestore.collection('reportArchiveBlobs').doc(safeId).set({
-        ...meta,
-        storageFileName,
-        storageObjectPath: objectPath,
-        updatedAt: new Date().toISOString(),
-      });
-      return;
+      throw new FirestorePersistenceError(
+        'Report archive exceeds Firestore document size limit and Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+        503,
+        'STORAGE_NOT_ENABLED'
+      );
     }
     await firestore.collection('reportArchiveBlobs').doc(safeId).set({
       ...meta,
@@ -1767,14 +1755,15 @@ export async function readReportArchiveBlobFromFirebase(storageFileName: string)
       return data.encryptedBlob;
     }
     if (typeof data?.storageObjectPath === 'string' && data.storageObjectPath) {
-      const bucket = getFirebaseAdminBucket();
-      if (bucket) {
-        const [buf] = await bucket.file(data.storageObjectPath).download();
-        return buf.toString('utf8');
-      }
+      throw new FirestorePersistenceError(
+        'Report archive resides in Firebase Storage which is currently disabled (STORAGE_NOT_ENABLED).',
+        503,
+        'STORAGE_NOT_ENABLED'
+      );
     }
     return null;
   } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
     throw formatAdminFirestoreError(`reportArchiveBlobs read ${safeId}`, err);
   }
 }
@@ -1789,25 +1778,11 @@ export async function syncPhase08BackupBundleToFirebase(
   const safeId = sanitizeKey(backupCode);
   try {
     if (Buffer.byteLength(serializedBundle, 'utf8') > 900_000) {
-      const bucket = getFirebaseAdminBucket();
-      if (!bucket) {
-        throw new FirestorePersistenceError(
-          'Encrypted backup bundle exceeds Firestore document size limit and Firebase Storage bucket is unavailable.',
-          503
-        );
-      }
-      const objectPath = `phase08_backup_bundles/${safeId}.enc.json`;
-      await bucket.file(objectPath).save(serializedBundle, {
-        contentType: 'application/json',
-        resumable: false,
-      });
-      await firestore.collection('phase08_backup_bundles').doc(safeId).set({
-        backupCode,
-        storageObjectPath: objectPath,
-        record,
-        updatedAt: new Date().toISOString(),
-      });
-      return;
+      throw new FirestorePersistenceError(
+        'Encrypted backup bundle exceeds Firestore document size limit and Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+        503,
+        'STORAGE_NOT_ENABLED'
+      );
     }
     await firestore.collection('phase08_backup_bundles').doc(safeId).set({
       backupCode,
@@ -1833,19 +1808,20 @@ export async function readPhase08BackupBundleFromFirebase(backupCode: string): P
       return data.serializedBundle;
     }
     if (typeof data?.storageObjectPath === 'string' && data.storageObjectPath) {
-      const bucket = getFirebaseAdminBucket();
-      if (bucket) {
-        const [buf] = await bucket.file(data.storageObjectPath).download();
-        return buf.toString('utf8');
-      }
+      throw new FirestorePersistenceError(
+        'Backup bundle resides in Firebase Storage which is currently disabled (STORAGE_NOT_ENABLED).',
+        503,
+        'STORAGE_NOT_ENABLED'
+      );
     }
     return null;
   } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
     throw formatAdminFirestoreError(`phase08_backup_bundles read ${safeId}`, err);
   }
 }
 
-export async function saveStoredMediaFileToFirebase(params: {
+export async function saveStoredMediaFileToFirebase(_params: {
   storagePath: string;
   base64: string;
   contentType: string;
@@ -1854,48 +1830,268 @@ export async function saveStoredMediaFileToFirebase(params: {
   uploadedByUserId: string;
   customMetadata: Record<string, string>;
 }): Promise<void> {
-  if (isTestRuntimeWithoutEmulator()) return;
-  const firestore = await requireAdminFirestore('stored media file write');
-  const safeId = sanitizeKey(params.storagePath);
-  if (Buffer.byteLength(params.base64, 'utf8') > 900_000) {
-    throw new FirestorePersistenceError(
-      'Uploaded file exceeds Firestore single-document limit while Firebase Storage bucket is unavailable.',
-      503
-    );
-  }
-  try {
-    await firestore.collection('storedMediaFiles').doc(safeId).set({
-      storagePath: params.storagePath,
-      base64: params.base64,
-      contentType: params.contentType,
-      originalName: params.originalName,
-      fileSizeBytes: params.fileSizeBytes,
-      uploadedByUserId: params.uploadedByUserId,
-      customMetadata: params.customMetadata,
-      uploadedAt: new Date().toISOString(),
-    });
-  } catch (err) {
-    throw formatAdminFirestoreError(`storedMediaFiles/${safeId}`, err);
-  }
+  throw new FirestorePersistenceError(
+    'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Base64 media storage in Firestore is disabled.',
+    503,
+    'STORAGE_NOT_ENABLED'
+  );
 }
 
-export async function readStoredMediaFileFromFirebase(storagePath: string): Promise<{
+export async function readStoredMediaFileFromFirebase(_storagePath: string): Promise<{
   base64: string;
   contentType: string;
 } | null> {
-  if (isTestRuntimeWithoutEmulator()) return null;
-  const firestore = await requireAdminFirestore('stored media file read');
-  const safeId = sanitizeKey(storagePath);
+  throw new FirestorePersistenceError(
+    'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+    503,
+    'STORAGE_NOT_ENABLED'
+  );
+}
+
+export async function syncNotificationToFirebase(
+  notification: ErpNotificationDispatch & {
+    notificationId?: string;
+    recipientUid?: string;
+    recipientUserId?: string;
+    isRead?: boolean;
+    readAt?: string | null;
+    createdByUid?: string;
+    updatedAt?: string;
+  }
+): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('notification write');
+  const notificationId = String(
+    notification.notificationId || `NOTIF-${notification.id}`
+  ).trim();
+  const safeId = sanitizeKey(notificationId);
+  const now = notification.updatedAt || notification.createdAt || new Date().toISOString();
   try {
-    const snap = await firestore.collection('storedMediaFiles').doc(safeId).get();
-    if (!snap.exists) return null;
-    const data = snap.data() as { base64?: string; contentType?: string } | undefined;
-    if (!data?.base64) return null;
-    return {
-      base64: data.base64,
-      contentType: data.contentType || 'application/octet-stream',
-    };
+    await firestore
+      .collection('notifications')
+      .doc(safeId)
+      .set(
+        {
+          notificationId,
+          id: notification.id,
+          applicationNo: notification.applicationNo || '',
+          customerId: notification.customerId || notification.recipient || 'SYSTEM',
+          channel: notification.channel || 'DASHBOARD',
+          eventKey: notification.eventKey || 'SYSTEM_ALERT',
+          recipient: notification.recipient || notification.customerId || 'SYSTEM',
+          messagePreview: notification.messagePreview || '',
+          consentChecked: Boolean(notification.consentChecked),
+          consentGranted: Boolean(notification.consentGranted),
+          status: notification.status || 'Delivered (Internal)',
+          statusReason: notification.statusReason || '',
+          recipientUid: notification.recipientUid || '',
+          recipientUserId: notification.recipientUserId || '',
+          isRead: Boolean(notification.isRead),
+          readAt: notification.readAt ?? null,
+          createdBy: notification.createdBy || 'SYSTEM',
+          createdByUid: notification.createdByUid || notification.createdBy || 'SYSTEM',
+          createdAt: notification.createdAt || now,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
   } catch (err) {
-    throw formatAdminFirestoreError(`storedMediaFiles read ${safeId}`, err);
+    throw formatAdminFirestoreError(`notifications/${safeId}`, err);
   }
 }
+
+export async function markNotificationReadInFirebase(
+  notificationId: string,
+  readAt = new Date().toISOString()
+): Promise<void> {
+  if (!notificationId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('notification read update');
+  const safeId = sanitizeKey(notificationId);
+  try {
+    await firestore.collection('notifications').doc(safeId).set(
+      {
+        notificationId,
+        isRead: true,
+        readAt,
+        updatedAt: readAt,
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`notifications read ${safeId}`, err);
+  }
+}
+
+export async function markAllNotificationsReadInFirebase(
+  notificationIds: string[],
+  readAt = new Date().toISOString()
+): Promise<void> {
+  if (!notificationIds.length || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('notifications mark-all-read');
+  try {
+    const batch = firestore.batch();
+    for (const notificationId of notificationIds.slice(0, 400)) {
+      const safeId = sanitizeKey(notificationId);
+      const ref = firestore.collection('notifications').doc(safeId);
+      batch.set(
+        ref,
+        {
+          notificationId,
+          isRead: true,
+          readAt,
+          updatedAt: readAt,
+        },
+        { merge: true }
+      );
+    }
+    await batch.commit();
+  } catch (err) {
+    throw formatAdminFirestoreError('notifications/mark-all-read', err);
+  }
+}
+
+export async function syncRewardSettingsToFirebase(
+  settings: RewardCampaignSettings
+): Promise<void> {
+  if (!settings || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('rewardSettings write');
+  const safeId = sanitizeKey(settings.settingId || 'default');
+  try {
+    await firestore
+      .collection('rewardSettings')
+      .doc(safeId)
+      .set(
+        {
+          ...settings,
+          settingId: settings.settingId || 'default',
+          createdByUid: settings.updatedBy || 'SYSTEM',
+          createdAt: settings.updatedAt || new Date().toISOString(),
+          updatedAt: settings.updatedAt || new Date().toISOString(),
+        },
+        { merge: true }
+      );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardSettings/${safeId}`, err);
+  }
+}
+
+export async function syncScratchCardToFirebase(card: ScratchCardRecord): Promise<void> {
+  if (!card?.cardId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('rewardScratchCards write');
+  const safeId = sanitizeKey(card.cardId);
+  try {
+    await firestore
+      .collection('rewardScratchCards')
+      .doc(safeId)
+      .set(
+        {
+          ...card,
+          createdByUid: card.issuedBy || 'SYSTEM',
+          createdAt: card.createdAt || new Date().toISOString(),
+          updatedAt: card.updatedAt || card.createdAt || new Date().toISOString(),
+        },
+        { merge: true }
+      );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardScratchCards/${safeId}`, err);
+  }
+}
+
+export async function syncReferralEarningToFirebase(
+  earning: ReferralEarningRecord
+): Promise<void> {
+  if (!earning?.earningId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('rewardReferralEarnings write');
+  const safeId = sanitizeKey(earning.earningId);
+  try {
+    await firestore
+      .collection('rewardReferralEarnings')
+      .doc(safeId)
+      .set(
+        {
+          ...earning,
+          createdByUid: earning.createdBy || 'SYSTEM',
+          createdAt: earning.createdAt || new Date().toISOString(),
+          updatedAt: earning.updatedAt || earning.createdAt || new Date().toISOString(),
+        },
+        { merge: true }
+      );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardReferralEarnings/${safeId}`, err);
+  }
+}
+
+export async function syncRewardLedgerEntryToFirebase(
+  entry: RewardLedgerEntry
+): Promise<void> {
+  if (!entry?.ledgerId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('rewardLedger write');
+  const safeId = sanitizeKey(entry.ledgerId);
+  try {
+    await firestore
+      .collection('rewardLedger')
+      .doc(safeId)
+      .set(
+        {
+          ...entry,
+          createdByUid: entry.actorUserId || 'SYSTEM',
+          createdAt: entry.createdAt || new Date().toISOString(),
+        },
+        { merge: true }
+      );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardLedger/${safeId}`, err);
+  }
+}
+
+export async function syncRewardAuditLogToFirebase(
+  audit: CampaignRateAuditRecord
+): Promise<void> {
+  if (!audit?.auditId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('rewardAuditLogs write');
+  const safeId = sanitizeKey(audit.auditId);
+  try {
+    await firestore
+      .collection('rewardAuditLogs')
+      .doc(safeId)
+      .set(
+        {
+          ...audit,
+          createdByUid: audit.actorUserId || 'SYSTEM',
+          createdAt: audit.createdAt || new Date().toISOString(),
+        },
+        { merge: true }
+      );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardAuditLogs/${safeId}`, err);
+  }
+}
+
+export async function syncBranchToFirebase(
+  branch: BranchItem,
+  actorUid = 'SYSTEM'
+): Promise<void> {
+  if (!branch?.branchCode || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('branches write');
+  const safeId = sanitizeKey(branch.branchCode);
+  const now = new Date().toISOString();
+  try {
+    await firestore
+      .collection('branches')
+      .doc(safeId)
+      .set(
+        {
+          ...branch,
+          recordId: branch.branchCode,
+          businessId: branch.branchCode,
+          createdByUid: actorUid,
+          createdAt: now,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+  } catch (err) {
+    throw formatAdminFirestoreError(`branches/${safeId}`, err);
+  }
+}
+

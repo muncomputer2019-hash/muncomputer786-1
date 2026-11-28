@@ -606,7 +606,6 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
           docName: targetName,
           mimeType: cloudFile.mimeType || docMime,
           fileSizeBytes: cloudFile.fileSizeBytes,
-          contentBase64: docBase64 || undefined,
           storageUrl: cloudFile.downloadUrl,
           storagePath: cloudFile.storagePath,
         });
@@ -1046,19 +1045,22 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
                       </div>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
-                      {(d.storageUrl || d.storagePath || d.contentBase64) && (
+                      {(d.storageUrl || d.storagePath) && (
                         <button
                           type="button"
                           onClick={async () => {
-                            const ok = await downloadCloudAttachment({
-                              storageUrl: d.storageUrl,
-                              storagePath: d.storagePath,
-                              fileName: d.docName,
-                              fallbackBase64: d.contentBase64,
-                              fallbackMimeType: d.mimeType,
-                            });
-                            if (!ok) {
-                              onShowToast('error', 'Download Unavailable', 'File attachment URL is not available.');
+                            try {
+                              const ok = await downloadCloudAttachment({
+                                storageUrl: d.storageUrl,
+                                storagePath: d.storagePath,
+                                fileName: d.docName,
+                                fallbackMimeType: d.mimeType,
+                              });
+                              if (!ok) {
+                                onShowToast('error', 'Download Unavailable', 'File attachment URL is not available.');
+                              }
+                            } catch (err) {
+                              onShowToast('error', 'Download Unavailable', extractFriendlyErrorMessage(err));
                             }
                           }}
                           title="Download Attachment"

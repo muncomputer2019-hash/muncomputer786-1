@@ -2022,7 +2022,7 @@ export class CscStore {
       docName,
       mimeType: sanitizeText(input.mimeType || 'application/pdf'),
       fileSizeBytes: Number(input.fileSizeBytes ?? 0),
-      contentBase64: input.contentBase64,
+      contentBase64: undefined,
       storageUrl:
         typeof input.storageUrl === 'string' && input.storageUrl.trim()
           ? input.storageUrl.trim().slice(0, 1000)

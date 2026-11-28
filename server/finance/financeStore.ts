@@ -739,30 +739,7 @@ export class FinanceStore {
   }
 
   public saveEncryptedSnapshotToDisk(): void {
-    try {
-      const storageDir = path.resolve(process.cwd(), 'storage', 'backups');
-      if (!fs.existsSync(storageDir)) return;
-      const snapshot = {
-        savedAt: new Date().toISOString(),
-        vouchers: this.vouchers,
-        pnbCspLedger: this.pnbCspLedger,
-        products: this.products,
-        inventoryMovements: this.inventoryMovements,
-      };
-      const enc = encryptSensitiveField(JSON.stringify(snapshot));
-      const envelope = {
-        version: 'phase05-v1',
-        sha256: sha256(enc),
-        payload: enc,
-      };
-      fs.writeFileSync(
-        path.join(storageDir, 'finance-runtime-snapshot.enc.json'),
-        JSON.stringify(envelope),
-        'utf8'
-      );
-    } catch {
-      // Non-fatal in restricted or unit-test environments
-    }
+    // Disabled: runtime ledger state is persisted in Cloud Firestore / SQL rather than local workspace disk.
   }
 
   private seedInitialFinancialEngine(): void {

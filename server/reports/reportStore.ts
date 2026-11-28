@@ -25,22 +25,21 @@ export class ReportStore {
   private nextRunId = 1;
   private nextArchiveId = 1;
   private nextAuditId = 1;
-  private readonly archiveDir: string;
+  private readonly archiveDir: string | null;
 
   constructor(options?: { archiveDir?: string }) {
-    this.archiveDir =
-      options?.archiveDir ??
-      path.resolve(process.cwd(), 'storage', 'documents', 'report-archives');
+    this.archiveDir = options?.archiveDir ?? null;
     this.seedDefaults();
   }
 
   private ensureArchiveDir(): void {
+    if (!this.archiveDir) return;
     try {
       if (!fs.existsSync(this.archiveDir)) {
         fs.mkdirSync(this.archiveDir, { recursive: true });
       }
     } catch {
-      // Non-fatal in read-only environments; encrypted payloads remain accessible in archivePayloadMap
+      // Non-fatal in read-only environments; encrypted payloads remain accessible in encryptedArchiveBlobs
     }
   }
 
@@ -243,13 +242,15 @@ export class ReportStore {
     const checksumSha256 = sha256(params.fileBuffer.toString('hex'));
     const storageFileName = `${archiveCode}.enc.bin`;
 
-    this.ensureArchiveDir();
-    try {
-      if (fs.existsSync(this.archiveDir)) {
-        fs.writeFileSync(path.join(this.archiveDir, storageFileName), encryptedBlob, 'utf8');
+    if (this.archiveDir) {
+      this.ensureArchiveDir();
+      try {
+        if (fs.existsSync(this.archiveDir)) {
+          fs.writeFileSync(path.join(this.archiveDir, storageFileName), encryptedBlob, 'utf8');
+        }
+      } catch {
+        // Fall back cleanly to encrypted memory cache
       }
-    } catch {
-      // Fall back cleanly to encrypted memory cache
     }
     this.encryptedArchiveBlobs.set(storageFileName, encryptedBlob);
 
@@ -292,7 +293,7 @@ export class ReportStore {
 
   public readArchivedFileBuffer(archive: ReportArchiveRecord): Buffer {
     let encrypted = this.encryptedArchiveBlobs.get(archive.storageFileName);
-    if (!encrypted) {
+    if (!encrypted && this.archiveDir) {
       const fullPath = path.join(this.archiveDir, archive.storageFileName);
       if (fs.existsSync(fullPath)) {
         encrypted = fs.readFileSync(fullPath, 'utf8');
@@ -342,7 +343,6 @@ export class ReportStore {
       scheduleRuns: this.scheduleRuns,
       archives: this.archives,
       auditLogs: this.auditLogs,
-      encryptedArchiveBlobs: Object.fromEntries(this.encryptedArchiveBlobs.entries()),
       nextTemplateId: this.nextTemplateId,
       nextScheduleId: this.nextScheduleId,
       nextRunId: this.nextRunId,

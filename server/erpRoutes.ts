@@ -1,7 +1,5 @@
 import { Express, Request, Response } from 'express';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import {
@@ -31,8 +29,6 @@ import {
   encryptSensitiveField,
   hmacOtp,
   sanitizeText,
-  signStoragePath,
-  verifyStoragePathSignature,
 } from './crypto.js';
 import { ModuleKey, PermissionType, ServerUser } from './types.js';
 import type { FinanceStore } from './finance/financeStore.js';
@@ -40,11 +36,16 @@ import type { CscStore } from './cscStore.js';
 import { calculateDiscountedBilling, DiscountType } from '../shared/billingDiscount.js';
 import { sendFast2SmsTemplateMessage } from './fast2smsService.js';
 import {
+  assertRequiredAdminFirestoreWrite,
   deleteErpCustomerFromFirebaseAdmin,
-  getFirebaseAdminBucket,
   getFirebaseAdminFirestore,
-  syncErpCustomerToFirebase,
+  logSafeFirestoreSyncError,
+  markAllNotificationsReadInFirebase,
+  markNotificationReadInFirebase,
   syncDeletedServiceToFirebase,
+  syncErpCustomerToFirebase,
+  syncNotificationToFirebase,
+  trackFirestoreSync,
 } from './firebaseAdminDb.js';
 import {
   filterFeedbacksForActor,
@@ -137,23 +138,7 @@ function isSafeRemoteHttpsUrl(val: unknown): boolean {
   const trimmed = val.trim();
   if (!trimmed) return false;
   if (/^(blob:|javascript:|data:|vbscript:)/i.test(trimmed)) return false;
-  return /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(trimmed);
-}
-
-function resolveLocalUploadsDir(): string {
-  const custom = process.env.MUN_UPLOADS_DIR?.trim();
-  const preferred = custom
-    ? path.resolve(custom)
-    : path.resolve(process.cwd(), 'storage', 'uploads');
-  try {
-    fs.mkdirSync(preferred, { recursive: true });
-    fs.accessSync(preferred, fs.constants.W_OK);
-    return preferred;
-  } catch {
-    const tmpDir = '/tmp/mun-erp-uploads';
-    fs.mkdirSync(tmpDir, { recursive: true });
-    return tmpDir;
-  }
+  return /^https:\/\/[^\s]+$/i.test(trimmed);
 }
 
 function round2(n: number): number {
@@ -192,7 +177,7 @@ export function registerErpRoutes(
     } = params;
     if (!customer) return;
     if (includeDashboard) {
-      erp.dispatchNotification({
+      const dispatch = erp.dispatchNotification({
         customer,
         applicationNo,
         channel: 'DASHBOARD',
@@ -201,6 +186,7 @@ export function registerErpRoutes(
         messagePreview: `Receipt ${receiptNo} issued for ₹${amount} (${paymentMethod}) against ${applicationNo}.`,
         actorUserId,
       });
+      trackFirestoreSync('notifications/payment', syncNotificationToFirebase(dispatch));
     }
     if (
       verificationStatus === 'Confirmed' &&
@@ -214,7 +200,9 @@ export function registerErpRoutes(
         variables: [String(amount), receiptNo, applicationNo],
         fallbackText: `MUN COMPUTER: Payment of Rs.${amount} received (${receiptNo}) for ${applicationNo}.`,
         runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('[Fast2SMS Payment Notice Warning]', err instanceof Error ? err.message : String(err));
+      });
     }
   };
   const checkPerm = (
@@ -1040,7 +1028,7 @@ export function registerErpRoutes(
     };
 
     erp.customers.unshift(newCustomer);
-    void syncErpCustomerToFirebase(newCustomer).catch(() => {});
+    trackFirestoreSync('erp_customers/create', syncErpCustomerToFirebase(newCustomer));
 
     erp.addActivity({
       actorUserId: actor.userId,
@@ -3580,7 +3568,10 @@ export function registerErpRoutes(
     const removed = erp.services.splice(idx, 1)[0];
     erp.deletedServiceIds.add(removed.serviceId);
     erp.deletedServiceCodes.add(removed.serviceCode);
-    void syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode).catch(() => {});
+    trackFirestoreSync(
+      'deleted_services/create',
+      syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode)
+    );
     const p3Idx = p3.serviceRates.findIndex((r) => r.serviceCode === removed.serviceCode || r.serviceName === removed.name);
     if (p3Idx !== -1) {
       p3.serviceRates.splice(p3Idx, 1);
@@ -4048,17 +4039,28 @@ export function registerErpRoutes(
       );
     }
 
-    // Validate optional initial uploaded documents (never blocks submission if omitted)
+    // Validate optional initial document metadata (binary Base64 uploads are rejected while Storage is disabled)
     const initialDocsInput = Array.isArray(b.initialDocuments) ? b.initialDocuments : [];
     for (const d of initialDocsInput) {
+      const hasInlineBinary =
+        typeof d?.contentBase64 === 'string' && d.contentBase64.trim().length > 0;
+      if (hasInlineBinary) {
+        return res.status(503).json({
+          success: false,
+          message:
+            'Binary file uploads are unavailable because Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+          data: { code: 'STORAGE_NOT_ENABLED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
       const mime = String(d.mimeType ?? '');
       const name = String(d.originalName ?? '');
       const ext = name.split('.').pop()?.toLowerCase() ?? '';
-      const rawBuf = Buffer.from(String(d.contentBase64 ?? ''), 'base64');
+      const declaredBytes = Number(d.fileSizeBytes ?? d.sizeBytes ?? 0);
       if (BLOCKED_EXECUTABLE_EXTS.has(ext) || !ALLOWED_MIME_TYPES.has(mime) || !(ALLOWED_EXT_MAP[mime] ?? []).includes(ext)) {
         return fail(res, `File "${name}" rejected: only PDF, JPG, JPEG, PNG are allowed.`, 422);
       }
-      if (rawBuf.length === 0 || rawBuf.length > MAX_UPLOAD_BYTES) {
+      if (declaredBytes <= 0 || declaredBytes > MAX_UPLOAD_BYTES) {
         return fail(res, `File "${name}" exceeds 10 MB limit or is empty.`, 422);
       }
     }
@@ -4261,11 +4263,9 @@ export function registerErpRoutes(
 
     erp.applications.unshift(newApp);
 
-    // Store optional initial private documents if supplied
+    // Store optional initial private document metadata only (never persist Base64 binary payloads)
     for (const d of initialDocsInput) {
       const mime = d.mimeType as 'application/pdf' | 'image/jpeg' | 'image/png';
-      const rawB64 = typeof d.contentBase64 === 'string' ? d.contentBase64 : '';
-      const rawBuf = rawB64 ? Buffer.from(rawB64, 'base64') : Buffer.alloc(0);
       erp.documents.unshift({
         id: erp.nextNumericId('doc'),
         fileUuid: crypto.randomUUID(),
@@ -4275,8 +4275,8 @@ export function registerErpRoutes(
         category: sanitizeText(String(d.category || 'Supporting Document')),
         originalName: sanitizeText(String(d.originalName)),
         mimeType: mime,
-        fileSizeBytes: rawBuf.length || Number(d.sizeBytes ?? d.fileSizeBytes ?? 0),
-        contentBase64: rawB64,
+        fileSizeBytes: Number(d.fileSizeBytes ?? d.sizeBytes ?? 0),
+        contentBase64: undefined,
         storageUrl:
           typeof d.storageUrl === 'string' && d.storageUrl.trim()
             ? sanitizeText(d.storageUrl.trim()).slice(0, 1000)
@@ -4294,7 +4294,7 @@ export function registerErpRoutes(
           {
             status: 'Pending',
             actor: actor.userId,
-            reason: 'Uploaded during application creation',
+            reason: 'Document metadata recorded during application creation',
             at: now,
           },
         ],
@@ -5009,19 +5009,28 @@ export function registerErpRoutes(
       );
     }
 
-    const rawBase64 = String(contentBase64 ?? '').replace(/^data:[^;]+;base64,/, '');
-    const buffer = rawBase64 ? Buffer.from(rawBase64, 'base64') : Buffer.alloc(0);
+    const rawBase64 = String(contentBase64 ?? '').replace(/^data:[^;]+;base64,/, '').trim();
+    if (rawBase64.length > 0) {
+      return res.status(503).json({
+        success: false,
+        message:
+          'Binary file upload is disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Register file metadata with storagePath/storageUrl once Storage is activated.',
+        data: { code: 'STORAGE_NOT_ENABLED' },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
     const cleanStorageUrl =
-      typeof storageUrl === 'string' && /^https?:\/\//i.test(storageUrl.trim())
+      typeof storageUrl === 'string' && /^https:\/\/[^\s]+$/i.test(storageUrl.trim())
         ? storageUrl.trim().slice(0, 1000)
         : undefined;
     const cleanStoragePath =
       typeof storagePath === 'string' && storagePath.trim()
         ? sanitizeText(storagePath.trim()).slice(0, 300)
         : undefined;
-    const resolvedBytes = buffer.length || Number(fileSizeBytes || 0);
-    if (resolvedBytes <= 0 && !cleanStorageUrl) {
-      return fail(res, 'Uploaded file content is empty or corrupted.', 422);
+    const resolvedBytes = Number(fileSizeBytes || 0);
+    if (resolvedBytes <= 0 && !cleanStorageUrl && !cleanStoragePath) {
+      return fail(res, 'File metadata (fileSizeBytes with storagePath/storageUrl) is required.', 422);
     }
     if (resolvedBytes > MAX_UPLOAD_BYTES) {
       return fail(res, 'File exceeds maximum 10 MB upload limit.', 422);
@@ -5049,7 +5058,7 @@ export function registerErpRoutes(
       originalName: sanitizeText(nameStr),
       mimeType: mimeStr as 'application/pdf' | 'image/jpeg' | 'image/png',
       fileSizeBytes: resolvedBytes,
-      contentBase64: rawBase64,
+      contentBase64: undefined,
       storageUrl: cleanStorageUrl,
       storagePath: cleanStoragePath,
       verificationStatus: 'Pending',
@@ -5063,7 +5072,7 @@ export function registerErpRoutes(
         {
           status: 'Pending',
           actor: actor.userId,
-          reason: replacedUuid ? `Replacement v${versionNo} uploaded` : 'Initial upload',
+          reason: replacedUuid ? `Replacement metadata v${versionNo} recorded` : 'Document metadata recorded',
           at: now,
         },
       ],
@@ -5085,7 +5094,7 @@ export function registerErpRoutes(
         document: erp.sanitizePublicDocument(newDoc),
         checklistSummary: erp.computeDocumentChecklist(application),
       },
-      'Document uploaded to private storage.',
+      'Document metadata registered (binary storage pending Storage activation).',
       201
     );
   });
@@ -5102,21 +5111,17 @@ export function registerErpRoutes(
       return fail(res, 'Forbidden: unauthorized document download.', 403);
     }
 
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: 'DOWNLOAD_PRIVATE_DOCUMENT',
-      applicationNo: doc.applicationNo,
-      newValue: `${doc.originalName} (${doc.fileUuid})`,
-      ipAddress: getIp(req),
-    });
-
-    return ok(res, {
-      fileUuid: doc.fileUuid,
-      originalName: doc.originalName,
-      mimeType: doc.mimeType,
-      fileSizeBytes: doc.fileSizeBytes,
-      contentBase64: doc.contentBase64,
+    return res.status(503).json({
+      success: false,
+      message: 'Document file downloads are unavailable because Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+      data: {
+        code: 'STORAGE_NOT_ENABLED',
+        fileUuid: doc.fileUuid,
+        originalName: doc.originalName,
+        mimeType: doc.mimeType,
+        fileSizeBytes: doc.fileSizeBytes,
+      },
+      meta: { timestamp: new Date().toISOString() },
     });
   });
 
@@ -6525,7 +6530,7 @@ export function registerErpRoutes(
     return ok(res, erp.notifications);
   });
 
-  app.post('/api/erp/notifications/send', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/erp/notifications/send', requireAuth, async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'notifications', 'VIEW');
     if (!actor) return;
     const isOperator = ['ADMIN', 'MANAGER', 'STAFF'].includes(actor.role);
@@ -6558,7 +6563,67 @@ export function registerErpRoutes(
       actorUserId: actor.userId,
     });
 
+    try {
+      await assertRequiredAdminFirestoreWrite('notifications/send', () =>
+        syncNotificationToFirebase({
+          ...dispatch,
+          createdByUid: actor.firebaseUid || actor.userId,
+          isRead: false,
+          readAt: null,
+        })
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError('notifications/send', err);
+      return fail(res, 'Notification could not be persisted to Firestore.', 503);
+    }
+
     return ok(res, dispatch, `Notification logged with status: ${dispatch.status}`, 201);
+  });
+
+  app.patch('/api/erp/notifications/:id/read', requireAuth, async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'notifications', 'VIEW');
+    if (!actor) return;
+    const rawId = sanitizeText(String(req.params.id || '')).trim();
+    const numericId = Number(rawId.replace(/^NOTIF-/i, ''));
+    const target = erp.notifications.find(
+      (n) => String(n.id) === rawId || `NOTIF-${n.id}` === rawId || (Number.isFinite(numericId) && n.id === numericId)
+    );
+    const readAt = new Date().toISOString();
+    if (target) {
+      (target as typeof target & { isRead?: boolean; readAt?: string | null }).isRead = true;
+      (target as typeof target & { isRead?: boolean; readAt?: string | null }).readAt = readAt;
+    }
+    const docId = target ? `NOTIF-${target.id}` : rawId;
+    try {
+      await assertRequiredAdminFirestoreWrite('notifications/mark-read', () =>
+        markNotificationReadInFirebase(docId, readAt)
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError('notifications/mark-read', err);
+      return fail(res, 'Failed to update notification read status in Firestore.', 503);
+    }
+    return ok(res, { id: docId, isRead: true, readAt }, 'Notification marked as read.');
+  });
+
+  app.post('/api/erp/notifications/mark-all-read', requireAuth, async (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'notifications', 'VIEW');
+    if (!actor) return;
+    const readAt = new Date().toISOString();
+    const ids: string[] = [];
+    for (const n of erp.notifications) {
+      (n as typeof n & { isRead?: boolean; readAt?: string | null }).isRead = true;
+      (n as typeof n & { isRead?: boolean; readAt?: string | null }).readAt = readAt;
+      ids.push(`NOTIF-${n.id}`);
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite('notifications/mark-all-read', () =>
+        markAllNotificationsReadInFirebase(ids, readAt)
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError('notifications/mark-all-read', err);
+      return fail(res, 'Failed to mark notifications as read in Firestore.', 503);
+    }
+    return ok(res, { updatedCount: ids.length, readAt }, 'All notifications marked as read.');
   });
 
   app.get('/api/erp/reports/summary', requireAuth, (req: AuthedRequest, res) => {
@@ -6642,331 +6707,32 @@ export function registerErpRoutes(
   });
 
   // ==========================================================================
-  // Authenticated Server-Side Storage Upload & Retrieval (Firebase Admin or Local Persistent Fallback)
+  // Storage Endpoints Disabled (STORAGE_NOT_ENABLED)
   // ==========================================================================
-  app.post('/api/erp/storage/upload', requireAuth, async (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    const b = req.body ?? {};
-    const rawBase64 = typeof b.base64 === 'string' ? b.base64.trim() : '';
-    const dataUrlMatch = /^data:([^;]+);base64,(.*)$/s.exec(rawBase64);
-    const cleanBase64 = dataUrlMatch ? dataUrlMatch[2] : rawBase64;
-    if (!cleanBase64) {
-      return fail(res, 'File payload (base64) is required.', 422);
-    }
-
-    const mimeType = String(b.contentType || dataUrlMatch?.[1] || 'application/octet-stream')
-      .trim()
-      .toLowerCase();
-    const imageOnly = Boolean(b.imageOnly);
-    const allowedUploadMimes = imageOnly
-      ? new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp'])
-      : new Set([
-          'application/pdf',
-          'image/jpeg',
-          'image/jpg',
-          'image/png',
-          'image/webp',
-          'text/csv',
-          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        ]);
-    if (!allowedUploadMimes.has(mimeType)) {
-      return fail(res, `Unsupported file MIME type: ${mimeType}`, 422);
-    }
-
-    const buffer = Buffer.from(cleanBase64, 'base64');
-    const maxBytes = imageOnly ? 5 * 1024 * 1024 : 10 * 1024 * 1024;
-    if (buffer.length <= 0 || buffer.length > maxBytes) {
-      return fail(res, `File size (${Math.round(buffer.length / 1024)} KB) exceeds allowed limit.`, 422);
-    }
-
-    const cleanSegment = (seg: string) =>
-      String(seg || '')
-        .trim()
-        .replace(/[^a-zA-Z0-9._-]+/g, '_')
-        .replace(/^\.+/, '')
-        .replace(/^_+|_+$/g, '')
-        .slice(0, 80);
-
-    const safeFolder = String(b.folder || 'documents')
-      .split('/')
-      .filter(Boolean)
-      .map(cleanSegment)
-      .filter((s) => Boolean(s) && s !== '.' && s !== '..')
-      .join('/') || 'documents';
-    const safeName = cleanSegment(String(b.fileName || 'document')) || 'document';
-    const ALLOWED_STORAGE_ROOT_FOLDERS = new Set([
-      'customers',
-      'employees',
-      'companyAssets',
-      'applications',
-      'csc-documents',
-      'cscDocuments',
-      'documents',
-      'financeAttachments',
-    ]);
-
-    const rawRequestedPath = typeof b.storagePath === 'string' ? b.storagePath.trim() : '';
-    const sanitizedRequested = rawRequestedPath
-      ? rawRequestedPath
-          .split('/')
-          .filter(Boolean)
-          .map(cleanSegment)
-          .filter((s: string) => Boolean(s) && s !== '.' && s !== '..')
-          .join('/')
-      : '';
-    const storagePath = sanitizedRequested || `${safeFolder}/${Date.now()}_${safeName}`;
-    const rootFolder = storagePath.split('/')[0] || '';
-    if (!ALLOWED_STORAGE_ROOT_FOLDERS.has(rootFolder)) {
-      return fail(res, `Storage folder root "${rootFolder || '(empty)'}" is not permitted.`, 403);
-    }
-
-    if (actor.status !== 'ACTIVE') {
-      return fail(res, 'Active account status is required for storage uploads.', 403);
-    }
-    if (actor.role === 'CUSTOMER') {
-      if (rootFolder !== 'csc-documents' && rootFolder !== 'cscDocuments') {
-        return fail(res, `CUSTOMER role is not permitted to upload to ${rootFolder}.`, 403);
-      }
-    } else if (actor.role === 'STAFF' || actor.role === 'EMPLOYEE') {
-      if (
-        rootFolder === 'financeAttachments' ||
-        rootFolder === 'employees' ||
-        rootFolder === 'companyAssets'
-      ) {
-        return fail(res, `${actor.role} role is not permitted to upload to ${rootFolder}.`, 403);
-      }
-    } else if (actor.role === 'MANAGER') {
-      if (rootFolder === 'employees' || rootFolder === 'companyAssets') {
-        return fail(res, `Only ADMIN can upload assets to ${rootFolder}.`, 403);
-      }
-    } else if (actor.role !== 'ADMIN') {
-      return fail(res, `Role ${actor.role} cannot upload files.`, 403);
-    }
-
-    const token = crypto.randomUUID();
-    const uploaderUid = String(actor.firebaseUid || actor.userId || '').trim();
-    const customMetaInput =
-      b.customMetadata && typeof b.customMetadata === 'object' ? b.customMetadata : {};
-    const safeCustomMeta: Record<string, string> = {};
-    for (const [k, v] of Object.entries(customMetaInput).slice(0, 10)) {
-      if (typeof v === 'string' && v.trim()) {
-        safeCustomMeta[cleanSegment(k)] = v.trim().slice(0, 200);
-      }
-    }
-    // Always enforce authoritative uploader UID metadata required by proposed storage rules
-    safeCustomMeta.uploadedByUid = uploaderUid;
-
-    const bucket = getFirebaseAdminBucket();
-    if (bucket) {
-      try {
-        const file = bucket.file(storagePath);
-        await file.save(buffer, {
-          contentType: mimeType,
-          resumable: false,
-          metadata: {
-            contentType: mimeType,
-            metadata: {
-              firebaseStorageDownloadTokens: token,
-              uploadedByUserId: actor.userId,
-              originalName: safeName,
-              ...safeCustomMeta,
-              uploadedByUid: uploaderUid,
-            },
-          },
-        });
-        const encodedPath = encodeURIComponent(storagePath);
-        const downloadUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodedPath}?alt=media&token=${token}`;
-        return ok(
-          res,
-          {
-            storagePath,
-            downloadUrl,
-            fileSizeBytes: buffer.length,
-            mimeType,
-          },
-          'File uploaded to private Firebase Storage via Admin SDK.',
-          201
-        );
-      } catch (err) {
-        console.warn(
-          '[Storage Admin Upload Fallback]',
-          err instanceof Error ? err.message : err
-        );
-      }
-    }
-
-    // Persistent Local Disk Storage Fallback (used when Firebase Admin Storage credentials are not provisioned)
-    try {
-      const baseDir = resolveLocalUploadsDir();
-      const targetPath = path.resolve(baseDir, storagePath);
-      if (!targetPath.startsWith(baseDir + path.sep)) {
-        return fail(res, 'Invalid storage path.', 400);
-      }
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      fs.writeFileSync(targetPath, buffer);
-      fs.writeFileSync(
-        `${targetPath}.meta.json`,
-        JSON.stringify({
-          contentType: mimeType,
-          originalName: safeName,
-          fileSizeBytes: buffer.length,
-          uploadedByUserId: actor.userId,
-          uploadedByUid: uploaderUid,
-          uploadedAt: new Date().toISOString(),
-          customMetadata: safeCustomMeta,
-        }),
-        'utf8'
-      );
-      const sig = signStoragePath(storagePath);
-      const urlPath = storagePath
-        .split('/')
-        .map((seg: string) => encodeURIComponent(seg))
-        .join('/');
-      const downloadUrl = `/api/erp/storage/files/${urlPath}?sig=${sig}`;
-      return ok(
-        res,
-        {
-          storagePath,
-          downloadUrl,
-          fileSizeBytes: buffer.length,
-          mimeType,
-        },
-        'File uploaded to persistent server storage.',
-        201
-      );
-    } catch (err) {
-      return fail(
-        res,
-        err instanceof Error ? err.message : 'Unable to persist uploaded file.',
-        500
-      );
-    }
+  app.post('/api/erp/storage/upload', requireAuth, (_req: AuthedRequest, res) => {
+    return res.status(503).json({
+      success: false,
+      message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+      data: { code: 'STORAGE_NOT_ENABLED' },
+      meta: { timestamp: new Date().toISOString() },
+    });
   });
 
-  app.use('/api/erp/storage/files', (req: AuthedRequest, res, next) => {
-    if (req.method !== 'GET') return next();
-    const rawSubPath = req.path.replace(/^\/+/, '');
-    if (!rawSubPath) {
-      return fail(res, 'File path is required.', 400);
-    }
-    let decodedSegments: string[];
-    try {
-      decodedSegments = rawSubPath
-        .split('/')
-        .filter(Boolean)
-        .map((seg) => decodeURIComponent(seg));
-    } catch {
-      return fail(res, 'Invalid file path encoding.', 400);
-    }
-    if (
-      decodedSegments.length === 0 ||
-      decodedSegments.some((s) => !s || s === '.' || s === '..' || s.includes('/') || s.includes('\\') || s.includes('\0'))
-    ) {
-      return fail(res, 'Forbidden file path.', 403);
-    }
-    const relPath = decodedSegments.join('/');
-    if (relPath.endsWith('.meta.json')) {
-      return fail(res, 'Forbidden file path.', 403);
-    }
-    const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
-
-    const serveFile = () => {
-      const baseDir = resolveLocalUploadsDir();
-      const targetPath = path.resolve(baseDir, relPath);
-      if (!targetPath.startsWith(baseDir + path.sep) || !fs.existsSync(targetPath)) {
-        return fail(res, 'Uploaded file not found.', 404);
-      }
-      const stat = fs.statSync(targetPath);
-      if (!stat.isFile()) {
-        return fail(res, 'Uploaded file not found.', 404);
-      }
-      let contentType = 'application/octet-stream';
-      const metaPath = `${targetPath}.meta.json`;
-      if (fs.existsSync(metaPath)) {
-        try {
-          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { contentType?: string };
-          if (meta.contentType) contentType = meta.contentType;
-        } catch {
-          // Ignore malformed sidecar metadata
-        }
-      } else {
-        const ext = path.extname(targetPath).toLowerCase();
-        if (ext === '.jpg' || ext === '.jpeg') contentType = 'image/jpeg';
-        else if (ext === '.png') contentType = 'image/png';
-        else if (ext === '.webp') contentType = 'image/webp';
-        else if (ext === '.pdf') contentType = 'application/pdf';
-        else if (ext === '.csv') contentType = 'text/csv';
-      }
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      return res.sendFile(targetPath);
-    };
-
-    if (verifyStoragePathSignature(relPath, sig)) {
-      return serveFile();
-    }
-    return requireAuth(req, res, serveFile);
+  app.use('/api/erp/storage/files', (_req: AuthedRequest, res) => {
+    return res.status(503).json({
+      success: false,
+      message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+      data: { code: 'STORAGE_NOT_ENABLED' },
+      meta: { timestamp: new Date().toISOString() },
+    });
   });
 
-  const ALLOWED_IMAGE_PROXY_HOSTS = new Set([
-    'firebasestorage.googleapis.com',
-    'storage.googleapis.com',
-  ]);
-  const ALLOWED_PROXY_IMAGE_MIMES = new Set([
-    'image/jpeg',
-    'image/jpg',
-    'image/png',
-    'image/webp',
-    'image/gif',
-  ]);
-
-  app.get('/api/erp/storage/proxy-image', requireAuth, async (req: AuthedRequest, res) => {
-    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
-    if (!rawUrl || rawUrl.length > 1500) {
-      return fail(res, 'Valid image URL is required.', 400);
-    }
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      return fail(res, 'Invalid image URL format.', 400);
-    }
-    if (parsed.protocol !== 'https:' || !ALLOWED_IMAGE_PROXY_HOSTS.has(parsed.hostname.toLowerCase())) {
-      return fail(res, 'Image proxy only permits Firebase Storage HTTPS URLs.', 403);
-    }
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
-      const upstream = await fetch(parsed.toString(), {
-        method: 'GET',
-        redirect: 'error',
-        signal: controller.signal,
-      }).finally(() => clearTimeout(timeoutId));
-
-      if (!upstream.ok) {
-        return fail(res, `Unable to retrieve upstream image (${upstream.status}).`, 502);
-      }
-      const rawContentType = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-      if (!ALLOWED_PROXY_IMAGE_MIMES.has(rawContentType)) {
-        return fail(res, 'Upstream file is not a supported raster image.', 415);
-      }
-      const contentLength = Number(upstream.headers.get('content-length') || 0);
-      if (contentLength > 8 * 1024 * 1024) {
-        return fail(res, 'Image exceeds maximum 8 MB proxy size.', 413);
-      }
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      if (buf.length === 0 || buf.length > 8 * 1024 * 1024) {
-        return fail(res, 'Invalid upstream image payload size.', 413);
-      }
-      res.setHeader('Content-Type', rawContentType);
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      return res.status(200).send(buf);
-    } catch {
-      return fail(res, 'Failed to load remote customer photo.', 502);
-    }
+  app.get('/api/erp/storage/proxy-image', requireAuth, (_req: AuthedRequest, res) => {
+    return res.status(503).json({
+      success: false,
+      message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+      data: { code: 'STORAGE_NOT_ENABLED' },
+      meta: { timestamp: new Date().toISOString() },
+    });
   });
 }

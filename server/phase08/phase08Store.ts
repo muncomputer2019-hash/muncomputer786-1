@@ -134,8 +134,8 @@ export class Phase08Store {
 
   private cloudCredentialEncrypted: string | null = process.env.CLOUD_BACKUP_TOKEN || null;
 
-  private readonly primaryBackupDir: string;
-  private readonly secondaryBackupDir: string;
+  private readonly primaryBackupDir: string | null;
+  private readonly secondaryBackupDir: string | null;
 
   private nextSeq = 1;
   private backupVersionCounter = 1;
@@ -148,14 +148,13 @@ export class Phase08Store {
     public readonly reportStore: ReportStore,
     options?: { primaryBackupDir?: string; secondaryBackupDir?: string }
   ) {
-    this.primaryBackupDir =
-      options?.primaryBackupDir ?? path.resolve(process.cwd(), 'storage', 'backups', 'primary');
-    this.secondaryBackupDir =
-      options?.secondaryBackupDir ?? path.resolve(process.cwd(), 'storage', 'backups', 'secondary');
+    this.primaryBackupDir = options?.primaryBackupDir ?? null;
+    this.secondaryBackupDir = options?.secondaryBackupDir ?? null;
     this.seedDefaults();
   }
 
-  private ensureDir(dirPath: string): boolean {
+  private ensureDir(dirPath: string | null): boolean {
+    if (!dirPath) return false;
     try {
       if (!fs.existsSync(dirPath)) {
         fs.mkdirSync(dirPath, { recursive: true });
@@ -740,10 +739,10 @@ export class Phase08Store {
     let cloudObjectKey: string | undefined;
     let anyConfiguredFailure = false;
 
-    // 1. Primary Storage (Database Snapshot Store + Primary Encrypted File Vault)
+    // 1. Primary Storage (In-memory encrypted vault or explicit test directory)
     try {
       const okDir = this.ensureDir(this.primaryBackupDir);
-      if (okDir) {
+      if (okDir && this.primaryBackupDir) {
         primaryPath = path.join(this.primaryBackupDir, `${backupCode}.enc.json`);
         fs.writeFileSync(primaryPath, serializedBundle, 'utf8');
       }
@@ -752,7 +751,7 @@ export class Phase08Store {
       primaryLoc.lastVerifiedAt = new Date().toISOString();
       storageResults.push({
         storageCode: 'PRIMARY_DB',
-        locationLabel: primaryPath || 'Primary Encrypted Vault',
+        locationLabel: primaryPath || 'Primary Encrypted Vault (In-Memory)',
         status: 'UPLOADED',
         detail: `Written & SHA-256 verified (${fileSizeBytes} bytes).`,
         verifiedAt: primaryLoc.lastVerifiedAt,
@@ -761,7 +760,7 @@ export class Phase08Store {
       anyConfiguredFailure = true;
       storageResults.push({
         storageCode: 'PRIMARY_DB',
-        locationLabel: this.primaryBackupDir,
+        locationLabel: this.primaryBackupDir || 'Primary Encrypted Vault',
         status: 'FAILED',
         detail: err instanceof Error ? err.message : 'Primary storage write error.',
         verifiedAt: null,
@@ -771,7 +770,7 @@ export class Phase08Store {
     // 2. Secondary Redundant Storage
     try {
       const okSec = this.ensureDir(this.secondaryBackupDir);
-      if (okSec) {
+      if (okSec && this.secondaryBackupDir) {
         secondaryPath = path.join(this.secondaryBackupDir, `${backupCode}.enc.json`);
         fs.writeFileSync(secondaryPath, serializedBundle, 'utf8');
       }
@@ -780,7 +779,7 @@ export class Phase08Store {
       secLoc.lastVerifiedAt = new Date().toISOString();
       storageResults.push({
         storageCode: 'SECONDARY_STORAGE',
-        locationLabel: secondaryPath || 'Secondary Mirror Vault',
+        locationLabel: secondaryPath || 'Secondary Mirror Vault (In-Memory)',
         status: 'UPLOADED',
         detail: 'Replicated to secondary backup storage and checksum verified.',
         verifiedAt: secLoc.lastVerifiedAt,
@@ -789,7 +788,7 @@ export class Phase08Store {
       anyConfiguredFailure = true;
       storageResults.push({
         storageCode: 'SECONDARY_STORAGE',
-        locationLabel: this.secondaryBackupDir,
+        locationLabel: this.secondaryBackupDir || 'Secondary Mirror Vault',
         status: 'FAILED',
         detail: err instanceof Error ? err.message : 'Secondary replication error.',
         verifiedAt: null,
