@@ -110,22 +110,18 @@ export function registerAnnapurnaRoutes(
   const { erpStore, phase08Store, onPersistRuntime } = options;
 
   const canAccessAnnapurna = (actor: ServerUser, action: 'VIEW' | 'ADD' | 'EDIT'): boolean => {
-    if (actor.role === 'ADMIN' || actor.role === 'MANAGER') return true;
-    if (actor.role === 'AUDITOR') return action === 'VIEW';
+    if (actor.status !== 'ACTIVE') return false;
     if (actor.role === 'CUSTOMER') return action === 'VIEW';
-    if (actor.role === 'STAFF' || actor.role === 'EMPLOYEE') {
-      if (action === 'VIEW') {
-        return (
-          securityStore.hasPermission(actor, 'applications', 'VIEW') ||
-          securityStore.hasPermission(actor, 'services', 'VIEW')
-        );
-      }
-      if (action === 'ADD') {
-        return securityStore.hasPermission(actor, 'applications', 'ADD');
-      }
-      return securityStore.hasPermission(actor, 'applications', 'EDIT');
+    if (action === 'VIEW') {
+      return (
+        securityStore.hasPermission(actor, 'applications', 'VIEW') ||
+        securityStore.hasPermission(actor, 'services', 'VIEW')
+      );
     }
-    return false;
+    if (action === 'ADD') {
+      return securityStore.hasPermission(actor, 'applications', 'ADD');
+    }
+    return securityStore.hasPermission(actor, 'applications', 'EDIT');
   };
 
   const resolveCustomerOwnershipFilter = (actor: ServerUser, row: AnnapurnaCaseRecord): boolean => {
@@ -390,7 +386,7 @@ export function registerAnnapurnaRoutes(
 
     if (
       ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES.has(nextStatus) &&
-      !['ADMIN', 'MANAGER'].includes(actor.role)
+      !securityStore.hasPermission(actor, 'applications', 'APPROVE')
     ) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
@@ -402,7 +398,7 @@ export function registerAnnapurnaRoutes(
       });
       return fail(
         res,
-        `Forbidden: only Master Admin or Manager can transition case to ${nextStatus}.`,
+        `Forbidden: missing applications.APPROVE permission to transition case to ${nextStatus}.`,
         403
       );
     }
@@ -467,7 +463,7 @@ export function registerAnnapurnaRoutes(
 
   app.post('/api/annapurna/cases/:caseId/disburse', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (!['ADMIN', 'MANAGER'].includes(actor.role)) {
+    if (!securityStore.hasPermission(actor, 'applications', 'APPROVE')) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
         eventType: 'UNAUTHORIZED_ACCESS',
@@ -478,7 +474,7 @@ export function registerAnnapurnaRoutes(
       });
       return fail(
         res,
-        'Forbidden: only Master Admin or Manager may disburse Annapurna Yojana tranches.',
+        'Forbidden: missing applications.APPROVE permission to disburse Annapurna Yojana tranches.',
         403
       );
     }

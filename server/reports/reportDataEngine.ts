@@ -415,8 +415,7 @@ export class ReportDataEngine {
   public getCatalogForUser(user: ServerUser): ReportCatalogItem[] {
     if (user.role === 'CUSTOMER') return [];
     const enabledMap = new Map(this.getEnabledBusinessModules().map((m) => [m.key, m.enabled]));
-    const isFinAllowed =
-      user.role === 'ADMIN' || user.role === 'AUDITOR' || user.role === 'MANAGER';
+    const isFinAllowed = this.securityStore.hasPermission(user, 'finance_engine', 'VIEW');
 
     return REPORT_CATALOG.map((item) => {
       const modEnabled = item.requiresModule ? Boolean(enabledMap.get(item.requiresModule)) : true;
@@ -427,9 +426,9 @@ export class ReportDataEngine {
     }).filter((item) => {
       // Only show business/inventory reports whose module actually exists & is enabled
       if (item.requiresModule && !enabledMap.get(item.requiresModule)) return false;
-      if (user.role === 'STAFF' && item.financialRestricted) return false;
+      if (!isFinAllowed && item.financialRestricted) return false;
       if (
-        user.role === 'STAFF' &&
+        !this.securityStore.hasPermission(user, 'customers', 'MANAGE') &&
         ['CUST_DUPLICATE_REPORT', 'CUST_MERGE_HISTORY'].includes(item.reportKey)
       ) {
         return false;
@@ -528,7 +527,7 @@ export class ReportDataEngine {
       resolvedCount > 0 ? round2((completedApplications / resolvedCount) * 100) : apps.length > 0 ? round2((completedApplications / apps.length) * 100) : 0;
 
     // Double-entry financial figures (Income vs Expense vs Profit vs Collections vs Dues)
-    const canSeeFinance = user.role !== 'STAFF';
+    const canSeeFinance = this.securityStore.hasPermission(user, 'finance_engine', 'VIEW');
     const statements = computeFinancialStatements({
       accounts: this.finance.chartOfAccounts,
       vouchers: this.finance.vouchers.filter((v) => inDateRange(v.voucherDate, filters)),

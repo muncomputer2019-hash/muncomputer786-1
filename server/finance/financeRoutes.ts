@@ -46,14 +46,39 @@ export function registerFinanceRoutes(
   finance: FinanceStore,
   requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void
 ) {
-  const requireWriteRole = (req: AuthedRequest, res: Response, roles: Array<'ADMIN' | 'MANAGER' | 'STAFF' | 'EMPLOYEE'> = ['ADMIN', 'MANAGER']): ServerUser | null => {
+  const requireFinancePerm = (
+    req: AuthedRequest,
+    res: Response,
+    mod: Parameters<SecurityStore['hasPermission']>[1],
+    perm: Parameters<SecurityStore['hasPermission']>[2],
+    disallowReadOnly = true
+  ): ServerUser | null => {
     const actor = req.authUser!;
-    if (actor.role === 'AUDITOR' || actor.role === 'CUSTOMER') {
+    if (disallowReadOnly && (actor.role === 'AUDITOR' || actor.role === 'CUSTOMER')) {
       fail(res, `Forbidden: ${actor.role} role cannot mutate accounting transactions.`, 403);
       return null;
     }
-    if (!roles.includes(actor.role)) {
-      fail(res, `Forbidden: Requires ${roles.join(' or ')} authorization.`, 403);
+    if (!securityStore.hasPermission(actor, mod, perm)) {
+      fail(res, `Forbidden: ${actor.role} lacks ${mod}.${perm} permission.`, 403);
+      return null;
+    }
+    return actor;
+  };
+
+  const requireFinanceAnyPerm = (
+    req: AuthedRequest,
+    res: Response,
+    checks: Array<[Parameters<SecurityStore['hasPermission']>[1], Parameters<SecurityStore['hasPermission']>[2]]>,
+    disallowReadOnly = true
+  ): ServerUser | null => {
+    const actor = req.authUser!;
+    if (disallowReadOnly && (actor.role === 'AUDITOR' || actor.role === 'CUSTOMER')) {
+      fail(res, `Forbidden: ${actor.role} role cannot mutate accounting transactions.`, 403);
+      return null;
+    }
+    if (!checks.some(([mod, perm]) => securityStore.hasPermission(actor, mod, perm))) {
+      const label = checks.map(([m, p]) => `${m}.${p}`).join(' or ');
+      fail(res, `Forbidden: ${actor.role} lacks ${label} permission.`, 403);
       return null;
     }
     return actor;
@@ -63,6 +88,8 @@ export function registerFinanceRoutes(
   // 1. OVERVIEW, STATEMENTS, KPI SCORECARD & CONSOLIDATION (Mod 13, 19, 20, 24, 29, 46, 52, 54, 68, 85, 86)
   // ==========================================================================
   app.get('/api/finance/overview', requireAuth, (req: AuthedRequest, res) => {
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'VIEW', false);
+    if (!actor) return;
     const entityCode = String(req.query.entityCode || 'ENT-MAIN');
     const eliminateIntercompany = String(req.query.eliminate || 'true') !== 'false';
     const statements = computeFinancialStatements({
@@ -183,7 +210,7 @@ export function registerFinanceRoutes(
   // 2. CHART OF ACCOUNTS & OPENING BALANCES (Mod 02, 03)
   // ==========================================================================
   app.post('/api/finance/coa', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
 
     const { accountCode, accountName, accountType, subType, parentCode, entityScope, gstApplicable } = req.body ?? {};
@@ -224,7 +251,7 @@ export function registerFinanceRoutes(
   });
 
   app.delete('/api/finance/coa/:code', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
 
     const acc = finance.chartOfAccounts.find((a) => a.accountCode === req.params.code);
@@ -246,6 +273,8 @@ export function registerFinanceRoutes(
   // 3. DOUBLE-ENTRY VOUCHER ENGINE, APPROVAL & IMMUTABLE REVERSAL (Mod 01, 14, 42, 43, 83, 84)
   // ==========================================================================
   app.get('/api/finance/vouchers', requireAuth, (req: AuthedRequest, res) => {
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'VIEW', false);
+    if (!actor) return;
     const entityCode = typeof req.query.entityCode === 'string' ? req.query.entityCode.trim() : '';
     const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
     const list = finance.vouchers
@@ -256,7 +285,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/vouchers', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
 
     const { entityCode, costCenter, voucherDate, voucherType, narration, currencyCode, exchangeRate, lines } =
@@ -284,7 +313,8 @@ export function registerFinanceRoutes(
 
     const grossAmount = normalizedLines.reduce((s, l) => s + l.debitAmount, 0);
     const requiresAdminApproval =
-      actor.role !== 'ADMIN' && grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
+      !securityStore.hasPermission(actor, 'finance_engine', 'APPROVE') &&
+      grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
 
     try {
       const voucher = finance.postSystemVoucher({
@@ -317,7 +347,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/vouchers/:voucherNo/approve', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
 
     const v = finance.vouchers.find((x) => x.voucherNo === req.params.voucherNo);
@@ -328,8 +358,11 @@ export function registerFinanceRoutes(
     if (v.createdBy === actor.userId) {
       return fail(res, 'Maker-Checker Enforcement: Voucher creator cannot self-approve.', 403);
     }
-    if (v.totalDebit >= finance.whiteLabelSettings.makerCheckerThresholdInr && actor.role !== 'ADMIN') {
-      return fail(res, 'Vouchers >= ₹5,000 require ADMIN approval.', 403);
+    if (
+      v.totalDebit >= finance.whiteLabelSettings.makerCheckerThresholdInr &&
+      !securityStore.hasPermission(actor, 'finance_engine', 'APPROVE')
+    ) {
+      return fail(res, 'Vouchers >= ₹5,000 require finance_engine.APPROVE permission.', 403);
     }
 
     v.status = 'Posted';
@@ -341,7 +374,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/vouchers/:voucherNo/reverse', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
 
     const orig = finance.vouchers.find((x) => x.voucherNo === req.params.voucherNo);
@@ -387,7 +420,7 @@ export function registerFinanceRoutes(
   // 4. PERIOD LOCKING & YEAR-END CARRY FORWARD (Mod 03, 17, 38, 72)
   // ==========================================================================
   app.post('/api/finance/periods/:periodCode/status', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
 
     const period = finance.fiscalPeriods.find((p) => p.periodCode === req.params.periodCode);
@@ -422,7 +455,7 @@ export function registerFinanceRoutes(
   // 5. MULTI-CASH COUNTERS, INTER-COUNTER TRANSFERS & PNB CSP ISOLATION (Mod 04, 81)
   // ==========================================================================
   app.post('/api/finance/cash-transfers', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
 
     const { fromCounterCode, toTargetType, toTargetCode, amount, notes } = req.body ?? {};
@@ -484,7 +517,10 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/pnb-csp', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER', 'STAFF']);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ['finance_engine', 'ADD'],
+      ['receipts', 'ADD'],
+    ]);
     if (!actor) return;
 
     const { txnType, customerRef, principalAmount, commissionIncome, remarks } = req.body ?? {};
@@ -509,7 +545,7 @@ export function registerFinanceRoutes(
   // 6. BANKING, BRS RECONCILIATION & CHEQUES (Mod 08, 41, 76, 82)
   // ==========================================================================
   app.post('/api/finance/banking/statements', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
 
     const { bankId, txnDate, utrOrRef, description, debitAmount, creditAmount } = req.body ?? {};
@@ -535,7 +571,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/banking/auto-reconcile', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
 
     let matchedCount = 0;
@@ -567,7 +603,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/banking/statements/:lineId/reconcile', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
 
     const line = finance.bankStatements.find((l) => l.lineId === req.params.lineId);
@@ -614,7 +650,7 @@ export function registerFinanceRoutes(
   // 7. AR CREDIT CONTROL & AP SUPPLIER BILLS (Mod 06, 07, 47, 48, 77)
   // ==========================================================================
   app.post('/api/finance/suppliers', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
     const { name, gstin, pan, mobile, category, creditLimit, creditDays } = req.body ?? {};
     if (!name || !mobile) return fail(res, 'Supplier name and mobile are required.', 422);
@@ -636,7 +672,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/supplier-bills', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
     const { supplierId, billDate, dueDate, expenseAccountCode, subtotal, gstAmount, tdsRatePct } = req.body ?? {};
     const sup = finance.suppliers.find((s) => s.supplierId === supplierId);
@@ -711,7 +747,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/supplier-bills/:billNo/pay', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
     const bill = finance.supplierBills.find((b) => b.billNo === req.params.billNo);
     if (!bill) return fail(res, 'Supplier bill not found.', 404);
@@ -744,12 +780,14 @@ export function registerFinanceRoutes(
   // ==========================================================================
   // 8. EMPLOYEES & PAYROLL ENGINE (Replaces Placeholder + Mod 09)
   // ==========================================================================
-  app.get('/api/v1/employees', requireAuth, (_req, res) => {
+  app.get('/api/v1/employees', requireAuth, (req: AuthedRequest, res) => {
+    const actor = requireFinancePerm(req, res, 'employees', 'VIEW', false);
+    if (!actor) return;
     return ok(res, { employees: finance.employees, payrollRuns: finance.payrollRuns });
   });
 
   app.post('/api/v1/employees', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'employees', 'ADD');
     if (!actor) return;
     const {
       fullName,
@@ -795,7 +833,10 @@ export function registerFinanceRoutes(
   });
 
   app.patch('/api/v1/employees/:empId', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ['employees', 'EDIT'],
+      ['users', 'EDIT'],
+    ]);
     if (!actor) return;
     const emp = finance.employees.find((e) => e.empId === req.params.empId);
     if (!emp) return fail(res, 'Employee not found.', 404);
@@ -818,7 +859,9 @@ export function registerFinanceRoutes(
     return ok(res, emp, `Employee ${emp.empId} updated.`);
   });
 
-  app.get('/api/v1/attendance', requireAuth, (req, res) => {
+  app.get('/api/v1/attendance', requireAuth, (req: AuthedRequest, res) => {
+    const actor = requireFinancePerm(req, res, 'employees', 'VIEW', false);
+    if (!actor) return;
     const dateFilter = typeof req.query.date === 'string' ? req.query.date.trim() : '';
     const records = dateFilter
       ? finance.attendanceRecords.filter((r) => r.date === dateFilter)
@@ -830,7 +873,10 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/v1/attendance', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER', 'STAFF']);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ['employees', 'EDIT'],
+      ['daily_cash', 'ADD'],
+    ]);
     if (!actor) return;
     const b = req.body ?? {};
     const empId = sanitizeText(String(b.empId || ''));
@@ -871,8 +917,11 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/payroll/run', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'employees', 'FINANCIAL');
     if (!actor) return;
+    if (!securityStore.hasPermission(actor, 'finance_engine', 'FINANCIAL')) {
+      return fail(res, 'Forbidden: finance_engine.FINANCIAL permission required.', 403);
+    }
     const monthCode = String(req.body?.monthCode || new Date().toISOString().slice(0, 7));
     if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
       return fail(res, `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`, 400);
@@ -937,7 +986,9 @@ export function registerFinanceRoutes(
   // ==========================================================================
   // 9. PRODUCTS & FIFO/WAC INVENTORY COGS ENGINE (Replaces Placeholders + Mod 65, 78)
   // ==========================================================================
-  app.get('/api/v1/products', requireAuth, (_req, res) => {
+  app.get('/api/v1/products', requireAuth, (req: AuthedRequest, res) => {
+    const actor = requireFinancePerm(req, res, 'products', 'VIEW', false);
+    if (!actor) return;
     const items = finance.products.map((p) => {
       const qtyOnHand = p.batches.reduce((s, b) => s + b.qtyRemaining, 0);
       const stockValue = round2(p.batches.reduce((s, b) => s + b.qtyRemaining * b.unitCost, 0));
@@ -952,7 +1003,9 @@ export function registerFinanceRoutes(
     return ok(res, { products: items, movements: finance.inventoryMovements });
   });
 
-  app.get('/api/v1/inventory', requireAuth, (_req, res) => {
+  app.get('/api/v1/inventory', requireAuth, (req: AuthedRequest, res) => {
+    const actor = requireFinancePerm(req, res, 'inventory', 'VIEW', false);
+    if (!actor) return;
     const items = finance.products.map((p) => {
       const qtyOnHand = p.batches.reduce((s, b) => s + b.qtyRemaining, 0);
       const stockValue = round2(p.batches.reduce((s, b) => s + b.qtyRemaining * b.unitCost, 0));
@@ -968,7 +1021,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/v1/products', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'products', 'ADD');
     if (!actor) return;
 
     const { sku, name, category, hsnSac, gstRatePct, valuationMethod, sellingPrice, initialQty, initialUnitCost } = req.body ?? {};
@@ -1035,7 +1088,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/v1/inventory/purchase', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'inventory', 'ADD');
     if (!actor) return;
     const { sku, quantity, unitCost, paymentAccount } = req.body ?? {};
     const prod = finance.products.find((p) => p.sku === sku);
@@ -1087,7 +1140,10 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/v1/inventory/pos-sale', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER', 'STAFF']);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ['inventory', 'ADD'],
+      ['receipts', 'ADD'],
+    ]);
     if (!actor) return;
 
     const { sku, quantity, customerName, paymentMethod } = req.body ?? {};
@@ -1170,7 +1226,7 @@ export function registerFinanceRoutes(
   // 10. FIXED ASSETS DEPRECIATION, LOANS/EMI, INVESTMENTS, EQUITY & FX (Mod 11, 26, 49, 50, 51, 79, 80, 88, 89)
   // ==========================================================================
   app.post('/api/finance/assets/run-depreciation', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
     const months = Math.max(1, Math.min(12, Number(req.body?.months || 1)));
     let totalDep = 0;
@@ -1206,7 +1262,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/loans/:loanId/pay-emi', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
     const loan = finance.loans.find((l) => l.loanId === req.params.loanId);
     if (!loan || loan.status !== 'Active') return fail(res, 'Active loan not found.', 404);
@@ -1246,7 +1302,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/equity/transaction', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
     const { partnerId, actionType, amount, notes } = req.body ?? {};
     const partner = finance.partners.find((p) => p.partnerId === partnerId);
@@ -1281,7 +1337,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/franchises/:franchiseCode/settle', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
     const fr = finance.franchises.find((f) => f.franchiseCode === req.params.franchiseCode);
     if (!fr) return fail(res, 'Franchise not found.', 404);
@@ -1312,7 +1368,7 @@ export function registerFinanceRoutes(
   // 11. RECURRING ENGINE, IMPORT MIGRATION, VAULT/OCR, GOVERNANCE & TASKS
   // ==========================================================================
   app.post('/api/finance/recurring/:ruleId/execute', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
     const rule = finance.recurringRules.find((r) => r.ruleId === req.params.ruleId);
     if (!rule) return fail(res, 'Recurring rule not found.', 404);
@@ -1338,7 +1394,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/import/dry-run-and-commit', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
     const { importType, commit, rows } = req.body ?? {};
     if (!Array.isArray(rows) || rows.length === 0) {
@@ -1399,7 +1455,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/import/:batchId/rollback', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
     const batch = finance.importBatches.find((b) => b.batchId === req.params.batchId);
     if (!batch || batch.status !== 'Committed') {
@@ -1426,7 +1482,10 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/vault/ocr-intake', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER', 'STAFF']);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ['finance_engine', 'ADD'],
+      ['documents', 'ADD'],
+    ]);
     if (!actor) return;
     const { title, extractedVendor, extractedAmount, legalHold } = req.body ?? {};
     if (!title) return fail(res, 'Document title is required.', 422);
@@ -1450,7 +1509,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/vault/:vaultId/verify-and-post', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
     const doc = finance.documentVault.find((d) => d.vaultId === req.params.vaultId);
     if (!doc) return fail(res, 'Vault document not found.', 404);
@@ -1478,7 +1537,10 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/tasks', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER', 'STAFF']);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ['finance_engine', 'ADD'],
+      ['applications', 'EDIT'],
+    ]);
     if (!actor) return;
     const { title, category, dueDate, priority } = req.body ?? {};
     if (!title) return fail(res, 'Task title is required.', 422);
@@ -1496,7 +1558,10 @@ export function registerFinanceRoutes(
   });
 
   app.patch('/api/finance/tasks/:taskId', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN', 'MANAGER', 'STAFF']);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ['finance_engine', 'ADD'],
+      ['applications', 'EDIT'],
+    ]);
     if (!actor) return;
     const task = finance.tasks.find((t) => t.taskId === req.params.taskId);
     if (!task) return fail(res, 'Task not found.', 404);
@@ -1505,7 +1570,7 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/fraud-alerts/:alertId/resolve', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireWriteRole(req, res, ['ADMIN']);
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'FINANCIAL');
     if (!actor) return;
     const alert = finance.fraudAlerts.find((a) => a.alertId === req.params.alertId);
     if (!alert) return fail(res, 'Alert not found.', 404);
@@ -1567,7 +1632,8 @@ export function registerFinanceRoutes(
   // 13. AI FINANCIAL ASSISTANT (Mod 63 - Read-Only Server-Side @google/genai)
   // ==========================================================================
   app.post('/api/finance/ai-assistant', requireAuth, async (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'VIEW', false);
+    if (!actor) return;
     const question = sanitizeText(String(req.body?.question || '').trim());
     if (!question) return fail(res, 'Enter a financial question.', 422);
 
@@ -1635,7 +1701,8 @@ export function registerFinanceRoutes(
   // 14. SYSTEM TESTING, QA & PRODUCTION AUDIT CERTIFICATE (Mod 33, 34, 94)
   // ==========================================================================
   app.post('/api/finance/audit/run-verification', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
+    const actor = requireFinancePerm(req, res, 'finance_engine', 'VIEW', false);
+    if (!actor) return;
     const cert = finance.runSelfAuditVerification(actor.userId);
     finance.securityStore.addAuditLog({
       actorUserId: actor.userId,

@@ -76725,17 +76725,17 @@ function maskBankAccount(raw) {
 function resolveAadhaarMasked(body) {
   const rawFull = body.aadhaarNumber ?? body.aadhaar;
   const rawLast4 = body.aadhaarLast4 ?? body.aadhaarMasked;
-  if (typeof rawFull === "string" && rawFull.replace(/\D/g, "").length === 12) {
-    return maskAadhaar(rawFull);
+  if (typeof rawFull === "string") {
+    const digits = rawFull.replace(/\D/g, "");
+    if (digits.length === 12) {
+      return maskAadhaar(digits.slice(-4));
+    }
   }
   if (typeof rawLast4 === "string") {
-    const clean = rawLast4.trim();
-    if (/^\d{12}$/.test(clean.replace(/\D/g, ""))) {
-      return maskAadhaar(clean);
-    }
-    const last4 = clean.replace(/\D/g, "").slice(-4);
+    const digits = rawLast4.trim().replace(/\D/g, "");
+    const last4 = digits.slice(-4);
     if (last4.length === 4) {
-      return `XXXX-XXXX-${last4}`;
+      return maskAadhaar(last4);
     }
   }
   return void 0;

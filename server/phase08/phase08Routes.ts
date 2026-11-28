@@ -88,14 +88,14 @@ export function registerPhase08Routes(
     );
   };
 
-  const requireAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
+  const requireMasterAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
     const actor = req.authUser;
     if (!actor) return apiFail(res, 'Authentication required.', 401);
-    if (actor.role !== 'ADMIN') {
+    if (!securityStore.isMasterAdminUser(actor)) {
       p8.raiseSecurityAlert({
         category: 'UNAUTHORIZED_ACCESS',
         severity: 'HIGH',
-        title: `Unauthorized Admin Security Action by ${actor.userId}`,
+        title: `Unauthorized Master Admin Security Action by ${actor.userId}`,
         description: `User ${actor.userId} (${actor.role}) attempted ${req.method} ${req.originalUrl}.`,
         relatedUserId: actor.userId,
       });
@@ -113,7 +113,39 @@ export function registerPhase08Routes(
       });
       return apiFail(
         res,
-        `Forbidden: Only ADMIN is authorized for ${req.path}.`,
+        `Forbidden: Only Master Admin is authorized for ${req.path}.`,
+        403
+      );
+    }
+    return next();
+  };
+
+  const requireSecurityAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const actor = req.authUser;
+    if (!actor) return apiFail(res, 'Authentication required.', 401);
+    if (!securityStore.hasPermission(actor, 'security_logs', 'MANAGE')) {
+      p8.raiseSecurityAlert({
+        category: 'UNAUTHORIZED_ACCESS',
+        severity: 'HIGH',
+        title: `Unauthorized Security Admin Action by ${actor.userId}`,
+        description: `User ${actor.userId} (${actor.role}) attempted ${req.method} ${req.originalUrl} without security_logs.MANAGE.`,
+        relatedUserId: actor.userId,
+      });
+      p8.recordBeforeAfterAudit({
+        userId: actor.userId,
+        userRole: actor.role,
+        actionType: 'UNAUTHORIZED_SECURITY_ATTEMPT',
+        module: 'phase08_security',
+        recordId: req.path,
+        beforeValues: null,
+        afterValues: { blocked: true, method: req.method, path: req.originalUrl },
+        ipAddress: getClientIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        actionResult: 'BLOCKED',
+      });
+      return apiFail(
+        res,
+        `Forbidden: Missing security_logs.MANAGE permission for ${req.path}.`,
         403
       );
     }
@@ -123,11 +155,7 @@ export function registerPhase08Routes(
   const requireSecurityViewer = (req: AuthedRequest, res: Response, next: NextFunction) => {
     const actor = req.authUser;
     if (!actor) return apiFail(res, 'Authentication required.', 401);
-    if (
-      actor.role !== 'ADMIN' &&
-      actor.role !== 'AUDITOR' &&
-      !securityStore.hasPermission(actor, 'security_logs', 'VIEW')
-    ) {
+    if (!securityStore.hasPermission(actor, 'security_logs', 'VIEW')) {
       p8.raiseSecurityAlert({
         category: 'UNAUTHORIZED_ACCESS',
         severity: 'MEDIUM',
@@ -193,7 +221,7 @@ export function registerPhase08Routes(
     });
   });
 
-  router.put('/settings', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.put('/settings', requireAuth, requireSecurityAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const before = { ...p8.settings };
     const body = req.body ?? {};
@@ -337,10 +365,8 @@ export function registerPhase08Routes(
   router.get('/devices', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const all = Array.from(p8.registeredDevices.values());
-    const visible =
-      actor.role === 'ADMIN' || actor.role === 'AUDITOR'
-        ? all
-        : all.filter((d) => d.userId === actor.userId);
+    const canViewAll = securityStore.hasPermission(actor, 'security_logs', 'VIEW');
+    const visible = canViewAll ? all : all.filter((d) => d.userId === actor.userId);
     return apiOk(
       res,
       visible.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
@@ -349,12 +375,13 @@ export function registerPhase08Routes(
 
   router.post('/devices/:deviceId/verify', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    const canManageAll = securityStore.hasPermission(actor, 'security_logs', 'MANAGE');
     const targetUserId = String(req.body?.userId || actor.userId);
-    if (actor.role !== 'ADMIN' && targetUserId !== actor.userId) {
+    if (!canManageAll && targetUserId !== actor.userId) {
       return apiFail(res, 'Forbidden: cannot trust device for another user.', 403);
     }
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (actor.role === 'ADMIN' ? d.userId === targetUserId || !req.body?.userId : d.userId === actor.userId)
+      (d) => d.deviceId === req.params.deviceId && (canManageAll ? d.userId === targetUserId || !req.body?.userId : d.userId === actor.userId)
     );
     if (!device) return apiFail(res, 'Registered device not found.', 404);
 
@@ -379,7 +406,7 @@ export function registerPhase08Routes(
     return apiOk(res, device, `Device ${device.deviceId} verified as TRUSTED.`);
   });
 
-  router.post('/devices/:deviceId/suspicious', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/devices/:deviceId/suspicious', requireAuth, requireSecurityAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const device = Array.from(p8.registeredDevices.values()).find(
       (d) => d.deviceId === req.params.deviceId
@@ -424,8 +451,9 @@ export function registerPhase08Routes(
 
   router.post('/devices/:deviceId/revoke', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    const canManageAll = securityStore.hasPermission(actor, 'security_logs', 'MANAGE');
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (actor.role === 'ADMIN' || d.userId === actor.userId)
+      (d) => d.deviceId === req.params.deviceId && (canManageAll || d.userId === actor.userId)
     );
     if (!device) return apiFail(res, 'Device not found or access denied.', 404);
 
@@ -455,7 +483,7 @@ export function registerPhase08Routes(
     return apiOk(res, { device, revokedSessions }, 'Device revoked.');
   });
 
-  router.post('/emergency/lock-user/:userId', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/emergency/lock-user/:userId', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const target = securityStore.findUserByUserId(req.params.userId);
     if (!target) return apiFail(res, 'Target user not found.', 404);
@@ -504,7 +532,7 @@ export function registerPhase08Routes(
     return apiOk(res, { userId: target.userId, status: target.status, revokedSessions }, 'Emergency lock executed.');
   });
 
-  router.post('/emergency/revoke-all-sessions/:userId', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/emergency/revoke-all-sessions/:userId', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const target = securityStore.findUserByUserId(req.params.userId);
     if (!target) return apiFail(res, 'Target user not found.', 404);
@@ -600,8 +628,11 @@ export function registerPhase08Routes(
     const actor = req.authUser!;
     const format = String(req.query.format || 'csv').toLowerCase();
 
-    if (actor.role !== 'ADMIN' && actor.role !== 'AUDITOR') {
-      return apiFail(res, 'Only ADMIN or AUDITOR can export audit trail packages.', 403);
+    if (
+      !securityStore.hasPermission(actor, 'security_logs', 'VIEW') &&
+      !securityStore.hasReportPermission(actor, 'report.export.excel')
+    ) {
+      return apiFail(res, 'Forbidden: missing permission to export audit trail packages.', 403);
     }
 
     p8.recordBeforeAfterAudit({
@@ -649,7 +680,7 @@ export function registerPhase08Routes(
     return apiOk(res, p8.customRoles);
   });
 
-  router.post('/custom-roles', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/custom-roles', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const { roleName, baseRole, description, permissions } = req.body ?? {};
     if (!roleName || String(roleName).trim().length < 2) {
@@ -693,7 +724,7 @@ export function registerPhase08Routes(
     return apiOk(res, created, 'Custom role created.', 201);
   });
 
-  router.post('/custom-roles/:roleCode/assign', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/custom-roles/:roleCode/assign', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const roleDef = p8.customRoles.find((r) => r.roleCode === req.params.roleCode);
     if (!roleDef) return apiFail(res, 'Custom role not found.', 404);
@@ -702,8 +733,8 @@ export function registerPhase08Routes(
     if (target.userId === actor.userId) {
       return apiFail(res, 'Users cannot assign a custom sub-role to themselves.', 403);
     }
-    if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
-      return apiFail(res, 'Cannot reassign ADMIN account to a custom sub-role.', 403);
+    if (securityStore.isMasterAdminUser(target)) {
+      return apiFail(res, 'Cannot reassign Master Admin account to a custom sub-role.', 403);
     }
 
     const prevCode = target.customRoleCode || null;
@@ -738,7 +769,7 @@ export function registerPhase08Routes(
     return apiOk(res, p8.permissionGroups);
   });
 
-  router.post('/permission-groups/:groupCode/apply', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/permission-groups/:groupCode/apply', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const group = p8.permissionGroups.find((g) => g.groupCode === req.params.groupCode);
     if (!group) return apiFail(res, 'Permission group not found.', 404);
@@ -747,8 +778,8 @@ export function registerPhase08Routes(
     if (target.userId === actor.userId) {
       return apiFail(res, 'Users cannot apply permission groups to their own account.', 403);
     }
-    if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
-      return apiFail(res, 'Cannot overwrite Admin permissions.', 403);
+    if (securityStore.isMasterAdminUser(target)) {
+      return apiFail(res, 'Cannot overwrite Master Admin permissions.', 403);
     }
 
     const before = { ...target.customPermissions };
@@ -790,7 +821,7 @@ export function registerPhase08Routes(
     return apiOk(res, p8.temporaryPermissions);
   });
 
-  router.post('/temporary-permissions', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/temporary-permissions', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const { userId, permissionKey, reason, durationHours, expiresAt } = req.body ?? {};
     const target = securityStore.findUserByUserId(String(userId || ''));
@@ -798,8 +829,8 @@ export function registerPhase08Routes(
     if (target.userId === actor.userId) {
       return apiFail(res, 'Users cannot grant temporary permissions to themselves.', 403);
     }
-    if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
-      return apiFail(res, 'Cannot grant temporary permissions to an ADMIN account.', 403);
+    if (securityStore.isMasterAdminUser(target)) {
+      return apiFail(res, 'Cannot grant temporary permissions to the Master Admin account.', 403);
     }
     const cleanPermKey = typeof permissionKey === 'string' ? sanitizeText(permissionKey).trim() : '';
     if (!cleanPermKey || !isValidPermissionKey(cleanPermKey)) {
@@ -839,7 +870,7 @@ export function registerPhase08Routes(
     return apiOk(res, grant, `Granted temporary ${grant.permissionKey} until ${grant.expiresAt}.`, 201);
   });
 
-  router.post('/temporary-permissions/:grantCode/revoke', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/temporary-permissions/:grantCode/revoke', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const grant = p8.temporaryPermissions.find((g) => g.grantCode === req.params.grantCode);
     if (!grant) return apiFail(res, 'Temporary grant not found.', 404);
@@ -863,16 +894,16 @@ export function registerPhase08Routes(
 
   router.get('/permission-requests', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER' && actor.role !== 'AUDITOR') {
-      return apiFail(res, 'Forbidden.', 403);
+    if (!securityStore.hasPermission(actor, 'permissions', 'VIEW')) {
+      return apiFail(res, 'Forbidden: missing permissions.VIEW permission.', 403);
     }
     return apiOk(res, p8.permissionChangeRequests);
   });
 
   router.post('/permission-requests', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return apiFail(res, 'Only Managers or Admins may propose permission changes.', 403);
+    if (!securityStore.hasPermission(actor, 'permissions', 'ASSIGN')) {
+      return apiFail(res, 'Forbidden: permissions.ASSIGN permission required to propose permission changes.', 403);
     }
     const { targetUserId, proposedPermissions, reason } = req.body ?? {};
     const target = securityStore.findUserByUserId(String(targetUserId || ''));
@@ -880,8 +911,8 @@ export function registerPhase08Routes(
     if (target.userId === actor.userId) {
       return apiFail(res, 'Users cannot propose permission changes for themselves.', 403);
     }
-    if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
-      return apiFail(res, 'Cannot propose permission changes for ADMIN accounts.', 403);
+    if (securityStore.isMasterAdminUser(target)) {
+      return apiFail(res, 'Cannot propose permission changes for Master Admin.', 403);
     }
     if (!proposedPermissions || typeof proposedPermissions !== 'object' || Array.isArray(proposedPermissions)) {
       return apiFail(res, 'proposedPermissions map is required.', 422);
@@ -914,7 +945,7 @@ export function registerPhase08Routes(
     return apiOk(res, request, 'Permission change request queued for Admin approval.', 201);
   });
 
-  router.post('/permission-requests/:requestCode/review', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/permission-requests/:requestCode/review', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const reqItem = p8.permissionChangeRequests.find((r) => r.requestCode === req.params.requestCode);
     if (!reqItem) return apiFail(res, 'Permission request not found.', 404);
@@ -930,8 +961,8 @@ export function registerPhase08Routes(
       if (target.userId === actor.userId) {
         return apiFail(res, 'Admins cannot approve permission changes targeting themselves.', 403);
       }
-      if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
-        return apiFail(res, 'Cannot alter ADMIN or Master Admin permissions.', 403);
+      if (securityStore.isMasterAdminUser(target)) {
+        return apiFail(res, 'Cannot alter Master Admin permissions.', 403);
       }
     }
 
@@ -977,7 +1008,7 @@ export function registerPhase08Routes(
     return apiOk(res, p8.backupSchedules);
   });
 
-  router.put('/backups/schedules/:scheduleCode', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.put('/backups/schedules/:scheduleCode', requireAuth, requireSecurityAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const sched = p8.backupSchedules.find((s) => s.scheduleCode === req.params.scheduleCode);
     if (!sched) return apiFail(res, 'Schedule not found.', 404);
@@ -1004,7 +1035,7 @@ export function registerPhase08Routes(
     return apiOk(res, sched, 'Backup schedule updated.');
   });
 
-  router.post('/backups/schedules/:scheduleCode/run', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  router.post('/backups/schedules/:scheduleCode/run', requireAuth, requireSecurityAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     try {
       const backup = await backupScheduler.executeSchedule(req.params.scheduleCode, actor.userId, {
@@ -1020,7 +1051,7 @@ export function registerPhase08Routes(
     return apiOk(res, p8.storageLocations);
   });
 
-  router.put('/backups/storage/cloud', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.put('/backups/storage/cloud', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const { providerName, endpointOrPath, credentialsSecret, capacityLimitMb } = req.body ?? {};
     const updated = p8.configureCloudStorage({
@@ -1051,7 +1082,7 @@ export function registerPhase08Routes(
     return apiOk(res, updated, updated.isConfigured ? 'Cloud backup storage configured.' : 'Cloud storage saved (missing credentials or endpoint).');
   });
 
-  router.post('/backups/create', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  router.post('/backups/create', requireAuth, requireSecurityAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const freq = (String(req.body?.frequency || 'MANUAL').toUpperCase()) as
       | 'MANUAL'
@@ -1108,7 +1139,7 @@ export function registerPhase08Routes(
     }
   });
 
-  router.get('/backups/:backupCode/download', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.get('/backups/:backupCode/download', requireAuth, requireSecurityAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     try {
       const bundle = p8.getSerializedBackupBundle(req.params.backupCode);
@@ -1153,7 +1184,7 @@ export function registerPhase08Routes(
     return apiOk(res, p8.keyRing);
   });
 
-  router.post('/encryption/rotate', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/encryption/rotate', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const beforeVersion = p8.settings.activeEncryptionKeyVersion;
     const rotated = p8.rotateEncryptionKey(actor.userId);
@@ -1179,7 +1210,7 @@ export function registerPhase08Routes(
     return apiOk(res, p8.restoreHistory);
   });
 
-  router.post('/restore/preview', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/restore/preview', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const backupCode = String(req.body?.backupCode || '');
     const scope = (String(req.body?.scope || 'FULL').toUpperCase()) as RestoreScopeKey;
@@ -1192,7 +1223,7 @@ export function registerPhase08Routes(
     }
   });
 
-  router.post('/restore/execute', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  router.post('/restore/execute', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const { backupCode, previewId, scope, confirmationText } = req.body ?? {};
     if (!backupCode || !previewId) {
@@ -1226,8 +1257,11 @@ export function registerPhase08Routes(
 
   router.post('/recovery/soft-delete', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return apiFail(res, 'Forbidden: Only Admin or Manager can soft-delete protected records here.', 403);
+    if (
+      !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+      !securityStore.hasPermission(actor, 'approvals', 'MANAGE')
+    ) {
+      return apiFail(res, 'Forbidden: Missing permission to soft-delete protected records.', 403);
     }
     const { entityType, entityId, reason } = req.body ?? {};
     if (!entityType || !entityId) {
@@ -1250,8 +1284,11 @@ export function registerPhase08Routes(
 
   router.post('/recovery/:deletionCode/restore', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return apiFail(res, 'Forbidden: Only Admin or Manager can recover soft-deleted records.', 403);
+    if (
+      !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+      !securityStore.hasPermission(actor, 'approvals', 'MANAGE')
+    ) {
+      return apiFail(res, 'Forbidden: Missing permission to recover soft-deleted records.', 403);
     }
     try {
       const recovered = p8.recoverDeletedEntity({
@@ -1269,7 +1306,10 @@ export function registerPhase08Routes(
 
   router.post('/recovery/:deletionCode/permanent-request', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
+    if (
+      !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+      !securityStore.hasPermission(actor, 'approvals', 'MANAGE')
+    ) {
       return apiFail(res, 'Forbidden.', 403);
     }
     try {
@@ -1284,7 +1324,7 @@ export function registerPhase08Routes(
     }
   });
 
-  router.post('/recovery/:deletionCode/permanent-review', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/recovery/:deletionCode/permanent-review', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     try {
       const reviewed = p8.reviewPermanentDelete({
@@ -1316,7 +1356,7 @@ export function registerPhase08Routes(
     return apiOk(res, alert, 'Alert acknowledged.');
   });
 
-  router.post('/alerts/:alertCode/resolve', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.post('/alerts/:alertCode/resolve', requireAuth, requireSecurityAdmin, (req: AuthedRequest, res) => {
     const alert = p8.securityAlerts.find((a) => a.alertCode === req.params.alertCode);
     if (!alert) return apiFail(res, 'Security alert not found.', 404);
     alert.status = 'RESOLVED';
@@ -1361,7 +1401,7 @@ export function registerPhase08Routes(
     return apiOk(res, incident, `Incident ${incident.incidentCode} registered.`, 201);
   });
 
-  router.patch('/incidents/:incidentCode', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  router.patch('/incidents/:incidentCode', requireAuth, requireSecurityAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const inc = p8.securityIncidents.find((i) => i.incidentCode === req.params.incidentCode);
     if (!inc) return apiFail(res, 'Security incident not found.', 404);

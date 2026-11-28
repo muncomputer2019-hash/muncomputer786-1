@@ -122,10 +122,13 @@ export function registerReportRoutes(
       return next();
     };
 
+  const canViewFinancialReports = (actor: ServerUser): boolean =>
+    securityStore.hasPermission(actor, 'finance_engine', 'VIEW');
+
   const assertFinancialReportAllowed = (actor: ServerUser, reportKey: string): string | null => {
     const catalogItem = REPORT_CATALOG.find((c) => c.reportKey === reportKey);
-    if (catalogItem?.financialRestricted && actor.role === 'STAFF') {
-      return 'Forbidden: STAFF users are restricted from accessing Financial & Balance Sheet reports.';
+    if (catalogItem?.financialRestricted && !canViewFinancialReports(actor)) {
+      return 'Forbidden: missing finance_engine.VIEW permission for Financial & Balance Sheet reports.';
     }
     return null;
   };
@@ -234,8 +237,8 @@ export function registerReportRoutes(
     requireReportPerm('report.view'),
     (req: AuthedRequest, res: Response) => {
       const actor = req.authUser!;
-      if (actor.role === 'STAFF') {
-        return fail(res, 'Forbidden: Financial & Executive Analytics require Manager/Admin/Auditor access.', 403);
+      if (!canViewFinancialReports(actor)) {
+        return fail(res, 'Forbidden: Financial & Executive Analytics require finance_engine.VIEW permission.', 403);
       }
       const granularity =
         req.query.granularity === 'daily' ||
@@ -279,12 +282,12 @@ export function registerReportRoutes(
       const body = req.body as CustomReportExecutionRequest;
       if (!body || !body.dataSource) return fail(res, 'dataSource is required.', 422);
       if (
-        actor.role === 'STAFF' &&
+        !canViewFinancialReports(actor) &&
         (body.dataSource === 'EXPENSES' ||
           body.dataSource === 'JOURNAL_VOUCHERS' ||
           body.dataSource === 'EMPLOYEES_PAYROLL')
       ) {
-        return fail(res, 'Forbidden: STAFF cannot query sensitive financial or payroll data sources.', 403);
+        return fail(res, 'Forbidden: finance_engine.VIEW permission required for financial or payroll data sources.', 403);
       }
 
       try {
@@ -317,8 +320,8 @@ export function registerReportRoutes(
       const actor = req.authUser!;
       const list = reportStore.templates.filter((t) => {
         if (t.deletedAt) return false;
-        if (actor.role === 'STAFF' && t.roleScope !== 'ALL_PERMITTED') return false;
-        if (actor.role === 'MANAGER' && t.roleScope === 'ADMIN') return false;
+        if (!canViewFinancialReports(actor) && t.roleScope !== 'ALL_PERMITTED') return false;
+        if (!securityStore.isMasterAdminUser(actor) && t.roleScope === 'ADMIN') return false;
         return true;
       });
       return ok(res, list);
@@ -531,12 +534,12 @@ export function registerReportRoutes(
         const datasets: ReportDataset[] = [];
         if (opts.customExecution) {
           if (
-            actor.role === 'STAFF' &&
+            !canViewFinancialReports(actor) &&
             (opts.customExecution.dataSource === 'EXPENSES' ||
               opts.customExecution.dataSource === 'JOURNAL_VOUCHERS' ||
               opts.customExecution.dataSource === 'EMPLOYEES_PAYROLL')
           ) {
-            return fail(res, 'Forbidden: STAFF cannot export sensitive financial data.', 403);
+            return fail(res, 'Forbidden: finance_engine.VIEW permission required to export sensitive financial data.', 403);
           }
           let ds = dataEngine.executeCustomReport(opts.customExecution, actor);
           ds = filterDatasetRowsBySelection(ds, opts.selectedRowIds);
@@ -638,12 +641,12 @@ export function registerReportRoutes(
         let dataset: ReportDataset;
         if (opts.customExecution) {
           if (
-            actor.role === 'STAFF' &&
+            !canViewFinancialReports(actor) &&
             (opts.customExecution.dataSource === 'EXPENSES' ||
               opts.customExecution.dataSource === 'JOURNAL_VOUCHERS' ||
               opts.customExecution.dataSource === 'EMPLOYEES_PAYROLL')
           ) {
-            return fail(res, 'Forbidden: STAFF cannot export sensitive financial data.', 403);
+            return fail(res, 'Forbidden: finance_engine.VIEW permission required to export sensitive financial data.', 403);
           }
           dataset = dataEngine.executeCustomReport(opts.customExecution, actor);
         } else {
@@ -1041,7 +1044,10 @@ export function registerReportRoutes(
     requireAuth,
     (req: AuthedRequest, res: Response) => {
       const actor = req.authUser!;
-      if (actor.role !== 'MANAGER' && !securityStore.hasReportPermission(actor, 'report.delete')) {
+      if (
+        !securityStore.hasReportPermission(actor, 'report.delete') &&
+        !securityStore.hasPermission(actor, 'reports', 'MANAGE')
+      ) {
         reportStore.addAuditLog({
           actorUserId: actor.userId,
           actorRole: actor.role,
@@ -1092,7 +1098,7 @@ export function registerReportRoutes(
     requireAuth,
     (req: AuthedRequest, res: Response) => {
       const actor = req.authUser!;
-      if (actor.role !== 'ADMIN') {
+      if (!securityStore.hasPermission(actor, 'reports', 'MANAGE')) {
         reportStore.addAuditLog({
           actorUserId: actor.userId,
           actorRole: actor.role,
@@ -1105,7 +1111,7 @@ export function registerReportRoutes(
           status: 'BLOCKED',
           ipAddress: getClientIp(req),
         });
-        return fail(res, 'Forbidden: Only ADMIN can approve or reject archive deletion.', 403);
+        return fail(res, 'Forbidden: Missing reports.MANAGE permission to review archive deletion.', 403);
       }
 
       const arc = reportStore.archives.find((a) => a.archiveCode === req.params.archiveCode);

@@ -118,25 +118,25 @@ export function registerQaRoutes(
     const actor = req.authUser;
     if (!actor) return apiFail(res, 'Authentication required.', 401);
     if (
-      actor.role === 'ADMIN' ||
-      actor.role === 'MANAGER' ||
-      actor.role === 'AUDITOR' ||
       securityStore.hasPermission(actor, 'security_logs', 'VIEW') ||
       securityStore.hasPermission(actor, 'reports', 'VIEW')
     ) {
       return next();
     }
-    return apiFail(res, 'Forbidden: QA Workspace view access denied for this role.', 403);
+    return apiFail(res, 'Forbidden: QA Workspace view access denied without reports.VIEW or security_logs.VIEW.', 403);
   };
 
   const requireQaOperator = (req: AuthedRequest, res: Response, next: NextFunction) => {
     const actor = req.authUser;
     if (!actor) return apiFail(res, 'Authentication required.', 401);
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
+    if (
+      !securityStore.hasPermission(actor, 'security_logs', 'MANAGE') &&
+      !securityStore.hasPermission(actor, 'reports', 'MANAGE')
+    ) {
       auditQa(actor, req, 'QA_OPERATOR_FORBIDDEN', req.path, null, { blocked: true }, 'BLOCKED');
       return apiFail(
         res,
-        'Forbidden: Only Admin or Manager can execute QA suites and drills.',
+        'Forbidden: Missing reports.MANAGE or security_logs.MANAGE permission to execute QA suites and drills.',
         403
       );
     }
@@ -146,9 +146,9 @@ export function registerQaRoutes(
   const requireAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
     const actor = req.authUser;
     if (!actor) return apiFail(res, 'Authentication required.', 401);
-    if (actor.role !== 'ADMIN') {
+    if (!securityStore.isMasterAdminUser(actor)) {
       auditQa(actor, req, 'QA_ADMIN_FORBIDDEN', req.path, null, { blocked: true }, 'BLOCKED');
-      return apiFail(res, 'Forbidden: Only ADMIN is authorized for this action.', 403);
+      return apiFail(res, 'Forbidden: Only Master Admin is authorized for this action.', 403);
     }
     return next();
   };
@@ -558,17 +558,15 @@ export function registerQaRoutes(
     if (!['ADMIN', 'MANAGER', 'STAFF'].includes(requestedRole)) {
       return apiFail(res, 'UAT testerRole must be ADMIN, MANAGER, or STAFF.', 422);
     }
-    if (actor.role !== 'ADMIN' && requestedRole !== actor.role) {
-      return apiFail(res, 'Non-Admin users can only submit UAT for their own role.', 403);
+    if (!securityStore.isMasterAdminUser(actor) && requestedRole !== actor.role) {
+      return apiFail(res, 'Only Master Admin can submit UAT for another role.', 403);
     }
 
     const reqStatus = req.body.acceptanceStatus || 'PENDING';
     const acceptanceStatus =
-      actor.role === 'ADMIN'
+      securityStore.isMasterAdminUser(actor)
         ? reqStatus
-        : reqStatus === 'ACCEPTED' || reqStatus === 'CHANGES_REQUESTED'
-          ? 'PENDING'
-          : 'PENDING';
+        : 'PENDING';
 
     const uat = {
       uatCode: qaStore.nextCode('UAT'),

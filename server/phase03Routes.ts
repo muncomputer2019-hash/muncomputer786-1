@@ -56,20 +56,49 @@ export function registerPhase03Routes(
   requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void,
   persistSecurityState?: () => void
 ) {
+  const logUnauthorized = (user: ServerUser, req: Request) => {
+    securityStore.addSecurityLog({
+      actorUserId: user.userId,
+      eventType: 'UNAUTHORIZED_ACCESS',
+      result: 'BLOCKED',
+      ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Blocked unauthorized (${user.role}) Master Settings action: ${req.method} ${req.path}`,
+    });
+  };
+
   const requireAdmin = (req: AuthedRequest, res: Response, next: () => void) => {
     const user = req.authUser;
-    if (!user || user.role !== 'ADMIN') {
-      if (user) {
-        securityStore.addSecurityLog({
-          actorUserId: user.userId,
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: req.socket?.remoteAddress || '127.0.0.1',
-          deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-          summary: `Blocked non-Admin (${user.role}) from Master Settings action: ${req.method} ${req.path}`,
-        });
-      }
-      return apiFail(res, 'Forbidden: Admin authorization is required.', 403);
+    if (!user || !securityStore.hasPermission(user, 'settings', 'EDIT')) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Missing settings.EDIT permission.', 403);
+    }
+    return next();
+  };
+
+  const requireMasterAdmin = (req: AuthedRequest, res: Response, next: () => void) => {
+    const user = req.authUser;
+    if (!user || !securityStore.isMasterAdminUser(user)) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Only Master Admin is authorized for this configuration.', 403);
+    }
+    return next();
+  };
+
+  const requireProposalApprove = (req: AuthedRequest, res: Response, next: () => void) => {
+    const user = req.authUser;
+    if (!user || !securityStore.hasPermission(user, 'settings_proposal', 'APPROVE')) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Missing settings_proposal.APPROVE permission.', 403);
+    }
+    return next();
+  };
+
+  const requireDailyCashApprove = (req: AuthedRequest, res: Response, next: () => void) => {
+    const user = req.authUser;
+    if (!user || !securityStore.hasPermission(user, 'daily_cash', 'APPROVE')) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Missing daily_cash.APPROVE permission.', 403);
     }
     return next();
   };
@@ -105,9 +134,9 @@ export function registerPhase03Routes(
       notificationTemplates: p3.notificationTemplates,
       branches: p3.branches,
       counters:
-        user.role === 'ADMIN'
+        securityStore.hasPermission(user, 'settings', 'VIEW')
           ? p3.counters
-          : p3.counters.filter((c) => c.assignedUserId === user.userId || user.role === 'MANAGER'),
+          : p3.counters.filter((c) => c.assignedUserId === user.userId),
       customerPrivacy: p3.customerPrivacy,
       dashboardPreferences:
         user.role === 'AUDITOR'
@@ -117,7 +146,7 @@ export function registerPhase03Routes(
           : p3.dashboardPreferences[user.role as 'ADMIN' | 'MANAGER' | 'STAFF'],
       reportSettings: p3.reportSettings,
       maintenanceSettings:
-        user.role === 'ADMIN'
+        securityStore.isMasterAdminUser(user) || securityStore.hasPermission(user, 'settings', 'MANAGE')
           ? p3.maintenanceSettings
           : {
               maintenanceMode: p3.maintenanceSettings.maintenanceMode,
@@ -141,12 +170,12 @@ export function registerPhase03Routes(
   });
 
   // ==========================================================================
-  // 2. COMPANY PROFILE (ADMIN ONLY)
+  // 2. COMPANY PROFILE (MASTER ADMIN ONLY)
   // ==========================================================================
   app.put(
     '/api/master-settings/company-profile',
     requireAuth,
-    requireAdmin,
+    requireMasterAdmin,
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       const body = req.body ?? {};
@@ -485,20 +514,25 @@ export function registerPhase03Routes(
   // ==========================================================================
   app.get('/api/settings-proposals', requireAuth, (req: AuthedRequest, res) => {
     const user = req.authUser!;
-    if (user.role === 'STAFF') {
-      return apiFail(res, 'Forbidden: Staff cannot access settings proposals.', 403);
+    if (
+      !securityStore.hasPermission(user, 'settings_proposal', 'VIEW') &&
+      !securityStore.hasPermission(user, 'settings', 'VIEW')
+    ) {
+      return apiFail(res, 'Forbidden: Missing settings_proposal.VIEW permission.', 403);
     }
-    const list =
-      user.role === 'ADMIN'
-        ? p3.settingsProposals
-        : p3.settingsProposals.filter((p) => p.proposedBy === user.userId);
+    const canSeeAll =
+      securityStore.hasPermission(user, 'settings_proposal', 'APPROVE') ||
+      securityStore.hasPermission(user, 'settings', 'EDIT');
+    const list = canSeeAll
+      ? p3.settingsProposals
+      : p3.settingsProposals.filter((p) => p.proposedBy === user.userId);
     return apiOk(res, list);
   });
 
   app.post('/api/settings-proposals', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'MANAGER' && actor.role !== 'ADMIN') {
-      return apiFail(res, 'Forbidden: Only Managers or Admins can propose settings changes.', 403);
+    if (!securityStore.hasPermission(actor, 'settings_proposal', 'ADD')) {
+      return apiFail(res, 'Forbidden: Missing settings_proposal.ADD permission.', 403);
     }
 
     const { settingModule, settingName, oldValue, proposedValue, changeReason } = req.body ?? {};
@@ -506,17 +540,20 @@ export function registerPhase03Routes(
       return apiFail(res, 'Module, setting name, proposed value, and change reason are required.', 422);
     }
 
-    // Managers may propose ONLY permitted settings (e.g., Service Rates, Notification Templates, Print/Customer prefs)
+    // Operators without direct settings.EDIT may propose ONLY permitted modules
     const managerPermitted = [
       'Service Rate Management',
       'Notification Settings',
       'Print Settings',
       'Customer Settings',
     ];
-    if (actor.role === 'MANAGER' && !managerPermitted.includes(String(settingModule))) {
+    if (
+      !securityStore.hasPermission(actor, 'settings', 'EDIT') &&
+      !managerPermitted.includes(String(settingModule))
+    ) {
       return apiFail(
         res,
-        `Managers cannot propose changes to restricted module: ${settingModule}.`,
+        `Cannot propose changes to restricted module without settings.EDIT permission: ${settingModule}.`,
         403
       );
     }
@@ -558,7 +595,7 @@ export function registerPhase03Routes(
   app.post(
     '/api/settings-proposals/:id/approve',
     requireAuth,
-    requireAdmin,
+    requireProposalApprove,
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       const proposal = p3.settingsProposals.find(
@@ -634,7 +671,7 @@ export function registerPhase03Routes(
   app.post(
     '/api/settings-proposals/:id/reject',
     requireAuth,
-    requireAdmin,
+    requireProposalApprove,
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       const proposal = p3.settingsProposals.find(
@@ -671,11 +708,14 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 7. SETTINGS HISTORY, BACKUP & RESTORE
   // ==========================================================================
-  app.get('/api/master-settings/history', requireAuth, requireAdmin, (_req, res) => {
+  app.get('/api/master-settings/history', requireAuth, (req: AuthedRequest, res) => {
+    if (!securityStore.hasPermission(req.authUser!, 'settings', 'VIEW')) {
+      return apiFail(res, 'Forbidden: Missing settings.VIEW permission.', 403);
+    }
     return apiOk(res, p3.settingsHistory);
   });
 
-  app.get('/api/backups', requireAuth, requireAdmin, (_req, res) => {
+  app.get('/api/backups', requireAuth, requireMasterAdmin, (_req, res) => {
     const safeBackups = p3.backupLogs.map(({ encryptedPayload: _omit, ...rest }) => rest);
     return apiOk(res, {
       backups: safeBackups,
@@ -684,7 +724,7 @@ export function registerPhase03Routes(
     });
   });
 
-  app.post('/api/backups', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/backups', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const target =
       req.body?.storageTarget === 'Computer Download'
@@ -705,7 +745,7 @@ export function registerPhase03Routes(
     return apiOk(res, safeRecord, `Encrypted backup ${record.backupCode} created.`, 201);
   });
 
-  app.get('/api/backups/:code/download', requireAuth, requireAdmin, (req, res) => {
+  app.get('/api/backups/:code/download', requireAuth, requireMasterAdmin, (req, res) => {
     const record = p3.backupLogs.find((b) => b.backupCode === req.params.code);
     if (!record || !record.encryptedPayload) {
       return apiFail(res, 'Backup artifact not found.', 404);
@@ -732,7 +772,7 @@ export function registerPhase03Routes(
   app.post(
     '/api/backups/:code/restore',
     requireAuth,
-    requireAdmin,
+    requireMasterAdmin,
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       const record = p3.backupLogs.find((b) => b.backupCode === req.params.code);
@@ -889,21 +929,56 @@ export function registerPhase03Routes(
     return apiOk(res, created, `Counter ${created.counterCode} added.`, 201);
   });
 
+  app.get('/api/counters', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (user.role === 'CUSTOMER') return apiFail(res, 'Forbidden.', 403);
+    const list = securityStore.hasPermission(user, 'settings', 'VIEW')
+      ? p3.counters
+      : p3.counters.filter((c) => c.assignedUserId === user.userId);
+    return apiOk(res, list);
+  });
+
+  app.put('/api/counters/:counterCode', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+    const code = sanitizeText(String(req.params.counterCode || '')).toUpperCase();
+    const target = p3.counters.find((c) => c.counterCode === code);
+    if (!target) return apiFail(res, 'Counter not found.', 404);
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      target.name = sanitizeText(req.body.name);
+    }
+    if (req.body?.assignedUserId !== undefined) {
+      target.assignedUserId = sanitizeText(String(req.body.assignedUserId || ''));
+    }
+    if (req.body?.status === 'active' || req.body?.status === 'inactive') {
+      target.status = req.body.status;
+    }
+    persistSecurityState?.();
+    return apiOk(res, target, `Counter ${target.counterCode} updated.`);
+  });
+
   app.get('/api/daily-cash', requireAuth, (req: AuthedRequest, res) => {
     const user = req.authUser!;
-    if (user.role === 'ADMIN') return apiOk(res, p3.dailyCashClosings);
+    if (!securityStore.hasPermission(user, 'daily_cash', 'VIEW')) {
+      return apiFail(res, 'Forbidden: Missing daily_cash.VIEW permission.', 403);
+    }
+    const canViewAll =
+      securityStore.hasPermission(user, 'daily_cash', 'APPROVE') ||
+      securityStore.hasPermission(user, 'daily_cash', 'EXPORT') ||
+      securityStore.hasPermission(user, 'approvals', 'VIEW');
+    if (canViewAll) return apiOk(res, p3.dailyCashClosings);
     const assignedCounters = p3.counters
       .filter((c) => c.assignedUserId === user.userId)
       .map((c) => c.counterCode);
-    const filtered =
-      user.role === 'MANAGER'
-        ? p3.dailyCashClosings
-        : p3.dailyCashClosings.filter((c) => assignedCounters.includes(c.counterCode));
+    const filtered = p3.dailyCashClosings.filter(
+      (c) => assignedCounters.includes(c.counterCode) || c.submittedBy === user.userId
+    );
     return apiOk(res, filtered);
   });
 
   app.post('/api/daily-cash', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    if (!securityStore.hasPermission(actor, 'daily_cash', 'ADD')) {
+      return apiFail(res, 'Forbidden: Missing daily_cash.ADD permission.', 403);
+    }
     const { counterCode, closingDate, openingCash, cashReceived, cashExpenses, actualCashCount, differenceReason } =
       req.body ?? {};
 
@@ -928,7 +1003,8 @@ export function registerPhase03Routes(
       );
     }
 
-    const requiresAdminApproval = diff !== 0 && actor.role !== 'ADMIN';
+    const requiresAdminApproval =
+      diff !== 0 && !securityStore.hasPermission(actor, 'daily_cash', 'APPROVE');
     const now = new Date().toISOString();
     const record = {
       id: p3.dailyCashClosings.length + 1,
@@ -967,7 +1043,7 @@ export function registerPhase03Routes(
       res,
       record,
       requiresAdminApproval
-        ? 'Daily cash closing recorded; cash difference requires Admin approval.'
+        ? 'Daily cash closing recorded; cash difference requires approval.'
         : 'Daily cash closing recorded and approved.',
       201
     );
@@ -976,7 +1052,7 @@ export function registerPhase03Routes(
   app.post(
     '/api/daily-cash/:code/approve',
     requireAuth,
-    requireAdmin,
+    requireDailyCashApprove,
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
@@ -996,11 +1072,11 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 9. API INTEGRATIONS, DOCUMENT UPLOADS, PRIVACY, DASHBOARD, APPEARANCE, MAINTENANCE
   // ==========================================================================
-  app.get('/api/integrations', requireAuth, requireAdmin, (_req, res) => {
+  app.get('/api/integrations', requireAuth, requireMasterAdmin, (_req, res) => {
     return apiOk(res, p3.apiIntegrations);
   });
 
-  app.put('/api/integrations/:channel', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+  app.put('/api/integrations/:channel', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const item = p3.apiIntegrations.find((i) => i.channel === req.params.channel);
     if (!item) return apiFail(res, 'Integration channel not found.', 404);
@@ -1078,7 +1154,7 @@ export function registerPhase03Routes(
     return apiOk(res, item, `${item.channel} integration configuration updated.`);
   });
 
-  app.post('/api/integrations/:channel/test', requireAuth, requireAdmin, async (req, res) => {
+  app.post('/api/integrations/:channel/test', requireAuth, requireMasterAdmin, async (req, res) => {
     const item = p3.apiIntegrations.find((i) => i.channel === req.params.channel);
     if (!item) return apiFail(res, 'Channel not found.', 404);
     item.lastTestedAt = new Date().toISOString();
@@ -1386,7 +1462,7 @@ export function registerPhase03Routes(
   app.put(
     '/api/master-settings/maintenance',
     requireAuth,
-    requireAdmin,
+    requireMasterAdmin,
     (req: AuthedRequest, res) => {
       p3.maintenanceSettings = {
         ...p3.maintenanceSettings,
@@ -1396,4 +1472,36 @@ export function registerPhase03Routes(
       return apiOk(res, p3.maintenanceSettings, 'Maintenance settings saved.');
     }
   );
+
+  const uiPrefsByUser = new Map<string, { lang?: string; theme?: 'light' | 'dark' }>();
+
+  app.get('/api/master-settings/ui-prefs', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const prefs = uiPrefsByUser.get(user.userId) ?? {
+      lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
+      theme: p3.appearanceTheme,
+    };
+    return apiOk(res, prefs);
+  });
+
+  app.put('/api/master-settings/ui-prefs', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const existing = uiPrefsByUser.get(user.userId) ?? {
+      lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
+      theme: p3.appearanceTheme,
+    };
+    const nextLang = ['en', 'bn', 'hi'].includes(String(req.body?.lang))
+      ? String(req.body.lang)
+      : existing.lang;
+    const nextTheme =
+      req.body?.theme === 'dark' || req.body?.theme === 'light'
+        ? req.body.theme
+        : existing.theme;
+    const updated = { lang: nextLang, theme: nextTheme };
+    uiPrefsByUser.set(user.userId, updated);
+    if (nextLang && ['en', 'bn', 'hi'].includes(nextLang)) {
+      p3.userLanguagePrefs.set(user.userId, nextLang as LanguageCode);
+    }
+    return apiOk(res, updated, 'UI preferences saved.');
+  });
 }

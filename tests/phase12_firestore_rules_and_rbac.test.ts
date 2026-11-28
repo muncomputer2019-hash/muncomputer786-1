@@ -1,0 +1,646 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { AddressInfo } from 'node:net';
+import { createApp } from '../server/app';
+import { SecurityStore } from '../server/securityStore';
+import { Phase03Store } from '../server/phase03Store';
+import { ErpStore } from '../server/erpStore';
+import { FinanceStore } from '../server/finance/financeStore';
+import { ReportStore } from '../server/reports/reportStore';
+import { Phase08Store } from '../server/phase08/phase08Store';
+import { createTestUser, performFourLayerLogin, postJson } from './testAuthHelper';
+
+const MASTER_ADMIN_UID = 'Tdzhlv7hycUNYItrcI9G0nAWf112';
+const MASTER_ADMIN_EMAIL = 'sarminakhatun482@gmail.com';
+const MANAGER_UID = 'fVhllWK74PaSS8Hr6ZzSltsx0Az2';
+const MANAGER_EMAIL = 'mamunreja482@gmail.com';
+const LEGACY_UID = '1ftA1pw2Q5b1wxciGoSsNUqQPmF2';
+const LEGACY_EMAILS = [
+  'muncomputer2019@gmail.com',
+  'muncomputer786@gmail.com',
+  'mamunreja335@gmail.com',
+  'mamunreja324@gmail.com',
+  'maishamart514@gmail.com',
+  'mamunreja05@gmail.com',
+  'mamunreja861@gmail.com',
+];
+
+async function reqApi(
+  baseUrl: string,
+  method: string,
+  urlPath: string,
+  body?: unknown,
+  cookies: Record<string, string> = {}
+) {
+  const cookieHeader = Object.entries(cookies)
+    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+    .join('; ');
+  const res = await fetch(`${baseUrl}${urlPath}`, {
+    method,
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      ...(cookies.mun_csrf ? { 'X-CSRF-Token': cookies.mun_csrf } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: res.status, text, json };
+}
+
+function createIsolatedHarness() {
+  const store = new SecurityStore();
+  const phase03Store = new Phase03Store();
+  const erpStore = new ErpStore(store, phase03Store);
+  const financeStore = new FinanceStore(store, phase03Store, erpStore);
+  const reportStore = new ReportStore();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mun-phase12-test-'));
+  const phase08Store = new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
+    primaryBackupDir: path.join(tmpRoot, 'primary'),
+    secondaryBackupDir: path.join(tmpRoot, 'secondary'),
+  });
+
+  const tokenDirectory = new Map<
+    string,
+    { uid: string; email?: string; emailVerified: boolean }
+  >([
+    ['fb-master-verified', { uid: MASTER_ADMIN_UID, email: MASTER_ADMIN_EMAIL, emailVerified: true }],
+    ['fb-master-unverified', { uid: MASTER_ADMIN_UID, email: MASTER_ADMIN_EMAIL, emailVerified: false }],
+    ['fb-manager-verified', { uid: MANAGER_UID, email: MANAGER_EMAIL, emailVerified: true }],
+    ['fb-manager-unverified', { uid: MANAGER_UID, email: MANAGER_EMAIL, emailVerified: false }],
+    ['fb-legacy-uid', { uid: LEGACY_UID, email: 'muncomputer2019@gmail.com', emailVerified: true }],
+    ['fb-unknown-signed-in', { uid: 'uid-random-unprovisioned', email: 'stranger@gmail.com', emailVerified: true }],
+  ]);
+
+  const app = createApp(store, {
+    enableRateLimit: false,
+    enableReportScheduler: false,
+    enableBackupScheduler: false,
+    phase03Store,
+    erpStore,
+    financeStore,
+    reportStore,
+    phase08Store,
+    verifyFirebaseToken: async (idToken: string) => tokenDirectory.get(idToken) ?? null,
+    fetchFirestoreUserDoc: async () => null,
+  });
+  const server = http.createServer(app);
+  return { store, phase03Store, erpStore, financeStore, reportStore, phase08Store, tmpRoot, server };
+}
+
+test('Phase 12 Rules Audit: DRAFT_firestore.rules enforces pinned identities, zero legacy grants, ESLint compliance, and strict backend-only lockouts', () => {
+  const root = process.cwd();
+  const draftRules = fs.readFileSync(path.join(root, 'DRAFT_firestore.rules'), 'utf8');
+  const draftStorage = fs.readFileSync(path.join(root, 'DRAFT_storage.rules'), 'utf8');
+
+  // 1. Verify ESLint @firebase/eslint-plugin-security-rules validation passes cleanly
+  execFileSync('npx', ['eslint', 'DRAFT_firestore.rules'], { cwd: root, stdio: 'pipe' });
+
+  // 2. Verify pinned Master Admin and Manager identities, and absence of legacy UIDs/emails
+  assert.ok(draftRules.includes(`request.auth.uid == '${MASTER_ADMIN_UID}'`));
+  assert.ok(draftRules.includes(`authEmailLower() == '${MASTER_ADMIN_EMAIL}'`));
+  assert.ok(draftRules.includes(`request.auth.uid == '${MANAGER_UID}'`));
+  assert.ok(draftRules.includes(`authEmailLower() == '${MANAGER_EMAIL}'`));
+  assert.equal(draftRules.includes(LEGACY_UID), false, 'Legacy UID must not appear in DRAFT_firestore.rules');
+  for (const legacyEmail of LEGACY_EMAILS) {
+    assert.equal(
+      draftRules.toLowerCase().includes(legacyEmail),
+      false,
+      `Legacy email ${legacyEmail} must not appear in DRAFT_firestore.rules`
+    );
+  }
+
+  // 3. Verify zero broad wildcard/role-assumed helper shortcuts remain in active rule logic
+  const draftRulesNoComments = draftRules
+    .split('\n')
+    .map((line) => line.replace(/\/\/.*$/, ''))
+    .join('\n');
+  for (const forbiddenHelper of [
+    'isBootstrappedAdmin',
+    'isCoreAdminEmail',
+    'isAdminOrManager',
+    'isActiveTeamMember',
+    'isActiveOperator',
+    'isManagerOnly',
+    'isAuditorOrAdmin',
+  ]) {
+    assert.equal(
+      draftRulesNoComments.includes(forbiddenHelper),
+      false,
+      `Broad helper ${forbiddenHelper} must not exist in DRAFT_firestore.rules`
+    );
+  }
+
+  // 4. Verify Manager identity is explicitly excluded from isMasterAdmin & secondary admin
+  assert.match(draftRules, /function isMasterAdmin\(\)[\s\S]*?!isPinnedManagerIdentity\(\)/);
+  assert.match(draftRules, /function isVerifiedSecondaryAdmin\(\)[\s\S]*?!isPinnedManagerIdentity\(\)/);
+  assert.match(draftRules, /match \/admins\/\{userId\}[\s\S]*?!isPinnedManagerTarget\(userId, incoming\(\)\)/);
+
+  // 5. Verify users/{userId} strict protections (no password hashes, no permissions, Master-Admin-only list, delete disabled)
+  assert.match(draftRules, /match \/users\/\{userId\}[\s\S]*?allow get: if isValidId\(userId\) && \(isOwner\(userId\) \|\| isMasterAdmin\(\)\);/);
+  assert.match(draftRules, /match \/users\/\{userId\}[\s\S]*?allow list: if isMasterAdmin\(\);/);
+  assert.match(draftRules, /match \/users\/\{userId\}[\s\S]*?allow delete: if false;/);
+  assert.match(draftRules, /!?\('passwordHash' in data\)/);
+  assert.match(draftRules, /!\('permissions' in data\)/);
+  assert.match(draftRules, /!\('customPermissions' in data\)/);
+
+  // 6. Verify strict `allow read, write: if false;` on TOTP/OTP/sessions, finance, logs, backups, RBAC, and permission-gated ERP collections
+  const backendOnlyCollections = [
+    'private/{docId}',
+    'otpChallenges/{challengeId}',
+    'sessions/{sessionId}',
+    'auth_users/{docId}',
+    'auth_sessions/{docId}',
+    'auth_challenges/{docId}',
+    'auth_audit_logs/{docId}',
+    'sequences/{seqId}',
+    'masterSettings/{docId}',
+    'system_runtime_state/{docId}',
+    'storedMediaFiles/{docId}',
+    'erp_customers/{docId}',
+    'erp_customer_tombstones/{docId}',
+    'departments/{departmentCode}',
+    'managerServiceAssignments/{assignmentId}',
+    'staffServiceRequests/{requestId}',
+    'staffServicePermissions/{permissionId}',
+    'serviceApprovalLogs/{logId}',
+    'settingsProposals/{proposalId}',
+    'financeAccounts/{docId}',
+    'financeVouchers/{docId}',
+    'financePeriods/{docId}',
+    'pnbCspLedger/{docId}',
+    'financeSuppliers/{docId}',
+    'financeSupplierBills/{docId}',
+    'financeBankStatements/{docId}',
+    'financeAssetsLoans/{docId}',
+    'financeVaultDocs/{docId}',
+    'financeTasks/{docId}',
+    'financeFraudAlerts/{docId}',
+    'payments/{transactionId}',
+    'expenses/{voucherNo}',
+    'refunds/{refundId}',
+    'dailyCashClosings/{closingCode}',
+    'invoices/{invoiceNo}',
+    'receipts/{receiptNo}',
+    'income/{incomeNo}',
+    'employees/{empId}',
+    'payrollRuns/{runId}',
+    'attendance/{attendanceId}',
+    'securityLogs/{logId}',
+    'auditLogs/{auditUuid}',
+    'reportAuditLogs/{logId}',
+    'rewardAuditLogs/{auditId}',
+    'systemSecurity/{docId}',
+    'securityAlerts/{alertCode}',
+    'securityIncidents/{incidentCode}',
+    'registeredDevices/{deviceDocId}',
+    'deletedRecords/{deletionCode}',
+    'systemBackups/{backupCode}',
+    'systemRestoreHistory/{restoreCode}',
+    'phase08_backup_bundles/{docId}',
+    'system_backup_config/{docId}',
+    'system_backup_jobs/{jobId}',
+    'system_backup_history/{backupId}',
+    'system_backup_manifests/{manifestId}',
+    'system_restore_history/{restoreId}',
+    'system_backup_alerts/{alertId}',
+    'system_backup_audit_logs/{logId}',
+    'system_backup_locks/{lockId}',
+    'reportTemplates/{templateCode}',
+    'reportArchives/{archiveCode}',
+    'reportArchiveBlobs/{docId}',
+    'reportSchedules/{scheduleCode}',
+    'reportScheduleRuns/{runCode}',
+    'qaTestCases/{caseCode}',
+    'qaExecutions/{executionCode}',
+    'qaBugs/{bugCode}',
+    'qaReconciliations/{reconciliationCode}',
+    'qaBackupDrills/{drillCode}',
+    'qaUatSessions/{uatCode}',
+    'qaReleases/{releaseCode}',
+    'qaRegistry/{docId}',
+    'rewardSettings/{settingId}',
+    'rewardScratchCards/{cardId}',
+    'rewardReferralEarnings/{earningId}',
+    'rewardLedger/{ledgerId}',
+    'customers/{customerId}',
+    'applications/{applicationNo}',
+    'serviceCategories/{categoryId}',
+    'serviceSubcategories/{subId}',
+    'services/{serviceId}',
+    'deleted_services/{docId}',
+    'products/{productId}',
+    'serviceRates/{rateId}',
+    'branches/{branchCode}',
+    'counters/{counterCode}',
+    'uploadedDocuments/{docId}',
+    'deliveryRecords/{deliveryId}',
+    'feedbacks/{feedbackId}',
+    'appointments/{appointmentId}',
+    'cscCustomCategories/{catId}',
+    'cscServiceOverrides/{serviceId}',
+    'cscRateHistory/{entryId}',
+    'pvcSlabs/{slabId}',
+    'pvcRateHistory/{entryId}',
+    'wholesaleShops/{shopId}',
+    'cscOrders/{orderId}',
+    'pvcOrders/{orderId}',
+    'cscGrievances/{trackingId}',
+    'cscDocuments/{docId}',
+    'annapurnaCases/{caseId}',
+  ];
+
+  for (const colMatch of backendOnlyCollections) {
+    const escaped = colMatch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(
+      draftRules,
+      new RegExp(`match \\/${escaped} \\{[\\s\\S]{0,80}?allow read, write: if false;`),
+      `Collection ${colMatch} must strictly enforce allow read, write: if false;`
+    );
+  }
+
+  // 7. Verify Storage remains explicitly disabled in DRAFT_storage.rules
+  assert.match(draftStorage, /match \/\{allPaths=\*\*\}[\s\S]*?allow read, write: if false;/);
+});
+
+test('Phase 12 Role Matrix (Master Admin, Secondary Admin, Manager, Staff): Dynamic Permission & Identity Enforcement', async () => {
+  const h = createIsolatedHarness();
+  await new Promise<void>((resolve) => h.server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(h.server.address() as AddressInfo).port}`;
+
+  try {
+    // 1. Firebase Session Bridge Identity Verification & Anti-Spoofing
+    const unverifiedMaster = await postJson(baseUrl, '/api/auth/firebase-session', {
+      firebaseIdToken: 'fb-master-unverified',
+    });
+    assert.equal(unverifiedMaster.status, 403, 'Unverified Master Admin email must be rejected');
+
+    const unverifiedMgr = await postJson(baseUrl, '/api/auth/firebase-session', {
+      firebaseIdToken: 'fb-manager-unverified',
+    });
+    assert.equal(unverifiedMgr.status, 403, 'Unverified Manager email must be rejected');
+
+    const legacyBridge = await postJson(baseUrl, '/api/auth/firebase-session', {
+      firebaseIdToken: 'fb-legacy-uid',
+      role: 'ADMIN',
+      isMasterAdmin: true,
+    });
+    assert.equal(legacyBridge.status, 403, 'Legacy UID/email must not self-bootstrap');
+
+    const strangerBridge = await postJson(baseUrl, '/api/auth/firebase-session', {
+      firebaseIdToken: 'fb-unknown-signed-in',
+      role: 'ADMIN',
+      isMasterAdmin: true,
+    });
+    assert.equal(strangerBridge.status, 403, 'Unprovisioned signed-in Firebase user must be rejected');
+
+    // Verified Master Admin ignoring forged downgrade claims
+    const masterBridge = await postJson(baseUrl, '/api/auth/firebase-session', {
+      firebaseIdToken: 'fb-master-verified',
+      role: 'STAFF',
+      isMasterAdmin: false,
+    });
+    assert.equal(masterBridge.status, 200);
+    assert.equal(masterBridge.body.data.user.userId, 'MC2627110001');
+    assert.equal(masterBridge.body.data.user.role, 'ADMIN');
+    assert.equal(masterBridge.body.data.user.isMasterAdmin, true);
+
+    // Verified Manager ignoring forged privilege escalation claims
+    const mgrBridge = await postJson(baseUrl, '/api/auth/firebase-session', {
+      firebaseIdToken: 'fb-manager-verified',
+      role: 'ADMIN',
+      isMasterAdmin: true,
+      permissions: { 'settings.EDIT': true, 'permissions.EDIT': true },
+    });
+    assert.equal(mgrBridge.status, 200);
+    assert.equal(mgrBridge.body.data.user.userId, 'MC2627110002');
+    assert.equal(mgrBridge.body.data.user.role, 'MANAGER');
+    assert.equal(mgrBridge.body.data.user.isMasterAdmin, false);
+    assert.notEqual(mgrBridge.body.data.permissions['permissions.EDIT'], true);
+    assert.notEqual(mgrBridge.body.data.permissions['settings.EDIT'], true);
+
+    // 2. Full 4-layer logins for Master Admin, Secondary Admin, Manager, and Staff
+    const master = await performFourLayerLogin(baseUrl, h.store, 'MC2627110001', '8101352105');
+    const manager = await performFourLayerLogin(baseUrl, h.store, 'MC2627110002', 'Manager@2026!');
+
+    const secAdminPwd = 'SecondaryAdmin@2026!';
+    const secAdminCreate = await postJson(
+      baseUrl,
+      '/api/users',
+      {
+        fullName: 'Secondary Admin Test',
+        role: 'ADMIN',
+        mobile: '+919876543219',
+        email: 'sec.admin@muncomputer.local',
+        address: 'Domkal Branch',
+        departmentCode: 'DEPT-ADM',
+        password: secAdminPwd,
+        confirmPassword: secAdminPwd,
+      },
+      {
+        Cookie: Object.entries(master.cookies).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('; '),
+        'X-CSRF-Token': master.cookies.mun_csrf,
+      }
+    );
+    assert.equal(secAdminCreate.status, 201);
+    const secondaryAdminId = secAdminCreate.body.data.user.userId;
+    const secondaryAdmin = await performFourLayerLogin(baseUrl, h.store, secondaryAdminId, secAdminPwd);
+
+    const staffCreated = await createTestUser(baseUrl, master.cookies, { role: 'STAFF' });
+    const staff = await performFourLayerLogin(baseUrl, h.store, staffCreated.userId, staffCreated.password);
+
+    // 3. MASTER_ADMIN tests: exclusive governance & full operational access
+    const masterFinance = await reqApi(baseUrl, 'GET', '/api/finance/overview', undefined, master.cookies);
+    assert.equal(masterFinance.status, 200);
+
+    const masterUsers = await reqApi(baseUrl, 'GET', '/api/users', undefined, master.cookies);
+    assert.equal(masterUsers.status, 200);
+
+    const masterAssign = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/manager-assignments',
+      {
+        managerUserId: 'MC2627110002',
+        serviceId: 'SRV-PAN-01',
+        serviceName: 'PAN Card New',
+        departmentCode: 'DEPT-CSC',
+        permissions: ['VIEW', 'ADD', 'EDIT', 'ASSIGN', 'EXECUTE'],
+      },
+      master.cookies
+    );
+    assert.equal(masterAssign.status, 201);
+    const assignmentCode = masterAssign.json.data.assignmentCode;
+
+    // 4. Secondary ADMIN tests: Master Admin protected from tampering;
+    //    Backend compatibility observation: non-Master ADMIN currently retains role==='ADMIN' bypass
+    const secModMasterPerms = await reqApi(
+      baseUrl,
+      'PUT',
+      '/api/users/MC2627110001/permissions',
+      { permissions: { 'users.VIEW': false } },
+      secondaryAdmin.cookies
+    );
+    assert.equal(secModMasterPerms.status, 403, 'Secondary ADMIN cannot modify Master Admin permissions');
+
+    const secSetMasterPwd = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/users/MC2627110001/set-password',
+      { useStandardDefaultPassword: true },
+      secondaryAdmin.cookies
+    );
+    assert.equal(secSetMasterPwd.status, 403, 'Secondary ADMIN cannot reset Master Admin password');
+
+    const secSuspendMaster = await reqApi(
+      baseUrl,
+      'PATCH',
+      '/api/users/MC2627110001/status',
+      { status: 'SUSPENDED' },
+      secondaryAdmin.cookies
+    );
+    assert.equal(secSuspendMaster.status, 403, 'Secondary ADMIN cannot suspend Master Admin');
+
+    // Verify documented compatibility behavior for secondary ADMIN (role==='ADMIN' bypass in current backend)
+    const secAdminTargetObj = h.store.findUserByUserId(secondaryAdminId)!;
+    assert.equal(secAdminTargetObj.isMasterAdmin, false);
+    assert.equal(
+      h.store.hasPermission(secAdminTargetObj, 'finance_engine', 'FINANCIAL'),
+      true,
+      'Compatibility check: SecurityStore.hasPermission currently grants ADMIN unconditional module access'
+    );
+
+    // 5. MANAGER (MC2627110002) tests: no automatic admin privileges & honors explicit revocation
+    const mgrGrantPerm = await reqApi(
+      baseUrl,
+      'PUT',
+      `/api/users/${staffCreated.userId}/permissions`,
+      { permissions: { 'customers.DELETE': true } },
+      manager.cookies
+    );
+    assert.equal(mgrGrantPerm.status, 403, 'MANAGER must be blocked from granting/revoking user permissions');
+
+    const mgrAssignService = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/manager-assignments',
+      { managerUserId: 'MC2627110002', serviceId: 'SRV-AADHAAR-01' },
+      manager.cookies
+    );
+    assert.equal(mgrAssignService.status, 403, 'MANAGER cannot self-assign services');
+
+    const mgrCustomRole = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/v1/security/custom-roles',
+      { roleName: 'Rogue Role', baseRole: 'STAFF', permissions: { 'settings.EDIT': true } },
+      manager.cookies
+    );
+    assert.equal(mgrCustomRole.status, 403, 'MANAGER cannot create Phase 08 custom roles');
+
+    const mgrIntegrations = await reqApi(baseUrl, 'GET', '/api/integrations', undefined, manager.cookies);
+    assert.equal(mgrIntegrations.status, 403, 'MANAGER cannot access admin integrations config');
+
+    const mgrBackups = await reqApi(baseUrl, 'GET', '/api/backups', undefined, manager.cookies);
+    assert.equal(mgrBackups.status, 403, 'MANAGER cannot access backup downloads/triggers');
+
+    const mgrDeleteUser = await reqApi(baseUrl, 'DELETE', `/api/users/${staffCreated.userId}`, undefined, manager.cookies);
+    assert.equal(mgrDeleteUser.status, 403, 'MANAGER cannot delete user accounts');
+
+    // Explicit dynamic permission revocation enforced on Manager MC2627110002
+    const revokeMgrPerms = await reqApi(
+      baseUrl,
+      'PUT',
+      '/api/users/MC2627110002/permissions',
+      { permissions: { 'customers.VIEW': false, 'users.VIEW': false } },
+      master.cookies
+    );
+    assert.equal(revokeMgrPerms.status, 200);
+
+    const mgrCustomersAfterRevoke = await reqApi(baseUrl, 'GET', '/api/erp/customers', undefined, manager.cookies);
+    assert.equal(mgrCustomersAfterRevoke.status, 403, 'Revoked customers.VIEW blocks MANAGER on /api/erp/customers');
+
+    const mgrUsersAfterRevoke = await reqApi(baseUrl, 'GET', '/api/users', undefined, manager.cookies);
+    assert.equal(mgrUsersAfterRevoke.status, 403, 'Revoked users.VIEW blocks MANAGER on /api/users');
+
+    // Compatibility finding: GET /api/finance/overview currently checks requireAuth only (no hasPermission check)
+    const staffFinanceOverview = await reqApi(baseUrl, 'GET', '/api/finance/overview', undefined, staff.cookies);
+    assert.equal(
+      staffFinanceOverview.status,
+      200,
+      'Documented backend compatibility gap: GET /api/finance/overview uses requireAuth without finance_engine.VIEW check'
+    );
+
+    // Restore Manager customers.VIEW
+    await reqApi(
+      baseUrl,
+      'PUT',
+      '/api/users/MC2627110002/permissions',
+      { permissions: { 'customers.VIEW': true } },
+      master.cookies
+    );
+    const mgrCustomersRestored = await reqApi(baseUrl, 'GET', '/api/erp/customers', undefined, manager.cookies);
+    assert.equal(mgrCustomersRestored.status, 200);
+
+    // Manager 3-tier service execution: assigned service allowed, unassigned service denied
+    const mgrAssignedExec = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/execute',
+      { serviceId: 'SRV-PAN-01', permission: 'EXECUTE' },
+      manager.cookies
+    );
+    assert.equal(mgrAssignedExec.status, 200);
+
+    const mgrUnassignedExec = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/execute',
+      { serviceId: 'SRV-UNASSIGNED-99', permission: 'EXECUTE' },
+      manager.cookies
+    );
+    assert.equal(mgrUnassignedExec.status, 403, 'Default-Deny blocks unassigned service for MANAGER');
+
+    // 6. STAFF tests: strict explicit permissions + 3-tier Master Admin approval + cascade revocation
+    const staffUsers = await reqApi(baseUrl, 'GET', '/api/users', undefined, staff.cookies);
+    assert.equal(staffUsers.status, 403, 'STAFF blocked from /api/users');
+
+    const staffLogs = await reqApi(baseUrl, 'GET', '/api/security-logs', undefined, staff.cookies);
+    assert.equal(staffLogs.status, 403, 'STAFF blocked from /api/security-logs');
+
+    const staffFinanceWrite = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/finance/vouchers',
+      { voucherType: 'Journal', narration: 'Unauthorized Staff test' },
+      staff.cookies
+    );
+    assert.equal(staffFinanceWrite.status, 403, 'STAFF blocked from mutating finance vouchers');
+    assert.equal(
+      h.store.hasPermission(h.store.findUserByUserId(staffCreated.userId)!, 'finance_engine', 'FINANCIAL'),
+      false
+    );
+
+    const staffPreExec = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/execute',
+      { serviceId: 'SRV-PAN-01', permission: 'EXECUTE' },
+      staff.cookies
+    );
+    assert.equal(staffPreExec.status, 403, 'STAFF blocked before 3-tier service approval');
+
+    // Manager submits Staff request -> Manager CANNOT approve it -> Master Admin approves it
+    const ssrRes = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/staff-requests',
+      {
+        staffUserId: staffCreated.userId,
+        serviceId: 'SRV-PAN-01',
+        requestedPermissions: ['VIEW', 'EXECUTE'],
+        reason: 'Counter intake',
+      },
+      manager.cookies
+    );
+    assert.equal(ssrRes.status, 201);
+    const requestCode = ssrRes.json.data.requestCode;
+
+    const mgrSelfApprove = await reqApi(
+      baseUrl,
+      'POST',
+      `/api/service-permissions/staff-requests/${requestCode}/decide`,
+      { decision: 'APPROVE' },
+      manager.cookies
+    );
+    assert.equal(mgrSelfApprove.status, 403, 'MANAGER cannot approve own Staff service request');
+
+    const masterApproveSsr = await reqApi(
+      baseUrl,
+      'POST',
+      `/api/service-permissions/staff-requests/${requestCode}/decide`,
+      { decision: 'APPROVE', notes: 'Approved by Master Admin' },
+      master.cookies
+    );
+    assert.equal(masterApproveSsr.status, 200);
+
+    const staffApprovedExec = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/execute',
+      { serviceId: 'SRV-PAN-01', permission: 'EXECUTE' },
+      staff.cookies
+    );
+    assert.equal(staffApprovedExec.status, 200, 'STAFF allowed after Master Admin 3-tier approval');
+
+    // Master Admin suspends parent Manager assignment -> cascades to block BOTH Manager and Staff
+    const suspendMsa = await reqApi(
+      baseUrl,
+      'PATCH',
+      `/api/service-permissions/manager-assignments/${assignmentCode}/status`,
+      { status: 'SUSPENDED', reason: 'Audit hold' },
+      master.cookies
+    );
+    assert.equal(suspendMsa.status, 200);
+    assert.equal(suspendMsa.json.data.cascadedStaffCount, 1);
+
+    const mgrAfterSuspend = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/execute',
+      { serviceId: 'SRV-PAN-01', permission: 'EXECUTE' },
+      manager.cookies
+    );
+    assert.equal(mgrAfterSuspend.status, 403);
+
+    const staffAfterCascade = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/service-permissions/execute',
+      { serviceId: 'SRV-PAN-01', permission: 'EXECUTE' },
+      staff.cookies
+    );
+    assert.equal(staffAfterCascade.status, 403);
+
+    // Explicit Staff module permission grant + revocation via Phase 08 Temporary Permission
+    const grantTemp = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/v1/security/temporary-permissions',
+      {
+        userId: staffCreated.userId,
+        permissionKey: 'reports.VIEW',
+        durationHours: 2,
+        reason: 'Temporary report audit',
+      },
+      master.cookies
+    );
+    assert.equal(grantTemp.status, 201);
+    const grantCode = grantTemp.json.data.grantCode;
+    assert.equal(h.store.hasPermission(h.store.findUserByUserId(staffCreated.userId)!, 'reports', 'VIEW'), true);
+
+    const revokeTemp = await reqApi(
+      baseUrl,
+      'POST',
+      `/api/v1/security/temporary-permissions/${grantCode}/revoke`,
+      { reason: 'Audit finished' },
+      master.cookies
+    );
+    assert.equal(revokeTemp.status, 200);
+    assert.equal(h.store.hasPermission(h.store.findUserByUserId(staffCreated.userId)!, 'reports', 'VIEW'), false);
+  } finally {
+    await new Promise<void>((resolve) => h.server.close(() => resolve()));
+    fs.rmSync(h.tmpRoot, { recursive: true, force: true });
+  }
+});

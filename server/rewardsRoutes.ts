@@ -162,13 +162,10 @@ export function registerRewardsRoutes(
         return fail(res, 'Forbidden: customers can only inspect their own reward wallets.', 403);
       }
     } else if (
-      actor.role !== 'ADMIN' &&
-      actor.role !== 'MANAGER' &&
-      actor.role !== 'AUDITOR' &&
       !securityStore.hasPermission(actor, 'customers', 'VIEW') &&
       !securityStore.hasPermission(actor, 'applications', 'VIEW')
     ) {
-      return fail(res, 'Forbidden.', 403);
+      return fail(res, 'Forbidden: missing customers.VIEW or applications.VIEW permission.', 403);
     }
 
     const overview = getCustomerRewardsOverview(erp, targetCustomerId);
@@ -217,11 +214,10 @@ export function registerRewardsRoutes(
         return fail(res, 'Forbidden: you can only scratch cards issued to your account.', 403);
       }
     } else if (
-      actor.role !== 'ADMIN' &&
-      actor.role !== 'MANAGER' &&
-      !securityStore.hasPermission(actor, 'applications', 'VIEW')
+      !securityStore.hasPermission(actor, 'applications', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'customers', 'VIEW')
     ) {
-      return fail(res, 'Forbidden.', 403);
+      return fail(res, 'Forbidden: missing applications.VIEW permission.', 403);
     }
 
     try {
@@ -247,7 +243,7 @@ export function registerRewardsRoutes(
   // 5. Admin-Only Campaign & Referral Rate Settings (Future Only vs Lifetime Recalculation)
   app.put('/api/erp/rewards/settings', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
+    if (!securityStore.isMasterAdminUser(actor)) {
       return fail(res, 'Forbidden: Only Master Admin can modify Scratch Card & Referral campaign settings.', 403);
     }
 
@@ -281,14 +277,14 @@ export function registerRewardsRoutes(
   // 6. Admin-Only Manual Reward Wallet Adjustment (Staff/Manager Strictly Blocked)
   app.post('/api/erp/rewards/adjust', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
+    if (!securityStore.isMasterAdminUser(actor)) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
         eventType: 'UNAUTHORIZED_ACCESS',
         result: 'BLOCKED',
         ipAddress: getIp(req),
         deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked non-Admin (${actor.role}) attempt to manually modify customer reward wallet.`,
+        summary: `Blocked non-Master-Admin (${actor.role}) attempt to manually modify customer reward wallet.`,
       });
       return fail(res, 'Forbidden: Only Master Admin can perform manual reward wallet adjustments.', 403);
     }
@@ -334,8 +330,8 @@ export function registerRewardsRoutes(
   // 7. Admin/Manager/Auditor Rewards, Scratch, Referral & Feedback Analytics Report
   app.get('/api/erp/rewards/reports', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (!['ADMIN', 'MANAGER', 'AUDITOR'].includes(actor.role)) {
-      return fail(res, 'Forbidden: Rewards analytics reports require Admin, Manager, or Auditor role.', 403);
+    if (actor.role === 'CUSTOMER' || !securityStore.hasPermission(actor, 'reports', 'VIEW')) {
+      return fail(res, 'Forbidden: Rewards analytics reports require reports.VIEW permission.', 403);
     }
 
     const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : '';

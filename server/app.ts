@@ -1071,6 +1071,67 @@ export function createApp(
   });
 
   // ==========================================================================
+  // AUTHENTICATED SERVER-SENT EVENTS (SSE) REAL-TIME STREAM
+  // ==========================================================================
+  const sseClients = new Map<
+    string,
+    { res: Response; userId: string; role: RoleName }
+  >();
+  const emitServerEvent = (
+    topic: string,
+    payload: Record<string, unknown> = {},
+    targetUserIds?: string[]
+  ) => {
+    const serialized = JSON.stringify({
+      topic,
+      payload,
+      timestamp: new Date().toISOString(),
+    });
+    for (const [clientId, client] of sseClients.entries()) {
+      if (targetUserIds && targetUserIds.length > 0 && !targetUserIds.includes(client.userId)) {
+        continue;
+      }
+      try {
+        client.res.write(`event: ${topic}\ndata: ${serialized}\n\n`);
+      } catch {
+        sseClients.delete(clientId);
+      }
+    }
+  };
+  app.locals.emitServerEvent = emitServerEvent;
+
+  app.get('/api/events/stream', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') {
+      res.flushHeaders();
+    }
+    const clientId = crypto.randomUUID();
+    sseClients.set(clientId, { res, userId: actor.userId, role: actor.role });
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: new Date().toISOString() })}\n\n`
+    );
+    const keepalive = setInterval(() => {
+      try {
+        res.write(`: ping ${Date.now()}\n\n`);
+      } catch {
+        clearInterval(keepalive);
+        sseClients.delete(clientId);
+      }
+    }, 25_000);
+    if (typeof keepalive.unref === 'function') {
+      keepalive.unref();
+    }
+    req.on('close', () => {
+      clearInterval(keepalive);
+      sseClients.delete(clientId);
+    });
+  });
+
+  // ==========================================================================
   // FULL-APP RUNTIME DURABILITY: STATUS, SANITIZED SNAPSHOT & COLD-START RESTORE
   // ==========================================================================
   app.get('/api/system/runtime-status', requireAuth, (_req: AuthedRequest, res) => {
@@ -1224,8 +1285,10 @@ export function createApp(
     requirePermission('users', 'VIEW'),
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
+      const canViewAdmins =
+        store.isMasterAdminUser(actor) || store.hasPermission(actor, 'users', 'MANAGE');
       const visible = store.users.filter((u) =>
-        actor.role === 'MANAGER' ? u.role !== 'ADMIN' : true
+        u.role === 'ADMIN' ? canViewAdmins || actor.userId === u.userId : true
       );
       return apiSuccess(
         res,
@@ -1251,7 +1314,7 @@ export function createApp(
 
   app.get('/api/users/id-generation-history', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (!['ADMIN', 'MANAGER', 'AUDITOR'].includes(actor.role)) {
+    if (!store.hasPermission(actor, 'users', 'VIEW')) {
       return apiError(res, 'Forbidden: cannot view User ID generation ledger.', 403);
     }
     return apiSuccess(res, store.sequenceService.getGenerationHistory());
@@ -1286,9 +1349,21 @@ export function createApp(
         return apiError(res, 'Invalid target role.', 422);
       }
 
-      // Role creation permission matrix per Part 03
-      if (actor.role === 'ADMIN') {
-        // ADMIN can create ADMIN, MANAGER, STAFF, EMPLOYEE, AUDITOR
+      // Role creation permission matrix (Master Admin exclusive for ADMIN accounts)
+      if (store.isMasterAdminUser(actor)) {
+        // MASTER_ADMIN can create ADMIN, MANAGER, STAFF, EMPLOYEE, AUDITOR, CUSTOMER
+      } else if (actor.role === 'ADMIN') {
+        if (targetRole === 'ADMIN') {
+          store.addSecurityLog({
+            actorUserId: actor.userId,
+            eventType: 'UNAUTHORIZED_ACCESS',
+            result: 'BLOCKED',
+            ipAddress: getClientIp(req),
+            deviceInfo: getDeviceInfo(req),
+            summary: `Secondary Admin ${actor.userId} blocked from creating ADMIN account.`,
+          });
+          return apiError(res, 'Only Master Admin can create ADMIN accounts.', 403);
+        }
       } else if (actor.role === 'MANAGER') {
         if (!['STAFF', 'EMPLOYEE'].includes(targetRole)) {
           store.addSecurityLog({
@@ -1543,8 +1618,13 @@ export function createApp(
     if (actor.userId !== target.userId && !store.hasPermission(actor, 'users', 'VIEW')) {
       return apiError(res, 'Forbidden: cannot inspect another user profile.', 403);
     }
-    if (actor.role === 'MANAGER' && target.role === 'ADMIN') {
-      return apiError(res, 'Forbidden: Managers cannot inspect Admin accounts.', 403);
+    if (
+      target.role === 'ADMIN' &&
+      actor.userId !== target.userId &&
+      !store.isMasterAdminUser(actor) &&
+      !store.hasPermission(actor, 'users', 'MANAGE')
+    ) {
+      return apiError(res, 'Forbidden: insufficient permissions to inspect Admin accounts.', 403);
     }
     return apiSuccess(res, store.sanitizePublicUser(target, actor.role));
   });
@@ -1558,8 +1638,8 @@ export function createApp(
     if (!isSelf && !store.hasPermission(actor, 'users', 'EDIT')) {
       return apiError(res, 'Forbidden: insufficient permissions to edit user.', 403);
     }
-    if (actor.role === 'MANAGER' && target.role === 'ADMIN') {
-      return apiError(res, 'Forbidden: Managers cannot modify Admin accounts.', 403);
+    if (target.role === 'ADMIN' && !isSelf && !store.isMasterAdminUser(actor)) {
+      return apiError(res, 'Forbidden: only Master Admin can modify another Admin account.', 403);
     }
 
     const {
@@ -1593,7 +1673,12 @@ export function createApp(
     if (typeof designation === 'string' && designation.trim().length > 0 && !isSelf) {
       target.designation = sanitizeText(designation);
     }
-    if (typeof departmentCode === 'string' && departmentCode.trim().length > 0 && !isSelf && actor.role === 'ADMIN') {
+    if (
+      typeof departmentCode === 'string' &&
+      departmentCode.trim().length > 0 &&
+      !isSelf &&
+      (store.isMasterAdminUser(actor) || store.hasPermission(actor, 'users', 'MANAGE'))
+    ) {
       target.departmentCode = sanitizeText(departmentCode).toUpperCase();
     }
     if (typeof joiningDate === 'string' && joiningDate.trim().length > 0 && !isSelf) {
@@ -1883,8 +1968,8 @@ export function createApp(
     requirePermission('users', 'EDIT'),
     async (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      if (actor.role !== 'ADMIN') {
-        return apiError(res, 'Only ADMIN can directly set or reset another user password.', 403);
+      if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
+        return apiError(res, 'Forbidden: users.MANAGE or Master Admin authority required to set another user password.', 403);
       }
       const target =
         store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
@@ -1896,10 +1981,10 @@ export function createApp(
           400
         );
       }
-      if (store.isMasterAdminUser(target) && !store.isMasterAdminUser(actor)) {
+      if ((store.isMasterAdminUser(target) || target.role === 'ADMIN') && !store.isMasterAdminUser(actor)) {
         return apiError(
           res,
-          'Only Master Admin can update a Master Admin account password.',
+          'Only Master Admin can update an Admin or Master Admin account password.',
           403
         );
       }
@@ -2052,8 +2137,11 @@ export function createApp(
         return apiError(res, 'Master Admin account is protected and cannot be suspended, deactivated, or downgraded.', 403);
       }
 
-      if (actor.role === 'MANAGER' && target.role !== 'STAFF') {
-        return apiError(res, 'Managers can only change status of STAFF accounts.', 403);
+      if (target.role === 'ADMIN' && !store.isMasterAdminUser(actor)) {
+        return apiError(res, 'Only Master Admin can change Admin account status.', 403);
+      }
+      if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE') && target.role !== 'STAFF') {
+        return apiError(res, 'You can only change status of STAFF accounts.', 403);
       }
       if (actor.userId === target.userId) {
         return apiError(res, 'You cannot suspend or deactivate your own account.', 400);
@@ -2132,8 +2220,8 @@ export function createApp(
     requirePermission('users', 'DELETE'),
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      if (actor.role !== 'ADMIN') {
-        return apiError(res, 'Only ADMIN can deactivate/delete user accounts.', 403);
+      if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
+        return apiError(res, 'Forbidden: users.MANAGE or Master Admin authority required to deactivate accounts.', 403);
       }
       const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, 'User not found.', 404);
@@ -2181,8 +2269,11 @@ export function createApp(
   // Authorized Admin-only Aadhaar reveal (never logged in plaintext)
   app.get('/api/users/:id/aadhaar', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return apiError(res, 'Only ADMIN is authorized to decrypt sensitive Aadhaar records.', 403);
+    if (
+      !store.isMasterAdminUser(actor) &&
+      !(store.hasPermission(actor, 'users', 'VIEW') && store.hasPermission(actor, 'users', 'MANAGE'))
+    ) {
+      return apiError(res, 'Forbidden: users.MANAGE or Master Admin authority required to decrypt Aadhaar records.', 403);
     }
     const target = store.findUserByUserId(req.params.id);
     if (!target || !target.aadhaarEncrypted || !target.aadhaarLast4) {
@@ -2244,7 +2335,7 @@ export function createApp(
 
   app.post('/api/registration-requests', authRateLimiter, requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
+    if (!store.hasPermission(actor, 'users', 'ADD')) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: 'UNAUTHORIZED_ACCESS',
@@ -2255,7 +2346,7 @@ export function createApp(
       });
       return apiError(
         res,
-        'Public registration is disabled. Only Admin or Manager may initiate staff onboarding requests.',
+        'Forbidden: users.ADD permission required to initiate staff onboarding requests.',
         403
       );
     }
@@ -2406,8 +2497,8 @@ export function createApp(
       if (reqRecord.status !== 'PENDING' && reqRecord.status !== 'CORRECTION_REQUIRED') {
         return apiError(res, `Request is already ${reqRecord.status}.`, 400);
       }
-      if (reqRecord.requestedRole !== 'STAFF' && actor.role !== 'ADMIN') {
-        return apiError(res, 'Only Admin can approve non-Staff requests.', 403);
+      if (reqRecord.requestedRole !== 'STAFF' && !store.isMasterAdminUser(actor)) {
+        return apiError(res, 'Only Master Admin can approve non-Staff requests.', 403);
       }
 
       const issuedUserId = await store.sequenceService.allocateNext(
@@ -2590,17 +2681,17 @@ export function createApp(
     requirePermission('permissions', 'EDIT'),
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      // Strictly Admin-only for mutating permissions
-      if (actor.role !== 'ADMIN') {
+      // Strictly Master Admin exclusive for granting/revoking user permissions
+      if (!store.isMasterAdminUser(actor)) {
         store.addSecurityLog({
           actorUserId: actor.userId,
           eventType: 'UNAUTHORIZED_ACCESS',
           result: 'BLOCKED',
           ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
-          summary: `${actor.role} attempted unauthorized permission modification.`,
+          summary: `${actor.role} (${actor.userId}) attempted unauthorized permission modification.`,
         });
-        return apiError(res, 'Only ADMIN can modify user permissions.', 403);
+        return apiError(res, 'Only Master Admin can modify user permissions.', 403);
       }
 
       const target = store.findUserByUserId(req.params.id);
@@ -2609,7 +2700,7 @@ export function createApp(
       if (target.userId === actor.userId) {
         return apiError(res, 'Users cannot modify their own permissions.', 403);
       }
-      if (store.isMasterAdminUser(target) || target.role === 'ADMIN') {
+      if (store.isMasterAdminUser(target)) {
         store.addSecurityLog({
           actorUserId: actor.userId,
           targetUserId: target.userId,
@@ -2619,7 +2710,7 @@ export function createApp(
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked attempt to alter protected Master Admin permissions on ${target.userId}.`,
         });
-        return apiError(res, 'Admin and Master Admin permissions cannot be downgraded.', 403);
+        return apiError(res, 'Master Admin permissions cannot be downgraded.', 403);
       }
 
       const updates = req.body?.permissions as Record<string, boolean> | undefined;
@@ -2719,15 +2810,16 @@ export function createApp(
     requirePermission('security_logs', 'VIEW'),
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      const logs =
-        actor.role === 'ADMIN'
-          ? store.securityLogs
-          : store.securityLogs.filter(
-              (l) =>
-                !l.actorUserId.startsWith('MC-AD-') &&
-                l.actorUserId !== 'MC2627110001' &&
-                l.actorUserId !== 'MC262711001'
-            );
+      const canSeeAllLogs =
+        store.isMasterAdminUser(actor) || store.hasPermission(actor, 'security_logs', 'MANAGE');
+      const logs = canSeeAllLogs
+        ? store.securityLogs
+        : store.securityLogs.filter(
+            (l) =>
+              !l.actorUserId.startsWith('MC-AD-') &&
+              l.actorUserId !== 'MC2627110001' &&
+              l.actorUserId !== 'MC262711001'
+          );
       return apiSuccess(res, logs);
     }
   );
@@ -2744,8 +2836,10 @@ export function createApp(
   app.get('/api/sessions', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const currentSessionId = req.authSession!.id;
+    const canManageAllSessions =
+      store.isMasterAdminUser(actor) || store.hasPermission(actor, 'security_logs', 'MANAGE');
     const list = Array.from(store.sessions.values())
-      .filter((s) => (actor.role === 'ADMIN' ? true : s.userId === actor.userId))
+      .filter((s) => (canManageAllSessions ? true : s.userId === actor.userId))
       .map((s) => ({
         id: s.id,
         userId: s.userId,
@@ -2770,7 +2864,9 @@ export function createApp(
     );
     if (!targetSession) return apiError(res, 'Session not found.', 404);
 
-    if (actor.role !== 'ADMIN' && targetSession.userId !== actor.userId) {
+    const canManageAllSessions =
+      store.isMasterAdminUser(actor) || store.hasPermission(actor, 'security_logs', 'MANAGE');
+    if (!canManageAllSessions && targetSession.userId !== actor.userId) {
       return apiError(res, 'Forbidden: cannot revoke another user session.', 403);
     }
 
@@ -2811,8 +2907,8 @@ export function createApp(
 
   app.post('/api/departments', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return apiError(res, 'Only ADMIN can create or modify departments.', 403);
+    if (!store.hasPermission(actor, 'settings', 'EDIT')) {
+      return apiError(res, 'Forbidden: settings.EDIT permission required to create or modify departments.', 403);
     }
     const { code, name, description, headUserId } = req.body ?? {};
     if (!code || !name) {
@@ -2839,37 +2935,45 @@ export function createApp(
 
   app.get('/api/service-permissions/overview', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    if (
+      actor.role !== 'STAFF' &&
+      !store.isMasterAdminUser(actor) &&
+      !store.hasPermission(actor, 'permissions', 'VIEW')
+    ) {
+      return apiError(res, 'Forbidden: permissions.VIEW permission required.', 403);
+    }
     store.expireStaleServicePermissions();
 
-    const managerAssignments =
-      actor.role === 'ADMIN' || actor.role === 'AUDITOR'
-        ? store.managerServiceAssignments
-        : actor.role === 'MANAGER'
-          ? store.managerServiceAssignments.filter((a) => a.managerUserId === actor.userId)
-          : [];
+    const canViewAllScopes =
+      store.isMasterAdminUser(actor) ||
+      store.hasPermission(actor, 'permissions', 'MANAGE') ||
+      (actor.role === 'AUDITOR' && store.hasPermission(actor, 'permissions', 'VIEW'));
 
-    const staffRequests =
-      actor.role === 'ADMIN' || actor.role === 'AUDITOR'
-        ? store.staffServiceRequests
-        : actor.role === 'MANAGER'
-          ? store.staffServiceRequests.filter((r) => r.managerUserId === actor.userId)
-          : store.staffServiceRequests.filter((r) => r.staffUserId === actor.userId);
+    const managerAssignments = canViewAllScopes
+      ? store.managerServiceAssignments
+      : actor.role === 'MANAGER'
+        ? store.managerServiceAssignments.filter((a) => a.managerUserId === actor.userId)
+        : [];
 
-    const staffPermissions =
-      actor.role === 'ADMIN' || actor.role === 'AUDITOR'
-        ? store.staffServicePermissions
-        : actor.role === 'MANAGER'
-          ? store.staffServicePermissions.filter((p) => p.managerUserId === actor.userId)
-          : store.staffServicePermissions.filter((p) => p.staffUserId === actor.userId);
+    const staffRequests = canViewAllScopes
+      ? store.staffServiceRequests
+      : actor.role === 'MANAGER'
+        ? store.staffServiceRequests.filter((r) => r.managerUserId === actor.userId)
+        : store.staffServiceRequests.filter((r) => r.staffUserId === actor.userId);
 
-    const approvalLogs =
-      actor.role === 'ADMIN' || actor.role === 'AUDITOR'
-        ? store.serviceApprovalLogs
-        : actor.role === 'MANAGER'
-          ? store.serviceApprovalLogs.filter(
-              (l) => l.managerUserId === actor.userId || l.actorUserId === actor.userId
-            )
-          : store.serviceApprovalLogs.filter((l) => l.staffUserId === actor.userId);
+    const staffPermissions = canViewAllScopes
+      ? store.staffServicePermissions
+      : actor.role === 'MANAGER'
+        ? store.staffServicePermissions.filter((p) => p.managerUserId === actor.userId)
+        : store.staffServicePermissions.filter((p) => p.staffUserId === actor.userId);
+
+    const approvalLogs = canViewAllScopes
+      ? store.serviceApprovalLogs
+      : actor.role === 'MANAGER'
+        ? store.serviceApprovalLogs.filter(
+            (l) => l.managerUserId === actor.userId || l.actorUserId === actor.userId
+          )
+        : store.serviceApprovalLogs.filter((l) => l.staffUserId === actor.userId);
 
     return apiSuccess(res, {
       departments: store.departments,
@@ -2888,16 +2992,16 @@ export function createApp(
 
   app.post('/api/service-permissions/manager-assignments', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
+    if (!store.isMasterAdminUser(actor)) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: 'UNAUTHORIZED_ACCESS',
         result: 'BLOCKED',
         ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
-        summary: `${actor.role} attempted unauthorized Admin manager-service assignment.`,
+        summary: `${actor.role} (${actor.userId}) attempted unauthorized Master Admin manager-service assignment.`,
       });
-      return apiError(res, 'Only ADMIN can assign services to Managers.', 403);
+      return apiError(res, 'Only Master Admin can assign services to Managers.', 403);
     }
     const {
       managerUserId,
@@ -2933,8 +3037,8 @@ export function createApp(
 
   app.patch('/api/service-permissions/manager-assignments/:code/status', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return apiError(res, 'Only ADMIN can suspend, revoke, or reactivate Manager service assignments.', 403);
+    if (!store.isMasterAdminUser(actor)) {
+      return apiError(res, 'Only Master Admin can suspend, revoke, or reactivate Manager service assignments.', 403);
     }
     const status = String(req.body?.status ?? '').toUpperCase() as 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
     if (!['ACTIVE', 'SUSPENDED', 'REVOKED'].includes(status)) {
@@ -2959,7 +3063,7 @@ export function createApp(
 
   app.post('/api/service-permissions/staff-requests', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'MANAGER') {
+    if (actor.role !== 'MANAGER' || !store.hasPermission(actor, 'permissions', 'ASSIGN')) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: 'UNAUTHORIZED_ACCESS',
@@ -2970,7 +3074,7 @@ export function createApp(
       });
       return apiError(
         res,
-        'Only MANAGER may submit Staff service permission requests within Admin-assigned services.',
+        'Forbidden: active Manager with permissions.ASSIGN required to submit Staff service requests.',
         403
       );
     }
@@ -3001,7 +3105,7 @@ export function createApp(
 
   app.post('/api/service-permissions/staff-requests/:code/decide', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
+    if (!store.isMasterAdminUser(actor)) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: 'UNAUTHORIZED_ACCESS',
@@ -3010,7 +3114,7 @@ export function createApp(
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} from approving/rejecting Staff service request ${req.params.code}.`,
       });
-      return apiError(res, 'Only ADMIN can approve or reject Staff service permission requests.', 403);
+      return apiError(res, 'Only Master Admin can approve or reject Staff service permission requests.', 403);
     }
     const decision = String(req.body?.decision ?? '').toUpperCase();
     if (!['APPROVE', 'REJECT'].includes(decision)) {
@@ -3038,8 +3142,8 @@ export function createApp(
 
   app.patch('/api/service-permissions/staff-permissions/:code/status', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return apiError(res, 'Only ADMIN can modify active Staff service permission states.', 403);
+    if (!store.isMasterAdminUser(actor)) {
+      return apiError(res, 'Only Master Admin can modify active Staff service permission states.', 403);
     }
     const status = String(req.body?.status ?? '').toUpperCase() as 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
     if (!['ACTIVE', 'SUSPENDED', 'REVOKED'].includes(status)) {
@@ -3093,10 +3197,11 @@ export function createApp(
 
   app.get('/api/notifications/security', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    const list =
-      actor.role === 'ADMIN'
-        ? store.phase02Notifications
-        : store.phase02Notifications.filter((n) => n.recipientUserId === actor.userId);
+    const canManageNotifications =
+      store.isMasterAdminUser(actor) || store.hasPermission(actor, 'notifications', 'MANAGE');
+    const list = canManageNotifications
+      ? store.phase02Notifications
+      : store.phase02Notifications.filter((n) => n.recipientUserId === actor.userId);
     return apiSuccess(res, list);
   });
 
@@ -3208,7 +3313,7 @@ export function createApp(
       logSafeFirestoreSyncError('firebaseBackupOrchestrator hydrateFromFirestore', err);
     });
   }
-  registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator);
+  registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator, store);
 
   // ==========================================================================
   // PHASE 09: ENTERPRISE TESTING, QA, SECURITY AUDIT, BUGS & RELEASE GATE
@@ -3234,7 +3339,7 @@ export function createApp(
 
   app.post('/api/v1/security/purge-demo-data', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
+    if (!store.isMasterAdminUser(actor)) {
       return apiError(res, 'Only Master Admin can trigger environment data purge.', 403);
     }
     const demoOnly = req.body?.mode === 'demo_only';

@@ -1,4 +1,5 @@
 import { Express, Request, RequestHandler, Response } from 'express';
+import type { SecurityStore } from '../securityStore.js';
 import { ServerUser } from '../types.js';
 import { BackupOrchestrator } from './backupOrchestrator.js';
 import { BackupComponentType } from './backupTypes.js';
@@ -25,12 +26,28 @@ function fail(res: Response, message: string, status = 400) {
   });
 }
 
-function requireAdminOnly(req: AuthedRequest, res: Response): ServerUser | null {
+function requireBackupAdmin(
+  req: AuthedRequest,
+  res: Response,
+  securityStore?: SecurityStore,
+  masterAdminOnly = false
+): ServerUser | null {
   const actor = req.authUser;
-  if (!actor || actor.role !== 'ADMIN') {
+  if (!actor) {
+    fail(res, 'Unauthorized.', 401);
+    return null;
+  }
+  const allowed = securityStore
+    ? masterAdminOnly
+      ? securityStore.isMasterAdminUser(actor)
+      : securityStore.hasPermission(actor, 'security_logs', 'MANAGE')
+    : Boolean(actor.isMasterAdmin || actor.role === 'ADMIN');
+  if (!allowed) {
     fail(
       res,
-      'Forbidden: Only Administrator accounts may access Firebase Cloud Backup, Manifest, or Restore controls.',
+      masterAdminOnly
+        ? 'Forbidden: Only Master Admin may modify Firebase Cloud Backup configuration or execute Restore.'
+        : 'Forbidden: security_logs.MANAGE permission required for Firebase Cloud Backup controls.',
       403
     );
     return null;
@@ -65,13 +82,14 @@ async function tryForwardToCloudRun<T>(
 export function registerFirebaseBackupRoutes(
   app: Express,
   requireAuth: RequestHandler,
-  orchestrator: BackupOrchestrator = new BackupOrchestrator()
+  orchestrator: BackupOrchestrator = new BackupOrchestrator(),
+  securityStore?: SecurityStore
 ): BackupOrchestrator {
   const prefixes = ['/api/v1/security/firebase-backup', '/api/v1/backup'];
 
   for (const base of prefixes) {
     app.get(`${base}/dashboard`, requireAuth, async (req: AuthedRequest, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
         const forwarded = await tryForwardToCloudRun('/admin/dashboard', 'GET', undefined, actor);
@@ -86,7 +104,7 @@ export function registerFirebaseBackupRoutes(
     });
 
     app.put(`${base}/config`, requireAuth, async (req: AuthedRequest, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
       try {
         const b = req.body ?? {};
@@ -102,7 +120,7 @@ export function registerFirebaseBackupRoutes(
     });
 
     app.post(`${base}/run`, requireAuth, async (req: AuthedRequest, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       const b = req.body ?? {};
       const component: BackupComponentType =
@@ -137,7 +155,7 @@ export function registerFirebaseBackupRoutes(
     });
 
     app.post(`${base}/:backupId/verify`, requireAuth, async (req: AuthedRequest, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
         const forwarded = await tryForwardToCloudRun(
@@ -158,7 +176,7 @@ export function registerFirebaseBackupRoutes(
     });
 
     app.get(`${base}/:backupId/manifest`, requireAuth, async (req: AuthedRequest, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
         const forwarded = await tryForwardToCloudRun(
@@ -179,7 +197,7 @@ export function registerFirebaseBackupRoutes(
     });
 
     app.post(`${base}/retention/run`, requireAuth, async (req: AuthedRequest, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
         const forwarded = await tryForwardToCloudRun('/admin/retention/run', 'POST', {}, actor);
@@ -194,7 +212,7 @@ export function registerFirebaseBackupRoutes(
     });
 
     app.post(`${base}/restore/preview`, requireAuth, async (req: AuthedRequest, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
       const b = req.body ?? {};
       const scope =
@@ -223,7 +241,7 @@ export function registerFirebaseBackupRoutes(
     });
 
     app.post(`${base}/restore/execute`, requireAuth, async (req: AuthedRequest, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
       const b = req.body ?? {};
       try {

@@ -205,7 +205,7 @@ export function registerCscRoutes(
 
   const hasOperatorPerm = (actor: ServerUser, perm: OperatorPermissionKey): boolean => {
     if (actor.status !== 'ACTIVE') return false;
-    if (actor.role === 'ADMIN') return true;
+    if (securityStore.isMasterAdminUser(actor)) return true;
     if (actor.role === 'CUSTOMER') return false;
     const effective = securityStore.getEffectivePermissions(actor);
     return Boolean(effective[perm]);
@@ -213,10 +213,10 @@ export function registerCscRoutes(
 
   const canEditRates = (actor: ServerUser): boolean => {
     if (actor.status !== 'ACTIVE') return false;
-    if (actor.role === 'ADMIN') return true;
+    if (securityStore.isMasterAdminUser(actor)) return true;
     if (actor.role === 'CUSTOMER') return false;
     const effective = securityStore.getEffectivePermissions(actor);
-    return Boolean(effective['csc.rateEdit']);
+    return Boolean(effective['csc.rateEdit']) && securityStore.hasPermission(actor, 'services', 'EDIT');
   };
 
   // Global middleware for /api/csc/* to reject any forbidden sensitive credentials (OTP/PIN/CVV/Password)
@@ -312,7 +312,9 @@ export function registerCscRoutes(
 
   app.post('/api/csc/categories', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') return fail(res, 'Only ADMIN can create categories.', 403);
+    if (!securityStore.hasPermission(actor, 'services', 'ADD')) {
+      return fail(res, 'Forbidden: Missing services.ADD permission to create categories.', 403);
+    }
     try {
       const cat = cscStore.createCategory(req.body ?? {});
       securityStore.addAuditLog({
@@ -331,7 +333,9 @@ export function registerCscRoutes(
 
   app.put('/api/csc/categories/:id', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') return fail(res, 'Only ADMIN can edit categories.', 403);
+    if (!securityStore.hasPermission(actor, 'services', 'EDIT')) {
+      return fail(res, 'Forbidden: Missing services.EDIT permission to edit categories.', 403);
+    }
     try {
       const cat = cscStore.updateCategory(req.params.id, req.body ?? {});
       return ok(res, cat, 'Category updated.');
@@ -376,7 +380,9 @@ export function registerCscRoutes(
 
   app.post('/api/csc/services', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') return fail(res, 'Only ADMIN can create CSC services.', 403);
+    if (!securityStore.hasPermission(actor, 'services', 'ADD')) {
+      return fail(res, 'Forbidden: Missing services.ADD permission to create CSC services.', 403);
+    }
     try {
       const svc = cscStore.createService(req.body ?? {}, actor.userId);
       securityStore.addAuditLog({
@@ -396,7 +402,9 @@ export function registerCscRoutes(
 
   app.put('/api/csc/services/:id', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') return fail(res, 'Only ADMIN can modify services.', 403);
+    if (!securityStore.hasPermission(actor, 'services', 'EDIT')) {
+      return fail(res, 'Forbidden: Missing services.EDIT permission to modify services.', 403);
+    }
     try {
       const svc = cscStore.updateService(req.params.id, req.body ?? {}, actor.userId);
       return ok(res, svc, 'Service updated.');
@@ -408,8 +416,8 @@ export function registerCscRoutes(
 
   app.post('/api/csc/services/cleanup-duplicates', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Forbidden: Admin/Manager required to clean up duplicate services.', 403);
+    if (!securityStore.hasPermission(actor, 'services', 'EDIT')) {
+      return fail(res, 'Forbidden: Missing services.EDIT permission to clean up duplicate services.', 403);
     }
     const result = cscStore.deduplicateServicesByName();
     securityStore.addAuditLog({
@@ -432,7 +440,9 @@ export function registerCscRoutes(
 
   app.post('/api/csc/services/:id/duplicate', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') return fail(res, 'Only ADMIN can duplicate services.', 403);
+    if (!securityStore.hasPermission(actor, 'services', 'ADD')) {
+      return fail(res, 'Forbidden: Missing services.ADD permission to duplicate services.', 403);
+    }
     try {
       const copy = cscStore.duplicateService(req.params.id, actor.userId);
       return ok(res, copy, 'Service duplicated with blank rate.', 201);
@@ -492,7 +502,9 @@ export function registerCscRoutes(
   });
 
   app.post('/api/csc/pvc/card-types', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role !== 'ADMIN') return fail(res, 'Only ADMIN can add card types.', 403);
+    if (!securityStore.hasPermission(req.authUser!, 'services', 'ADD')) {
+      return fail(res, 'Forbidden: Missing services.ADD permission to add card types.', 403);
+    }
     try {
       const created = cscStore.createPvcCardType(req.body?.name, req.body?.description);
       return ok(res, created, 'PVC Card Type added.', 201);
@@ -502,7 +514,9 @@ export function registerCscRoutes(
   });
 
   app.put('/api/csc/pvc/card-types/:id', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role !== 'ADMIN') return fail(res, 'Only ADMIN can update card types.', 403);
+    if (!securityStore.hasPermission(req.authUser!, 'services', 'EDIT')) {
+      return fail(res, 'Forbidden: Missing services.EDIT permission to update card types.', 403);
+    }
     try {
       return ok(res, cscStore.updatePvcCardType(req.params.id, req.body ?? {}));
     } catch (err) {
@@ -547,7 +561,9 @@ export function registerCscRoutes(
   });
 
   app.delete('/api/csc/pvc/slabs/:id', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role !== 'ADMIN') return fail(res, 'Only ADMIN can delete PVC slabs.', 403);
+    if (!securityStore.hasPermission(req.authUser!, 'services', 'DELETE') && !canEditRates(req.authUser!)) {
+      return fail(res, 'Forbidden: Missing services.DELETE / rate edit permission.', 403);
+    }
     try {
       cscStore.deletePvcRateSlab(req.params.id, req.authUser!.userId);
       return ok(res, { deleted: true }, 'PVC rate slab deleted.');
@@ -589,12 +605,12 @@ export function registerCscRoutes(
 
   app.post('/api/csc/pvc/shops', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (!hasOperatorPerm(actor, 'csc.pvcOrderEntry') && actor.role !== 'ADMIN') {
-      return fail(res, 'Forbidden: missing PVC order entry permission.', 403);
+    if (!hasOperatorPerm(actor, 'csc.pvcOrderEntry')) {
+      return fail(res, 'Forbidden: missing csc.pvcOrderEntry permission.', 403);
     }
     try {
       const body = { ...(req.body ?? {}) };
-      if (actor.role !== 'ADMIN') {
+      if (!canEditRates(actor)) {
         delete body.customRatePerCard;
         body.approvalStatus = 'Pending';
       }
@@ -611,7 +627,7 @@ export function registerCscRoutes(
     const body = req.body ?? {};
     const touchesRateOrApproval =
       body.customRatePerCard !== undefined || body.approvalStatus !== undefined;
-    if (touchesRateOrApproval && actor.role !== 'ADMIN') {
+    if (touchesRateOrApproval && !canEditRates(actor)) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
         eventType: 'UNAUTHORIZED_ACCESS',
@@ -620,7 +636,7 @@ export function registerCscRoutes(
         deviceInfo: req.headers['user-agent'] || 'Client',
         summary: `Blocked unauthorized wholesale shop rate/approval change by ${actor.userId} (${actor.role}).`,
       });
-      return fail(res, 'Forbidden: Only ADMIN can set wholesale custom rates or approval status.', 403);
+      return fail(res, 'Forbidden: Rate Edit permission required to set wholesale custom rates or approval status.', 403);
     }
     try {
       return ok(res, cscStore.updateWholesaleShop(req.params.id, body, actor.userId));
@@ -743,7 +759,7 @@ export function registerCscRoutes(
       const cust = resolveCustomerForPortal(actor);
       return ok(res, cust ? [cust] : []);
     }
-    if (!hasOperatorPerm(actor, 'csc.customerSearch') && actor.role !== 'AUDITOR') {
+    if (!hasOperatorPerm(actor, 'csc.customerSearch') && !securityStore.hasPermission(actor, 'customers', 'VIEW')) {
       return fail(res, 'Forbidden: missing customer search permission.', 403);
     }
     return ok(res, cscStore.customers);
@@ -801,8 +817,8 @@ export function registerCscRoutes(
 
   app.post('/api/csc/customers/:customerId/portal-account', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && !hasOperatorPerm(actor, 'csc.customerReg')) {
-      return fail(res, 'Forbidden.', 403);
+    if (!hasOperatorPerm(actor, 'csc.customerReg') && !securityStore.hasPermission(actor, 'customers', 'ADD')) {
+      return fail(res, 'Forbidden: missing csc.customerReg permission.', 403);
     }
     const cust = cscStore.customers.find((c) => c.customerId === req.params.customerId);
     if (!cust) return fail(res, 'Customer not found.', 404);
@@ -1203,7 +1219,9 @@ export function registerCscRoutes(
   });
 
   app.post('/api/csc/payment-methods', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role !== 'ADMIN') return fail(res, 'Only ADMIN can configure payment methods.', 403);
+    if (!securityStore.hasPermission(req.authUser!, 'settings', 'EDIT')) {
+      return fail(res, 'Forbidden: Missing settings.EDIT permission to configure payment methods.', 403);
+    }
     const name = sanitizeText(String(req.body?.name || ''));
     if (name.length < 2) return fail(res, 'Payment method name is required.', 422);
     if (cscStore.paymentMethods.some((m) => m.name.toLowerCase() === name.toLowerCase())) {
@@ -1253,8 +1271,11 @@ export function registerCscRoutes(
   // ==========================================================================
   app.get('/api/csc/operators', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Forbidden: Admin/Manager access required.', 403);
+    if (
+      !securityStore.hasPermission(actor, 'permissions', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'users', 'VIEW')
+    ) {
+      return fail(res, 'Forbidden: Missing permissions.VIEW or users.VIEW permission.', 403);
     }
     const list = securityStore.users
       .filter((u) => u.role === 'STAFF' || u.role === 'MANAGER')

@@ -158,7 +158,7 @@ export const ROLE_PERMISSION_MATRIX: Record<RoleName, Record<ModuleKey, Permissi
     invoices: ['VIEW', 'PRINT'],
     expenses: [],
     daily_cash: ['VIEW', 'ADD'],
-    finance_engine: ['VIEW'],
+    finance_engine: [],
     employees: [],
     products: ['VIEW'],
     inventory: ['VIEW'],
@@ -802,7 +802,7 @@ export class SecurityStore {
     permission: PermissionType
   ): boolean {
     if (user.status !== 'ACTIVE') return false;
-    if (user.role === 'ADMIN') {
+    if (this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -814,7 +814,7 @@ export class SecurityStore {
     permissionKey: ReportGranularPermissionKey
   ): boolean {
     if (user.status !== 'ACTIVE') return false;
-    if (user.role === 'ADMIN') {
+    if (this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -921,8 +921,8 @@ export class SecurityStore {
     expiryDate?: string | null;
     notes?: string;
   }): ManagerServiceAssignment {
-    if (params.actor.role !== 'ADMIN') {
-      throw new Error('Only Admin can assign services to Managers.');
+    if (!this.isMasterAdminUser(params.actor)) {
+      throw new Error('Only Master Admin can assign services to Managers.');
     }
     const mgr = this.findUserByUserId(params.managerUserId);
     if (!mgr || mgr.role !== 'MANAGER') {
@@ -1010,8 +1010,8 @@ export class SecurityStore {
     status: 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
     reason?: string;
   }): { assignment: ManagerServiceAssignment; cascadedStaffCount: number } {
-    if (params.actor.role !== 'ADMIN') {
-      throw new Error('Only Admin can modify Manager service assignments.');
+    if (!this.isMasterAdminUser(params.actor)) {
+      throw new Error('Only Master Admin can modify Manager service assignments.');
     }
     const msa = this.managerServiceAssignments.find(
       (a) => a.assignmentCode === params.assignmentCode
@@ -1055,8 +1055,8 @@ export class SecurityStore {
     requestedPermissions: PermissionType[];
     reason?: string;
   }): StaffServiceRequest {
-    if (params.actor.role !== 'MANAGER') {
-      throw new Error('Only a Manager can submit Staff service permission requests.');
+    if (params.actor.role !== 'MANAGER' || !this.hasPermission(params.actor, 'permissions', 'ASSIGN')) {
+      throw new Error('Only an authorized Manager can submit Staff service permission requests.');
     }
     this.expireStaleServicePermissions();
 
@@ -1136,8 +1136,8 @@ export class SecurityStore {
     notes?: string;
     expiryDate?: string | null;
   }): { request: StaffServiceRequest; permission?: StaffServicePermission } {
-    if (params.actor.role !== 'ADMIN') {
-      throw new Error('Only Admin can approve or reject Staff service permission requests.');
+    if (!this.isMasterAdminUser(params.actor)) {
+      throw new Error('Only Master Admin can approve or reject Staff service permission requests.');
     }
     const reqRecord = this.staffServiceRequests.find(
       (r) => r.requestCode === params.requestCode
@@ -1261,8 +1261,8 @@ export class SecurityStore {
     status: 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
     reason?: string;
   }): StaffServicePermission {
-    if (params.actor.role !== 'ADMIN') {
-      throw new Error('Only Admin can suspend, revoke, or reactivate Staff service permissions.');
+    if (!this.isMasterAdminUser(params.actor)) {
+      throw new Error('Only Master Admin can suspend, revoke, or reactivate Staff service permissions.');
     }
     const perm = this.staffServicePermissions.find(
       (p) => p.permissionCode === params.permissionCode
@@ -1326,10 +1326,23 @@ export class SecurityStore {
       };
     }
 
-    if (user.role === 'ADMIN') {
+    if (this.isMasterAdminUser(user)) {
       return {
         allowed: true,
-        reason: 'Admin unrestricted service permission.',
+        reason: 'Master Admin unrestricted service permission.',
+      };
+    }
+
+    if (user.role === 'ADMIN') {
+      if (!this.hasPermission(user, 'services', requiredPerm)) {
+        return {
+          allowed: false,
+          reason: `Default-Deny: Secondary Admin ${user.userId} lacks dynamic permission services.${requiredPerm}.`,
+        };
+      }
+      return {
+        allowed: true,
+        reason: `Authorized via dynamic Secondary Admin services.${requiredPerm} permission.`,
       };
     }
 
