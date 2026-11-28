@@ -103,8 +103,8 @@ var require_package = __commonJS({
 // node_modules/dotenv/lib/main.js
 var require_main = __commonJS({
   "node_modules/dotenv/lib/main.js"(exports2, module2) {
-    var fs10 = require("fs");
-    var path10 = require("path");
+    var fs9 = require("fs");
+    var path9 = require("path");
     var os2 = require("os");
     var crypto15 = require("crypto");
     var packageJson = require_package();
@@ -245,7 +245,7 @@ var require_main = __commonJS({
       if (options && options.path && options.path.length > 0) {
         if (Array.isArray(options.path)) {
           for (const filepath of options.path) {
-            if (fs10.existsSync(filepath)) {
+            if (fs9.existsSync(filepath)) {
               possibleVaultPath = filepath.endsWith(".vault") ? filepath : `${filepath}.vault`;
             }
           }
@@ -253,15 +253,15 @@ var require_main = __commonJS({
           possibleVaultPath = options.path.endsWith(".vault") ? options.path : `${options.path}.vault`;
         }
       } else {
-        possibleVaultPath = path10.resolve(process.cwd(), ".env.vault");
+        possibleVaultPath = path9.resolve(process.cwd(), ".env.vault");
       }
-      if (fs10.existsSync(possibleVaultPath)) {
+      if (fs9.existsSync(possibleVaultPath)) {
         return possibleVaultPath;
       }
       return null;
     }
     function _resolveHome(envPath) {
-      return envPath[0] === "~" ? path10.join(os2.homedir(), envPath.slice(1)) : envPath;
+      return envPath[0] === "~" ? path9.join(os2.homedir(), envPath.slice(1)) : envPath;
     }
     function _configVault(options) {
       const debug = parseBoolean(process.env.DOTENV_CONFIG_DEBUG || options && options.debug);
@@ -278,7 +278,7 @@ var require_main = __commonJS({
       return { parsed };
     }
     function configDotenv(options) {
-      const dotenvPath = path10.resolve(process.cwd(), ".env");
+      const dotenvPath = path9.resolve(process.cwd(), ".env");
       let encoding = "utf8";
       let processEnv = process.env;
       if (options && options.processEnv != null) {
@@ -306,13 +306,13 @@ var require_main = __commonJS({
       }
       let lastError;
       const parsedAll = {};
-      for (const path11 of optionPaths) {
+      for (const path10 of optionPaths) {
         try {
-          const parsed = DotenvModule.parse(fs10.readFileSync(path11, { encoding }));
+          const parsed = DotenvModule.parse(fs9.readFileSync(path10, { encoding }));
           DotenvModule.populate(parsedAll, parsed, options);
         } catch (e) {
           if (debug) {
-            _debug(`Failed to load ${path11} ${e.message}`);
+            _debug(`Failed to load ${path10} ${e.message}`);
           }
           lastError = e;
         }
@@ -325,7 +325,7 @@ var require_main = __commonJS({
         const shortPaths = [];
         for (const filePath of optionPaths) {
           try {
-            const relative = path10.relative(process.cwd(), filePath);
+            const relative = path9.relative(process.cwd(), filePath);
             shortPaths.push(relative);
           } catch (e) {
             if (debug) {
@@ -1735,8 +1735,8 @@ var require_node = __commonJS({
           }
           break;
         case "FILE":
-          var fs10 = require("fs");
-          stream2 = new fs10.SyncWriteStream(fd2, { autoClose: false });
+          var fs9 = require("fs");
+          stream2 = new fs9.SyncWriteStream(fd2, { autoClose: false });
           stream2._type = "fs";
           break;
         case "PIPE":
@@ -14523,11 +14523,11 @@ var require_mime_types = __commonJS({
       }
       return exts[0];
     }
-    function lookup(path10) {
-      if (!path10 || typeof path10 !== "string") {
+    function lookup(path9) {
+      if (!path9 || typeof path9 !== "string") {
         return false;
       }
-      var extension2 = extname("x." + path10).toLowerCase().substr(1);
+      var extension2 = extname("x." + path9).toLowerCase().substr(1);
       if (!extension2) {
         return false;
       }
@@ -18329,8 +18329,8 @@ var require_node2 = __commonJS({
           }
           break;
         case "FILE":
-          var fs10 = require("fs");
-          stream2 = new fs10.SyncWriteStream(fd2, { autoClose: false });
+          var fs9 = require("fs");
+          stream2 = new fs9.SyncWriteStream(fd2, { autoClose: false });
           stream2._type = "fs";
           break;
         case "PIPE":
@@ -19049,8 +19049,8 @@ var require_node3 = __commonJS({
           }
           break;
         case "FILE":
-          var fs10 = require("fs");
-          stream2 = new fs10.SyncWriteStream(fd2, { autoClose: false });
+          var fs9 = require("fs");
+          stream2 = new fs9.SyncWriteStream(fd2, { autoClose: false });
           stream2._type = "fs";
           break;
         case "PIPE":
@@ -19138,7 +19138,7 @@ var require_path_to_regexp = __commonJS({
   "node_modules/path-to-regexp/index.js"(exports2, module2) {
     module2.exports = pathToRegexp;
     var MATCHING_GROUP_REGEXP = /\\.|\((?:\?<(.*?)>)?(?!\?)/g;
-    function pathToRegexp(path10, keys, options) {
+    function pathToRegexp(path9, keys, options) {
       options = options || {};
       keys = keys || [];
       var strict = options.strict;
@@ -19152,8 +19152,8 @@ var require_path_to_regexp = __commonJS({
       var pos = 0;
       var backtrack = "";
       var m;
-      if (path10 instanceof RegExp) {
-        while (m = MATCHING_GROUP_REGEXP.exec(path10.source)) {
+      if (path9 instanceof RegExp) {
+        while (m = MATCHING_GROUP_REGEXP.exec(path9.source)) {
           if (m[0][0] === "\\") continue;
           keys.push({
             name: m[1] || name++,
@@ -19161,18 +19161,18 @@ var require_path_to_regexp = __commonJS({
             offset: m.index
           });
         }
-        return path10;
+        return path9;
       }
-      if (Array.isArray(path10)) {
-        path10 = path10.map(function(value) {
+      if (Array.isArray(path9)) {
+        path9 = path9.map(function(value) {
           return pathToRegexp(value, keys, options).source;
         });
-        return new RegExp(path10.join("|"), flags);
+        return new RegExp(path9.join("|"), flags);
       }
-      if (typeof path10 !== "string") {
+      if (typeof path9 !== "string") {
         throw new TypeError("path must be a string, array of strings, or regular expression");
       }
-      path10 = path10.replace(
+      path9 = path9.replace(
         /\\.|(\/)?(\.)?:(\w+)(\(.*?\))?(\*)?(\?)?|[.*]|\/\(/g,
         function(match, slash, format, key, capture, star, optional, offset) {
           if (match[0] === "\\") {
@@ -19189,7 +19189,7 @@ var require_path_to_regexp = __commonJS({
           if (slash || format) {
             backtrack = "";
           } else {
-            backtrack += path10.slice(pos, offset);
+            backtrack += path9.slice(pos, offset);
           }
           pos = offset + match.length;
           if (match === "*") {
@@ -19217,7 +19217,7 @@ var require_path_to_regexp = __commonJS({
           return result;
         }
       );
-      while (m = MATCHING_GROUP_REGEXP.exec(path10)) {
+      while (m = MATCHING_GROUP_REGEXP.exec(path9)) {
         if (m[0][0] === "\\") continue;
         if (keysOffset + i === keys.length || keys[keysOffset + i].offset > m.index) {
           keys.splice(keysOffset + i, 0, {
@@ -19229,13 +19229,13 @@ var require_path_to_regexp = __commonJS({
         }
         i++;
       }
-      path10 += strict ? "" : path10[path10.length - 1] === "/" ? "?" : "/?";
+      path9 += strict ? "" : path9[path9.length - 1] === "/" ? "?" : "/?";
       if (end) {
-        path10 += "$";
-      } else if (path10[path10.length - 1] !== "/") {
-        path10 += lookahead ? "(?=/|$)" : "(?:/|$)";
+        path9 += "$";
+      } else if (path9[path9.length - 1] !== "/") {
+        path9 += lookahead ? "(?=/|$)" : "(?:/|$)";
       }
-      return new RegExp("^" + path10, flags);
+      return new RegExp("^" + path9, flags);
     }
   }
 });
@@ -19248,19 +19248,19 @@ var require_layer = __commonJS({
     var debug = require_src3()("express:router:layer");
     var hasOwnProperty = Object.prototype.hasOwnProperty;
     module2.exports = Layer;
-    function Layer(path10, options, fn) {
+    function Layer(path9, options, fn) {
       if (!(this instanceof Layer)) {
-        return new Layer(path10, options, fn);
+        return new Layer(path9, options, fn);
       }
-      debug("new %o", path10);
+      debug("new %o", path9);
       var opts = options || {};
       this.handle = fn;
       this.name = fn.name || "<anonymous>";
       this.params = void 0;
       this.path = void 0;
-      this.regexp = pathRegexp(path10, this.keys = [], opts);
-      this.regexp.fast_star = path10 === "*";
-      this.regexp.fast_slash = path10 === "/" && opts.end === false;
+      this.regexp = pathRegexp(path9, this.keys = [], opts);
+      this.regexp.fast_star = path9 === "*";
+      this.regexp.fast_slash = path9 === "/" && opts.end === false;
     }
     Layer.prototype.handle_error = function handle_error(error, req, res, next) {
       var fn = this.handle;
@@ -19284,20 +19284,20 @@ var require_layer = __commonJS({
         next(err);
       }
     };
-    Layer.prototype.match = function match(path10) {
+    Layer.prototype.match = function match(path9) {
       var match2;
-      if (path10 != null) {
+      if (path9 != null) {
         if (this.regexp.fast_slash) {
           this.params = {};
           this.path = "";
           return true;
         }
         if (this.regexp.fast_star) {
-          this.params = { "0": decode_param(path10) };
-          this.path = path10;
+          this.params = { "0": decode_param(path9) };
+          this.path = path9;
           return true;
         }
-        match2 = this.regexp.exec(path10);
+        match2 = this.regexp.exec(path9);
       }
       if (!match2) {
         this.params = void 0;
@@ -19390,10 +19390,10 @@ var require_route = __commonJS({
     var slice = Array.prototype.slice;
     var toString = Object.prototype.toString;
     module2.exports = Route;
-    function Route(path10) {
-      this.path = path10;
+    function Route(path9) {
+      this.path = path9;
       this.stack = [];
-      debug("new %o", path10);
+      debug("new %o", path9);
       this.methods = {};
     }
     Route.prototype._handles_method = function _handles_method(method) {
@@ -19605,8 +19605,8 @@ var require_router = __commonJS({
         if (++sync > 100) {
           return setImmediate(next, err);
         }
-        var path10 = getPathname(req);
-        if (path10 == null) {
+        var path9 = getPathname(req);
+        if (path9 == null) {
           return done(layerError);
         }
         var layer;
@@ -19614,7 +19614,7 @@ var require_router = __commonJS({
         var route;
         while (match !== true && idx < stack.length) {
           layer = stack[idx++];
-          match = matchLayer(layer, path10);
+          match = matchLayer(layer, path9);
           route = layer.route;
           if (typeof match !== "boolean") {
             layerError = layerError || match;
@@ -19652,18 +19652,18 @@ var require_router = __commonJS({
           } else if (route) {
             layer.handle_request(req, res, next);
           } else {
-            trim_prefix(layer, layerError, layerPath, path10);
+            trim_prefix(layer, layerError, layerPath, path9);
           }
           sync = 0;
         });
       }
-      function trim_prefix(layer, layerError, layerPath, path10) {
+      function trim_prefix(layer, layerError, layerPath, path9) {
         if (layerPath.length !== 0) {
-          if (layerPath !== path10.slice(0, layerPath.length)) {
+          if (layerPath !== path9.slice(0, layerPath.length)) {
             next(layerError);
             return;
           }
-          var c = path10[layerPath.length];
+          var c = path9[layerPath.length];
           if (c && c !== "/" && c !== ".") return next(layerError);
           debug("trim prefix (%s) from url %s", layerPath, req.url);
           removed = layerPath;
@@ -19741,7 +19741,7 @@ var require_router = __commonJS({
     };
     proto.use = function use(fn) {
       var offset = 0;
-      var path10 = "/";
+      var path9 = "/";
       if (typeof fn !== "function") {
         var arg = fn;
         while (Array.isArray(arg) && arg.length !== 0) {
@@ -19749,7 +19749,7 @@ var require_router = __commonJS({
         }
         if (typeof arg !== "function") {
           offset = 1;
-          path10 = fn;
+          path9 = fn;
         }
       }
       var callbacks = flatten(slice.call(arguments, offset));
@@ -19761,8 +19761,8 @@ var require_router = __commonJS({
         if (typeof fn !== "function") {
           throw new TypeError("Router.use() requires a middleware function but got a " + gettype(fn));
         }
-        debug("use %o %s", path10, fn.name || "<anonymous>");
-        var layer = new Layer(path10, {
+        debug("use %o %s", path9, fn.name || "<anonymous>");
+        var layer = new Layer(path9, {
           sensitive: this.caseSensitive,
           strict: false,
           end: false
@@ -19772,9 +19772,9 @@ var require_router = __commonJS({
       }
       return this;
     };
-    proto.route = function route(path10) {
-      var route2 = new Route(path10);
-      var layer = new Layer(path10, {
+    proto.route = function route(path9) {
+      var route2 = new Route(path9);
+      var layer = new Layer(path9, {
         sensitive: this.caseSensitive,
         strict: this.strict,
         end: true
@@ -19784,8 +19784,8 @@ var require_router = __commonJS({
       return route2;
     };
     methods.concat("all").forEach(function(method) {
-      proto[method] = function(path10) {
-        var route = this.route(path10);
+      proto[method] = function(path9) {
+        var route = this.route(path9);
         route[method].apply(route, slice.call(arguments, 1));
         return this;
       };
@@ -19821,9 +19821,9 @@ var require_router = __commonJS({
       }
       return toString.call(obj).replace(objectRegExp, "$1");
     }
-    function matchLayer(layer, path10) {
+    function matchLayer(layer, path9) {
       try {
-        return layer.match(path10);
+        return layer.match(path9);
       } catch (err) {
         return err;
       }
@@ -19941,13 +19941,13 @@ var require_view = __commonJS({
   "node_modules/express/lib/view.js"(exports2, module2) {
     "use strict";
     var debug = require_src3()("express:view");
-    var path10 = require("path");
-    var fs10 = require("fs");
-    var dirname = path10.dirname;
-    var basename = path10.basename;
-    var extname = path10.extname;
-    var join = path10.join;
-    var resolve = path10.resolve;
+    var path9 = require("path");
+    var fs9 = require("fs");
+    var dirname = path9.dirname;
+    var basename = path9.basename;
+    var extname = path9.extname;
+    var join = path9.join;
+    var resolve = path9.resolve;
     module2.exports = View;
     function View(name, options) {
       var opts = options || {};
@@ -19976,17 +19976,17 @@ var require_view = __commonJS({
       this.path = this.lookup(fileName);
     }
     View.prototype.lookup = function lookup(name) {
-      var path11;
+      var path10;
       var roots = [].concat(this.root);
       debug('lookup "%s"', name);
-      for (var i = 0; i < roots.length && !path11; i++) {
+      for (var i = 0; i < roots.length && !path10; i++) {
         var root = roots[i];
         var loc = resolve(root, name);
         var dir = dirname(loc);
         var file = basename(loc);
-        path11 = this.resolve(dir, file);
+        path10 = this.resolve(dir, file);
       }
-      return path11;
+      return path10;
     };
     View.prototype.render = function render(options, callback) {
       debug('render "%s"', this.path);
@@ -19994,21 +19994,21 @@ var require_view = __commonJS({
     };
     View.prototype.resolve = function resolve2(dir, file) {
       var ext = this.ext;
-      var path11 = join(dir, file);
-      var stat = tryStat(path11);
+      var path10 = join(dir, file);
+      var stat = tryStat(path10);
       if (stat && stat.isFile()) {
-        return path11;
+        return path10;
       }
-      path11 = join(dir, basename(file, ext), "index" + ext);
-      stat = tryStat(path11);
+      path10 = join(dir, basename(file, ext), "index" + ext);
+      stat = tryStat(path10);
       if (stat && stat.isFile()) {
-        return path11;
+        return path10;
       }
     };
-    function tryStat(path11) {
-      debug('stat "%s"', path11);
+    function tryStat(path10) {
+      debug('stat "%s"', path10);
       try {
-        return fs10.statSync(path11);
+        return fs9.statSync(path10);
       } catch (e) {
         return void 0;
       }
@@ -20613,8 +20613,8 @@ var require_node4 = __commonJS({
           }
           break;
         case "FILE":
-          var fs10 = require("fs");
-          stream2 = new fs10.SyncWriteStream(fd2, { autoClose: false });
+          var fs9 = require("fs");
+          stream2 = new fs9.SyncWriteStream(fd2, { autoClose: false });
           stream2._type = "fs";
           break;
         case "PIPE":
@@ -20801,8 +20801,8 @@ var require_types = __commonJS({
 // node_modules/mime/mime.js
 var require_mime = __commonJS({
   "node_modules/mime/mime.js"(exports2, module2) {
-    var path10 = require("path");
-    var fs10 = require("fs");
+    var path9 = require("path");
+    var fs9 = require("fs");
     function Mime() {
       this.types = /* @__PURE__ */ Object.create(null);
       this.extensions = /* @__PURE__ */ Object.create(null);
@@ -20823,7 +20823,7 @@ var require_mime = __commonJS({
     };
     Mime.prototype.load = function(file) {
       this._loading = file;
-      var map = {}, content = fs10.readFileSync(file, "ascii"), lines = content.split(/[\r\n]+/);
+      var map = {}, content = fs9.readFileSync(file, "ascii"), lines = content.split(/[\r\n]+/);
       lines.forEach(function(line) {
         var fields = line.replace(/\s*#.*|^\s*|\s*$/g, "").split(/\s+/);
         map[fields.shift()] = fields;
@@ -20831,8 +20831,8 @@ var require_mime = __commonJS({
       this.define(map);
       this._loading = null;
     };
-    Mime.prototype.lookup = function(path11, fallback) {
-      var ext = path11.replace(/^.*[\.\/\\]/, "").toLowerCase();
+    Mime.prototype.lookup = function(path10, fallback) {
+      var ext = path10.replace(/^.*[\.\/\\]/, "").toLowerCase();
       return this.types[ext] || fallback || this.default_type;
     };
     Mime.prototype.extension = function(mimeType) {
@@ -21061,33 +21061,33 @@ var require_send = __commonJS({
     var escapeHtml = require_escape_html();
     var etag = require_etag();
     var fresh = require_fresh();
-    var fs10 = require("fs");
+    var fs9 = require("fs");
     var mime = require_mime();
     var ms = require_ms5();
     var onFinished = require_on_finished();
     var parseRange = require_range_parser();
-    var path10 = require("path");
+    var path9 = require("path");
     var statuses = require_statuses();
     var Stream = require("stream");
     var util = require("util");
-    var extname = path10.extname;
-    var join = path10.join;
-    var normalize = path10.normalize;
-    var resolve = path10.resolve;
-    var sep = path10.sep;
+    var extname = path9.extname;
+    var join = path9.join;
+    var normalize = path9.normalize;
+    var resolve = path9.resolve;
+    var sep = path9.sep;
     var BYTES_RANGE_REGEXP = /^ *bytes=/;
     var MAX_MAXAGE = 60 * 60 * 24 * 365 * 1e3;
     var UP_PATH_REGEXP = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
     module2.exports = send;
     module2.exports.mime = mime;
-    function send(req, path11, options) {
-      return new SendStream(req, path11, options);
+    function send(req, path10, options) {
+      return new SendStream(req, path10, options);
     }
-    function SendStream(req, path11, options) {
+    function SendStream(req, path10, options) {
       Stream.call(this);
       var opts = options || {};
       this.options = opts;
-      this.path = path11;
+      this.path = path10;
       this.req = req;
       this._acceptRanges = opts.acceptRanges !== void 0 ? Boolean(opts.acceptRanges) : true;
       this._cacheControl = opts.cacheControl !== void 0 ? Boolean(opts.cacheControl) : true;
@@ -21133,8 +21133,8 @@ var require_send = __commonJS({
       this._index = index2;
       return this;
     }, "send.index: pass index as option");
-    SendStream.prototype.root = function root(path11) {
-      this._root = resolve(String(path11));
+    SendStream.prototype.root = function root(path10) {
+      this._root = resolve(String(path10));
       debug("root %s", this._root);
       return this;
     };
@@ -21247,10 +21247,10 @@ var require_send = __commonJS({
       var lastModified = this.res.getHeader("Last-Modified");
       return parseHttpDate(lastModified) <= parseHttpDate(ifRange);
     };
-    SendStream.prototype.redirect = function redirect(path11) {
+    SendStream.prototype.redirect = function redirect(path10) {
       var res = this.res;
       if (hasListeners(this, "directory")) {
-        this.emit("directory", res, path11);
+        this.emit("directory", res, path10);
         return;
       }
       if (this.hasTrailingSlash()) {
@@ -21270,42 +21270,42 @@ var require_send = __commonJS({
     SendStream.prototype.pipe = function pipe(res) {
       var root = this._root;
       this.res = res;
-      var path11 = decode2(this.path);
-      if (path11 === -1) {
+      var path10 = decode2(this.path);
+      if (path10 === -1) {
         this.error(400);
         return res;
       }
-      if (~path11.indexOf("\0")) {
+      if (~path10.indexOf("\0")) {
         this.error(400);
         return res;
       }
       var parts;
       if (root !== null) {
-        if (path11) {
-          path11 = normalize("." + sep + path11);
+        if (path10) {
+          path10 = normalize("." + sep + path10);
         }
-        if (UP_PATH_REGEXP.test(path11)) {
-          debug('malicious path "%s"', path11);
+        if (UP_PATH_REGEXP.test(path10)) {
+          debug('malicious path "%s"', path10);
           this.error(403);
           return res;
         }
-        parts = path11.split(sep);
-        path11 = normalize(join(root, path11));
+        parts = path10.split(sep);
+        path10 = normalize(join(root, path10));
       } else {
-        if (UP_PATH_REGEXP.test(path11)) {
-          debug('malicious path "%s"', path11);
+        if (UP_PATH_REGEXP.test(path10)) {
+          debug('malicious path "%s"', path10);
           this.error(403);
           return res;
         }
-        parts = normalize(path11).split(sep);
-        path11 = resolve(path11);
+        parts = normalize(path10).split(sep);
+        path10 = resolve(path10);
       }
       if (containsDotFile(parts)) {
         var access = this._dotfiles;
         if (access === void 0) {
           access = parts[parts.length - 1][0] === "." ? this._hidden ? "allow" : "ignore" : "allow";
         }
-        debug('%s dotfile "%s"', access, path11);
+        debug('%s dotfile "%s"', access, path10);
         switch (access) {
           case "allow":
             break;
@@ -21319,13 +21319,13 @@ var require_send = __commonJS({
         }
       }
       if (this._index.length && this.hasTrailingSlash()) {
-        this.sendIndex(path11);
+        this.sendIndex(path10);
         return res;
       }
-      this.sendFile(path11);
+      this.sendFile(path10);
       return res;
     };
-    SendStream.prototype.send = function send2(path11, stat) {
+    SendStream.prototype.send = function send2(path10, stat) {
       var len = stat.size;
       var options = this.options;
       var opts = {};
@@ -21337,9 +21337,9 @@ var require_send = __commonJS({
         this.headersAlreadySent();
         return;
       }
-      debug('pipe "%s"', path11);
-      this.setHeader(path11, stat);
-      this.type(path11);
+      debug('pipe "%s"', path10);
+      this.setHeader(path10, stat);
+      this.type(path10);
       if (this.isConditionalGET()) {
         if (this.isPreconditionFailure()) {
           this.error(412);
@@ -21388,28 +21388,28 @@ var require_send = __commonJS({
         res.end();
         return;
       }
-      this.stream(path11, opts);
+      this.stream(path10, opts);
     };
-    SendStream.prototype.sendFile = function sendFile(path11) {
+    SendStream.prototype.sendFile = function sendFile(path10) {
       var i = 0;
       var self2 = this;
-      debug('stat "%s"', path11);
-      fs10.stat(path11, function onstat(err, stat) {
-        if (err && err.code === "ENOENT" && !extname(path11) && path11[path11.length - 1] !== sep) {
+      debug('stat "%s"', path10);
+      fs9.stat(path10, function onstat(err, stat) {
+        if (err && err.code === "ENOENT" && !extname(path10) && path10[path10.length - 1] !== sep) {
           return next(err);
         }
         if (err) return self2.onStatError(err);
-        if (stat.isDirectory()) return self2.redirect(path11);
-        self2.emit("file", path11, stat);
-        self2.send(path11, stat);
+        if (stat.isDirectory()) return self2.redirect(path10);
+        self2.emit("file", path10, stat);
+        self2.send(path10, stat);
       });
       function next(err) {
         if (self2._extensions.length <= i) {
           return err ? self2.onStatError(err) : self2.error(404);
         }
-        var p = path11 + "." + self2._extensions[i++];
+        var p = path10 + "." + self2._extensions[i++];
         debug('stat "%s"', p);
-        fs10.stat(p, function(err2, stat) {
+        fs9.stat(p, function(err2, stat) {
           if (err2) return next(err2);
           if (stat.isDirectory()) return next();
           self2.emit("file", p, stat);
@@ -21417,7 +21417,7 @@ var require_send = __commonJS({
         });
       }
     };
-    SendStream.prototype.sendIndex = function sendIndex(path11) {
+    SendStream.prototype.sendIndex = function sendIndex(path10) {
       var i = -1;
       var self2 = this;
       function next(err) {
@@ -21425,9 +21425,9 @@ var require_send = __commonJS({
           if (err) return self2.onStatError(err);
           return self2.error(404);
         }
-        var p = join(path11, self2._index[i]);
+        var p = join(path10, self2._index[i]);
         debug('stat "%s"', p);
-        fs10.stat(p, function(err2, stat) {
+        fs9.stat(p, function(err2, stat) {
           if (err2) return next(err2);
           if (stat.isDirectory()) return next();
           self2.emit("file", p, stat);
@@ -21436,10 +21436,10 @@ var require_send = __commonJS({
       }
       next();
     };
-    SendStream.prototype.stream = function stream(path11, options) {
+    SendStream.prototype.stream = function stream(path10, options) {
       var self2 = this;
       var res = this.res;
-      var stream2 = fs10.createReadStream(path11, options);
+      var stream2 = fs9.createReadStream(path10, options);
       this.emit("stream", stream2);
       stream2.pipe(res);
       function cleanup() {
@@ -21454,10 +21454,10 @@ var require_send = __commonJS({
         self2.emit("end");
       });
     };
-    SendStream.prototype.type = function type(path11) {
+    SendStream.prototype.type = function type(path10) {
       var res = this.res;
       if (res.getHeader("Content-Type")) return;
-      var type2 = mime.lookup(path11);
+      var type2 = mime.lookup(path10);
       if (!type2) {
         debug("no content-type");
         return;
@@ -21466,9 +21466,9 @@ var require_send = __commonJS({
       debug("content-type %s", type2);
       res.setHeader("Content-Type", type2 + (charset ? "; charset=" + charset : ""));
     };
-    SendStream.prototype.setHeader = function setHeader(path11, stat) {
+    SendStream.prototype.setHeader = function setHeader(path10, stat) {
       var res = this.res;
-      this.emit("headers", res, path11, stat);
+      this.emit("headers", res, path10, stat);
       if (this._acceptRanges && !res.getHeader("Accept-Ranges")) {
         debug("accept ranges");
         res.setHeader("Accept-Ranges", "bytes");
@@ -21527,9 +21527,9 @@ var require_send = __commonJS({
       }
       return err instanceof Error ? createError(status, err, { expose: false }) : createError(status, err);
     }
-    function decode2(path11) {
+    function decode2(path10) {
       try {
-        return decodeURIComponent(path11);
+        return decodeURIComponent(path10);
       } catch (err) {
         return -1;
       }
@@ -22454,10 +22454,10 @@ var require_utils2 = __commonJS({
     var querystring = require("querystring");
     exports2.etag = createETagGenerator({ weak: false });
     exports2.wetag = createETagGenerator({ weak: true });
-    exports2.isAbsolute = function(path10) {
-      if ("/" === path10[0]) return true;
-      if (":" === path10[1] && ("\\" === path10[2] || "/" === path10[2])) return true;
-      if ("\\\\" === path10.substring(0, 2)) return true;
+    exports2.isAbsolute = function(path9) {
+      if ("/" === path9[0]) return true;
+      if (":" === path9[1] && ("\\" === path9[2] || "/" === path9[2])) return true;
+      if ("\\\\" === path9.substring(0, 2)) return true;
     };
     exports2.flatten = deprecate.function(
       flatten,
@@ -22668,7 +22668,7 @@ var require_application = __commonJS({
     };
     app.use = function use(fn) {
       var offset = 0;
-      var path10 = "/";
+      var path9 = "/";
       if (typeof fn !== "function") {
         var arg = fn;
         while (Array.isArray(arg) && arg.length !== 0) {
@@ -22676,7 +22676,7 @@ var require_application = __commonJS({
         }
         if (typeof arg !== "function") {
           offset = 1;
-          path10 = fn;
+          path9 = fn;
         }
       }
       var fns = flatten(slice.call(arguments, offset));
@@ -22687,12 +22687,12 @@ var require_application = __commonJS({
       var router = this._router;
       fns.forEach(function(fn2) {
         if (!fn2 || !fn2.handle || !fn2.set) {
-          return router.use(path10, fn2);
+          return router.use(path9, fn2);
         }
-        debug(".use app under %s", path10);
-        fn2.mountpath = path10;
+        debug(".use app under %s", path9);
+        fn2.mountpath = path9;
         fn2.parent = this;
-        router.use(path10, function mounted_app(req, res, next) {
+        router.use(path9, function mounted_app(req, res, next) {
           var orig = req.app;
           fn2.handle(req, res, function(err) {
             setPrototypeOf(req, orig.request);
@@ -22704,9 +22704,9 @@ var require_application = __commonJS({
       }, this);
       return this;
     };
-    app.route = function route(path10) {
+    app.route = function route(path9) {
       this.lazyrouter();
-      return this._router.route(path10);
+      return this._router.route(path9);
     };
     app.engine = function engine(ext, fn) {
       if (typeof fn !== "function") {
@@ -22757,7 +22757,7 @@ var require_application = __commonJS({
       }
       return this;
     };
-    app.path = function path10() {
+    app.path = function path9() {
       return this.parent ? this.parent.path() + this.mountpath : "";
     };
     app.enabled = function enabled(setting) {
@@ -22773,19 +22773,19 @@ var require_application = __commonJS({
       return this.set(setting, false);
     };
     methods.forEach(function(method) {
-      app[method] = function(path10) {
+      app[method] = function(path9) {
         if (method === "get" && arguments.length === 1) {
-          return this.set(path10);
+          return this.set(path9);
         }
         this.lazyrouter();
-        var route = this._router.route(path10);
+        var route = this._router.route(path9);
         route[method].apply(route, slice.call(arguments, 1));
         return this;
       };
     });
-    app.all = function all(path10) {
+    app.all = function all(path9) {
       this.lazyrouter();
-      var route = this._router.route(path10);
+      var route = this._router.route(path9);
       var args = slice.call(arguments, 1);
       for (var i = 0; i < methods.length; i++) {
         route[methods[i]].apply(route, args);
@@ -23544,7 +23544,7 @@ var require_request = __commonJS({
       var subdomains2 = !isIP(hostname) ? hostname.split(".").reverse() : [hostname];
       return subdomains2.slice(offset);
     });
-    defineGetter(req, "path", function path10() {
+    defineGetter(req, "path", function path9() {
       return parse(this).pathname;
     });
     defineGetter(req, "hostname", function hostname() {
@@ -23865,7 +23865,7 @@ var require_response = __commonJS({
     var http = require("http");
     var isAbsolute = require_utils2().isAbsolute;
     var onFinished = require_on_finished();
-    var path10 = require("path");
+    var path9 = require("path");
     var statuses = require_statuses();
     var merge = require_utils_merge();
     var sign = require_cookie_signature().sign;
@@ -23874,9 +23874,9 @@ var require_response = __commonJS({
     var setCharset = require_utils2().setCharset;
     var cookie = require_cookie();
     var send = require_send();
-    var extname = path10.extname;
+    var extname = path9.extname;
     var mime = send.mime;
-    var resolve = path10.resolve;
+    var resolve = path9.resolve;
     var vary = require_vary();
     var res = Object.create(http.ServerResponse.prototype);
     module2.exports = res;
@@ -24053,26 +24053,26 @@ var require_response = __commonJS({
       this.type("txt");
       return this.send(body);
     };
-    res.sendFile = function sendFile(path11, options, callback) {
+    res.sendFile = function sendFile(path10, options, callback) {
       var done = callback;
       var req = this.req;
       var res2 = this;
       var next = req.next;
       var opts = options || {};
-      if (!path11) {
+      if (!path10) {
         throw new TypeError("path argument is required to res.sendFile");
       }
-      if (typeof path11 !== "string") {
+      if (typeof path10 !== "string") {
         throw new TypeError("path must be a string to res.sendFile");
       }
       if (typeof options === "function") {
         done = options;
         opts = {};
       }
-      if (!opts.root && !isAbsolute(path11)) {
+      if (!opts.root && !isAbsolute(path10)) {
         throw new TypeError("path must be absolute or specify root to res.sendFile");
       }
-      var pathname = encodeURI(path11);
+      var pathname = encodeURI(path10);
       var file = send(req, pathname, opts);
       sendfile(res2, file, opts, function(err) {
         if (done) return done(err);
@@ -24082,7 +24082,7 @@ var require_response = __commonJS({
         }
       });
     };
-    res.sendfile = function(path11, options, callback) {
+    res.sendfile = function(path10, options, callback) {
       var done = callback;
       var req = this.req;
       var res2 = this;
@@ -24092,7 +24092,7 @@ var require_response = __commonJS({
         done = options;
         opts = {};
       }
-      var file = send(req, path11, opts);
+      var file = send(req, path10, opts);
       sendfile(res2, file, opts, function(err) {
         if (done) return done(err);
         if (err && err.code === "EISDIR") return next();
@@ -24105,7 +24105,7 @@ var require_response = __commonJS({
       res.sendfile,
       "res.sendfile: Use res.sendFile instead"
     );
-    res.download = function download(path11, filename, options, callback) {
+    res.download = function download(path10, filename, options, callback) {
       var done = callback;
       var name = filename;
       var opts = options || null;
@@ -24122,7 +24122,7 @@ var require_response = __commonJS({
         opts = filename;
       }
       var headers = {
-        "Content-Disposition": contentDisposition(name || path11)
+        "Content-Disposition": contentDisposition(name || path10)
       };
       if (opts && opts.headers) {
         var keys = Object.keys(opts.headers);
@@ -24135,7 +24135,7 @@ var require_response = __commonJS({
       }
       opts = Object.create(opts);
       opts.headers = headers;
-      var fullPath = !opts.root ? resolve(path11) : path11;
+      var fullPath = !opts.root ? resolve(path10) : path10;
       return this.sendFile(fullPath, opts, done);
     };
     res.contentType = res.type = function contentType(type) {
@@ -24436,11 +24436,11 @@ var require_serve_static = __commonJS({
         }
         var forwardError = !fallthrough;
         var originalUrl = parseUrl.original(req);
-        var path10 = parseUrl(req).pathname;
-        if (path10 === "/" && originalUrl.pathname.substr(-1) !== "/") {
-          path10 = "";
+        var path9 = parseUrl(req).pathname;
+        if (path9 === "/" && originalUrl.pathname.substr(-1) !== "/") {
+          path9 = "";
         }
-        var stream = send(req, path10, opts);
+        var stream = send(req, path9, opts);
         stream.on("directory", onDirectory);
         if (setHeaders) {
           stream.on("headers", setHeaders);
@@ -28982,10 +28982,10 @@ var require_segments = __commonJS({
       const segs = getSegmentsFromString(data, Utils.isKanjiModeEnabled());
       const nodes = buildNodes(segs);
       const graph = buildGraph(nodes, version);
-      const path10 = dijkstra.find_path(graph.map, "start", "end");
+      const path9 = dijkstra.find_path(graph.map, "start", "end");
       const optimizedSegs = [];
-      for (let i = 1; i < path10.length - 1; i++) {
-        optimizedSegs.push(graph.table[path10[i]].node);
+      for (let i = 1; i < path9.length - 1; i++) {
+        optimizedSegs.push(graph.table[path9[i]].node);
       }
       return exports2.fromArray(mergeSegments(optimizedSegs));
     };
@@ -31421,7 +31421,7 @@ var require_utils4 = __commonJS({
 // node_modules/qrcode/lib/renderer/png.js
 var require_png2 = __commonJS({
   "node_modules/qrcode/lib/renderer/png.js"(exports2) {
-    var fs10 = require("fs");
+    var fs9 = require("fs");
     var PNG = require_png().PNG;
     var Utils = require_utils4();
     exports2.render = function render(qrData, options) {
@@ -31462,7 +31462,7 @@ var require_png2 = __commonJS({
       });
       png.pack();
     };
-    exports2.renderToFile = function renderToFile(path10, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
@@ -31473,7 +31473,7 @@ var require_png2 = __commonJS({
         called = true;
         cb.apply(null, args);
       };
-      const stream = fs10.createWriteStream(path10);
+      const stream = fs9.createWriteStream(path9);
       stream.on("error", done);
       stream.on("close", done);
       exports2.renderToFileStream(stream, qrData, options);
@@ -31535,14 +31535,14 @@ var require_utf8 = __commonJS({
       }
       return output;
     };
-    exports2.renderToFile = function renderToFile(path10, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
       }
-      const fs10 = require("fs");
+      const fs9 = require("fs");
       const utf8 = exports2.render(qrData, options);
-      fs10.writeFile(path10, utf8, cb);
+      fs9.writeFile(path9, utf8, cb);
     };
   }
 });
@@ -31663,7 +31663,7 @@ var require_svg_tag = __commonJS({
       return str;
     }
     function qrToPath(data, size, margin) {
-      let path10 = "";
+      let path9 = "";
       let moveBy = 0;
       let newRow = false;
       let lineLength = 0;
@@ -31674,19 +31674,19 @@ var require_svg_tag = __commonJS({
         if (data[i]) {
           lineLength++;
           if (!(i > 0 && col > 0 && data[i - 1])) {
-            path10 += newRow ? svgCmd("M", col + margin, 0.5 + row + margin) : svgCmd("m", moveBy, 0);
+            path9 += newRow ? svgCmd("M", col + margin, 0.5 + row + margin) : svgCmd("m", moveBy, 0);
             moveBy = 0;
             newRow = false;
           }
           if (!(col + 1 < size && data[i + 1])) {
-            path10 += svgCmd("h", lineLength);
+            path9 += svgCmd("h", lineLength);
             lineLength = 0;
           }
         } else {
           moveBy++;
         }
       }
-      return path10;
+      return path9;
     }
     exports2.render = function render(qrData, options, cb) {
       const opts = Utils.getOptions(options);
@@ -31694,10 +31694,10 @@ var require_svg_tag = __commonJS({
       const data = qrData.modules.data;
       const qrcodesize = size + opts.margin * 2;
       const bg = !opts.color.light.a ? "" : "<path " + getColorAttrib(opts.color.light, "fill") + ' d="M0 0h' + qrcodesize + "v" + qrcodesize + 'H0z"/>';
-      const path10 = "<path " + getColorAttrib(opts.color.dark, "stroke") + ' d="' + qrToPath(data, size, opts.margin) + '"/>';
+      const path9 = "<path " + getColorAttrib(opts.color.dark, "stroke") + ' d="' + qrToPath(data, size, opts.margin) + '"/>';
       const viewBox = 'viewBox="0 0 ' + qrcodesize + " " + qrcodesize + '"';
       const width = !opts.width ? "" : 'width="' + opts.width + '" height="' + opts.width + '" ';
-      const svgTag = '<svg xmlns="http://www.w3.org/2000/svg" ' + width + viewBox + ' shape-rendering="crispEdges">' + bg + path10 + "</svg>\n";
+      const svgTag = '<svg xmlns="http://www.w3.org/2000/svg" ' + width + viewBox + ' shape-rendering="crispEdges">' + bg + path9 + "</svg>\n";
       if (typeof cb === "function") {
         cb(null, svgTag);
       }
@@ -31711,15 +31711,15 @@ var require_svg = __commonJS({
   "node_modules/qrcode/lib/renderer/svg.js"(exports2) {
     var svgTagRenderer = require_svg_tag();
     exports2.render = svgTagRenderer.render;
-    exports2.renderToFile = function renderToFile(path10, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
       }
-      const fs10 = require("fs");
+      const fs9 = require("fs");
       const svgTag = exports2.render(qrData, options);
       const xmlStr = '<?xml version="1.0" encoding="utf-8"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">' + svgTag;
-      fs10.writeFile(path10, xmlStr, cb);
+      fs9.writeFile(path9, xmlStr, cb);
     };
   }
 });
@@ -31877,8 +31877,8 @@ var require_server = __commonJS({
         cb
       };
     }
-    function getTypeFromFilename(path10) {
-      return path10.slice((path10.lastIndexOf(".") - 1 >>> 0) + 2).toLowerCase();
+    function getTypeFromFilename(path9) {
+      return path9.slice((path9.lastIndexOf(".") - 1 >>> 0) + 2).toLowerCase();
     }
     function getRendererFromType(type) {
       switch (type) {
@@ -31942,17 +31942,17 @@ var require_server = __commonJS({
       const renderer = getRendererFromType(params.opts.type);
       return render(renderer.renderToBuffer, text, params);
     };
-    exports2.toFile = function toFile(path10, text, opts, cb) {
-      if (typeof path10 !== "string" || !(typeof text === "string" || typeof text === "object")) {
+    exports2.toFile = function toFile(path9, text, opts, cb) {
+      if (typeof path9 !== "string" || !(typeof text === "string" || typeof text === "object")) {
         throw new Error("Invalid argument");
       }
       if (arguments.length < 3 && !canPromise()) {
         throw new Error("Too few arguments provided");
       }
       const params = checkParams(text, opts, cb);
-      const type = params.opts.type || getTypeFromFilename(path10);
+      const type = params.opts.type || getTypeFromFilename(path9);
       const renderer = getRendererFromType(type);
-      const renderToFile = renderer.renderToFile.bind(null, path10);
+      const renderToFile = renderer.renderToFile.bind(null, path9);
       return render(renderToFile, text, params);
     };
     exports2.toFileStream = function toFileStream(stream, text, opts) {
@@ -31994,8 +31994,8 @@ module.exports = __toCommonJS(vercelHandler_exports);
 })();
 
 // server/app.ts
-var import_node_fs9 = __toESM(require("node:fs"), 1);
-var import_node_path9 = __toESM(require("node:path"), 1);
+var import_node_fs8 = __toESM(require("node:fs"), 1);
+var import_node_path8 = __toESM(require("node:path"), 1);
 var import_express3 = __toESM(require_express2(), 1);
 
 // server/crypto.ts
@@ -38535,6 +38535,7 @@ async function purgeDemoDataFromFirebaseAdmin(options) {
     "pvcOrders",
     "cscGrievances",
     "cscDocuments",
+    "annapurnaCases",
     "wholesaleShops",
     "managerServiceAssignments",
     "staffServiceRequests",
@@ -39204,6 +39205,69 @@ async function hydrateRewardsFromFirebase(target) {
     }
   } catch (err) {
     console.error("[Firestore Rewards Hydration Error]", formatAdminFirestoreError("rewards hydrate", err).message);
+  }
+}
+function stripUndefinedDeep(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== void 0) out[k] = stripUndefinedDeep(v);
+    }
+    return out;
+  }
+  return value;
+}
+async function syncAnnapurnaCaseToFirebase(record) {
+  if (!record?.caseId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("Annapurna case write");
+  const safeId = sanitizeKey(record.caseId);
+  try {
+    await firestore.collection("annapurnaCases").doc(safeId).set(
+      stripUndefinedDeep({
+        ...record,
+        recordId: record.caseId,
+        updatedByUid: record.createdByUid
+      }),
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`annapurnaCases/${safeId}`, err);
+  }
+}
+async function hydrateAnnapurnaCasesFromFirebase(target) {
+  try {
+    const firestore = await getFirebaseAdminFirestore();
+    if (!firestore) return;
+    const snap = await firestore.collection("annapurnaCases").get();
+    if (snap.empty) return;
+    const map = /* @__PURE__ */ new Map();
+    let maxCounter = 0;
+    for (const c of target.cases) {
+      map.set(c.caseId, c);
+    }
+    for (const d of snap.docs) {
+      const data = d.data();
+      if (!data?.caseId) continue;
+      map.set(data.caseId, data);
+      const match = /-(\d+)$/.exec(data.caseId);
+      if (match) {
+        maxCounter = Math.max(maxCounter, Number(match[1]) || 0);
+      }
+    }
+    target.hydrateSnapshot({
+      cases: Array.from(map.values()).sort(
+        (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
+      ),
+      caseCounter: maxCounter
+    });
+  } catch (err) {
+    console.error(
+      "[Firestore Annapurna Hydration Error]",
+      formatAdminFirestoreError("annapurnaCases hydrate", err).message
+    );
   }
 }
 
@@ -42251,7 +42315,7 @@ function registerAuthRoutes(deps) {
     requirePermission,
     setSessionCookies,
     clearSessionCookies,
-    getClientIp: getClientIp6,
+    getClientIp: getClientIp7,
     getDeviceInfo: getDeviceInfo2,
     apiSuccess: apiSuccess2,
     apiError: apiError2,
@@ -42307,7 +42371,7 @@ function registerAuthRoutes(deps) {
             userId: parsed.u,
             stage,
             rememberMe: Boolean(parsed.rm),
-            ipAddress: getClientIp6(req),
+            ipAddress: getClientIp7(req),
             userAgentHash: parsed.ua,
             captchaVerifiedAt: parsed.cv,
             otpSaltId: parsed.oid,
@@ -42350,7 +42414,7 @@ function registerAuthRoutes(deps) {
         actorUserId: challenge.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Blocked out-of-order auth step attempt: expected ${challenge.stage}, tried ${expectedStage}.`
       });
@@ -42367,7 +42431,7 @@ function registerAuthRoutes(deps) {
         actorUserId: challenge.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: "Blocked auth challenge reuse from mismatched browser/client User-Agent."
       });
@@ -42496,7 +42560,7 @@ function registerAuthRoutes(deps) {
           actorUserId: rawIdentifier,
           eventType: "LOGIN_FAILED",
           result: "FAILURE",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: "Step 1 credentials failed for unknown User ID."
         });
@@ -42508,7 +42572,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "LOGIN_FAILED",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked Step 1 attempt while account locked (${remainingMin}m remaining).`
         });
@@ -42530,7 +42594,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "LOGIN_FAILED",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked Step 1 login attempt for account status: ${user.status}.`
         });
@@ -42567,7 +42631,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "ACCOUNT_LOCKED",
             result: "BLOCKED",
-            ipAddress: getClientIp6(req),
+            ipAddress: getClientIp7(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Account automatically locked after ${user.failedLoginAttempts} consecutive failed attempts.`
           });
@@ -42575,7 +42639,7 @@ function registerAuthRoutes(deps) {
             category: "ACCOUNT_LOCKOUT",
             severity: "HIGH",
             title: `Account Locked: ${user.userId}`,
-            description: `Account ${user.userId} locked automatically after ${user.failedLoginAttempts} failed logins from ${getClientIp6(req)}.`,
+            description: `Account ${user.userId} locked automatically after ${user.failedLoginAttempts} failed logins from ${getClientIp7(req)}.`,
             relatedUserId: user.userId
           });
         } else {
@@ -42583,7 +42647,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "LOGIN_FAILED",
             result: "FAILURE",
-            ipAddress: getClientIp6(req),
+            ipAddress: getClientIp7(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Step 1 invalid password (${user.failedLoginAttempts}/${store.maxFailedAttempts}).`
           });
@@ -42592,7 +42656,7 @@ function registerAuthRoutes(deps) {
               category: "MULTIPLE_FAILED_LOGINS",
               severity: "MEDIUM",
               title: `Multiple Failed Logins (${user.failedLoginAttempts}): ${user.userId}`,
-              description: `${user.failedLoginAttempts} failed password attempts detected for ${user.userId} (${getClientIp6(req)}).`,
+              description: `${user.failedLoginAttempts} failed password attempts detected for ${user.userId} (${getClientIp7(req)}).`,
               relatedUserId: user.userId
             });
           }
@@ -42668,7 +42732,7 @@ function registerAuthRoutes(deps) {
         userId: user.userId,
         stage: "CAPTCHA",
         rememberMe: Boolean(rememberMe),
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         userAgentHash,
         otpAttempts: 0,
         otpMaxAttempts: 5,
@@ -42722,14 +42786,14 @@ function registerAuthRoutes(deps) {
         captchaId,
         captchaAnswer,
         captchaToken,
-        remoteIp: getClientIp6(req)
+        remoteIp: getClientIp7(req)
       });
       if (!captchaCheck.valid) {
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: "CAPTCHA_FAILED",
           result: "FAILURE",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Step 2 CAPTCHA failed: ${captchaCheck.reason}`
         });
@@ -42802,7 +42866,7 @@ function registerAuthRoutes(deps) {
           deliveryDetail: smsResult.detail,
           attemptsUsed: 0,
           outcome: "PENDING",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceId: devMeta.deviceId,
           verifiedAt: null
         });
@@ -42863,7 +42927,7 @@ function registerAuthRoutes(deps) {
         deliveryDetail: smsResult.detail,
         attemptsUsed: 0,
         outcome: "PENDING",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceId: devMeta.deviceId,
         verifiedAt: null
       });
@@ -42871,7 +42935,7 @@ function registerAuthRoutes(deps) {
         actorUserId: user.userId,
         eventType: "OTP_SENT",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Step 2 CAPTCHA passed; Step 3 Fast2SMS OTP dispatched to ${maskMobileNumber(user.mobile)}.`
       });
@@ -42979,7 +43043,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "OTP_SENT",
           result: "SUCCESS",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: "Step 3 Fast2SMS OTP resent cleanly."
         });
@@ -43101,7 +43165,7 @@ function registerAuthRoutes(deps) {
         actorUserId: existing.userId ?? existing.target,
         eventType: "OTP_SENT",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Resent ${existing.purpose} OTP challenge via Fast2SMS.`
       });
@@ -43164,7 +43228,7 @@ function registerAuthRoutes(deps) {
           actorUserId: challenge.userId,
           eventType: "OTP_FAILED",
           result: "FAILURE",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Step 3 SMS OTP failed (${challenge.otpAttempts}/${challenge.otpMaxAttempts}).`
         });
@@ -43193,7 +43257,7 @@ function registerAuthRoutes(deps) {
         actorUserId: user.userId,
         eventType: "OTP_VERIFIED",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: "Step 3 Fast2SMS OTP verified; advancing to Step 4 Google Authenticator."
       });
@@ -43304,7 +43368,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "TOTP_FAILED",
             result: "FAILURE",
-            ipAddress: getClientIp6(req),
+            ipAddress: getClientIp7(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Invalid TOTP recovery code (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`
           });
@@ -43321,7 +43385,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "RECOVERY_USED",
           result: "SUCCESS",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Single-use recovery code verified during login (${user.recoveryCodeHashes.length} remaining).`
         });
@@ -43345,7 +43409,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "TOTP_FAILED",
             result: "FAILURE",
-            ipAddress: getClientIp6(req),
+            ipAddress: getClientIp7(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Step 4 Google Authenticator code failed (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`
           });
@@ -43375,7 +43439,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "TOTP_ENROLLED",
             result: "SUCCESS",
-            ipAddress: getClientIp6(req),
+            ipAddress: getClientIp7(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Google Authenticator enrolled and 8 hashed recovery codes issued for ${user.userId}.`
           });
@@ -43384,7 +43448,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "TOTP_VERIFIED",
           result: "SUCCESS",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Step 4 Google Authenticator verified for ${user.userId}.`
         });
@@ -43399,7 +43463,7 @@ function registerAuthRoutes(deps) {
         deviceName: devMeta.deviceName,
         browserInfo: devMeta.browserInfo,
         osInfo: devMeta.osInfo,
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         trustIfFirst: true
       });
       if (device.verificationStatus === "REVOKED" || device.verificationStatus === "SUSPICIOUS") {
@@ -43443,7 +43507,7 @@ function registerAuthRoutes(deps) {
         tokenHash: sha256(rawToken),
         userId: user.userId,
         role: user.role,
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         deviceId: device.deviceId,
         lastActiveAt: nowIso,
@@ -43704,7 +43768,7 @@ function registerAuthRoutes(deps) {
         actorUserId: user.userId,
         eventType: "OTP_SENT",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: "Password reset Fast2SMS OTP challenge issued."
       });
@@ -43890,7 +43954,7 @@ function registerAuthRoutes(deps) {
       actorUserId: user.userId,
       eventType: "PASSWORD_RESET",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp7(req),
       deviceInfo: getDeviceInfo2(req),
       summary: "Password reset completed via Fast2SMS OTP; prior sessions invalidated."
     });
@@ -43909,7 +43973,7 @@ function registerAuthRoutes(deps) {
       recordId: user.userId,
       beforeValues: null,
       afterValues: { passwordChangedAt: user.passwordChangedAt },
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp7(req),
       deviceInfo: getDeviceInfo2(req),
       actionResult: "SUCCESS"
     });
@@ -43993,7 +44057,7 @@ function registerAuthRoutes(deps) {
       actorUserId: user.userId,
       eventType: "PASSWORD_RESET",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp7(req),
       deviceInfo: getDeviceInfo2(req),
       summary: "Password reset via Firebase email link synced permanently."
     });
@@ -44080,7 +44144,7 @@ function registerAuthRoutes(deps) {
         actorUserId: actor.userId,
         eventType: "TOTP_ENROLLED",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Google Authenticator enrolled and recovery codes generated for ${actor.userId}.`
       });
@@ -44154,7 +44218,7 @@ function registerAuthRoutes(deps) {
       actorUserId: actor.userId,
       eventType: "AUTHENTICATOR_RESET",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp7(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `Google Authenticator reset/disabled by Admin ${actor.userId}.`
     });
@@ -44182,7 +44246,7 @@ function registerAuthRoutes(deps) {
       actorUserId: actor.userId,
       eventType: "TOTP_ENROLLED",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp7(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `Regenerated 8 single-use TOTP recovery codes for ${actor.userId}.`
     });
@@ -44230,7 +44294,7 @@ function registerAuthRoutes(deps) {
         targetUserId: target.userId,
         eventType: "AUTHENTICATOR_RESET",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Admin ${actor.userId} emergency-reset Google Authenticator for ${target.userId} (revoked ${revokedCount} active session(s)). User will re-enroll at next Step 4 login.`
       });
@@ -44251,7 +44315,7 @@ function registerAuthRoutes(deps) {
         actorUserId: actor.userId,
         eventType: "REAUTH_FAILED",
         result: "FAILURE",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Sensitive-operation re-authentication failed for ${actor.userId}.`
       });
@@ -44297,7 +44361,7 @@ function registerAuthRoutes(deps) {
       actorUserId: actor.userId,
       eventType: "REAUTH_SUCCESS",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp7(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `Re-authenticated ${actor.userId} and rotated session token (${currentSession.id} -> ${rotatedSession.id}).`
     });
@@ -44338,7 +44402,7 @@ function registerAuthRoutes(deps) {
       actorUserId: user.userId,
       eventType: "LOGOUT",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp7(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `User ${user.userId} logged out and invalidated session ${session.id}.`
     });
@@ -44423,7 +44487,7 @@ function registerAuthRoutes(deps) {
           actorUserId: isCoreAdminEmail ? "MC2627110001" : "MC2627110002",
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked firebase-session exchange for unverified core email ${decodedEmail}.`
         });
@@ -44439,7 +44503,7 @@ function registerAuthRoutes(deps) {
           actorUserId: foundUser.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked firebase-session for ADMIN ${foundUser.userId}: email_verified is false.`
         });
@@ -44490,7 +44554,7 @@ function registerAuthRoutes(deps) {
               actorUserId: decodedEmail || decoded.uid,
               eventType: "UNAUTHORIZED_ACCESS",
               result: "BLOCKED",
-              ipAddress: getClientIp6(req),
+              ipAddress: getClientIp7(req),
               deviceInfo: getDeviceInfo2(req),
               summary: `Blocked unprovisioned Firebase account ${decodedEmail || decoded.uid} from self-bootstrapping via firebase-session.`
             });
@@ -44558,7 +44622,7 @@ function registerAuthRoutes(deps) {
         deviceName: devMeta.deviceName,
         browserInfo: devMeta.browserInfo,
         osInfo: devMeta.osInfo,
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         trustIfFirst: true
       });
       const sessionId = generateToken(12);
@@ -44587,7 +44651,7 @@ function registerAuthRoutes(deps) {
         tokenHash: sha256(rawToken),
         userId: user.userId,
         role: user.role,
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp7(req),
         deviceInfo: getDeviceInfo2(req),
         deviceId: device.deviceId,
         lastActiveAt: nowIso,
@@ -44663,7 +44727,7 @@ function registerAuthRoutes(deps) {
           actorUserId: matchedUser?.userId || decodedEmail || decoded.uid,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked SMS OTP relay for unprovisioned or inactive account (${decodedEmail || decoded.uid}).`
         });
@@ -44688,7 +44752,7 @@ function registerAuthRoutes(deps) {
           actorUserId: matchedUser?.userId || decoded.uid,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked OTP SMS request to mismatched mobile suffix ${cleanMobile.slice(-4)}.`
         });
@@ -44783,7 +44847,7 @@ function registerAuthRoutes(deps) {
       targetUserId: targetSession.userId,
       eventType: "SESSION_REVOKED",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp7(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `Revoked session ${targetSession.id} for ${targetSession.userId}.`
     });
@@ -46784,8 +46848,6 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
 
 // server/erpRoutes.ts
 var import_node_crypto8 = __toESM(require("node:crypto"), 1);
-var import_node_fs3 = __toESM(require("node:fs"), 1);
-var import_node_path3 = __toESM(require("node:path"), 1);
 
 // shared/billingDiscount.ts
 function roundCurrency2(amount) {
@@ -53723,27 +53785,18 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (actor.role === "CUSTOMER" && rootFolder !== "documents" && rootFolder !== "customers") {
       return fail(res, "Forbidden: customers cannot upload to this folder.", 403);
     }
-    const folder = String(req.body?.folder || "documents");
-    const fileName = String(req.body?.fileName || `file_${Date.now()}.png`);
-    const storagePath = `${folder}/${fileName}`;
-    const fullDir = import_node_path3.default.resolve(process.cwd(), "storage", "uploads", folder);
-    if (!import_node_fs3.default.existsSync(fullDir)) {
-      import_node_fs3.default.mkdirSync(fullDir, { recursive: true });
-    }
-    const fullPath = import_node_path3.default.resolve(process.cwd(), "storage", "uploads", storagePath);
-    const base64Data = req.body.base64 ? String(req.body.base64).replace(/^data:image\/\w+;base64,/, "") : "";
-    try {
-      import_node_fs3.default.writeFileSync(fullPath, Buffer.from(base64Data, "base64"));
-      const metaPath = `${fullPath}.meta.json`;
-      import_node_fs3.default.writeFileSync(metaPath, JSON.stringify({
-        customMetadata: {
-          uploadedByUid: String(actor.uid || actor.userId || actor.id),
-          uploadedByUserId: actor.userId
-        }
-      }, null, 2));
-    } catch {
-    }
-    return ok(res, { storagePath, downloadURL: `/api/erp/storage/files/${storagePath}` }, "File uploaded successfully.", 201);
+    const folder = rawFolder.join("/");
+    const safeFileName = sanitizeText(String(req.body?.fileName || `file_${Date.now()}.png`)).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+    const storagePath = `${folder}/${safeFileName || "upload.bin"}`;
+    return res.status(503).json({
+      success: false,
+      message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Enable billing and bucket before uploading files.",
+      data: {
+        code: "STORAGE_NOT_ENABLED",
+        storagePathRequested: storagePath
+      },
+      meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+    });
   });
   app.use("/api/erp/storage/files", (_req, res) => {
     return res.status(503).json({
@@ -59949,8 +60002,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
 }
 
 // server/reports/reportStore.ts
-var import_node_fs4 = __toESM(require("node:fs"), 1);
-var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_fs3 = __toESM(require("node:fs"), 1);
+var import_node_path3 = __toESM(require("node:path"), 1);
 var import_node_crypto10 = __toESM(require("node:crypto"), 1);
 var ReportStore = class {
   constructor(options) {
@@ -59972,8 +60025,8 @@ var ReportStore = class {
   ensureArchiveDir() {
     if (!this.archiveDir) return;
     try {
-      if (!import_node_fs4.default.existsSync(this.archiveDir)) {
-        import_node_fs4.default.mkdirSync(this.archiveDir, { recursive: true });
+      if (!import_node_fs3.default.existsSync(this.archiveDir)) {
+        import_node_fs3.default.mkdirSync(this.archiveDir, { recursive: true });
       }
     } catch {
     }
@@ -60149,8 +60202,8 @@ var ReportStore = class {
     if (this.archiveDir) {
       this.ensureArchiveDir();
       try {
-        if (import_node_fs4.default.existsSync(this.archiveDir)) {
-          import_node_fs4.default.writeFileSync(import_node_path4.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
+        if (import_node_fs3.default.existsSync(this.archiveDir)) {
+          import_node_fs3.default.writeFileSync(import_node_path3.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
         }
       } catch {
       }
@@ -60191,9 +60244,9 @@ var ReportStore = class {
   readArchivedFileBuffer(archive) {
     let encrypted = this.encryptedArchiveBlobs.get(archive.storageFileName);
     if (!encrypted && this.archiveDir) {
-      const fullPath = import_node_path4.default.join(this.archiveDir, archive.storageFileName);
-      if (import_node_fs4.default.existsSync(fullPath)) {
-        encrypted = import_node_fs4.default.readFileSync(fullPath, "utf8");
+      const fullPath = import_node_path3.default.join(this.archiveDir, archive.storageFileName);
+      if (import_node_fs3.default.existsSync(fullPath)) {
+        encrypted = import_node_fs3.default.readFileSync(fullPath, "utf8");
       }
     }
     if (!encrypted) {
@@ -60276,10 +60329,10 @@ var ReportStore = class {
 
 // server/cscStore.ts
 var FORBIDDEN_FIELD_REGEX = /^(otp|aadhaar_?otp|upi_?pin|atm_?pin|pin|cvv|card_?cvv|bank_?password|netbanking_?password|mpin)$/i;
-function assertNoForbiddenSensitiveFields(payload, path10 = "body") {
+function assertNoForbiddenSensitiveFields(payload, path9 = "body") {
   if (!payload || typeof payload !== "object") return;
   if (Array.isArray(payload)) {
-    payload.forEach((item, idx) => assertNoForbiddenSensitiveFields(item, `${path10}[${idx}]`));
+    payload.forEach((item, idx) => assertNoForbiddenSensitiveFields(item, `${path9}[${idx}]`));
     return;
   }
   for (const [k, v] of Object.entries(payload)) {
@@ -60289,7 +60342,7 @@ function assertNoForbiddenSensitiveFields(payload, path10 = "body") {
       );
     }
     if (v && typeof v === "object") {
-      assertNoForbiddenSensitiveFields(v, `${path10}.${k}`);
+      assertNoForbiddenSensitiveFields(v, `${path9}.${k}`);
     }
   }
 }
@@ -65502,8 +65555,8 @@ var ReportDataEngine = class {
 };
 
 // server/reports/pdfExportService.ts
-var import_node_fs5 = __toESM(require("node:fs"), 1);
-var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_fs4 = __toESM(require("node:fs"), 1);
+var import_node_path4 = __toESM(require("node:path"), 1);
 var FONT_LATIN_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 var FONT_LATIN_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 var FONT_BENGALI_REGULAR = "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf";
@@ -65525,10 +65578,10 @@ function resolveLocalAssetBuffer(assetUrl) {
     }
   }
   if (trimmed.startsWith("/assets/")) {
-    const candidate = import_node_path5.default.resolve(process.cwd(), "public", trimmed.replace(/^\/+/, ""));
-    if (import_node_fs5.default.existsSync(candidate)) {
+    const candidate = import_node_path4.default.resolve(process.cwd(), "public", trimmed.replace(/^\/+/, ""));
+    if (import_node_fs4.default.existsSync(candidate)) {
       try {
-        return import_node_fs5.default.readFileSync(candidate);
+        return import_node_fs4.default.readFileSync(candidate);
       } catch {
         return null;
       }
@@ -65564,8 +65617,8 @@ async function generatePdfBuffer(datasets, company, options = {}) {
   if (!datasets || datasets.length === 0) {
     throw new Error("At least one report dataset is required to generate PDF.");
   }
-  const hasLatin = import_node_fs5.default.existsSync(FONT_LATIN_REGULAR) && import_node_fs5.default.existsSync(FONT_LATIN_BOLD);
-  const hasBengali = import_node_fs5.default.existsSync(FONT_BENGALI_REGULAR) && import_node_fs5.default.existsSync(FONT_BENGALI_BOLD);
+  const hasLatin = import_node_fs4.default.existsSync(FONT_LATIN_REGULAR) && import_node_fs4.default.existsSync(FONT_LATIN_BOLD);
+  const hasBengali = import_node_fs4.default.existsSync(FONT_BENGALI_REGULAR) && import_node_fs4.default.existsSync(FONT_BENGALI_BOLD);
   let size = options.pageSize === "A5" ? "A5" : "A4";
   if (options.pageSize === "CUSTOM") {
     const wMm = Math.min(Math.max(Number(options.customWidthMm) || 210, 100), 600);
@@ -67433,8 +67486,8 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
 }
 
 // server/phase08/phase08Store.ts
-var import_node_fs6 = __toESM(require("node:fs"), 1);
-var import_node_path6 = __toESM(require("node:path"), 1);
+var import_node_fs5 = __toESM(require("node:fs"), 1);
+var import_node_path5 = __toESM(require("node:path"), 1);
 var import_node_crypto11 = __toESM(require("node:crypto"), 1);
 var APP_BOOT_TIME = Date.now();
 function getCurrentFinancialYear(date = /* @__PURE__ */ new Date()) {
@@ -67517,8 +67570,8 @@ var Phase08Store = class {
   ensureDir(dirPath) {
     if (!dirPath) return false;
     try {
-      if (!import_node_fs6.default.existsSync(dirPath)) {
-        import_node_fs6.default.mkdirSync(dirPath, { recursive: true });
+      if (!import_node_fs5.default.existsSync(dirPath)) {
+        import_node_fs5.default.mkdirSync(dirPath, { recursive: true });
       }
       return true;
     } catch {
@@ -67696,26 +67749,26 @@ var Phase08Store = class {
     const p3 = this.phase03Store;
     if (channel === "EMAIL") {
       const integ = p3.apiIntegrations.find((i) => i.channel === "EMAIL_SMTP");
-      const ok9 = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER) || Boolean(integ?.isConfigured);
+      const ok10 = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER) || Boolean(integ?.isConfigured);
       return {
-        configured: ok9,
-        detail: ok9 ? `SMTP Gateway (${integ?.endpointOrHost || process.env.SMTP_HOST})` : "EMAIL_SMTP provider not configured (sandbox OTP preview active for testing)."
+        configured: ok10,
+        detail: ok10 ? `SMTP Gateway (${integ?.endpointOrHost || process.env.SMTP_HOST})` : "EMAIL_SMTP provider not configured (sandbox OTP preview active for testing)."
       };
     }
     if (channel === "WHATSAPP") {
       const integ = p3.apiIntegrations.find((i) => i.channel === "WHATSAPP");
-      const ok9 = Boolean(integ?.isConfigured);
+      const ok10 = Boolean(integ?.isConfigured);
       return {
-        configured: ok9,
-        detail: ok9 ? `WhatsApp Business API (${integ?.senderOrFrom})` : "WHATSAPP provider not configured (sandbox OTP preview active for testing)."
+        configured: ok10,
+        detail: ok10 ? `WhatsApp Business API (${integ?.senderOrFrom})` : "WHATSAPP provider not configured (sandbox OTP preview active for testing)."
       };
     }
     const smsInteg = p3.apiIntegrations.find((i) => i.channel === "SMS");
     const smsCfg = p3.getSmsGatewayConfig();
-    const ok8 = Boolean(smsCfg.apiKey) || Boolean(smsInteg?.isConfigured);
+    const ok9 = Boolean(smsCfg.apiKey) || Boolean(smsInteg?.isConfigured);
     return {
-      configured: ok8,
-      detail: ok8 ? `Fast2SMS Gateway (${smsCfg.senderId || "MUNCMP"} \xB7 ${smsCfg.route.toUpperCase()})` : "Fast2SMS gateway not configured (sandbox OTP preview active for non-production testing)."
+      configured: ok9,
+      detail: ok9 ? `Fast2SMS Gateway (${smsCfg.senderId || "MUNCMP"} \xB7 ${smsCfg.route.toUpperCase()})` : "Fast2SMS gateway not configured (sandbox OTP preview active for non-production testing)."
     };
   }
   checkPasswordAgainstHistory(userId, newPassword) {
@@ -68017,8 +68070,8 @@ var Phase08Store = class {
     try {
       const okDir = this.ensureDir(this.primaryBackupDir);
       if (okDir && this.primaryBackupDir) {
-        primaryPath = import_node_path6.default.join(this.primaryBackupDir, `${backupCode}.enc.json`);
-        import_node_fs6.default.writeFileSync(primaryPath, serializedBundle, "utf8");
+        primaryPath = import_node_path5.default.join(this.primaryBackupDir, `${backupCode}.enc.json`);
+        import_node_fs5.default.writeFileSync(primaryPath, serializedBundle, "utf8");
       }
       const primaryLoc = this.storageLocations.find((s2) => s2.storageCode === "PRIMARY_DB");
       primaryLoc.usedMb = Number((primaryLoc.usedMb + sizeMb).toFixed(4));
@@ -68043,8 +68096,8 @@ var Phase08Store = class {
     try {
       const okSec = this.ensureDir(this.secondaryBackupDir);
       if (okSec && this.secondaryBackupDir) {
-        secondaryPath = import_node_path6.default.join(this.secondaryBackupDir, `${backupCode}.enc.json`);
-        import_node_fs6.default.writeFileSync(secondaryPath, serializedBundle, "utf8");
+        secondaryPath = import_node_path5.default.join(this.secondaryBackupDir, `${backupCode}.enc.json`);
+        import_node_fs5.default.writeFileSync(secondaryPath, serializedBundle, "utf8");
       }
       const secLoc = this.storageLocations.find((s2) => s2.storageCode === "SECONDARY_STORAGE");
       secLoc.usedMb = Number((secLoc.usedMb + sizeMb).toFixed(4));
@@ -68190,11 +68243,11 @@ var Phase08Store = class {
   getSerializedBackupBundle(backupCode) {
     const rec = this.backupHistory.find((b) => b.backupCode === backupCode);
     if (!rec) throw new Error("Backup record not found.");
-    if (rec.primaryPath && import_node_fs6.default.existsSync(rec.primaryPath)) {
-      return import_node_fs6.default.readFileSync(rec.primaryPath, "utf8");
+    if (rec.primaryPath && import_node_fs5.default.existsSync(rec.primaryPath)) {
+      return import_node_fs5.default.readFileSync(rec.primaryPath, "utf8");
     }
-    if (rec.secondaryPath && import_node_fs6.default.existsSync(rec.secondaryPath)) {
-      return import_node_fs6.default.readFileSync(rec.secondaryPath, "utf8");
+    if (rec.secondaryPath && import_node_fs5.default.existsSync(rec.secondaryPath)) {
+      return import_node_fs5.default.readFileSync(rec.secondaryPath, "utf8");
     }
     const mem = this.encryptedBackupPayloads.get(backupCode);
     if (!mem) throw new Error("Encrypted backup bundle missing from storage.");
@@ -68207,11 +68260,11 @@ var Phase08Store = class {
     const corrupted = JSON.stringify(parsed);
     this.encryptedBackupPayloads.set(backupCode, corrupted);
     const rec = this.backupHistory.find((b) => b.backupCode === backupCode);
-    if (rec?.primaryPath && import_node_fs6.default.existsSync(rec.primaryPath)) {
-      import_node_fs6.default.writeFileSync(rec.primaryPath, corrupted, "utf8");
+    if (rec?.primaryPath && import_node_fs5.default.existsSync(rec.primaryPath)) {
+      import_node_fs5.default.writeFileSync(rec.primaryPath, corrupted, "utf8");
     }
-    if (rec?.secondaryPath && import_node_fs6.default.existsSync(rec.secondaryPath)) {
-      import_node_fs6.default.writeFileSync(rec.secondaryPath, corrupted, "utf8");
+    if (rec?.secondaryPath && import_node_fs5.default.existsSync(rec.secondaryPath)) {
+      import_node_fs5.default.writeFileSync(rec.secondaryPath, corrupted, "utf8");
     }
   }
   verifyBackupRecord(backupCode, actorUserId, checkType = "MANUAL_VERIFY") {
@@ -68872,14 +68925,14 @@ var Phase08Store = class {
     const overallStatus = openCriticalAlerts > 0 ? "CRITICAL" : usagePct > 85 || !lastSuccess ? "WARNING" : "HEALTHY";
     let pkgVersion = "1.1.0";
     try {
-      const distManifestPath = import_node_path6.default.resolve(process.cwd(), "dist", "version.json");
-      if (import_node_fs6.default.existsSync(distManifestPath)) {
-        const manifest = JSON.parse(import_node_fs6.default.readFileSync(distManifestPath, "utf8"));
+      const distManifestPath = import_node_path5.default.resolve(process.cwd(), "dist", "version.json");
+      if (import_node_fs5.default.existsSync(distManifestPath)) {
+        const manifest = JSON.parse(import_node_fs5.default.readFileSync(distManifestPath, "utf8"));
         if (manifest.version) {
           pkgVersion = manifest.version;
         }
       } else {
-        const pkg = JSON.parse(import_node_fs6.default.readFileSync(import_node_path6.default.resolve(process.cwd(), "package.json"), "utf8"));
+        const pkg = JSON.parse(import_node_fs5.default.readFileSync(import_node_path5.default.resolve(process.cwd(), "package.json"), "utf8"));
         if (pkg.version && pkg.version !== "0.0.0") pkgVersion = pkg.version;
       }
     } catch {
@@ -70314,8 +70367,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
 var import_node_crypto12 = __toESM(require("node:crypto"), 1);
 
 // server/backup/backupMetadataStore.ts
-var import_node_fs7 = __toESM(require("node:fs"), 1);
-var import_node_path7 = __toESM(require("node:path"), 1);
+var import_node_fs6 = __toESM(require("node:fs"), 1);
+var import_node_path6 = __toESM(require("node:path"), 1);
 var SENSITIVE_KEY_PATTERN = /(api[_-]?key|secret|token|password|private[_-]?key|credential|auth[_-]?header|service[_-]?account)/i;
 function stripSensitiveBackupFields(input) {
   if (Array.isArray(input)) {
@@ -70394,8 +70447,8 @@ var BackupMetadataStore = class {
   loadFromDisk() {
     if (!this.persistencePath) return;
     try {
-      if (!import_node_fs7.default.existsSync(this.persistencePath)) return;
-      const raw = JSON.parse(import_node_fs7.default.readFileSync(this.persistencePath, "utf8"));
+      if (!import_node_fs6.default.existsSync(this.persistencePath)) return;
+      const raw = JSON.parse(import_node_fs6.default.readFileSync(this.persistencePath, "utf8"));
       if (raw.config) {
         this.config = {
           ...this.config,
@@ -70416,9 +70469,9 @@ var BackupMetadataStore = class {
   }
   persistToDisk() {
     if (!this.persistencePath) return;
-    const dir = import_node_path7.default.dirname(this.persistencePath);
-    if (!import_node_fs7.default.existsSync(dir)) {
-      import_node_fs7.default.mkdirSync(dir, { recursive: true });
+    const dir = import_node_path6.default.dirname(this.persistencePath);
+    if (!import_node_fs6.default.existsSync(dir)) {
+      import_node_fs6.default.mkdirSync(dir, { recursive: true });
     }
     const snapshot = stripSensitiveBackupFields({
       config: this.config,
@@ -70429,7 +70482,7 @@ var BackupMetadataStore = class {
       alerts: this.alerts.slice(0, 200),
       auditLogs: this.auditLogs.slice(0, 500)
     });
-    import_node_fs7.default.writeFileSync(this.persistencePath, JSON.stringify(snapshot, null, 2), "utf8");
+    import_node_fs6.default.writeFileSync(this.persistencePath, JSON.stringify(snapshot, null, 2), "utf8");
   }
   async writeFirestoreDoc(collectionName, docId, data) {
     if (!this.useAdminFirestore) return;
@@ -70889,17 +70942,17 @@ var FirestoreBackupService = class {
     });
     const completedOp = await this.waitForOperationDone(initialOp);
     const verifiedStatus = await this.firestoreRest.getOperationStatus(completedOp.name);
-    const ok8 = Boolean(verifiedStatus.done) && !verifiedStatus.error;
+    const ok9 = Boolean(verifiedStatus.done) && !verifiedStatus.error;
     return {
       operationId: completedOp.name,
       sourceUri: params.inputUriPrefix,
       targetProjectId: params.targetProjectId,
       targetDatabaseId: params.targetDatabaseId || "(default)",
       verification: {
-        verified: ok8,
+        verified: ok9,
         operationDone: Boolean(verifiedStatus.done),
         checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        detail: ok8 ? `Firestore managed import operation ${completedOp.name} verified complete.` : verifiedStatus.error?.message || "Firestore import verification failed."
+        detail: ok9 ? `Firestore managed import operation ${completedOp.name} verified complete.` : verifiedStatus.error?.message || "Firestore import verification failed."
       }
     };
   }
@@ -71110,8 +71163,8 @@ var StorageBackupService = class {
       });
       restoredFilesCount += 1;
       const meta = await this.gcs.getObjectMetadata(cleanTarget, entry.originalPath);
-      const ok8 = Boolean(meta) && !copied.isPublic && meta.size === entry.fileSizeBytes && (!entry.md5Hash || !meta.md5Hash || entry.md5Hash === meta.md5Hash);
-      if (ok8) {
+      const ok9 = Boolean(meta) && !copied.isPublic && meta.size === entry.fileSizeBytes && (!entry.md5Hash || !meta.md5Hash || entry.md5Hash === meta.md5Hash);
+      if (ok9) {
         verifiedFilesCount += 1;
       } else {
         failedFiles.push(entry.originalPath);
@@ -72318,9 +72371,9 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
 }
 
 // server/phase09/qaRunner.ts
-var import_node_fs8 = __toESM(require("node:fs"), 1);
+var import_node_fs7 = __toESM(require("node:fs"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
-var import_node_path8 = __toESM(require("node:path"), 1);
+var import_node_path7 = __toESM(require("node:path"), 1);
 var import_strict = __toESM(require("node:assert/strict"), 1);
 function buildIsolatedSandbox() {
   const s2 = new SecurityStore({ maxFailedAttempts: 5, lockDurationMs: 18e4 });
@@ -72328,10 +72381,10 @@ function buildIsolatedSandbox() {
   const erp = new ErpStore(s2, p3);
   const fin = new FinanceStore(s2, p3, erp);
   const rep = new ReportStore();
-  const tmpRoot = import_node_fs8.default.mkdtempSync(import_node_path8.default.join(import_node_os.default.tmpdir(), "mun-qa-sandbox-"));
+  const tmpRoot = import_node_fs7.default.mkdtempSync(import_node_path7.default.join(import_node_os.default.tmpdir(), "mun-qa-sandbox-"));
   const p8 = new Phase08Store(s2, p3, erp, fin, rep, {
-    primaryBackupDir: import_node_path8.default.join(tmpRoot, "primary"),
-    secondaryBackupDir: import_node_path8.default.join(tmpRoot, "secondary")
+    primaryBackupDir: import_node_path7.default.join(tmpRoot, "primary"),
+    secondaryBackupDir: import_node_path7.default.join(tmpRoot, "secondary")
   });
   const engine = new ReportDataEngine(s2, p3, erp, fin, rep);
   const admin = s2.findUserByUserId("MC2627110001");
@@ -72506,7 +72559,7 @@ function buildIsolatedSandbox() {
     admin,
     manager,
     staff,
-    cleanup: () => import_node_fs8.default.rmSync(tmpRoot, { recursive: true, force: true })
+    cleanup: () => import_node_fs7.default.rmSync(tmpRoot, { recursive: true, force: true })
   };
 }
 async function runAutomatedCaseByKey(automationKey, live) {
@@ -72706,7 +72759,7 @@ async function runAutomatedCaseByKey(automationKey, live) {
         const smsCfg = live.phase08Store.isOtpChannelConfigured("SMS");
         const emailCfg = live.phase08Store.isOtpChannelConfigured("EMAIL");
         const waCfg = live.phase08Store.isOtpChannelConfigured("WHATSAPP");
-        const pkg = JSON.parse(import_node_fs8.default.readFileSync(import_node_path8.default.resolve(process.cwd(), "package.json"), "utf8"));
+        const pkg = JSON.parse(import_node_fs7.default.readFileSync(import_node_path7.default.resolve(process.cwd(), "package.json"), "utf8"));
         const usesFirebase = Boolean(pkg.dependencies?.firebase || pkg.dependencies?.["firebase-admin"]);
         return {
           passed: true,
@@ -72715,11 +72768,11 @@ async function runAutomatedCaseByKey(automationKey, live) {
         };
       }
       case "INT_DB_MIGRATION_SCHEMAS": {
-        const migDir = import_node_path8.default.resolve(process.cwd(), "database", "migrations");
-        const files = import_node_fs8.default.readdirSync(migDir).filter((f) => f.endsWith(".sql")).sort();
+        const migDir = import_node_path7.default.resolve(process.cwd(), "database", "migrations");
+        const files = import_node_fs7.default.readdirSync(migDir).filter((f) => f.endsWith(".sql")).sort();
         import_strict.default.ok(files.includes("007_phase08_security_backup_dr.sql"));
         import_strict.default.ok(files.includes("008_phase09_qa_release.sql"));
-        const sql08 = import_node_fs8.default.readFileSync(import_node_path8.default.join(migDir, "008_phase09_qa_release.sql"), "utf8");
+        const sql08 = import_node_fs7.default.readFileSync(import_node_path7.default.join(migDir, "008_phase09_qa_release.sql"), "utf8");
         for (const tbl of ["qa_test_suites", "qa_test_cases", "qa_bug_reports", "qa_financial_reconciliation", "qa_release_approvals"]) {
           import_strict.default.ok(sql08.includes(tbl), `Missing ${tbl}`);
         }
@@ -73230,11 +73283,11 @@ async function runIsolatedBackupRestoreDrill(drillScope, scheduleTested, actorUs
   }
 }
 function verifyBuildArtifactsOnDisk() {
-  const pkgPath = import_node_path8.default.resolve(process.cwd(), "package.json");
-  const tsConfigPath = import_node_path8.default.resolve(process.cwd(), "tsconfig.json");
-  const distDir = import_node_path8.default.resolve(process.cwd(), "dist");
-  const ciWorkflow = import_node_path8.default.resolve(process.cwd(), ".github", "workflows", "ci-cd-qa.yml");
-  return import_node_fs8.default.existsSync(pkgPath) && import_node_fs8.default.existsSync(tsConfigPath) && (import_node_fs8.default.existsSync(distDir) || import_node_fs8.default.existsSync(ciWorkflow));
+  const pkgPath = import_node_path7.default.resolve(process.cwd(), "package.json");
+  const tsConfigPath = import_node_path7.default.resolve(process.cwd(), "tsconfig.json");
+  const distDir = import_node_path7.default.resolve(process.cwd(), "dist");
+  const ciWorkflow = import_node_path7.default.resolve(process.cwd(), ".github", "workflows", "ci-cd-qa.yml");
+  return import_node_fs7.default.existsSync(pkgPath) && import_node_fs7.default.existsSync(tsConfigPath) && (import_node_fs7.default.existsSync(distDir) || import_node_fs7.default.existsSync(ciWorkflow));
 }
 
 // server/phase09/qaStore.ts
@@ -76491,6 +76544,661 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
 }
 
+// server/annapurnaStore.ts
+var AnnapurnaStore = class {
+  constructor() {
+    this.cases = [];
+    this.caseCounter = 0;
+  }
+  nextCaseId() {
+    const year = (/* @__PURE__ */ new Date()).getFullYear();
+    this.caseCounter += 1;
+    let candidate = `ANN-${year}-${String(this.caseCounter).padStart(4, "0")}`;
+    const existingIds = new Set(this.cases.map((c) => c.caseId));
+    while (existingIds.has(candidate)) {
+      this.caseCounter += 1;
+      candidate = `ANN-${year}-${String(this.caseCounter).padStart(4, "0")}`;
+    }
+    return candidate;
+  }
+  getSummary() {
+    const byStatus = {
+      Draft: 0,
+      Submitted: 0,
+      "Document Verification": 0,
+      Verified: 0,
+      Approved: 0,
+      Disbursed: 0,
+      Completed: 0,
+      "On Hold": 0,
+      Rejected: 0
+    };
+    let totalBeneficiaries = 0;
+    let totalDisbursedAmount = 0;
+    let pendingVerificationCount = 0;
+    let approvedCount = 0;
+    let disbursedCount = 0;
+    let rejectedCount = 0;
+    for (const c of this.cases) {
+      byStatus[c.status] = (byStatus[c.status] || 0) + 1;
+      if (c.status !== "Rejected") {
+        totalBeneficiaries += Number(c.familyMembersCount || 1);
+      }
+      if (["Draft", "Submitted", "Document Verification", "On Hold"].includes(c.status)) {
+        pendingVerificationCount += 1;
+      }
+      if (c.status === "Approved" || c.status === "Verified") {
+        approvedCount += 1;
+      }
+      if (c.status === "Disbursed" || c.status === "Completed") {
+        disbursedCount += 1;
+      }
+      if (c.status === "Rejected") {
+        rejectedCount += 1;
+      }
+      for (const tr of c.trancheHistory || []) {
+        totalDisbursedAmount += Number(tr.amount || 0);
+      }
+    }
+    return {
+      totalCases: this.cases.length,
+      pendingVerificationCount,
+      approvedCount,
+      disbursedCount,
+      rejectedCount,
+      totalBeneficiaries,
+      totalDisbursedAmount: Math.round(totalDisbursedAmount * 100) / 100,
+      byStatus
+    };
+  }
+  exportSnapshot() {
+    return {
+      cases: JSON.parse(JSON.stringify(this.cases)),
+      caseCounter: this.caseCounter
+    };
+  }
+  hydrateSnapshot(snap) {
+    if (!snap || typeof snap !== "object") return;
+    if (Array.isArray(snap.cases)) {
+      this.cases = JSON.parse(JSON.stringify(snap.cases));
+    }
+    if (typeof snap.caseCounter === "number" && Number.isFinite(snap.caseCounter)) {
+      this.caseCounter = Math.max(this.caseCounter, snap.caseCounter);
+    }
+  }
+  purgeOperationalRecords() {
+    this.cases = [];
+    this.caseCounter = 0;
+  }
+};
+
+// shared/annapurnaTypes.ts
+var ALL_ANNAPURNA_CASE_STATUSES = [
+  "Draft",
+  "Submitted",
+  "Document Verification",
+  "Verified",
+  "Approved",
+  "Disbursed",
+  "Completed",
+  "On Hold",
+  "Rejected"
+];
+var ALLOWED_ANNAPURNA_TRANSITIONS = {
+  Draft: ["Submitted", "Document Verification", "On Hold", "Rejected"],
+  Submitted: ["Document Verification", "Verified", "On Hold", "Rejected"],
+  "Document Verification": ["Verified", "Approved", "On Hold", "Rejected"],
+  Verified: ["Approved", "On Hold", "Rejected"],
+  Approved: ["Disbursed", "Completed", "On Hold", "Rejected"],
+  Disbursed: ["Disbursed", "Completed", "On Hold"],
+  "On Hold": ["Submitted", "Document Verification", "Verified", "Approved", "Rejected"],
+  Completed: [],
+  Rejected: []
+};
+var ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES = /* @__PURE__ */ new Set([
+  "Approved",
+  "Disbursed",
+  "Completed",
+  "Rejected"
+]);
+var RATION_CARD_CATEGORIES = [
+  "AAY",
+  "PHH",
+  "SPHH",
+  "RKSY-I",
+  "RKSY-II",
+  "Annapurna",
+  "BPL"
+];
+var DEFAULT_ANNAPURNA_CHECKLIST = [
+  { key: "ration_card", label: "Valid Digital Ration Card", required: true, verified: false },
+  { key: "aadhaar_ekyc", label: "Aadhaar e-KYC Verification (Last 4 Only)", required: true, verified: false },
+  { key: "age_proof", label: "Senior Citizen / Eligibility Age Proof", required: true, verified: false },
+  { key: "income_cert", label: "Income / BPL Self-Declaration", required: false, verified: false },
+  { key: "bank_passbook", label: "DBT-Linked Bank Passbook Verification", required: false, verified: false }
+];
+
+// server/annapurnaRoutes.ts
+function ok8(res, data, message2 = "OK", status = 200) {
+  return res.status(status).json({
+    success: true,
+    message: message2,
+    data,
+    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+  });
+}
+function fail8(res, message2, status = 400, code) {
+  return res.status(status).json({
+    success: false,
+    message: message2,
+    data: code ? { code } : null,
+    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+  });
+}
+function getClientIp5(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
+  return req.socket?.remoteAddress || "127.0.0.1";
+}
+function hasAnyBase64OrBinaryPayload(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  if (Array.isArray(payload)) return payload.some(hasAnyBase64OrBinaryPayload);
+  for (const [key, val] of Object.entries(payload)) {
+    if (/(contentBase64|fileBase64|base64Data|base64Content|dataUri)/i.test(key) && val) {
+      return true;
+    }
+    if (typeof val === "string" && /^data:[a-z0-9+/.-]+;base64,/i.test(val.trim())) {
+      return true;
+    }
+    if (val && typeof val === "object" && hasAnyBase64OrBinaryPayload(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+function maskBankAccount(raw) {
+  const digits = String(raw || "").replace(/\s+/g, "");
+  if (!digits) return "";
+  if (digits.length <= 4) return digits;
+  return `XXXX-XXXX-${digits.slice(-4)}`;
+}
+function resolveAadhaarMasked(body) {
+  const rawFull = body.aadhaarNumber ?? body.aadhaar;
+  const rawLast4 = body.aadhaarLast4 ?? body.aadhaarMasked;
+  if (typeof rawFull === "string" && rawFull.replace(/\D/g, "").length === 12) {
+    return maskAadhaar(rawFull);
+  }
+  if (typeof rawLast4 === "string") {
+    const clean = rawLast4.trim();
+    if (/^\d{12}$/.test(clean.replace(/\D/g, ""))) {
+      return maskAadhaar(clean);
+    }
+    const last4 = clean.replace(/\D/g, "").slice(-4);
+    if (last4.length === 4) {
+      return `XXXX-XXXX-${last4}`;
+    }
+  }
+  return void 0;
+}
+function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth, options = {}) {
+  const { erpStore, phase08Store, onPersistRuntime } = options;
+  const canAccessAnnapurna = (actor, action) => {
+    if (actor.role === "ADMIN" || actor.role === "MANAGER") return true;
+    if (actor.role === "AUDITOR") return action === "VIEW";
+    if (actor.role === "CUSTOMER") return action === "VIEW";
+    if (actor.role === "STAFF" || actor.role === "EMPLOYEE") {
+      if (action === "VIEW") {
+        return securityStore.hasPermission(actor, "applications", "VIEW") || securityStore.hasPermission(actor, "services", "VIEW");
+      }
+      if (action === "ADD") {
+        return securityStore.hasPermission(actor, "applications", "ADD");
+      }
+      return securityStore.hasPermission(actor, "applications", "EDIT");
+    }
+    return false;
+  };
+  const resolveCustomerOwnershipFilter = (actor, row) => {
+    if (actor.role !== "CUSTOMER") return true;
+    if (row.customerUid && actor.firebaseUid && row.customerUid === actor.firebaseUid) return true;
+    if (row.customerId && row.customerId === actor.userId) return true;
+    if (actor.mobile && row.mobile && row.mobile.slice(-10) === actor.mobile.slice(-10)) return true;
+    return false;
+  };
+  app.get("/api/annapurna/summary", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (!canAccessAnnapurna(actor, "VIEW")) {
+      return fail8(res, "Forbidden: insufficient permission to view Annapurna Yojana summary.", 403);
+    }
+    if (actor.role === "CUSTOMER") {
+      const ownCases = annapurnaStore.cases.filter((c) => resolveCustomerOwnershipFilter(actor, c));
+      return ok8(res, {
+        totalCases: ownCases.length,
+        approvedCount: ownCases.filter((c) => ["Verified", "Approved", "Disbursed", "Completed"].includes(c.status)).length,
+        disbursedCount: ownCases.filter((c) => ["Disbursed", "Completed"].includes(c.status)).length,
+        totalDisbursedAmount: ownCases.reduce(
+          (sum, c) => sum + c.trancheHistory.reduce((s2, t) => s2 + Number(t.amount || 0), 0),
+          0
+        )
+      });
+    }
+    return ok8(res, annapurnaStore.getSummary());
+  });
+  app.get("/api/annapurna/cases", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (!canAccessAnnapurna(actor, "VIEW")) {
+      return fail8(res, "Forbidden: insufficient permission to view Annapurna Yojana cases.", 403);
+    }
+    const statusParam = typeof req.query.status === "string" ? req.query.status.trim() : "";
+    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+    const categoryParam = typeof req.query.rationCardCategory === "string" ? req.query.rationCardCategory.trim() : "";
+    const items = annapurnaStore.cases.filter((c) => resolveCustomerOwnershipFilter(actor, c)).filter((c) => !statusParam || statusParam === "ALL" || c.status === statusParam).filter((c) => !categoryParam || categoryParam === "ALL" || c.rationCardCategory === categoryParam).filter(
+      (c) => !q || c.caseId.toLowerCase().includes(q) || c.beneficiaryName.toLowerCase().includes(q) || c.rationCardNumber.toLowerCase().includes(q) || c.mobile.toLowerCase().includes(q) || (c.customerId || "").toLowerCase().includes(q)
+    ).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return ok8(res, items);
+  });
+  app.post("/api/annapurna/cases", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || actor.role === "AUDITOR" || !canAccessAnnapurna(actor, "ADD")) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "UNAUTHORIZED_ACCESS",
+        result: "BLOCKED",
+        ipAddress: getClientIp5(req),
+        deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
+        summary: `Blocked ${actor.role} ${actor.userId} from creating Annapurna Yojana case.`
+      });
+      return fail8(res, "Forbidden: active operator with applications.ADD permission required.", 403);
+    }
+    const body = req.body ?? {};
+    try {
+      assertNoForbiddenSensitiveFields(body);
+    } catch (err) {
+      return fail8(res, err instanceof Error ? err.message : "Forbidden sensitive field in payload.", 422);
+    }
+    if (hasAnyBase64OrBinaryPayload(body)) {
+      return fail8(
+        res,
+        "Binary or Base64 file payloads cannot be persisted (STORAGE_NOT_ENABLED). Enable Firebase Storage first.",
+        503,
+        "STORAGE_NOT_ENABLED"
+      );
+    }
+    const beneficiaryName = sanitizeText(String(body.beneficiaryName || "")).trim();
+    const guardianName = sanitizeText(String(body.guardianName || "")).trim();
+    const mobileRaw = sanitizeText(String(body.mobile || "")).replace(/\D/g, "");
+    const rationCardNumber = sanitizeText(String(body.rationCardNumber || "")).toUpperCase().replace(/[^A-Z0-9/-]/g, "").trim();
+    if (!beneficiaryName || beneficiaryName.length < 2) {
+      return fail8(res, "Beneficiary full name is required.", 422);
+    }
+    if (mobileRaw.length < 10) {
+      return fail8(res, "Valid 10-digit beneficiary mobile number is required.", 422);
+    }
+    if (!rationCardNumber || rationCardNumber.length < 5) {
+      return fail8(res, "Valid Ration Card Number is required.", 422);
+    }
+    const duplicate = annapurnaStore.cases.find(
+      (c) => c.rationCardNumber.toUpperCase() === rationCardNumber && c.status !== "Rejected"
+    );
+    if (duplicate) {
+      return fail8(
+        res,
+        `Duplicate active Annapurna Yojana case (${duplicate.caseId}) already exists for Ration Card ${rationCardNumber}.`,
+        409
+      );
+    }
+    const categoryRaw = String(body.rationCardCategory || "Annapurna").trim();
+    const rationCardCategory = RATION_CARD_CATEGORIES.includes(categoryRaw) ? categoryRaw : "Annapurna";
+    const requestedStatusRaw = String(body.status || "Submitted").trim();
+    const initialStatus = requestedStatusRaw === "Draft" || requestedStatusRaw === "Submitted" ? requestedStatusRaw : "Submitted";
+    const linkedCustomer = body.customerId ? erpStore?.customers.find((c) => c.customerId === String(body.customerId).trim() && !c.deletedAt) : void 0;
+    const serviceCharge = Math.max(0, Number(body.serviceCharge || 0) || 0);
+    const govtFee = Math.max(0, Number(body.govtFee || 0) || 0);
+    const totalFee = Math.round((serviceCharge + govtFee) * 100) / 100;
+    const paidAmount = Math.max(0, Math.min(totalFee, Number(body.paidAmount || 0) || 0));
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const caseId = annapurnaStore.nextCaseId();
+    const mobile = `+91${mobileRaw.slice(-10)}`;
+    const incomingChecklist = Array.isArray(body.documentsChecklist) ? body.documentsChecklist.filter((item) => Boolean(item && typeof item === "object")).map((item) => ({
+      key: sanitizeText(String(item.key || "doc")).slice(0, 64),
+      label: sanitizeText(String(item.label || "Supporting Document")).slice(0, 120),
+      required: Boolean(item.required),
+      verified: Boolean(item.verified),
+      referenceNo: item.referenceNo ? sanitizeText(String(item.referenceNo)).slice(0, 80) : void 0,
+      note: item.note ? sanitizeText(String(item.note)).slice(0, 200) : void 0,
+      verifiedBy: item.verified ? actor.userId : void 0,
+      verifiedAt: item.verified ? now : void 0
+    })) : DEFAULT_ANNAPURNA_CHECKLIST.map((d) => ({ ...d }));
+    const record = {
+      id: annapurnaStore.cases.reduce((max, c) => Math.max(max, Number(c.id) || 0), 0) + 1,
+      caseId,
+      beneficiaryName,
+      guardianName: guardianName || "N/A",
+      mobile,
+      altMobile: body.altMobile ? sanitizeText(String(body.altMobile)).slice(0, 20) : void 0,
+      customerId: linkedCustomer?.customerId || (body.customerId ? sanitizeText(String(body.customerId)) : void 0),
+      customerUid: linkedCustomer?.customerUid || (body.customerUid ? sanitizeText(String(body.customerUid)) : void 0),
+      rationCardNumber,
+      rationCardCategory,
+      aadhaarMasked: resolveAadhaarMasked(body),
+      familyMembersCount: Math.max(1, Math.min(30, Number(body.familyMembersCount || 1) || 1)),
+      headOfFamilyAge: Math.max(18, Math.min(120, Number(body.headOfFamilyAge || 65) || 65)),
+      village: sanitizeText(String(body.village || linkedCustomer?.village || "Mamudpur")).slice(0, 120),
+      blockMunicipality: sanitizeText(String(body.blockMunicipality || "Domkal")).slice(0, 120),
+      district: sanitizeText(String(body.district || linkedCustomer?.district || "Murshidabad")).slice(0, 120),
+      pinCode: sanitizeText(String(body.pinCode || linkedCustomer?.pinCode || "742406")).slice(0, 12),
+      bankAccountMasked: body.bankAccountNumber ? maskBankAccount(String(body.bankAccountNumber)) : void 0,
+      ifscCode: body.ifscCode ? sanitizeText(String(body.ifscCode)).toUpperCase().slice(0, 16) : void 0,
+      schemeSubType: body.schemeSubType === "Antyodaya Senior Support" || body.schemeSubType === "State Food Subsidy Assistance" ? body.schemeSubType : "Annapurna Anna Yojana",
+      entitlementKgPerMonth: Math.max(0, Number(body.entitlementKgPerMonth ?? 10) || 0),
+      monthlySubsidyAmount: Math.max(0, Number(body.monthlySubsidyAmount ?? 0) || 0),
+      serviceCharge,
+      govtFee,
+      totalFee,
+      paidAmount,
+      status: initialStatus,
+      trancheHistory: [],
+      documentsChecklist: incomingChecklist,
+      assignedStaffId: body.assignedStaffId ? sanitizeText(String(body.assignedStaffId)) : actor.userId,
+      createdBy: actor.userId,
+      createdByUid: actor.firebaseUid || actor.userId,
+      remarks: body.remarks ? sanitizeText(String(body.remarks)).slice(0, 500) : void 0,
+      createdAt: now,
+      updatedAt: now,
+      auditTrail: [
+        {
+          timestamp: now,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "CASE_CREATED",
+          toStatus: initialStatus,
+          note: `Registered Annapurna Yojana case for Ration Card ${rationCardNumber}`
+        }
+      ]
+    };
+    annapurnaStore.cases.unshift(record);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `annapurnaCases/${record.caseId}`,
+        () => syncAnnapurnaCaseToFirebase(record)
+      );
+    } catch (err) {
+      annapurnaStore.cases = annapurnaStore.cases.filter((c) => c.caseId !== record.caseId);
+      logSafeFirestoreSyncError(`POST /api/annapurna/cases/${record.caseId}`, err);
+      return fail8(res, "Failed to persist Annapurna Yojana case to Firestore.", 503);
+    }
+    phase08Store?.recordBeforeAfterAudit({
+      userId: actor.userId,
+      userRole: actor.role,
+      actionType: "ANNAPURNA_CASE_CREATE",
+      module: "annapurna_yojana",
+      recordId: record.caseId,
+      beforeValues: null,
+      afterValues: {
+        caseId: record.caseId,
+        rationCardCategory: record.rationCardCategory,
+        status: record.status
+      },
+      ipAddress: getClientIp5(req),
+      deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
+      actionResult: "SUCCESS"
+    });
+    onPersistRuntime?.();
+    return ok8(res, record, `Annapurna Yojana case ${record.caseId} created.`, 201);
+  });
+  app.post("/api/annapurna/cases/:caseId/status", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || actor.role === "AUDITOR" || !canAccessAnnapurna(actor, "EDIT")) {
+      return fail8(res, "Forbidden: insufficient permissions to update Annapurna case status.", 403);
+    }
+    const caseId = sanitizeText(String(req.params.caseId || "")).trim();
+    const target = annapurnaStore.cases.find((c) => c.caseId === caseId);
+    if (!target) {
+      return fail8(res, "Annapurna Yojana case not found.", 404);
+    }
+    const nextStatus = String(req.body?.nextStatus || "").trim();
+    if (!ALL_ANNAPURNA_CASE_STATUSES.includes(nextStatus)) {
+      return fail8(res, "Invalid Annapurna Yojana case status.", 422);
+    }
+    if (ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES.has(nextStatus) && !["ADMIN", "MANAGER"].includes(actor.role)) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "UNAUTHORIZED_ACCESS",
+        result: "BLOCKED",
+        ipAddress: getClientIp5(req),
+        deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
+        summary: `Blocked ${actor.role} ${actor.userId} from transitioning ${caseId} to ${nextStatus}.`
+      });
+      return fail8(
+        res,
+        `Forbidden: only Master Admin or Manager can transition case to ${nextStatus}.`,
+        403
+      );
+    }
+    const allowedNext = ALLOWED_ANNAPURNA_TRANSITIONS[target.status] || [];
+    if (!allowedNext.includes(nextStatus)) {
+      return fail8(
+        res,
+        `Invalid workflow transition from ${target.status} to ${nextStatus}.`,
+        422
+      );
+    }
+    const remarks = req.body?.remarks ? sanitizeText(String(req.body.remarks)).slice(0, 400) : "";
+    if ((nextStatus === "Rejected" || nextStatus === "On Hold") && !remarks) {
+      return fail8(res, `Reason/remarks is mandatory when moving a case to ${nextStatus}.`, 422);
+    }
+    const prevSnapshot = JSON.parse(JSON.stringify(target));
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    target.status = nextStatus;
+    target.updatedAt = now;
+    if (nextStatus === "Rejected") target.rejectionReason = remarks;
+    if (nextStatus === "On Hold") target.holdReason = remarks;
+    if (remarks) target.remarks = remarks;
+    target.auditTrail.push({
+      timestamp: now,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: "STATUS_TRANSITION",
+      fromStatus: prevSnapshot.status,
+      toStatus: nextStatus,
+      note: remarks || `Moved from ${prevSnapshot.status} to ${nextStatus}`
+    });
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `annapurnaCases/${target.caseId}`,
+        () => syncAnnapurnaCaseToFirebase(target)
+      );
+    } catch (err) {
+      Object.assign(target, prevSnapshot);
+      logSafeFirestoreSyncError(`POST /api/annapurna/cases/${target.caseId}/status`, err);
+      return fail8(res, "Failed to persist Annapurna status transition to Firestore.", 503);
+    }
+    phase08Store?.recordBeforeAfterAudit({
+      userId: actor.userId,
+      userRole: actor.role,
+      actionType: "ANNAPURNA_STATUS_CHANGE",
+      module: "annapurna_yojana",
+      recordId: target.caseId,
+      beforeValues: { status: prevSnapshot.status },
+      afterValues: { status: target.status, remarks },
+      ipAddress: getClientIp5(req),
+      deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
+      actionResult: "SUCCESS"
+    });
+    onPersistRuntime?.();
+    return ok8(res, target, `Case ${target.caseId} transitioned to ${nextStatus}.`);
+  });
+  app.post("/api/annapurna/cases/:caseId/disburse", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (!["ADMIN", "MANAGER"].includes(actor.role)) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "UNAUTHORIZED_ACCESS",
+        result: "BLOCKED",
+        ipAddress: getClientIp5(req),
+        deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
+        summary: `Blocked ${actor.role} ${actor.userId} from recording Annapurna disbursement.`
+      });
+      return fail8(
+        res,
+        "Forbidden: only Master Admin or Manager may disburse Annapurna Yojana tranches.",
+        403
+      );
+    }
+    const caseId = sanitizeText(String(req.params.caseId || "")).trim();
+    const target = annapurnaStore.cases.find((c) => c.caseId === caseId);
+    if (!target) {
+      return fail8(res, "Annapurna Yojana case not found.", 404);
+    }
+    if (!["Approved", "Disbursed"].includes(target.status)) {
+      return fail8(
+        res,
+        `Disbursement requires Approved or Disbursed status (current status: ${target.status}).`,
+        422
+      );
+    }
+    const amount = Math.max(0, Number(req.body?.amount ?? 0) || 0);
+    const entitlementKg = Math.max(0, Number(req.body?.entitlementKg ?? target.entitlementKgPerMonth) || 0);
+    const installmentMonth = sanitizeText(String(req.body?.installmentMonth || "")).trim();
+    const referenceNo = sanitizeText(String(req.body?.referenceNo || "")).trim();
+    if (!installmentMonth) {
+      return fail8(res, "Installment month (e.g. 2026-11) is required.", 422);
+    }
+    if (amount <= 0 && entitlementKg <= 0) {
+      return fail8(res, "Specify either positive disbursement amount or grain entitlement kg.", 422);
+    }
+    const prevSnapshot = JSON.parse(JSON.stringify(target));
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const trancheNo = target.trancheHistory.length + 1;
+    const paymentModeRaw = String(req.body?.paymentMode || "DBT");
+    const paymentMode = paymentModeRaw === "Bank Transfer" || paymentModeRaw === "Cash" || paymentModeRaw === "Food Grain Voucher" ? paymentModeRaw : "DBT";
+    const tranche = {
+      trancheId: `${target.caseId}-TR${String(trancheNo).padStart(2, "0")}`,
+      trancheNo,
+      amount: Math.round(amount * 100) / 100,
+      entitlementKg,
+      installmentMonth,
+      paymentMode,
+      referenceNo: referenceNo || `REF-${Date.now()}`,
+      disbursedBy: actor.userId,
+      disbursedAt: now,
+      remarks: req.body?.remarks ? sanitizeText(String(req.body.remarks)).slice(0, 300) : void 0
+    };
+    target.trancheHistory.push(tranche);
+    target.status = "Disbursed";
+    target.updatedAt = now;
+    target.auditTrail.push({
+      timestamp: now,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: "TRANCHE_DISBURSED",
+      fromStatus: prevSnapshot.status,
+      toStatus: "Disbursed",
+      note: `Tranche #${trancheNo} (${installmentMonth}): Rs.${tranche.amount} / ${entitlementKg}kg (${paymentMode})`
+    });
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `annapurnaCases/${target.caseId}`,
+        () => syncAnnapurnaCaseToFirebase(target)
+      );
+    } catch (err) {
+      Object.assign(target, prevSnapshot);
+      logSafeFirestoreSyncError(`POST /api/annapurna/cases/${target.caseId}/disburse`, err);
+      return fail8(res, "Failed to persist Annapurna tranche disbursement to Firestore.", 503);
+    }
+    phase08Store?.recordBeforeAfterAudit({
+      userId: actor.userId,
+      userRole: actor.role,
+      actionType: "ANNAPURNA_TRANCHE_DISBURSE",
+      module: "annapurna_yojana",
+      recordId: target.caseId,
+      beforeValues: { trancheCount: prevSnapshot.trancheHistory.length, status: prevSnapshot.status },
+      afterValues: { trancheCount: target.trancheHistory.length, latestTranche: tranche },
+      ipAddress: getClientIp5(req),
+      deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
+      actionResult: "SUCCESS"
+    });
+    onPersistRuntime?.();
+    return ok8(res, target, `Disbursement tranche ${tranche.trancheId} recorded.`, 201);
+  });
+  app.patch("/api/annapurna/cases/:caseId", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || actor.role === "AUDITOR" || !canAccessAnnapurna(actor, "EDIT")) {
+      return fail8(res, "Forbidden: insufficient permissions to edit Annapurna case.", 403);
+    }
+    const body = req.body ?? {};
+    try {
+      assertNoForbiddenSensitiveFields(body);
+    } catch (err) {
+      return fail8(res, err instanceof Error ? err.message : "Forbidden sensitive field.", 422);
+    }
+    if (hasAnyBase64OrBinaryPayload(body)) {
+      return fail8(
+        res,
+        "Binary or Base64 uploads are disabled (STORAGE_NOT_ENABLED). Store metadata references only.",
+        503,
+        "STORAGE_NOT_ENABLED"
+      );
+    }
+    const caseId = sanitizeText(String(req.params.caseId || "")).trim();
+    const target = annapurnaStore.cases.find((c) => c.caseId === caseId);
+    if (!target) {
+      return fail8(res, "Annapurna Yojana case not found.", 404);
+    }
+    const prevSnapshot = JSON.parse(JSON.stringify(target));
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (typeof body.beneficiaryName === "string" && body.beneficiaryName.trim().length >= 2) {
+      target.beneficiaryName = sanitizeText(body.beneficiaryName).trim();
+    }
+    if (typeof body.guardianName === "string") {
+      target.guardianName = sanitizeText(body.guardianName).trim() || target.guardianName;
+    }
+    if (typeof body.village === "string") {
+      target.village = sanitizeText(body.village).slice(0, 120);
+    }
+    if (typeof body.blockMunicipality === "string") {
+      target.blockMunicipality = sanitizeText(body.blockMunicipality).slice(0, 120);
+    }
+    if (typeof body.remarks === "string") {
+      target.remarks = sanitizeText(body.remarks).slice(0, 500);
+    }
+    if (body.familyMembersCount !== void 0) {
+      target.familyMembersCount = Math.max(1, Math.min(30, Number(body.familyMembersCount) || 1));
+    }
+    if (Array.isArray(body.documentsChecklist)) {
+      target.documentsChecklist = body.documentsChecklist.filter((item) => Boolean(item && typeof item === "object")).map((item) => ({
+        key: sanitizeText(String(item.key || "doc")).slice(0, 64),
+        label: sanitizeText(String(item.label || "Document")).slice(0, 120),
+        required: Boolean(item.required),
+        verified: Boolean(item.verified),
+        referenceNo: item.referenceNo ? sanitizeText(String(item.referenceNo)).slice(0, 80) : void 0,
+        note: item.note ? sanitizeText(String(item.note)).slice(0, 200) : void 0,
+        verifiedBy: item.verified ? actor.userId : void 0,
+        verifiedAt: item.verified ? now : void 0
+      }));
+    }
+    target.updatedAt = now;
+    target.auditTrail.push({
+      timestamp: now,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: "CASE_UPDATED",
+      note: "Updated beneficiary details or verification checklist"
+    });
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `annapurnaCases/${target.caseId}`,
+        () => syncAnnapurnaCaseToFirebase(target)
+      );
+    } catch (err) {
+      Object.assign(target, prevSnapshot);
+      logSafeFirestoreSyncError(`PATCH /api/annapurna/cases/${target.caseId}`, err);
+      return fail8(res, "Failed to save Annapurna case updates to Firestore.", 503);
+    }
+    onPersistRuntime?.();
+    return ok8(res, target, `Case ${target.caseId} updated.`);
+  });
+}
+
 // server/persistence.ts
 function isDiskPersistenceEnabled() {
   return false;
@@ -76528,6 +77236,7 @@ function exportRuntimeStoresSnapshot(erpStore, phase03Store, opts = {}) {
     docSequence: phase03Store.docSequence.exportState(),
     phase03: phase03Store.exportSnapshot(),
     ...opts.cscStore ? { csc: opts.cscStore.exportSnapshot() } : {},
+    ...opts.annapurnaStore ? { annapurna: opts.annapurnaStore.exportSnapshot() } : {},
     ...opts.financeStore ? { finance: opts.financeStore.exportSnapshot() } : {},
     ...opts.reportStore ? { reports: opts.reportStore.exportSnapshot() } : {},
     ...opts.phase08Store ? { phase08: opts.phase08Store.exportSnapshot() } : {},
@@ -76590,6 +77299,9 @@ function applyRuntimeSnapshotToStores(parsed, erpStore, phase03Store, opts = {})
   if (opts.cscStore && parsed.csc) {
     opts.cscStore.hydrateSnapshot(parsed.csc);
   }
+  if (opts.annapurnaStore && parsed.annapurna) {
+    opts.annapurnaStore.hydrateSnapshot(parsed.annapurna);
+  }
   if (opts.financeStore && parsed.finance) {
     opts.financeStore.hydrateSnapshot(parsed.finance);
   }
@@ -76614,7 +77326,7 @@ function saveRuntimeStoresToDisk(_erpStore, _phase03Store, _filePathOrExtra) {
 // server/app.ts
 var SESSION_COOKIE = "mun_session";
 var CSRF_COOKIE = "mun_csrf";
-function getClientIp5(req) {
+function getClientIp6(req) {
   const fwd = req.headers["x-forwarded-for"];
   if (typeof fwd === "string" && fwd.length > 0) {
     return fwd.split(",")[0].trim();
@@ -76662,6 +77374,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   const financeStore = options.financeStore ?? new FinanceStore(store, phase03Store, erpStore);
   const reportStore = options.reportStore ?? new ReportStore();
   const cscStore = options.cscStore ?? new CscStore();
+  const annapurnaStore = options.annapurnaStore ?? new AnnapurnaStore();
   const reportDataEngine = new ReportDataEngine(
     store,
     phase03Store,
@@ -76682,6 +77395,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     {
       hydratePhase03: !options.phase03Store,
       cscStore: options.cscStore ? void 0 : cscStore,
+      annapurnaStore: options.annapurnaStore ? void 0 : annapurnaStore,
       financeStore: options.financeStore ? void 0 : financeStore,
       reportStore: options.reportStore ? void 0 : reportStore,
       phase08Store: options.phase08Store ? void 0 : phase08Store,
@@ -76716,6 +77430,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     runtimeSavedAt = (/* @__PURE__ */ new Date()).toISOString();
     const extraOpts = {
       cscStore,
+      annapurnaStore,
       financeStore,
       reportStore,
       phase08Store,
@@ -76733,6 +77448,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   };
   const backupScheduler = new BackupSchedulerService(phase08Store);
   app.locals.cscStore = cscStore;
+  app.locals.annapurnaStore = annapurnaStore;
   store.setExternalPermissionResolver((userId, customRoleCode) => {
     const merged = {};
     if (customRoleCode) {
@@ -76840,6 +77556,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         "/api/appointments",
         "/api/public/appointments/",
         "/api/csc/",
+        "/api/annapurna/",
         "/api/finance/",
         "/api/v1/employees",
         "/api/v1/attendance",
@@ -76967,27 +77684,26 @@ function createApp(store = new SecurityStore(), options = {}) {
             hydrateBranchesFromFirebase(phase03Store),
             hydrateNotificationsFromFirebase(erpStore),
             hydrateRewardsFromFirebase(erpStore),
-            hydrateBranchesFromFirebase(phase03Store),
-            hydrateNotificationsFromFirebase(erpStore),
-            hydrateRewardsFromFirebase(erpStore),
+            hydrateAnnapurnaCasesFromFirebase(annapurnaStore),
             !firebaseRuntimeHydrationAttempted && isServerCold() ? (async () => {
               firebaseRuntimeHydrationAttempted = true;
               const fbSnap = await hydrateFullRuntimeSnapshotFromFirebase();
               if (fbSnap && typeof fbSnap === "object") {
-                const ok8 = applyRuntimeSnapshotToStores(
+                const ok9 = applyRuntimeSnapshotToStores(
                   fbSnap,
                   options.erpStore ? null : erpStore,
                   phase03Store,
                   {
                     hydratePhase03: !options.phase03Store,
                     cscStore: options.cscStore ? void 0 : cscStore,
+                    annapurnaStore: options.annapurnaStore ? void 0 : annapurnaStore,
                     financeStore: options.financeStore ? void 0 : financeStore,
                     reportStore: options.reportStore ? void 0 : reportStore,
                     phase08Store: options.phase08Store ? void 0 : phase08Store,
                     qaStore: options.qaStore ? void 0 : qaStore
                   }
                 );
-                if (ok8) {
+                if (ok9) {
                   wasHydratedOnBoot = true;
                   runtimeWarm = true;
                   runtimeRevision = Math.max(1, Number(fbSnap.revision || 1));
@@ -77011,7 +77727,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   const authRateLimiter = (req, res, next) => {
     if (!enableRateLimit) return next();
     const isCaptchaFetch = req.method === "GET" && req.path === "/api/auth/captcha";
-    const key = `${isCaptchaFetch ? "captcha" : "auth"}:${getClientIp5(req)}`;
+    const key = `${isCaptchaFetch ? "captcha" : "auth"}:${getClientIp6(req)}`;
     const limit = isCaptchaFetch ? Math.max(120, maxAuthReqs * 3) : maxAuthReqs;
     const now = Date.now();
     const bucket = store.rateLimitBuckets.get(key);
@@ -77052,7 +77768,7 @@ function createApp(store = new SecurityStore(), options = {}) {
               tokenHash,
               userId: parsed.u,
               role: resolvedRole,
-              ipAddress: getClientIp5(req),
+              ipAddress: getClientIp6(req),
               deviceInfo: getDeviceInfo(req),
               deviceId: parsed.di,
               lastActiveAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -77083,7 +77799,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: session.userId,
         eventType: "SESSION_EXPIRED",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Session ${session.id} expired (${session.rememberMe ? "240-min Remember Me limit" : "standard window"} reached).`
       });
@@ -77096,7 +77812,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: session.userId,
         eventType: "SESSION_EXPIRED",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Session ${session.id} expired due to inactivity.`
       });
@@ -77214,7 +77930,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: user.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${user.role} access to ${mod}.${perm} (${req.method} ${req.path}).`
       });
@@ -77233,7 +77949,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         recordId: `${mod}.${perm}`,
         beforeValues: null,
         afterValues: { blocked: true, method: req.method, path: req.path },
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         actionResult: "BLOCKED"
       });
@@ -77269,10 +77985,10 @@ function createApp(store = new SecurityStore(), options = {}) {
     ]);
   };
   const readLiveBuildManifest = () => {
-    const manifestPath = import_node_path9.default.resolve(process.cwd(), "dist", "version.json");
+    const manifestPath = import_node_path8.default.resolve(process.cwd(), "dist", "version.json");
     try {
-      if (import_node_fs9.default.existsSync(manifestPath)) {
-        const parsed = JSON.parse(import_node_fs9.default.readFileSync(manifestPath, "utf8"));
+      if (import_node_fs8.default.existsSync(manifestPath)) {
+        const parsed = JSON.parse(import_node_fs8.default.readFileSync(manifestPath, "utf8"));
         if (parsed.version && parsed.buildId) {
           return {
             version: parsed.version,
@@ -77288,7 +78004,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     let baseVersion = "1.1.0";
     try {
       const pkg = JSON.parse(
-        import_node_fs9.default.readFileSync(import_node_path9.default.resolve(process.cwd(), "package.json"), "utf8")
+        import_node_fs8.default.readFileSync(import_node_path8.default.resolve(process.cwd(), "package.json"), "utf8")
       );
       if (pkg.version && pkg.version !== "0.0.0") {
         baseVersion = pkg.version;
@@ -77315,9 +78031,9 @@ function createApp(store = new SecurityStore(), options = {}) {
     let appletProjectId = "";
     let appletDbId = "(default)";
     try {
-      const cfgPath = import_node_path9.default.resolve(process.cwd(), "firebase-applet-config.json");
-      if (import_node_fs9.default.existsSync(cfgPath)) {
-        const parsed = JSON.parse(import_node_fs9.default.readFileSync(cfgPath, "utf8"));
+      const cfgPath = import_node_path8.default.resolve(process.cwd(), "firebase-applet-config.json");
+      if (import_node_fs8.default.existsSync(cfgPath)) {
+        const parsed = JSON.parse(import_node_fs8.default.readFileSync(cfgPath, "utf8"));
         appletProjectId = String(parsed.projectId || "").trim();
         appletDbId = String(parsed.firestoreDatabaseId || "(default)").trim() || "(default)";
       }
@@ -77363,6 +78079,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     }
     const rawSnapshot = exportRuntimeStoresSnapshot(erpStore, phase03Store, {
       cscStore,
+      annapurnaStore,
       financeStore,
       reportStore,
       phase08Store,
@@ -77411,6 +78128,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       {
         hydratePhase03: !options.phase03Store,
         cscStore: options.cscStore ? void 0 : cscStore,
+        annapurnaStore: options.annapurnaStore ? void 0 : annapurnaStore,
         financeStore: options.financeStore ? void 0 : financeStore,
         reportStore: options.reportStore ? void 0 : reportStore,
         phase08Store: options.phase08Store ? void 0 : phase08Store,
@@ -77431,7 +78149,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       actorUserId: actor.userId,
       eventType: "SYSTEM_RUNTIME_RESTORE",
       result: "SUCCESS",
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp6(req),
       deviceInfo: getDeviceInfo(req),
       summary: `Auto-restored cold server runtime snapshot (rev=${runtimeRevision}, customers=${erpStore.customers.length}, apps=${erpStore.applications.length}, cscOrders=${cscStore.orders.length}, vouchers=${financeStore.vouchers.length}).`
     });
@@ -77465,7 +78183,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     requirePermission,
     setSessionCookies,
     clearSessionCookies,
-    getClientIp: getClientIp5,
+    getClientIp: getClientIp6,
     getDeviceInfo,
     apiSuccess,
     apiError,
@@ -77546,7 +78264,7 @@ function createApp(store = new SecurityStore(), options = {}) {
             actorUserId: actor.userId,
             eventType: "UNAUTHORIZED_ACCESS",
             result: "BLOCKED",
-            ipAddress: getClientIp5(req),
+            ipAddress: getClientIp6(req),
             deviceInfo: getDeviceInfo(req),
             summary: `Manager ${actor.userId} blocked from creating ${targetRole} account.`
           });
@@ -77558,7 +78276,7 @@ function createApp(store = new SecurityStore(), options = {}) {
             actorUserId: actor.userId,
             eventType: "UNAUTHORIZED_ACCESS",
             result: "BLOCKED",
-            ipAddress: getClientIp5(req),
+            ipAddress: getClientIp6(req),
             deviceInfo: getDeviceInfo(req),
             summary: `Staff ${actor.userId} blocked from creating ${targetRole} account.`
           });
@@ -77651,7 +78369,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           targetType: "registration_request",
           targetId: requestRecord.requestId,
           details: `Manager submitted STAFF registration request for ${requestRecord.applicantName}.`,
-          ipAddress: getClientIp5(req)
+          ipAddress: getClientIp6(req)
         });
         store.addPhase02Notification({
           triggerType: "STAFF_REGISTRATION_PENDING",
@@ -77731,14 +78449,14 @@ function createApp(store = new SecurityStore(), options = {}) {
         targetType: "user",
         targetId: newUser.userId,
         details: `Provisioned ${newUser.role} account ${newUser.userId} (${newUser.fullName}, ${resolvedDept}).`,
-        ipAddress: getClientIp5(req)
+        ipAddress: getClientIp6(req)
       });
       store.addSecurityLog({
         actorUserId: actor.userId,
         targetUserId: newUser.userId,
         eventType: "USER_CREATED",
         result: "SUCCESS",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Admin created ${newUser.role} account ${newUser.userId} in ${resolvedDept}.`
       });
@@ -77845,14 +78563,14 @@ function createApp(store = new SecurityStore(), options = {}) {
       targetType: "user",
       targetId: target.userId,
       details: `Updated profile details for ${target.userId}.`,
-      ipAddress: getClientIp5(req)
+      ipAddress: getClientIp6(req)
     });
     store.addSecurityLog({
       actorUserId: actor.userId,
       targetUserId: target.userId,
       eventType: "PROFILE_UPDATED",
       result: "SUCCESS",
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp6(req),
       deviceInfo: getDeviceInfo(req),
       summary: `Profile details updated for ${target.userId}.`
     });
@@ -78002,7 +78720,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       targetUserId: target.userId,
       eventType: "PASSWORD_CHANGED",
       result: "SUCCESS",
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp6(req),
       deviceInfo: getDeviceInfo(req),
       summary: `${revokeCurrentSession ? "Mandatory first-login password updated; all active sessions signed out for fresh login." : "User updated account password; other active sessions revoked."}${normalizedFbSyncStatus !== "UNSPECIFIED" ? ` (FirebaseAuth: ${normalizedFbSyncStatus})` : ""}`
     });
@@ -78021,7 +78739,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       recordId: target.userId,
       beforeValues: null,
       afterValues: { passwordChangedAt: target.passwordChangedAt, revokeCurrentSession },
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp6(req),
       deviceInfo: getDeviceInfo(req),
       actionResult: "SUCCESS"
     });
@@ -78154,14 +78872,14 @@ function createApp(store = new SecurityStore(), options = {}) {
         targetType: "user",
         targetId: target.userId,
         details: `Admin set new password for ${target.userId} (mustChangePassword=${target.mustChangePassword}, revokedSessions=${revokedSessions}).`,
-        ipAddress: getClientIp5(req)
+        ipAddress: getClientIp6(req)
       });
       store.addSecurityLog({
         actorUserId: actor.userId,
         targetUserId: target.userId,
         eventType: "PASSWORD_RESET",
         result: "SUCCESS",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Admin ${actor.userId} set password for ${target.userId}; ${revokedSessions} session(s) revoked.`
       });
@@ -78184,7 +78902,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           mustChangePassword: target.mustChangePassword,
           revokedSessions
         },
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         actionResult: "SUCCESS"
       });
@@ -78219,7 +78937,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           targetUserId: target.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp5(req),
+          ipAddress: getClientIp6(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked attempt to alter protected Master Admin account ${target.userId}.`
         });
@@ -78261,7 +78979,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         targetUserId: target.userId,
         eventType: "ACCOUNT_STATUS_CHANGED",
         result: "SUCCESS",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Changed ${target.userId} status from ${prevStatus} to ${nextStatus}.`
       });
@@ -78271,7 +78989,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         targetType: "user",
         targetId: target.userId,
         details: `Status transition: ${prevStatus} -> ${nextStatus}`,
-        ipAddress: getClientIp5(req)
+        ipAddress: getClientIp6(req)
       });
       phase08Store.recordBeforeAfterAudit({
         userId: actor.userId,
@@ -78281,7 +78999,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         recordId: target.userId,
         beforeValues: { status: prevStatus },
         afterValues: { status: nextStatus },
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         actionResult: "SUCCESS"
       });
@@ -78309,7 +79027,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           targetUserId: target.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp5(req),
+          ipAddress: getClientIp6(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked deletion attempt on protected core account ${target.userId}.`
         });
@@ -78335,7 +79053,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         targetUserId: target.userId,
         eventType: "ACCOUNT_STATUS_CHANGED",
         result: "SUCCESS",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Admin deactivated user ${target.userId} (previous: ${prev}).`
       });
@@ -78361,7 +79079,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       targetType: "user",
       targetId: target.userId,
       details: "Authorized admin decrypted masked Aadhaar record (value omitted from log).",
-      ipAddress: getClientIp5(req)
+      ipAddress: getClientIp6(req)
     });
     return apiSuccess(res, {
       userId: target.userId,
@@ -78406,7 +79124,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} from submitting staff onboarding registration.`
       });
@@ -78514,7 +79232,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       targetType: "registration_request",
       targetId: record.requestId,
       details: `${actor.role} ${actor.userId} submitted staff registration request for ${record.applicantName}.`,
-      ipAddress: getClientIp5(req)
+      ipAddress: getClientIp6(req)
     });
     store.addPhase02Notification({
       triggerType: "STAFF_REGISTRATION_PENDING",
@@ -78618,7 +79336,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         targetType: "registration_request",
         targetId: reqRecord.requestId,
         details: `Approved ${reqRecord.requestId}; issued User ID ${issuedUserId} for ${reqRecord.applicantName}.`,
-        ipAddress: getClientIp5(req)
+        ipAddress: getClientIp6(req)
       });
       store.addPhase02Notification({
         triggerType: "STAFF_ACCOUNT_CREATED",
@@ -78681,7 +79399,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         targetType: "registration_request",
         targetId: reqRecord.requestId,
         details: `${mode} on ${reqRecord.requestId}: ${notes}`,
-        ipAddress: getClientIp5(req)
+        ipAddress: getClientIp6(req)
       });
       return apiSuccess(
         res,
@@ -78718,7 +79436,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           actorUserId: actor.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp5(req),
+          ipAddress: getClientIp6(req),
           deviceInfo: getDeviceInfo(req),
           summary: `${actor.role} attempted unauthorized permission modification.`
         });
@@ -78735,7 +79453,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           targetUserId: target.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp5(req),
+          ipAddress: getClientIp6(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked attempt to alter protected Master Admin permissions on ${target.userId}.`
         });
@@ -78779,7 +79497,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           targetUserId: target.userId,
           eventType: "PERMISSION_CHANGED",
           result: "SUCCESS",
-          ipAddress: getClientIp5(req),
+          ipAddress: getClientIp6(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Updated ${changedCount} permission(s) for ${target.userId}.`
         });
@@ -78789,7 +79507,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           targetType: "user",
           targetId: target.userId,
           details: `Modified ${changedCount} permission override(s) on ${target.userId}.`,
-          ipAddress: getClientIp5(req)
+          ipAddress: getClientIp6(req)
         });
         const after = store.getEffectivePermissions(target);
         const beforeDiff = {};
@@ -78808,7 +79526,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           recordId: target.userId,
           beforeValues: beforeDiff,
           afterValues: afterDiff,
-          ipAddress: getClientIp5(req),
+          ipAddress: getClientIp6(req),
           deviceInfo: getDeviceInfo(req),
           actionResult: "SUCCESS"
         });
@@ -78888,7 +79606,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       targetUserId: targetSession.userId,
       eventType: "SESSION_REVOKED",
       result: "SUCCESS",
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp6(req),
       deviceInfo: getDeviceInfo(req),
       summary: `Revoked session ${targetSession.id} for ${targetSession.userId}.`
     });
@@ -78954,7 +79672,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `${actor.role} attempted unauthorized Admin manager-service assignment.`
       });
@@ -79023,7 +79741,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} from Manager Staff-service request endpoint.`
       });
@@ -79064,7 +79782,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} from approving/rejecting Staff service request ${req.params.code}.`
       });
@@ -79135,7 +79853,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} executing ${serviceId}.${permission}: ${check2.reason}`
       });
@@ -79219,6 +79937,12 @@ function createApp(store = new SecurityStore(), options = {}) {
     erpStore,
     () => persistRuntimeState()
   );
+  registerAnnapurnaRoutes(app, store, annapurnaStore, requireAuth, {
+    erpStore,
+    cscStore,
+    phase08Store,
+    onPersistRuntime: () => persistRuntimeState()
+  });
   registerPhase08Routes(app, store, phase08Store, backupScheduler, requireAuth, persistSecurityState);
   const firebaseBackupOrchestrator = options.firebaseBackupOrchestrator ?? new BackupOrchestrator();
   if (process.env.NODE_ENV !== "test" && options.enableBackupScheduler !== false) {
@@ -79255,6 +79979,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       cscStore.purgeDemoRecords();
     } else {
       cscStore.purgeOperationalRecords();
+      annapurnaStore.purgeOperationalRecords();
     }
     financeStore.purgeDemoData(demoOnly);
     runtimePurgedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -79265,7 +79990,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       actorUserId: actor.userId,
       eventType: "SENSITIVE_ACTION",
       result: "SUCCESS",
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp6(req),
       deviceInfo: getDeviceInfo(req),
       summary: `Executed ${demoOnly ? "selective demo-only" : "full"} data purge (Firebase Admin executed=${fbResult.executed}, deletedDocs=${fbResult.deletedDocs}).`
     });

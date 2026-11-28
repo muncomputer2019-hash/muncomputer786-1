@@ -118,6 +118,7 @@ const ICON_MAP: Record<PageKey, React.ComponentType<{ className?: string }>> = {
   'csc-grievances': MessageSquareWarning,
   'csc-schemes': Landmark,
   'csc-operators': UserCog,
+  'annapurna-yojana': ClipboardCheck,
   'customer-portal': UserSquare2,
   feedback: Star,
 };

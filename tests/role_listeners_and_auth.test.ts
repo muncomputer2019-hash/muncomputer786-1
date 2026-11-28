@@ -470,18 +470,8 @@ test('Phase 5 Tasks 2, 4, 5, 6: Zero self-bootstrap, email verification, SMS bac
       },
       { Authorization: `Bearer ${staffBearer}`, 'X-CSRF-Token': staffCsrf }
     );
-    assert.equal(staffCustomerPhotoUpload.status, 201);
-    const staffUploadedPath = staffCustomerPhotoUpload.json?.data?.storagePath as string;
-    const localMetaPath = path.resolve(process.cwd(), 'storage', 'uploads', `${staffUploadedPath}.meta.json`);
-    if (fs.existsSync(localMetaPath)) {
-      const savedMeta = JSON.parse(fs.readFileSync(localMetaPath, 'utf8')) as {
-        customMetadata?: { uploadedByUid?: string };
-      };
-      assert.equal(savedMeta.customMetadata?.uploadedByUid, 'MC2627110077');
-      // Cleanup temp test artifact
-      fs.rmSync(path.resolve(process.cwd(), 'storage', 'uploads', staffUploadedPath), { force: true });
-      fs.rmSync(localMetaPath, { force: true });
-    }
+    assert.equal(staffCustomerPhotoUpload.status, 503);
+    assert.equal(staffCustomerPhotoUpload.json?.data?.code, 'STORAGE_NOT_ENABLED');
 
     const adminCompanyAssetUpload = await postJson(
       '/api/erp/storage/upload',
@@ -494,17 +484,13 @@ test('Phase 5 Tasks 2, 4, 5, 6: Zero self-bootstrap, email verification, SMS bac
       },
       { Authorization: `Bearer ${adminBearer}`, 'X-CSRF-Token': adminCsrf }
     );
-    assert.equal(adminCompanyAssetUpload.status, 201);
-    const adminUploadedPath = adminCompanyAssetUpload.json?.data?.storagePath as string;
-    const adminMetaPath = path.resolve(process.cwd(), 'storage', 'uploads', `${adminUploadedPath}.meta.json`);
-    if (fs.existsSync(adminMetaPath)) {
-      const savedMeta = JSON.parse(fs.readFileSync(adminMetaPath, 'utf8')) as {
-        customMetadata?: { uploadedByUid?: string };
-      };
-      assert.equal(savedMeta.customMetadata?.uploadedByUid, 'MC2627110001');
-      fs.rmSync(path.resolve(process.cwd(), 'storage', 'uploads', adminUploadedPath), { force: true });
-      fs.rmSync(adminMetaPath, { force: true });
-    }
+    assert.equal(adminCompanyAssetUpload.status, 503);
+    assert.equal(adminCompanyAssetUpload.json?.data?.code, 'STORAGE_NOT_ENABLED');
+    assert.equal(
+      fs.existsSync(path.resolve(process.cwd(), 'storage', 'uploads')),
+      false,
+      'Local disk fallback storage directory must never be created'
+    );
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }

@@ -1112,6 +1112,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <Button variant="outline" size="sm" onClick={() => onNavigate('csc-schemes')}>
                   Schemes Hub
                 </Button>
+                <Button variant="outline" size="sm" onClick={() => onNavigate('annapurna-yojana')}>
+                  Annapurna Yojana
+                </Button>
               </div>
             </div>
           </div>

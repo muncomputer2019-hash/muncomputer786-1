@@ -491,10 +491,56 @@ export const CustomerFeedbackPage: React.FC<CustomerFeedbackPageProps> = ({
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => onShowToast('info', 'Export Triggered', 'Feedback report exported successfully.')}
+                  onClick={() => {
+                    if (filteredFeedbacks.length === 0) {
+                      onShowToast('info', 'Nothing to Export', 'No feedback records match the current filter.');
+                      return;
+                    }
+                    const headers = [
+                      'Feedback No',
+                      'Customer Name',
+                      'Mobile',
+                      'Service Name',
+                      'Rating',
+                      'Reviewed',
+                      'Testimonial Consent',
+                      'Comments',
+                      'Created At',
+                    ];
+                    const escapeCsv = (val: unknown) =>
+                      `"${String(val ?? '').replace(/"/g, '""')}"`;
+                    const lines = [
+                      headers.map(escapeCsv).join(','),
+                      ...filteredFeedbacks.map((f) =>
+                        [
+                          f.feedbackNo,
+                          f.customerName,
+                          f.mobile,
+                          f.serviceName,
+                          f.rating,
+                          f.reviewed ? 'Reviewed' : 'Pending',
+                          f.testimonialConsent ? 'Yes' : 'No',
+                          f.comments,
+                          f.createdAt,
+                        ]
+                          .map(escapeCsv)
+                          .join(',')
+                      ),
+                    ];
+                    const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `mun_feedback_export_${new Date().toISOString().slice(0, 10)}.csv`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                    onShowToast('success', 'CSV Exported', `Downloaded ${filteredFeedbacks.length} feedback records.`);
+                  }}
                   icon={<Download className="h-3.5 w-3.5" />}
                 >
-                  Export
+                  Export CSV
                 </Button>
               </div>
             </div>

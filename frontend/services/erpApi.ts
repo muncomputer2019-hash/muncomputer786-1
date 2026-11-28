@@ -855,6 +855,18 @@ export const erpApi = {
       body: JSON.stringify(payload),
     }),
 
+  markNotificationRead: (id: string | number) =>
+    securityRequest<{ id: string; isRead: boolean; readAt: string }>(
+      `/api/erp/notifications/${encodeURIComponent(String(id))}/read`,
+      { method: 'PATCH', body: '{}' }
+    ),
+
+  markAllNotificationsRead: () =>
+    securityRequest<{ updatedCount: number; readAt: string }>(
+      '/api/erp/notifications/mark-all-read',
+      { method: 'POST', body: '{}' }
+    ),
+
   getReportsSummary: () =>
     securityRequest<{
       totalApplications: number;

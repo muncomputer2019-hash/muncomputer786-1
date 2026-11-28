@@ -296,6 +296,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 </label>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   required
                   value={newResetPassword}
                   onChange={(e) => setNewResetPassword(e.target.value)}
@@ -309,6 +310,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 </label>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   required
                   value={confirmNewResetPassword}
                   onChange={(e) => setConfirmNewResetPassword(e.target.value)}

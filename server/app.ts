@@ -38,6 +38,7 @@ import {
   fetchFirestoreUserDocWithIdToken,
   FirestorePersistenceError,
   getResolvedFirebaseAdminConfig,
+  hydrateAnnapurnaCasesFromFirebase,
   hydrateAppointmentSettingsFromFirebase,
   hydrateAppointmentsFromFirebase,
   hydrateAuthStateFromFirebase,
@@ -92,6 +93,8 @@ import { QaStore } from './phase09/qaStore.js';
 import { registerQaRoutes } from './phase09/qaRoutes.js';
 import { CscStore } from './cscStore.js';
 import { registerCscRoutes } from './cscRoutes.js';
+import { AnnapurnaStore } from './annapurnaStore.js';
+import { registerAnnapurnaRoutes } from './annapurnaRoutes.js';
 import {
   applyRuntimeSnapshotToStores,
   exportRuntimeStoresSnapshot,
@@ -122,6 +125,7 @@ export interface CreateAppOptions {
   firebaseBackupOrchestrator?: BackupOrchestrator;
   qaStore?: QaStore;
   cscStore?: CscStore;
+  annapurnaStore?: AnnapurnaStore;
   enableReportScheduler?: boolean;
   enableBackupScheduler?: boolean;
   verifyFirebaseToken?: (
@@ -201,6 +205,7 @@ export function createApp(
   const financeStore = options.financeStore ?? new FinanceStore(store, phase03Store, erpStore);
   const reportStore = options.reportStore ?? new ReportStore();
   const cscStore = options.cscStore ?? new CscStore();
+  const annapurnaStore = options.annapurnaStore ?? new AnnapurnaStore();
   const reportDataEngine = new ReportDataEngine(
     store,
     phase03Store,
@@ -224,6 +229,7 @@ export function createApp(
     {
       hydratePhase03: !options.phase03Store,
       cscStore: options.cscStore ? undefined : cscStore,
+      annapurnaStore: options.annapurnaStore ? undefined : annapurnaStore,
       financeStore: options.financeStore ? undefined : financeStore,
       reportStore: options.reportStore ? undefined : reportStore,
       phase08Store: options.phase08Store ? undefined : phase08Store,
@@ -262,6 +268,7 @@ export function createApp(
     runtimeSavedAt = new Date().toISOString();
     const extraOpts = {
       cscStore,
+      annapurnaStore,
       financeStore,
       reportStore,
       phase08Store,
@@ -279,6 +286,7 @@ export function createApp(
   };
   const backupScheduler = new BackupSchedulerService(phase08Store);
   app.locals.cscStore = cscStore;
+  app.locals.annapurnaStore = annapurnaStore;
 
   // Merge Phase 08 Custom Role & Active Temporary Permissions into SecurityStore
   store.setExternalPermissionResolver((userId, customRoleCode) => {
@@ -403,6 +411,7 @@ export function createApp(
           '/api/appointments',
           '/api/public/appointments/',
           '/api/csc/',
+          '/api/annapurna/',
           '/api/finance/',
           '/api/v1/employees',
           '/api/v1/attendance',
@@ -547,9 +556,7 @@ export function createApp(
             hydrateBranchesFromFirebase(phase03Store),
             hydrateNotificationsFromFirebase(erpStore),
             hydrateRewardsFromFirebase(erpStore),
-            hydrateBranchesFromFirebase(phase03Store),
-            hydrateNotificationsFromFirebase(erpStore),
-            hydrateRewardsFromFirebase(erpStore),
+            hydrateAnnapurnaCasesFromFirebase(annapurnaStore),
             (!firebaseRuntimeHydrationAttempted && isServerCold()
               ? (async () => {
                   firebaseRuntimeHydrationAttempted = true;
@@ -562,6 +569,7 @@ export function createApp(
                       {
                         hydratePhase03: !options.phase03Store,
                         cscStore: options.cscStore ? undefined : cscStore,
+                        annapurnaStore: options.annapurnaStore ? undefined : annapurnaStore,
                         financeStore: options.financeStore ? undefined : financeStore,
                         reportStore: options.reportStore ? undefined : reportStore,
                         phase08Store: options.phase08Store ? undefined : phase08Store,
@@ -1076,6 +1084,7 @@ export function createApp(
     }
     const rawSnapshot = exportRuntimeStoresSnapshot(erpStore, phase03Store, {
       cscStore,
+      annapurnaStore,
       financeStore,
       reportStore,
       phase08Store,
@@ -1131,6 +1140,7 @@ export function createApp(
       {
         hydratePhase03: !options.phase03Store,
         cscStore: options.cscStore ? undefined : cscStore,
+        annapurnaStore: options.annapurnaStore ? undefined : annapurnaStore,
         financeStore: options.financeStore ? undefined : financeStore,
         reportStore: options.reportStore ? undefined : reportStore,
         phase08Store: options.phase08Store ? undefined : phase08Store,
@@ -3177,6 +3187,16 @@ export function createApp(
   );
 
   // ==========================================================================
+  // ANNAPURNA YOJANA CASE MANAGEMENT MODULE
+  // ==========================================================================
+  registerAnnapurnaRoutes(app, store, annapurnaStore, requireAuth, {
+    erpStore,
+    cscStore,
+    phase08Store,
+    onPersistRuntime: () => persistRuntimeState(),
+  });
+
+  // ==========================================================================
   // PHASE 08: ENTERPRISE SECURITY, BACKUP, DISASTER RECOVERY & DATA PROTECTION
   // ==========================================================================
   registerPhase08Routes(app, store, phase08Store, backupScheduler, requireAuth, persistSecurityState);
@@ -3223,6 +3243,7 @@ export function createApp(
       cscStore.purgeDemoRecords();
     } else {
       cscStore.purgeOperationalRecords();
+      annapurnaStore.purgeOperationalRecords();
     }
     financeStore.purgeDemoData(demoOnly);
     runtimePurgedAt = new Date().toISOString();

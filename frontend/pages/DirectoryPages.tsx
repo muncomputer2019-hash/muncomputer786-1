@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { Plus, Search, Check } from 'lucide-react';
+import { Bell, Plus, Search, Check, Send } from 'lucide-react';
 import {
   ApplicationRecord,
   CustomerRecord,
+  ErpNotificationDispatchItem,
   NotificationItem,
   TransactionRecord,
 } from '../modules/types';
@@ -338,41 +339,242 @@ export const TransactionsPage: React.FC<{ transactions: TransactionRecord[] }> =
 /* ---------------- Notifications Center ---------------- */
 export const NotificationsPage: React.FC<{
   notifications: NotificationItem[];
-  liveDispatches?: Array<{
-    id: number;
-    applicationNo?: string;
+  liveDispatches?: Array<
+    ErpNotificationDispatchItem & {
+      isRead?: boolean;
+      readAt?: string | null;
+      notificationId?: string;
+    }
+  >;
+  customers?: CustomerRecord[];
+  currentUserRole?: string;
+  onMarkAllRead: () => void | Promise<void>;
+  onMarkNotificationRead?: (id: number) => void | Promise<void>;
+  onDispatchNotification?: (payload: {
     customerId: string;
-    channel: string;
+    channel: 'DASHBOARD' | 'SMS' | 'EMAIL_SMTP' | 'WHATSAPP';
     eventKey: string;
-    recipient: string;
+    consentCategory: string;
     messagePreview: string;
-    consentGranted: boolean;
-    status: string;
-    statusReason: string;
-    createdAt: string;
-  }>;
-  onMarkAllRead: () => void;
-}> = ({ notifications, liveDispatches = [], onMarkAllRead }) => {
+  }) => Promise<void>;
+}> = ({
+  notifications,
+  liveDispatches = [],
+  customers = [],
+  currentUserRole = 'STAFF',
+  onMarkAllRead,
+  onMarkNotificationRead,
+  onDispatchNotification,
+}) => {
+  const [filterMode, setFilterMode] = useState<'ALL' | 'UNREAD'>('ALL');
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [customerId, setCustomerId] = useState(() => customers[0]?.customerCode || '');
+  const [channel, setChannel] = useState<'DASHBOARD' | 'SMS' | 'EMAIL_SMTP' | 'WHATSAPP'>('DASHBOARD');
+  const [eventKey, setEventKey] = useState('APPLICATION_STATUS_UPDATE');
+  const [consentCategory, setConsentCategory] = useState('STATUS_UPDATE_CONSENT');
+  const [messagePreview, setMessagePreview] = useState('');
+
+  const canSend =
+    Boolean(onDispatchNotification) &&
+    ['ADMIN', 'MANAGER', 'STAFF'].includes(String(currentUserRole).toUpperCase());
+
+  const filteredNotifications = useMemo(
+    () => (filterMode === 'UNREAD' ? notifications.filter((n) => !n.isRead) : notifications),
+    [filterMode, notifications]
+  );
+
+  const unreadCount = useMemo(
+    () => notifications.filter((n) => !n.isRead).length,
+    [notifications]
+  );
+
+  const handleSendSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onDispatchNotification) return;
+    const cleanCustomerId = customerId.trim() || customers[0]?.customerCode || '';
+    const cleanMsg = messagePreview.trim();
+    if (!cleanCustomerId || !cleanMsg) return;
+    setSending(true);
+    try {
+      await onDispatchNotification({
+        customerId: cleanCustomerId,
+        channel,
+        eventKey,
+        consentCategory,
+        messagePreview: cleanMsg,
+      });
+      setMessagePreview('');
+      setComposeOpen(false);
+    } finally {
+      setSending(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-bold text-neutral-950 dark:text-white">
             Notifications &amp; Consent-Gated Dispatches
           </h2>
           <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-            Internal dashboard alerts and external SMS/WhatsApp/Email dispatch status (strictly checked against Customer Consent &amp; Master Settings credentials)
+            Real-time Cloud Firestore dashboard alerts &amp; SMS/WhatsApp/Email logs ({unreadCount} unread)
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={onMarkAllRead}
-          icon={<Check className="h-3.5 w-3.5" />}
-        >
-          Mark All Read
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-md border border-neutral-200 dark:border-neutral-800 overflow-hidden text-xs">
+            <button
+              type="button"
+              onClick={() => setFilterMode('ALL')}
+              className={`px-3 py-1.5 font-medium cursor-pointer ${
+                filterMode === 'ALL'
+                  ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                  : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
+              }`}
+            >
+              All ({notifications.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('UNREAD')}
+              className={`px-3 py-1.5 font-medium cursor-pointer ${
+                filterMode === 'UNREAD'
+                  ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                  : 'bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-300'
+              }`}
+            >
+              Unread ({unreadCount})
+            </button>
+          </div>
+          {canSend && (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => setComposeOpen((prev) => !prev)}
+              icon={<Send className="h-3.5 w-3.5" />}
+            >
+              {composeOpen ? 'Close Dispatch Form' : 'Send Notification'}
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onMarkAllRead}
+            disabled={unreadCount === 0}
+            icon={<Check className="h-3.5 w-3.5" />}
+          >
+            Mark All Read
+          </Button>
+        </div>
       </div>
+
+      {canSend && composeOpen && (
+        <form
+          onSubmit={handleSendSubmit}
+          className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4 space-y-3 text-xs"
+        >
+          <div className="font-semibold text-neutral-950 dark:text-white flex items-center gap-2">
+            <Bell className="h-4 w-4" />
+            <span>Dispatch Consent-Gated Notification</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div>
+              <label className="block font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                Customer
+              </label>
+              {customers.length > 0 ? (
+                <select
+                  value={customerId || customers[0]?.customerCode || ''}
+                  onChange={(e) => setCustomerId(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                >
+                  {customers.map((c) => (
+                    <option key={c.customerCode} value={c.customerCode}>
+                      {c.customerCode} — {c.fullName}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={customerId}
+                  onChange={(e) => setCustomerId(e.target.value)}
+                  placeholder="MCC-2026-0001"
+                  required
+                  className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md font-mono"
+                />
+              )}
+            </div>
+            <div>
+              <label className="block font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                Channel
+              </label>
+              <select
+                value={channel}
+                onChange={(e) => {
+                  const next = e.target.value as typeof channel;
+                  setChannel(next);
+                  setConsentCategory(
+                    next === 'SMS'
+                      ? 'SMS_CONSENT'
+                      : next === 'WHATSAPP'
+                        ? 'WHATSAPP_CONSENT'
+                        : 'STATUS_UPDATE_CONSENT'
+                  );
+                }}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              >
+                <option value="DASHBOARD">Internal Dashboard Alert</option>
+                <option value="SMS">SMS Gateway (Consent-Gated)</option>
+                <option value="WHATSAPP">WhatsApp (Consent-Gated)</option>
+                <option value="EMAIL_SMTP">Email SMTP (Consent-Gated)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                Event Key
+              </label>
+              <select
+                value={eventKey}
+                onChange={(e) => setEventKey(e.target.value)}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              >
+                <option value="APPLICATION_STATUS_UPDATE">APPLICATION_STATUS_UPDATE</option>
+                <option value="PAYMENT_RECEIVED">PAYMENT_RECEIVED</option>
+                <option value="SERVICE_COMPLETED">SERVICE_COMPLETED</option>
+                <option value="SYSTEM_ALERT">SYSTEM_ALERT</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                Consent Check Category
+              </label>
+              <input
+                value={consentCategory}
+                onChange={(e) => setConsentCategory(e.target.value)}
+                className="w-full h-9 px-2.5 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md font-mono"
+              />
+            </div>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end">
+            <div className="flex-1">
+              <label className="block font-medium text-neutral-700 dark:text-neutral-300 mb-1">
+                Message Preview
+              </label>
+              <input
+                value={messagePreview}
+                onChange={(e) => setMessagePreview(e.target.value)}
+                placeholder="Enter customer alert or notification message..."
+                required
+                className="w-full h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md"
+              />
+            </div>
+            <Button type="submit" variant="primary" size="sm" loading={sending} icon={<Send className="h-3.5 w-3.5" />}>
+              Dispatch &amp; Persist
+            </Button>
+          </div>
+        </form>
+      )}
 
       {liveDispatches.length > 0 && (
         <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden">
@@ -389,15 +591,32 @@ export const NotificationsPage: React.FC<{
                     <span>{d.applicationNo || d.customerId}</span>
                     <span>·</span>
                     <span>Consent: {d.consentGranted ? 'Granted' : 'Not Granted'}</span>
+                    {d.isRead && (
+                      <>
+                        <span>·</span>
+                        <span className="text-emerald-700 dark:text-emerald-400">Read</span>
+                      </>
+                    )}
                   </div>
                   <div className="mt-1 text-sm font-medium text-neutral-950 dark:text-white">
                     {d.messagePreview}
                   </div>
                   <div className="mt-0.5 text-neutral-500">{d.statusReason}</div>
                 </div>
-                <span className="font-mono font-semibold text-xs text-neutral-900 dark:text-neutral-100">
-                  {d.status}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono font-semibold text-xs text-neutral-900 dark:text-neutral-100">
+                    {d.status}
+                  </span>
+                  {!d.isRead && onMarkNotificationRead && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => onMarkNotificationRead(d.id)}
+                    >
+                      Mark Read
+                    </Button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -405,25 +624,40 @@ export const NotificationsPage: React.FC<{
       )}
 
       <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg divide-y divide-neutral-100 dark:divide-neutral-800">
-        {notifications.map((n) => (
-          <div key={n.id} className="p-4 sm:p-5 flex items-start justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
-                <span className="font-medium text-neutral-700 dark:text-neutral-300">{n.category}</span>
-                <span aria-hidden="true">·</span>
-                <span>{n.createdAt}</span>
-                {!n.isRead && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-blue-800 dark:text-blue-400 font-semibold">Unread</span>
-                  </>
-                )}
-              </div>
-              <h3 className="mt-1 text-sm font-semibold text-neutral-950 dark:text-white">{n.title}</h3>
-              <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-300">{n.message}</p>
-            </div>
+        {filteredNotifications.length === 0 ? (
+          <div className="p-8 text-center text-xs text-neutral-500">
+            No {filterMode === 'UNREAD' ? 'unread ' : ''}notifications available.
           </div>
-        ))}
+        ) : (
+          filteredNotifications.map((n) => (
+            <div key={n.id} className="p-4 sm:p-5 flex items-start justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+                  <span className="font-medium text-neutral-700 dark:text-neutral-300">{n.category}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{n.createdAt}</span>
+                  {!n.isRead && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-blue-800 dark:text-blue-400 font-semibold">Unread</span>
+                    </>
+                  )}
+                </div>
+                <h3 className="mt-1 text-sm font-semibold text-neutral-950 dark:text-white">{n.title}</h3>
+                <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-300">{n.message}</p>
+              </div>
+              {!n.isRead && onMarkNotificationRead && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onMarkNotificationRead(n.id)}
+                >
+                  Mark Read
+                </Button>
+              )}
+            </div>
+          ))
+        )}
       </div>
     </div>
   );

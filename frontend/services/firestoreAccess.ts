@@ -59,6 +59,7 @@ export type FirestoreListenerResource =
   | 'cscServiceOverrides'
   | 'cscRateHistory'
   | 'cscDocuments'
+  | 'annapurnaCases'
   | 'financeAccounts'
   | 'financeVouchers'
   | 'financePeriods'
@@ -170,6 +171,7 @@ const CUSTOMER_UID_SCOPED_RESOURCES = new Set<FirestoreListenerResource>([
   'pvcOrders',
   'cscGrievances',
   'cscDocuments',
+  'annapurnaCases',
   'rewardScratchCards',
   'rewardLedger',
 ]);

@@ -6,6 +6,8 @@ import path from 'node:path';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
 import { createApp } from '../server/app.js';
+import { isDiskPersistenceEnabled } from '../server/persistence.js';
+import { Phase03Store } from '../server/phase03Store.js';
 import { SecurityStore } from '../server/securityStore.js';
 import { issueTestCaptcha, performFourLayerLogin } from './testAuthHelper.js';
 import {
@@ -291,10 +293,16 @@ test('Fast2SMS API key, Quick SMS route, and test status persist across server r
     return realFetch(input, init);
   }) as typeof fetch;
 
+  let secSnap1: ReturnType<SecurityStore['exportAuthSnapshot']>;
+  let intSnap1: ReturnType<Phase03Store['exportIntegrationsSnapshot']>;
+
   try {
+    assert.equal(isDiskPersistenceEnabled(), false);
     // Boot #1: Admin logs in (sandbox mode before Fast2SMS is configured), saves Fast2SMS Quick SMS key, and tests connection
     const store1 = new SecurityStore();
+    const phase03_1 = new Phase03Store();
     const app1 = createApp(store1, {
+      phase03Store: phase03_1,
       enableRateLimit: false,
       enableReportScheduler: false,
       enableBackupScheduler: false,
@@ -351,13 +359,20 @@ test('Fast2SMS API key, Quick SMS route, and test status persist across server r
       assert.equal(fast2smsCalls[1].url, 'https://www.fast2sms.com/dev/bulkV2');
       assert.equal(fast2smsCalls[1].body.route, 'q');
       assert.equal(fast2smsCalls[1].body.numbers, '8101352105');
+
+      secSnap1 = store1.exportAuthSnapshot();
+      intSnap1 = phase03_1.exportIntegrationsSnapshot();
     } finally {
       await new Promise<void>((r) => server1.close(() => r()));
     }
 
-    // Boot #2: Fresh server & stores hydrate persisted Fast2SMS API key and dispatch live OTP on Step 1 login
+    // Boot #2: Fresh server & stores hydrate Firestore snapshots (no disk JSON) and dispatch live OTP on Step 1 login
     const store2 = new SecurityStore();
+    const phase03_2 = new Phase03Store();
+    store2.hydrateAuthSnapshot(secSnap1!);
+    phase03_2.hydrateIntegrationsSnapshot(intSnap1!);
     const app2 = createApp(store2, {
+      phase03Store: phase03_2,
       enableRateLimit: false,
       enableReportScheduler: false,
       enableBackupScheduler: false,
@@ -455,7 +470,9 @@ test('Unconfigured Fast2SMS in production allows bootstrap OTP preview unless AL
     }) as typeof fetch;
 
     const store1 = new SecurityStore();
+    const phase03_1 = new Phase03Store();
     const app1 = createApp(store1, {
+      phase03Store: phase03_1,
       enableRateLimit: false,
       enableReportScheduler: false,
       enableBackupScheduler: false,
@@ -463,6 +480,8 @@ test('Unconfigured Fast2SMS in production allows bootstrap OTP preview unless AL
     const server1 = http.createServer(app1);
     await new Promise<void>((r) => server1.listen(0, '127.0.0.1', r));
     const base1 = `http://127.0.0.1:${(server1.address() as AddressInfo).port}`;
+    let secSnap2: ReturnType<SecurityStore['exportAuthSnapshot']>;
+    let intSnap2: ReturnType<Phase03Store['exportIntegrationsSnapshot']>;
 
     try {
       const admin = await performFourLayerLogin(
@@ -495,13 +514,20 @@ test('Unconfigured Fast2SMS in production allows bootstrap OTP preview unless AL
       assert.equal(testOnlyJson.data.hasSecret, true);
       assert.equal(testOnlyJson.data.isConfigured, true);
       assert.equal(testOnlyJson.data.smsRoute, 'q');
+
+      secSnap2 = store1.exportAuthSnapshot();
+      intSnap2 = phase03_1.exportIntegrationsSnapshot();
     } finally {
       await new Promise<void>((r) => server1.close(() => r()));
     }
 
-    // Boot #2 verifies the key saved by Test Connection is active for live OTP
+    // Boot #2 verifies the key saved by Test Connection is active for live OTP via cloud snapshot hydration
     const store2 = new SecurityStore();
+    const phase03_2 = new Phase03Store();
+    store2.hydrateAuthSnapshot(secSnap2!);
+    phase03_2.hydrateIntegrationsSnapshot(intSnap2!);
     const app2 = createApp(store2, {
+      phase03Store: phase03_2,
       enableRateLimit: false,
       enableReportScheduler: false,
       enableBackupScheduler: false,

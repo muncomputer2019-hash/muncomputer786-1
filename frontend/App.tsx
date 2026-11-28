@@ -44,12 +44,16 @@ import {
 } from './services/customerLocalCache';
 import { isVerifiedCustomerRecord } from './services/customerCrmHelpers';
 import {
+  markAllNotificationsReadInFirestore,
+  markNotificationReadInFirestore,
   saveApplicationToFirestore,
+  saveNotificationToFirestore,
   saveUserUiPrefsToFirestore,
   subscribeApplicationsFromFirestore,
   subscribeDailyCashFromFirestore,
   subscribeExpensesFromFirestore,
   subscribeMasterSettingsFromFirestore,
+  subscribeNotificationsFromFirestore,
   subscribePaymentsFromFirestore,
 } from './services/erpFirestore';
 import {
@@ -139,6 +143,7 @@ import { CscOrdersPage } from './pages/csc/CscOrdersPage';
 import { GrievanceRtiPage } from './pages/csc/GrievanceRtiPage';
 import { OfficialSchemesHubPage } from './pages/csc/OfficialSchemesHubPage';
 import { OperatorControlPage } from './pages/csc/OperatorControlPage';
+import { AnnapurnaYojanaPage } from './pages/csc/AnnapurnaYojanaPage';
 import { CustomerPortalPage } from './pages/csc/CustomerPortalPage';
 import {
   QuickCreateModal,
@@ -278,10 +283,16 @@ export function MunComputerApp() {
   const [fsRawPayments, setFsRawPayments] = useState<import('./modules/types').ErpPaymentItem[]>([]);
   const [fsRawExpenses, setFsRawExpenses] = useState<import('./modules/types').ErpExpenseItem[]>([]);
   const [fsRawCustomersCount, setFsRawCustomersCount] = useState<number>(0);
-  const fsSyncLoadedRef = useRef<{ customers: boolean; apps: boolean; payments: boolean }>({
+  const fsSyncLoadedRef = useRef<{
+    customers: boolean;
+    apps: boolean;
+    payments: boolean;
+    notifications: boolean;
+  }>({
     customers: false,
     apps: false,
     payments: false,
+    notifications: false,
   });
   const [appLaunchContext, setAppLaunchContext] = useState<{
     scope?: string;
@@ -352,7 +363,7 @@ export function MunComputerApp() {
     setFsRawCustomersCount(0);
     setInspectedUser(null);
     setSelectedApplication(null);
-    fsSyncLoadedRef.current = { customers: false, apps: false, payments: false };
+    fsSyncLoadedRef.current = { customers: false, apps: false, payments: false, notifications: false };
   }, []);
 
   // Persistent Firebase Email/Password Auth State Restoration (browserLocalPersistence)
@@ -532,7 +543,7 @@ export function MunComputerApp() {
       setFsRawPayments([]);
       setFsRawExpenses([]);
       setFsRawCustomersCount(0);
-      fsSyncLoadedRef.current = { customers: false, apps: false, payments: false };
+      fsSyncLoadedRef.current = { customers: false, apps: false, payments: false, notifications: false };
     };
     const handlePasswordChangeRequired = () => {
       if (!active) return;
@@ -727,17 +738,20 @@ export function MunComputerApp() {
           );
         }
       }
-      if (erpNotifRes.status === 'fulfilled') {
+      if (erpNotifRes.status === 'fulfilled' && !fsSyncLoadedRef.current.notifications) {
         setErpNotifications(erpNotifRes.value.data);
         setNotifications(
-          erpNotifRes.value.data.map((n) => ({
-            id: n.id,
-            title: n.eventKey,
-            message: n.messagePreview,
-            category: 'System' as const,
-            createdAt: n.createdAt,
-            isRead: false,
-          }))
+          erpNotifRes.value.data.map((n) => {
+            const withRead = n as ErpNotificationDispatchItem & { isRead?: boolean };
+            return {
+              id: n.id,
+              title: n.eventKey,
+              message: n.messagePreview,
+              category: n.applicationNo ? ('Application' as const) : ('System' as const),
+              createdAt: n.createdAt,
+              isRead: Boolean(withRead.isRead),
+            };
+          })
         );
       }
     } catch {
@@ -766,7 +780,7 @@ export function MunComputerApp() {
       setFsRawPayments([]);
       setFsRawExpenses([]);
       setFsRawCustomersCount(0);
-      fsSyncLoadedRef.current = { customers: false, apps: false, payments: false };
+      fsSyncLoadedRef.current = { customers: false, apps: false, payments: false, notifications: false };
     }
   }, [currentUser, authReadyForData, loadPhase03Workspace]);
 
@@ -835,7 +849,7 @@ export function MunComputerApp() {
       !cloudSync.userUid ||
       currentUser.role === 'CUSTOMER'
     ) {
-      fsSyncLoadedRef.current = { customers: false, apps: false, payments: false };
+      fsSyncLoadedRef.current = { customers: false, apps: false, payments: false, notifications: false };
       return;
     }
 
@@ -1007,6 +1021,25 @@ export function MunComputerApp() {
       accessOpts
     );
 
+    const unsubNotifications = subscribeNotificationsFromFirestore(
+      (fsNotifs) => {
+        fsSyncLoadedRef.current.notifications = true;
+        setErpNotifications(fsNotifs);
+        setNotifications(
+          fsNotifs.map((n) => ({
+            id: n.id,
+            title: n.eventKey,
+            message: n.messagePreview,
+            category: n.applicationNo ? ('Application' as const) : ('System' as const),
+            createdAt: n.createdAt,
+            isRead: Boolean(n.isRead),
+          }))
+        );
+      },
+      handleSubscriptionError('Notifications'),
+      accessOpts
+    );
+
     return () => {
       unsubCust();
       unsubApps();
@@ -1015,6 +1048,7 @@ export function MunComputerApp() {
       unsubCash();
       unsubSettings();
       unsubCurrentUser();
+      unsubNotifications();
     };
   }, [currentUser?.userId, currentUser?.role, currentUser?.status, authReadyForData, cloudSync.userUid, showToast]);
 
@@ -1429,9 +1463,88 @@ export function MunComputerApp() {
     }
   };
 
-  const handleMarkAllRead = () => {
+  const handleMarkNotificationRead = async (notifId: number) => {
+    const docId = `NOTIF-${notifId}`;
+    const readAtIso = new Date().toISOString();
+    setNotifications((prev) => prev.map((n) => (n.id === notifId ? { ...n, isRead: true } : n)));
+    setErpNotifications((prev) =>
+      prev.map((n) => (n.id === notifId ? { ...n, isRead: true, readAt: readAtIso } : n))
+    );
+    try {
+      if (cloudSync.userUid) {
+        await markNotificationReadInFirestore(docId, readAtIso);
+        void erpApi.markNotificationRead(docId).catch(() => {});
+      } else {
+        await erpApi.markNotificationRead(docId);
+      }
+    } catch (err) {
+      showToast(
+        'error',
+        'Notification Update Failed',
+        extractFriendlyErrorMessage(err, 'Could not persist notification read status.')
+      );
+      void loadPhase03Workspace(currentUser?.role);
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    const readAtIso = new Date().toISOString();
+    const unreadDocIds = notifications
+      .filter((n) => !n.isRead)
+      .map((n) => `NOTIF-${n.id}`);
     setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
-    showToast('info', 'Notifications Cleared', 'All notifications marked as read.');
+    setErpNotifications((prev) => prev.map((n) => ({ ...n, isRead: true, readAt: readAtIso })));
+    try {
+      if (cloudSync.userUid) {
+        if (unreadDocIds.length > 0) {
+          await markAllNotificationsReadInFirestore(unreadDocIds, readAtIso);
+        }
+        void erpApi.markAllNotificationsRead().catch(() => {});
+      } else {
+        await erpApi.markAllNotificationsRead();
+      }
+      showToast('info', 'Notifications Cleared', 'All notifications marked as read in Cloud Firestore.');
+    } catch (err) {
+      showToast(
+        'error',
+        'Notification Sync Failed',
+        extractFriendlyErrorMessage(err, 'Could not mark notifications as read.')
+      );
+      void loadPhase03Workspace(currentUser?.role);
+    }
+  };
+
+  const handleDispatchNotification = async (payload: {
+    customerId: string;
+    channel: 'DASHBOARD' | 'SMS' | 'EMAIL_SMTP' | 'WHATSAPP';
+    eventKey: string;
+    consentCategory: string;
+    messagePreview: string;
+  }) => {
+    try {
+      const res = await erpApi.sendNotification(payload);
+      const saved = await saveNotificationToFirestore(res.data);
+      setErpNotifications((prev) => [saved, ...prev.filter((item) => item.id !== saved.id)]);
+      setNotifications((prev) => [
+        {
+          id: saved.id,
+          title: saved.eventKey,
+          message: saved.messagePreview,
+          category: saved.applicationNo ? 'Application' : 'System',
+          createdAt: saved.createdAt,
+          isRead: Boolean(saved.isRead),
+        },
+        ...prev.filter((item) => item.id !== saved.id),
+      ]);
+      showToast('success', `Notification: ${saved.status}`, saved.statusReason);
+    } catch (err) {
+      showToast(
+        'error',
+        'Notification Dispatch Failed',
+        extractFriendlyErrorMessage(err, 'Unable to dispatch and persist notification.')
+      );
+      throw err;
+    }
   };
 
   const isAuthorizedForPage = (page: PageKey, user: UserProfile): boolean => {
@@ -1679,7 +1792,11 @@ export function MunComputerApp() {
           <NotificationsPage
             notifications={notifications}
             liveDispatches={erpNotifications}
+            customers={customers}
+            currentUserRole={user.role}
             onMarkAllRead={handleMarkAllRead}
+            onMarkNotificationRead={handleMarkNotificationRead}
+            onDispatchNotification={handleDispatchNotification}
           />
         );
       case 'master-settings':
@@ -1835,11 +1952,14 @@ export function MunComputerApp() {
               setCscLaunchServiceId(serviceId);
               setActivePage('csc-orders');
             }}
+            onOpenAnnapurnaCases={() => setActivePage('annapurna-yojana')}
             onShowToast={showToast}
           />
         );
       case 'csc-operators':
         return <OperatorControlPage currentUser={user} onShowToast={showToast} />;
+      case 'annapurna-yojana':
+        return <AnnapurnaYojanaPage currentUser={user} onShowToast={showToast} />;
       case 'customer-portal':
         return <CustomerPortalPage currentUser={user} onShowToast={showToast} />;
       default: {

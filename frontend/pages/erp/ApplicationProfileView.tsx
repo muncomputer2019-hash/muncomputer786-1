@@ -28,6 +28,7 @@ import {
   deleteApplicationFromFirestore,
   getApplicationFromFirestore,
   saveApplicationToFirestore,
+  saveNotificationToFirestore,
   savePaymentToFirestore,
   saveRefundToFirestore,
 } from '../../services/erpFirestore';
@@ -981,12 +982,13 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                                 : 'STATUS_UPDATE_CONSENT',
                           messagePreview: `Status update for ${app.applicationNo}: currently ${app.status}.`,
                         });
+                        const savedNotif = await saveNotificationToFirestore(res.data);
                         await syncMutatedApp((prev) => ({
                           ...prev,
-                          notifications: [res.data, ...prev.notifications],
+                          notifications: [savedNotif, ...prev.notifications],
                           updatedAt: new Date().toISOString(),
                         }));
-                        onShowToast('info', `Channel Status: ${res.data.status}`, res.data.statusReason);
+                        onShowToast('info', `Channel Status: ${savedNotif.status}`, savedNotif.statusReason);
                       } catch (err) {
                         onShowToast('error', 'Notification Failed', extractFriendlyErrorMessage(err));
                       }

@@ -89,6 +89,16 @@ export const SIDEBAR_NAV_ITEMS: NavItemConfig[] = [
     requiredPermission: 'appointments.VIEW',
   },
   {
+    id: 'annapurna-yojana',
+    label: 'Annapurna Yojana Cases',
+    group: 'Operations',
+    description: 'Beneficiary ration card case registration, KYC checklist, workflow approvals & DBT/voucher tranche disbursement.',
+    phaseStatus: 'Phase 09 Active',
+    mysqlTables: ['annapurna_cases', 'annapurna_tranches'],
+    apiEndpoints: ['GET /api/annapurna/cases', 'POST /api/annapurna/cases', 'POST /api/annapurna/cases/:caseId/disburse'],
+    requiredPermission: 'applications.VIEW',
+  },
+  {
     id: 'feedback',
     label: 'Customer Feedback',
     group: 'Operations',

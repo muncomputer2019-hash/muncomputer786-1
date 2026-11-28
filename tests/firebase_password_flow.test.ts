@@ -257,9 +257,10 @@ test('Requirement 2 & 3: Frontend forms disable browser overwrite with autoCompl
     (appSrc.match(/autoComplete="new-password"/g) || []).length >= 2,
     'ForcePasswordChangeGate in App.tsx must set autoComplete="new-password" on new/confirm inputs'
   );
+  const usersFsSrc = fs.readFileSync(path.join(root, 'frontend/services/usersFirestore.ts'), 'utf8');
   assert.ok(
-    (loginSrc.match(/autoComplete="new-password"/g) || []).length >= 4,
-    'LoginPage.tsx must set autoComplete="new-password" on reset/firebase-reset password inputs'
+    (loginSrc.match(/autoComplete="new-password"/g) || []).length >= 2,
+    'LoginPage.tsx must set autoComplete="new-password" on OOB password reset inputs'
   );
 
   assert.equal(
@@ -270,13 +271,13 @@ test('Requirement 2 & 3: Frontend forms disable browser overwrite with autoCompl
 
   const clientAuthSrc = fs.readFileSync(path.join(root, 'frontend/services/clientAuth.ts'), 'utf8');
   assert.ok(
-    loginSrc.includes('/api/auth/login-credentials') &&
-      loginSrc.includes('signInFirebaseWithEmailPassword') &&
+    loginSrc.includes('verifyUserCredentialsInFirestore') &&
+      usersFsSrc.includes('signInFirebaseWithEmailPassword') &&
       clientAuthSrc.includes('signInFirebaseWithEmailPassword') &&
       loginSrc.includes('confirmFirebasePasswordReset') &&
       loginSrc.includes('verifyFirebasePasswordResetOobCode') &&
       loginSrc.includes('sendFirebasePasswordResetLink'),
-    'LoginPage.tsx must wire backend User ID login, Firebase email sync, and password reset email/OOB handlers'
+    'LoginPage.tsx and usersFirestore.ts must wire Firebase email sign-in and password reset email/OOB handlers'
   );
 
   assert.ok(
@@ -285,7 +286,9 @@ test('Requirement 2 & 3: Frontend forms disable browser overwrite with autoCompl
   );
 
   assert.ok(
-    cloudSyncSrc.includes('Never overwrite or revert existing Auth/password-changed metadata'),
+    cloudSyncSrc.includes('markPasswordChangedInFirestore') &&
+      cloudSyncSrc.includes('if (existing.exists())') &&
+      cloudSyncSrc.includes('existingData.fullName !== nextName'),
     'cloudSync.ts must preserve existing Auth/passwordChanged metadata during profile sync'
   );
 });

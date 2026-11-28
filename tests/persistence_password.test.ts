@@ -6,6 +6,21 @@ import path from 'node:path';
 import test from 'node:test';
 import * as OTPAuth from 'otpauth';
 import { createApp } from '../server/app.js';
+import { AnnapurnaStore } from '../server/annapurnaStore.js';
+import { CscStore } from '../server/cscStore.js';
+import { ErpStore } from '../server/erpStore.js';
+import { FinanceStore } from '../server/finance/financeStore.js';
+import {
+  applyRuntimeSnapshotToStores,
+  exportRuntimeStoresSnapshot,
+  hydratePasswordHistoryIntoPhase08Store,
+  isDiskPersistenceEnabled,
+  saveRuntimeStoresToDisk,
+} from '../server/persistence.js';
+import { Phase03Store } from '../server/phase03Store.js';
+import { Phase08Store } from '../server/phase08/phase08Store.js';
+import { QaStore } from '../server/phase09/qaStore.js';
+import { ReportStore } from '../server/reports/reportStore.js';
 import { SecurityStore } from '../server/securityStore.js';
 import { createTestUser, issueTestCaptcha, performFourLayerLogin } from './testAuthHelper.js';
 
@@ -65,11 +80,57 @@ function requestJson(
   });
 }
 
+interface PersistedCloudSnapshot {
+  security: ReturnType<SecurityStore['exportAuthSnapshot']>;
+  passwordHistory: Record<string, string[]>;
+  runtime: ReturnType<typeof exportRuntimeStoresSnapshot>;
+}
+
 async function withPersistedServer(
+  initialSnapshot: PersistedCloudSnapshot | null,
   fn: (baseUrl: string, store: SecurityStore) => Promise<void>
-): Promise<void> {
+): Promise<PersistedCloudSnapshot> {
+  assert.equal(isDiskPersistenceEnabled(), false);
   const store = new SecurityStore();
+  const phase03Store = new Phase03Store();
+  const erpStore = new ErpStore(store, phase03Store);
+  const financeStore = new FinanceStore(store, phase03Store, erpStore);
+  const reportStore = new ReportStore();
+  const cscStore = new CscStore();
+  const annapurnaStore = new AnnapurnaStore();
+  const phase08Store = new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore);
+  const qaStore = new QaStore();
+
+  if (initialSnapshot) {
+    store.hydrateAuthSnapshot(initialSnapshot.security);
+    hydratePasswordHistoryIntoPhase08Store(phase08Store, {
+      version: 1,
+      savedAt: new Date().toISOString(),
+      security: initialSnapshot.security,
+      passwordHistory: initialSnapshot.passwordHistory,
+    });
+    assert.equal(
+      applyRuntimeSnapshotToStores(initialSnapshot.runtime, erpStore, phase03Store, {
+        cscStore,
+        annapurnaStore,
+        financeStore,
+        reportStore,
+        phase08Store,
+        qaStore,
+      }),
+      true
+    );
+  }
+
   const app = createApp(store, {
+    phase03Store,
+    erpStore,
+    financeStore,
+    reportStore,
+    cscStore,
+    annapurnaStore,
+    phase08Store,
+    qaStore,
     enableRateLimit: false,
     enableBackupScheduler: false,
     enableReportScheduler: false,
@@ -81,6 +142,29 @@ async function withPersistedServer(
   const baseUrl = `http://127.0.0.1:${port}`;
   try {
     await fn(baseUrl, store);
+    assert.equal(
+      saveRuntimeStoresToDisk(erpStore, phase03Store, {
+        cscStore,
+        annapurnaStore,
+        financeStore,
+        reportStore,
+        phase08Store,
+        qaStore,
+      }),
+      false
+    );
+    return {
+      security: store.exportAuthSnapshot(),
+      passwordHistory: Object.fromEntries(phase08Store.passwordHistory.entries()),
+      runtime: exportRuntimeStoresSnapshot(erpStore, phase03Store, {
+        cscStore,
+        annapurnaStore,
+        financeStore,
+        reportStore,
+        phase08Store,
+        qaStore,
+      }),
+    };
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -161,7 +245,7 @@ test('Permanent persistence across restarts: Admin set-password, restart-safe fo
 
   try {
     // Boot #1: Create user, active staff session, admin set-password, issue forgot-password challenge, mutate Finance/Phase08/Phase03/Phase09/SecurityStore
-    await withPersistedServer(async (baseUrl, store) => {
+    const snap1 = await withPersistedServer(null, async (baseUrl, store) => {
       const admin = await performFourLayerLogin(baseUrl, store, 'MC2627110001', '8101352105');
       if (admin.totpData?.manualSecret) totpSecrets.set('MC2627110001', admin.totpData.manualSecret);
 
@@ -365,7 +449,7 @@ test('Permanent persistence across restarts: Admin set-password, restart-safe fo
     });
 
     // Boot #2: Full server restart — verify ALL state survived and forgot-password completes across restart!
-    await withPersistedServer(async (baseUrl2, store2) => {
+    const snap2 = await withPersistedServer(snap1, async (baseUrl2, store2) => {
       // Old password for staff fails; Admin-assigned password works
       const oldAttempt = await requestJson(baseUrl2, 'POST', '/api/auth/login-credentials', {
         userId: staffUserId,
@@ -523,7 +607,7 @@ test('Permanent persistence across restarts: Admin set-password, restart-safe fo
     });
 
     // Boot #3: Confirm Manager login with password reset in Boot #2 & permanently purged service never returns
-    await withPersistedServer(async (baseUrl3, store3) => {
+    await withPersistedServer(snap2, async (baseUrl3, store3) => {
       const mgrLogin = await loginAcrossRestart(
         baseUrl3,
         store3,
@@ -567,7 +651,7 @@ test('Consecutive password changes (P1 -> P2 -> P3), whitespace trimming, and fo
 
   try {
     // Boot #1: Create staff, log in, perform P1 -> P2 -> P3 consecutive password changes with whitespace padding
-    await withPersistedServer(async (baseUrl, store) => {
+    const snap1 = await withPersistedServer(null, async (baseUrl, store) => {
       const admin = await performFourLayerLogin(baseUrl, store, 'MC2627110001', '8101352105');
       if (admin.totpData?.manualSecret) totpSecrets.set('MC2627110001', admin.totpData.manualSecret);
 
@@ -651,7 +735,7 @@ test('Consecutive password changes (P1 -> P2 -> P3), whitespace trimming, and fo
     });
 
     // Boot #2: Verify P1 & P2 rejected, P3 accepted, and reset-password clears isFirstLogin permanently
-    await withPersistedServer(async (baseUrl2, store2) => {
+    const snap2 = await withPersistedServer(snap1, async (baseUrl2, store2) => {
       for (const stalePwd of ['StaffPassOne#2026', 'StaffPassTwo#2026']) {
         const failRes = await requestJson(baseUrl2, 'POST', '/api/auth/login-credentials', {
           userId: staffUserId,
@@ -713,7 +797,7 @@ test('Consecutive password changes (P1 -> P2 -> P3), whitespace trimming, and fo
     });
 
     // Boot #3: Confirm P4 logs in cleanly with mustChangePassword=false
-    await withPersistedServer(async (baseUrl3, store3) => {
+    await withPersistedServer(snap2, async (baseUrl3, store3) => {
       const loginBoot3 = await loginAcrossRestart(
         baseUrl3,
         store3,

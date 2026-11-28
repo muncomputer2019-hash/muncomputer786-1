@@ -12,7 +12,13 @@ import { ErpStore } from '../server/erpStore';
 import { FinanceStore } from '../server/finance/financeStore';
 import { hmacOtp } from '../server/crypto';
 import { seedTestFixtures } from '../server/testFixtures';
-import { hydrateRuntimeStoresFromDisk, saveRuntimeStoresToDisk } from '../server/persistence';
+import {
+  applyRuntimeSnapshotToStores,
+  exportRuntimeStoresSnapshot,
+  hydrateRuntimeStoresFromDisk,
+  isDiskPersistenceEnabled,
+  saveRuntimeStoresToDisk,
+} from '../server/persistence';
 import { performFourLayerLogin, createTestUser, grantStaffServiceAccess } from './testAuthHelper';
 import {
   computeCombinedServiceTotal,
@@ -469,8 +475,8 @@ test('Q13-Q35: Dynamic Form Versioning, Private Docs, 12-Status State Machine, S
     const app1Check = await requestApi(baseUrl, 'GET', `/api/erp/applications/${app1No}`, undefined, adminCookies);
     assert.equal(app1Check.body.data.application.serviceSnapshot.appliedFormVersion, v1Count);
 
-    // 4. Upload optional private PDF document, verify isolation & Manager verification, and submit without mandatory doc blocking
-    const upDoc = await requestApi(
+    // 4. Binary Base64 uploads are blocked (503 STORAGE_NOT_ENABLED); metadata-only document registration + download gating + Manager verification work cleanly
+    const blockedB64Doc = await requestApi(
       baseUrl,
       'POST',
       `/api/erp/applications/${app1No}/documents`,
@@ -483,17 +489,34 @@ test('Q13-Q35: Dynamic Form Versioning, Private Docs, 12-Status State Machine, S
       },
       staffCookies
     );
+    assert.equal(blockedB64Doc.status, 503);
+    assert.equal(blockedB64Doc.body.data.code, 'STORAGE_NOT_ENABLED');
+
+    const upDoc = await requestApi(
+      baseUrl,
+      'POST',
+      `/api/erp/applications/${app1No}/documents`,
+      {
+        docKey: 'aadhaar_copy',
+        category: 'Existing Aadhaar',
+        originalName: 'aadhaar_scan.pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: 2048,
+        storagePath: `applications/${app1No}/aadhaar_scan.pdf`,
+      },
+      staffCookies
+    );
     assert.equal(upDoc.status, 201);
     const fileUuid = upDoc.body.data.document.fileUuid;
 
-    // List endpoint strips contentBase64; download endpoint serves it & audits
+    // List endpoint strips contentBase64; download endpoint fails closed with 503 STORAGE_NOT_ENABLED
     const appAfterDoc = await requestApi(baseUrl, 'GET', `/api/erp/applications/${app1No}`, undefined, staffCookies);
     assert.equal(appAfterDoc.body.data.application.documents[0].contentBase64, undefined);
     assert.equal(appAfterDoc.body.data.application.checklistSummary.isSubmissionReady, true);
 
     const dlDoc = await requestApi(baseUrl, 'GET', `/api/erp/documents/${fileUuid}/download`, undefined, staffCookies);
-    assert.equal(dlDoc.status, 200);
-    assert.equal(dlDoc.body.data.contentBase64, SAMPLE_PDF_B64);
+    assert.equal(dlDoc.status, 503);
+    assert.equal(dlDoc.body.data.code, 'STORAGE_NOT_ENABLED');
 
     // Staff cannot verify document (403); Manager can verify (200)
     const staffVer = await requestApi(
@@ -1314,12 +1337,15 @@ test('Deletion Tombstones & Disk Persistence: deleted services/categories/subcat
       false
     );
 
-    // Save to disk and hydrate a fresh store instance (simulating server restart)
-    assert.equal(saveRuntimeStoresToDisk(erpStore, phase03Store, persistFile), true);
+    // Disk persistence is permanently disabled; runtime snapshot captures state for Firestore hydration
+    assert.equal(isDiskPersistenceEnabled(), false);
+    assert.equal(saveRuntimeStoresToDisk(erpStore, phase03Store, persistFile), false);
+    const runtimeSnap = exportRuntimeStoresSnapshot(erpStore, phase03Store);
     const restartedSec = new SecurityStore();
     const restartedP3 = new Phase03Store();
     const restartedErp = new ErpStore(restartedSec, restartedP3);
-    assert.equal(hydrateRuntimeStoresFromDisk(restartedErp, restartedP3, persistFile), true);
+    assert.equal(hydrateRuntimeStoresFromDisk(restartedErp, restartedP3, persistFile), false);
+    assert.equal(applyRuntimeSnapshotToStores(runtimeSnap, restartedErp, restartedP3), true);
 
     assert.equal(restartedErp.services.length, BASE_CATALOG_COUNT - 1);
     assert.equal(
@@ -1459,12 +1485,14 @@ test('Permanent Deletion of Customer & Application enforces 409 safety guards an
       false
     );
 
-    // Persist & rehydrate fresh stores -> deletions & tombstones remain intact
-    assert.equal(saveRuntimeStoresToDisk(erpStore, phase03Store, persistFile), true);
+    // Runtime snapshot preserves deletions & tombstones while disk persistence remains disabled
+    assert.equal(saveRuntimeStoresToDisk(erpStore, phase03Store, persistFile), false);
+    const runtimeSnap = exportRuntimeStoresSnapshot(erpStore, phase03Store);
     const restartedSec = new SecurityStore();
     const restartedP3 = new Phase03Store();
     const restartedErp = new ErpStore(restartedSec, restartedP3);
-    assert.equal(hydrateRuntimeStoresFromDisk(restartedErp, restartedP3, persistFile), true);
+    assert.equal(hydrateRuntimeStoresFromDisk(restartedErp, restartedP3, persistFile), false);
+    assert.equal(applyRuntimeSnapshotToStores(runtimeSnap, restartedErp, restartedP3), true);
 
     assert.equal(
       restartedErp.customers.some((c) => c.customerId === customerId),
@@ -1608,7 +1636,7 @@ test('Offline-Firebase Save Flows: Income Vouchers, Attendance, Employee Photos,
   try {
     const adminCookies = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
 
-    // 1. Storage upload falls back to persistent local disk and issues signed URL
+    // 1. Storage upload & signed file routes fail closed with 503 STORAGE_NOT_ENABLED and write zero files to disk
     const tinyPngB64 =
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aW1oAAAAASUVORK5CYII=';
     const upRes = await requestApi(
@@ -1624,27 +1652,17 @@ test('Offline-Firebase Save Flows: Income Vouchers, Attendance, Employee Photos,
       },
       adminCookies
     );
-    assert.equal(upRes.status, 201);
-    assert.ok(String(upRes.body.data.downloadUrl).startsWith('/api/erp/storage/files/'));
-    assert.ok(String(upRes.body.data.downloadUrl).includes('?sig='));
+    assert.equal(upRes.status, 503);
+    assert.equal(upRes.body.data.code, 'STORAGE_NOT_ENABLED');
+    assert.equal(fs.existsSync(uploadsDir), false);
 
-    // Signed URL can be fetched by <img> tags without session cookies
-    const signedFetch = await fetch(`${baseUrl}${upRes.body.data.downloadUrl}`);
-    assert.equal(signedFetch.status, 200);
-    assert.equal(signedFetch.headers.get('content-type'), 'image/png');
-    const fetchedBuf = Buffer.from(await signedFetch.arrayBuffer());
-    assert.deepEqual(fetchedBuf, Buffer.from(tinyPngB64, 'base64'));
+    const disabledFileFetch = await fetch(`${baseUrl}/api/erp/storage/files/customers/temp/avatar.png`);
+    assert.equal(disabledFileFetch.status, 503);
 
-    // Unsigned or tampered request without auth is rejected (401), and .meta.json / traversal blocked
-    const unsignedPath = String(upRes.body.data.downloadUrl).split('?')[0];
-    const noSigFetch = await fetch(`${baseUrl}${unsignedPath}?sig=deadbeef`);
-    assert.equal(noSigFetch.status, 401);
-    const metaFetch = await fetch(`${baseUrl}${unsignedPath}.meta.json`, {
-      headers: { Cookie: `mun_session=${encodeURIComponent(adminCookies.mun_session)}` },
-    });
-    assert.equal(metaFetch.status, 403);
+    const photoReferenceUrl = 'https://firebasestorage.googleapis.com/v0/b/appmuncomputerorg.appspot.com/o/customers%2Favatar.png';
+    const photoReferencePath = 'customers/temp/avatar.png';
 
-    // 2. Customer creation preserves /api/erp/storage/files/ photoUrl
+    // 2. Customer creation preserves Firebase Storage URL references (no local disk fallback)
     const custWithPhoto = await requestApi(
       baseUrl,
       'POST',
@@ -1653,13 +1671,13 @@ test('Offline-Firebase Save Flows: Income Vouchers, Attendance, Employee Photos,
         fullName: 'Photo Citizen Test',
         mobile: '9830123456',
         village: 'Domkal',
-        photoUrl: upRes.body.data.downloadUrl,
-        photoStoragePath: upRes.body.data.storagePath,
+        photoUrl: photoReferenceUrl,
+        photoStoragePath: photoReferencePath,
       },
       adminCookies
     );
     assert.equal(custWithPhoto.status, 201);
-    assert.equal(custWithPhoto.body.data.photoUrl, upRes.body.data.downloadUrl);
+    assert.equal(custWithPhoto.body.data.photoUrl, photoReferenceUrl);
 
     // 3. Direct Income Voucher create & list
     const incCreate = await requestApi(
@@ -1706,13 +1724,13 @@ test('Offline-Firebase Save Flows: Income Vouchers, Attendance, Employee Photos,
       'PATCH',
       `/api/v1/employees/${empId}`,
       {
-        photoUrl: upRes.body.data.downloadUrl,
-        photoStoragePath: upRes.body.data.storagePath,
+        photoUrl: photoReferenceUrl,
+        photoStoragePath: photoReferencePath,
       },
       adminCookies
     );
     assert.equal(empPatch.status, 200);
-    assert.equal(empPatch.body.data.photoUrl, upRes.body.data.downloadUrl);
+    assert.equal(empPatch.body.data.photoUrl, photoReferenceUrl);
 
     const attMark1 = await requestApi(
       baseUrl,
@@ -1777,23 +1795,21 @@ test('Offline-Firebase Save Flows: Income Vouchers, Attendance, Employee Photos,
     assert.equal(fbList.status, 200);
     assert.ok(fbList.body.data.some((f: any) => f.feedbackNo === feedbackNo && f.reviewed === true));
 
-    // 6. Full runtime snapshot save & rehydration across simulated restart
+    // 6. Runtime snapshot export & rehydration across simulated restart (disk persistence disabled)
     assert.equal(
       saveRuntimeStoresToDisk(erpStore, phase03Store, {
         filePath: persistFile,
         financeStore,
       }),
-      true
+      false
     );
+    const fullSnap = exportRuntimeStoresSnapshot(erpStore, phase03Store, { financeStore });
     const rSec = new SecurityStore();
     const rP3 = new Phase03Store();
     const rErp = new ErpStore(rSec, rP3);
     const rFin = new FinanceStore(rSec, rP3, rErp);
     assert.equal(
-      hydrateRuntimeStoresFromDisk(rErp, rP3, {
-        filePath: persistFile,
-        financeStore: rFin,
-      }),
+      applyRuntimeSnapshotToStores(fullSnap, rErp, rP3, { financeStore: rFin }),
       true
     );
 
@@ -1801,11 +1817,11 @@ test('Offline-Firebase Save Flows: Income Vouchers, Attendance, Employee Photos,
     assert.ok(rErp.feedbacks.some((f) => f.feedbackNo === feedbackNo && f.reviewed === true));
     assert.ok(
       rErp.customers.some(
-        (c) => c.customerId === custWithPhoto.body.data.customerId && c.photoUrl === upRes.body.data.downloadUrl
+        (c) => c.customerId === custWithPhoto.body.data.customerId && c.photoUrl === photoReferenceUrl
       )
     );
     assert.ok(
-      rFin.employees.some((e) => e.empId === empId && e.photoUrl === upRes.body.data.downloadUrl)
+      rFin.employees.some((e) => e.empId === empId && e.photoUrl === photoReferenceUrl)
     );
     assert.ok(
       rFin.attendanceRecords.some((a) => a.attendanceId === `2026-11-22_${empId}` && a.status === 'Half-Day')

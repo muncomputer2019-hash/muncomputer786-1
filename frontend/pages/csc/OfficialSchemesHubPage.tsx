@@ -24,6 +24,7 @@ import { formatINR } from '../../services/formatters';
 interface OfficialSchemesHubPageProps {
   currentUser: UserProfile;
   onStartOrderForService?: (serviceId: string) => void;
+  onOpenAnnapurnaCases?: () => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
@@ -32,6 +33,7 @@ type SchemeTab = 'PMJAY' | 'MMSBY' | 'NPCI' | 'CYBER_CRIME';
 export const OfficialSchemesHubPage: React.FC<OfficialSchemesHubPageProps> = ({
   currentUser,
   onStartOrderForService,
+  onOpenAnnapurnaCases,
   onShowToast,
 }) => {
   const cloudSync = useCloudSync();
@@ -125,6 +127,22 @@ export const OfficialSchemesHubPage: React.FC<OfficialSchemesHubPageProps> = ({
           Refresh
         </Button>
       </div>
+
+      {currentUser.role !== 'CUSTOMER' && onOpenAnnapurnaCases && (
+        <div className="p-4 rounded-lg bg-neutral-50 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div>
+            <div className="font-semibold text-neutral-950 dark:text-white">
+              Annapurna Yojana Beneficiary Case Management
+            </div>
+            <p className="text-neutral-500 dark:text-neutral-400 mt-0.5">
+              Register ration card cases, verify KYC checklists, approve workflows, and disburse DBT/voucher tranches.
+            </p>
+          </div>
+          <Button variant="primary" size="sm" onClick={onOpenAnnapurnaCases}>
+            Open Annapurna Cases
+          </Button>
+        </div>
+      )}
 
       {/* Module Switcher */}
       <div className="flex flex-wrap gap-2 border-b border-neutral-200 dark:border-neutral-800 pb-3">

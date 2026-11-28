@@ -77,6 +77,7 @@ export type PageKey =
   | 'csc-grievances'
   | 'csc-schemes'
   | 'csc-operators'
+  | 'annapurna-yojana'
   | 'customer-portal';
 
 export type ApplicationStatus = 'Completed' | 'Processing' | 'Pending' | 'On Hold';

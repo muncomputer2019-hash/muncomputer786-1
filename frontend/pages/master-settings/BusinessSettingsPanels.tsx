@@ -24,6 +24,7 @@ import { securityRequest } from '../../services/securityApi';
 import { appointmentApi } from '../../services/appointmentApi';
 import { saveDailyCashToFirestore } from '../../services/erpFirestore';
 import {
+  saveBranchToFirestore,
   saveCounterToFirestore,
   saveServiceRateToFirestore,
   saveSettingsProposalToFirestore,
@@ -1032,9 +1033,104 @@ export const BranchCountersPanel: React.FC<{
   onRefresh: () => void;
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }> = ({ branches, counters, isAdmin, onRefresh, onShowToast }) => {
+  const [branchCode, setBranchCode] = useState('');
+  const [branchName, setBranchName] = useState('');
+  const [branchAddress, setBranchAddress] = useState('');
+  const [branchPinCode, setBranchPinCode] = useState('');
+  const [savingBranch, setSavingBranch] = useState(false);
+
+  const [editingBranchCode, setEditingBranchCode] = useState<string | null>(null);
+  const [editBranchName, setEditBranchName] = useState('');
+  const [editBranchAddress, setEditBranchAddress] = useState('');
+  const [editBranchPinCode, setEditBranchPinCode] = useState('');
+  const [updatingBranchCode, setUpdatingBranchCode] = useState<string | null>(null);
+
   const [counterCode, setCounterCode] = useState('CTR-03');
   const [name, setName] = useState('CSC & Banking Desk');
   const [assignedUserId, setAssignedUserId] = useState('MC2627110002');
+
+  const handleAddBranch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanCode = branchCode.trim().toUpperCase();
+    const cleanName = branchName.trim();
+    if (!cleanCode || !cleanName) {
+      onShowToast('error', 'Validation Error', 'Branch code and branch name are required.');
+      return;
+    }
+    setSavingBranch(true);
+    try {
+      const res = await securityRequest<BranchItem>('/api/branches', {
+        method: 'POST',
+        body: JSON.stringify({
+          branchCode: cleanCode,
+          name: cleanName,
+          address: branchAddress.trim(),
+          pinCode: branchPinCode.trim(),
+          status: 'active',
+        }),
+      });
+      await saveBranchToFirestore(res.data);
+      onShowToast('success', 'Branch Created & Synced', `${res.data.branchCode} (${res.data.name}) saved.`);
+      setBranchCode('');
+      setBranchName('');
+      setBranchAddress('');
+      setBranchPinCode('');
+      onRefresh();
+    } catch (err) {
+      onShowToast('error', 'Branch Create Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setSavingBranch(false);
+    }
+  };
+
+  const handleSaveBranchEdit = async (e: React.FormEvent, targetCode: string) => {
+    e.preventDefault();
+    if (!editBranchName.trim()) {
+      onShowToast('error', 'Validation Error', 'Branch name cannot be empty.');
+      return;
+    }
+    setUpdatingBranchCode(targetCode);
+    try {
+      const res = await securityRequest<BranchItem>(`/api/branches/${encodeURIComponent(targetCode)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editBranchName.trim(),
+          address: editBranchAddress.trim(),
+          pinCode: editBranchPinCode.trim(),
+        }),
+      });
+      await saveBranchToFirestore(res.data);
+      onShowToast('success', 'Branch Updated', `${res.data.branchCode} updated and synced.`);
+      setEditingBranchCode(null);
+      onRefresh();
+    } catch (err) {
+      onShowToast('error', 'Branch Update Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setUpdatingBranchCode(null);
+    }
+  };
+
+  const handleToggleBranchStatus = async (branch: BranchItem) => {
+    const nextStatus = branch.status === 'active' ? 'inactive' : 'active';
+    setUpdatingBranchCode(branch.branchCode);
+    try {
+      const res = await securityRequest<BranchItem>(`/api/branches/${encodeURIComponent(branch.branchCode)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      await saveBranchToFirestore(res.data);
+      onShowToast(
+        'success',
+        'Branch Status Updated',
+        `${branch.branchCode} is now ${nextStatus.toUpperCase()}.`
+      );
+      onRefresh();
+    } catch (err) {
+      onShowToast('error', 'Status Update Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setUpdatingBranchCode(null);
+    }
+  };
 
   const handleAddCounter = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1054,23 +1150,169 @@ export const BranchCountersPanel: React.FC<{
   return (
     <div className="space-y-5">
       <div className={cardCls}>
-        <h3 className="text-sm font-semibold text-neutral-950 dark:text-white">
-          Branch Configuration (Single Branch Architecture Ready)
-        </h3>
-        {branches.map((b) => (
-          <div
-            key={b.branchCode}
-            className="p-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-md flex flex-wrap items-center justify-between gap-2 text-xs"
-          >
-            <div>
-              <div className="font-semibold text-neutral-950 dark:text-white">
-                {b.name} ({b.branchCode})
-              </div>
-              <div className="text-neutral-500 mt-0.5">{b.address} · PIN {b.pinCode}</div>
-            </div>
-            <StatusText status="ACTIVE" />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-neutral-950 dark:text-white">
+              Branch Management ({branches.length})
+            </h3>
+            <p className="text-[11px] text-neutral-500 mt-0.5">
+              Configure operational branches synced directly to Cloud Firestore.
+            </p>
           </div>
-        ))}
+          {!isAdmin && (
+            <span className="text-[11px] text-amber-700 dark:text-amber-400 font-medium">
+              Admin Only (Read-Only View)
+            </span>
+          )}
+        </div>
+
+        <div className="space-y-2.5">
+          {branches.map((b) => {
+            const isEditing = editingBranchCode === b.branchCode;
+            const isBusy = updatingBranchCode === b.branchCode;
+            return (
+              <div
+                key={b.branchCode}
+                className="p-3 bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-md space-y-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-neutral-950 dark:text-white flex items-center gap-2">
+                      <span>{b.name}</span>
+                      <span className="font-mono text-[11px] text-neutral-500">({b.branchCode})</span>
+                      {b.isDefault && (
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-400">
+                          Default
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-neutral-500 mt-0.5">
+                      {b.address || 'Address not set'} {b.pinCode ? `· PIN ${b.pinCode}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <StatusText status={b.status === 'active' ? 'ACTIVE' : 'INACTIVE'} />
+                    {isAdmin && (
+                      <>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={isBusy}
+                          onClick={() => {
+                            if (isEditing) {
+                              setEditingBranchCode(null);
+                            } else {
+                              setEditingBranchCode(b.branchCode);
+                              setEditBranchName(b.name);
+                              setEditBranchAddress(b.address || '');
+                              setEditBranchPinCode(b.pinCode || '');
+                            }
+                          }}
+                        >
+                          {isEditing ? 'Cancel' : 'Edit'}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          loading={isBusy}
+                          onClick={() => handleToggleBranchStatus(b)}
+                        >
+                          {b.status === 'active' ? 'Deactivate' : 'Activate'}
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {isAdmin && isEditing && (
+                  <form
+                    onSubmit={(e) => handleSaveBranchEdit(e, b.branchCode)}
+                    className="pt-2.5 border-t border-neutral-200 dark:border-neutral-800 grid grid-cols-1 sm:grid-cols-4 gap-2 items-end"
+                  >
+                    <div>
+                      <label className={labelCls}>Branch Name</label>
+                      <input
+                        value={editBranchName}
+                        onChange={(e) => setEditBranchName(e.target.value)}
+                        required
+                        className={inputCls}
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className={labelCls}>Address</label>
+                      <input
+                        value={editBranchAddress}
+                        onChange={(e) => setEditBranchAddress(e.target.value)}
+                        className={inputCls}
+                      />
+                    </div>
+                    <div className="flex items-end gap-2">
+                      <div className="flex-1">
+                        <label className={labelCls}>PIN Code</label>
+                        <input
+                          value={editBranchPinCode}
+                          onChange={(e) => setEditBranchPinCode(e.target.value)}
+                          className={`${inputCls} font-mono`}
+                        />
+                      </div>
+                      <Button type="submit" variant="primary" size="sm" loading={isBusy} icon={<Save className="h-3.5 w-3.5" />}>
+                        Save
+                      </Button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {isAdmin && (
+          <form onSubmit={handleAddBranch} className="pt-3 border-t border-neutral-100 dark:border-neutral-800 grid grid-cols-1 sm:grid-cols-5 gap-2 items-end">
+            <div>
+              <label className={labelCls}>Branch Code</label>
+              <input
+                value={branchCode}
+                onChange={(e) => setBranchCode(e.target.value.toUpperCase())}
+                placeholder="BR-02"
+                required
+                className={`${inputCls} font-mono`}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Branch Name</label>
+              <input
+                value={branchName}
+                onChange={(e) => setBranchName(e.target.value)}
+                placeholder="Branch display name"
+                required
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Address</label>
+              <input
+                value={branchAddress}
+                onChange={(e) => setBranchAddress(e.target.value)}
+                placeholder="Full branch address"
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>PIN Code</label>
+              <input
+                value={branchPinCode}
+                onChange={(e) => setBranchPinCode(e.target.value)}
+                placeholder="742101"
+                className={`${inputCls} font-mono`}
+              />
+            </div>
+            <Button type="submit" variant="primary" size="sm" loading={savingBranch} icon={<Plus className="h-3.5 w-3.5" />}>
+              Add Branch
+            </Button>
+          </form>
+        )}
       </div>
 
       <div className={cardCls}>

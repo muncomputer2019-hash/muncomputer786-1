@@ -1125,6 +1125,7 @@ service cloud.firestore {
       allow update: if isValidId(notificationId) &&
         isActiveAccount() &&
         (
+          isAdminOrManager() ||
           ('recipientUid' in existing() && existing().recipientUid == request.auth.uid) ||
           ('recipientUserId' in existing() && hasUserDoc() && 'userId' in userData() && existing().recipientUserId == userData().userId)
         ) &&
@@ -2786,6 +2787,71 @@ service cloud.firestore {
       allow get, list: if isAuditorOrAdmin() || isManagerOnly();
       allow create: if isValidId(auditId) && isAdmin() && isValidRewardAuditDoc(incoming()) && incoming().auditId == auditId && incoming().createdByUid == request.auth.uid && incoming().createdAt == request.time;
       allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // Annapurna Yojana Case Management (LOCAL DRAFT)
+    // =========================================================================
+    function isValidAnnapurnaCaseDoc(data) {
+      return data.keys().hasAll([
+        'caseId', 'beneficiaryName', 'mobile', 'rationCardNumber',
+        'rationCardCategory', 'status', 'createdByUid', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'recordId', 'caseId', 'beneficiaryName', 'guardianName', 'mobile',
+        'altMobile', 'customerId', 'customerUid', 'rationCardNumber',
+        'rationCardCategory', 'aadhaarMasked', 'familyMembersCount',
+        'headOfFamilyAge', 'village', 'blockMunicipality', 'district', 'pinCode',
+        'bankAccountMasked', 'ifscCode', 'schemeSubType', 'entitlementKgPerMonth',
+        'monthlySubsidyAmount', 'serviceCharge', 'govtFee', 'totalFee',
+        'paidAmount', 'status', 'trancheHistory', 'documentsChecklist',
+        'assignedStaffId', 'createdBy', 'createdByUid', 'updatedByUid',
+        'remarks', 'rejectionReason', 'holdReason', 'auditTrail',
+        'createdAt', 'updatedAt'
+      ]) &&
+      hasNoSecretFields(data) &&
+      isValidId(data.caseId) &&
+      isBoundedString(data.beneficiaryName, 2, 120) &&
+      isBoundedString(data.mobile, 8, 24) &&
+      isBoundedString(data.rationCardNumber, 4, 64) &&
+      data.rationCardCategory in ['AAY', 'PHH', 'SPHH', 'RKSY-I', 'RKSY-II', 'Annapurna', 'BPL'] &&
+      data.status in [
+        'Draft', 'Submitted', 'Document Verification', 'Verified',
+        'Approved', 'Disbursed', 'Completed', 'On Hold', 'Rejected'
+      ] &&
+      isValidId(data.createdByUid) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    match /annapurnaCases/{caseId} {
+      allow get, list: if isValidId(caseId) && (
+        isActiveTeamMember() ||
+        (isActiveCustomer() && existing().customerUid == request.auth.uid)
+      );
+      allow create: if isValidId(caseId) &&
+        isActiveOperator() &&
+        isValidAnnapurnaCaseDoc(incoming()) &&
+        incoming().caseId == caseId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().status in ['Draft', 'Submitted'] &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(caseId) &&
+        isActiveOperator() &&
+        isValidAnnapurnaCaseDoc(incoming()) &&
+        incoming().caseId == existing().caseId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdminOrManager() ||
+          (
+            existing().createdByUid == request.auth.uid &&
+            !(incoming().status in ['Approved', 'Disbursed', 'Completed', 'Rejected'])
+          )
+        );
+      allow delete: if isValidId(caseId) && isAdmin();
     }
   }
 }

@@ -1,3 +1,4 @@
+import type { AnnapurnaStore } from './annapurnaStore.js';
 import type { CscStore } from './cscStore.js';
 import type { ErpSnapshot, ErpStore } from './erpStore.js';
 import type { FinanceStore } from './finance/financeStore.js';
@@ -10,6 +11,7 @@ import type { SecurityStore } from './securityStore.js';
 export interface RuntimeExtraStores {
   filePath?: string;
   cscStore?: CscStore;
+  annapurnaStore?: AnnapurnaStore;
   financeStore?: FinanceStore;
   reportStore?: ReportStore;
   phase08Store?: Phase08Store;
@@ -31,6 +33,7 @@ export interface PersistedRuntimeState {
   };
   phase03?: ReturnType<Phase03Store['exportSnapshot']>;
   csc?: ReturnType<CscStore['exportSnapshot']>;
+  annapurna?: ReturnType<AnnapurnaStore['exportSnapshot']>;
   finance?: ReturnType<FinanceStore['exportSnapshot']>;
   reports?: ReturnType<ReportStore['exportSnapshot']>;
   phase08?: ReturnType<Phase08Store['exportSnapshot']>;
@@ -113,6 +116,7 @@ export function exportRuntimeStoresSnapshot(
     docSequence: phase03Store.docSequence.exportState(),
     phase03: phase03Store.exportSnapshot(),
     ...(opts.cscStore ? { csc: opts.cscStore.exportSnapshot() } : {}),
+    ...(opts.annapurnaStore ? { annapurna: opts.annapurnaStore.exportSnapshot() } : {}),
     ...(opts.financeStore ? { finance: opts.financeStore.exportSnapshot() } : {}),
     ...(opts.reportStore ? { reports: opts.reportStore.exportSnapshot() } : {}),
     ...(opts.phase08Store ? { phase08: opts.phase08Store.exportSnapshot() } : {}),
@@ -185,6 +189,9 @@ export function applyRuntimeSnapshotToStores(
   }
   if (opts.cscStore && parsed.csc) {
     opts.cscStore.hydrateSnapshot(parsed.csc);
+  }
+  if (opts.annapurnaStore && parsed.annapurna) {
+    opts.annapurnaStore.hydrateSnapshot(parsed.annapurna);
   }
   if (opts.financeStore && parsed.finance) {
     opts.financeStore.hydrateSnapshot(parsed.finance);

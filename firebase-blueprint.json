@@ -1495,6 +1495,38 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["auditId", "changeType", "reason", "actorUserId", "createdByUid", "createdAt"]
+    },
+    "AnnapurnaCaseRecord": {
+      "title": "AnnapurnaCaseRecord",
+      "description": "Annapurna Yojana beneficiary case, ration card KYC, verification checklist, and disbursement tranches",
+      "type": "object",
+      "properties": {
+        "caseId": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "beneficiaryName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "guardianName": { "type": "string", "maxLength": 120 },
+        "mobile": { "type": "string", "minLength": 8, "maxLength": 24 },
+        "rationCardNumber": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "rationCardCategory": {
+          "type": "string",
+          "enum": ["AAY", "PHH", "SPHH", "RKSY-I", "RKSY-II", "Annapurna", "BPL"]
+        },
+        "aadhaarMasked": { "type": "string", "maxLength": 24 },
+        "familyMembersCount": { "type": "number" },
+        "headOfFamilyAge": { "type": "number" },
+        "schemeSubType": { "type": "string" },
+        "entitlementKgPerMonth": { "type": "number" },
+        "monthlySubsidyAmount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": ["Draft", "Submitted", "Document Verification", "Verified", "Approved", "Disbursed", "Completed", "On Hold", "Rejected"]
+        },
+        "trancheHistory": { "type": "array" },
+        "documentsChecklist": { "type": "array" },
+        "createdByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["caseId", "beneficiaryName", "mobile", "rationCardNumber", "rationCardCategory", "status", "createdByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1873,6 +1905,10 @@
     "/rewardAuditLogs/{auditId}": {
       "schema": { "$ref": "#/entities/RewardAuditDoc" },
       "description": "Immutable campaign rate & wallet adjustment audit trail"
+    },
+    "/annapurnaCases/{caseId}": {
+      "schema": { "$ref": "#/entities/AnnapurnaCaseRecord" },
+      "description": "Annapurna Yojana beneficiary cases, ration card verification & disbursement ledger"
     }
   }
 }

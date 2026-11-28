@@ -18,6 +18,7 @@ import type {
   RewardLedgerEntry,
   ScratchCardRecord,
 } from '../shared/rewardsTypes.js';
+import type { AnnapurnaCaseRecord } from '../shared/annapurnaTypes.js';
 import {
   applyPermanentOtpConsentLockToCustomer,
   isCustomerOtpConsentLocked,
@@ -1223,6 +1224,7 @@ export async function purgeDemoDataFromFirebaseAdmin(options?: {
     'pvcOrders',
     'cscGrievances',
     'cscDocuments',
+    'annapurnaCases',
     'wholesaleShops',
     'managerServiceAssignments',
     'staffServiceRequests',
@@ -2183,5 +2185,78 @@ export async function hydrateRewardsFromFirebase(target: {
     console.error('[Firestore Rewards Hydration Error]', formatAdminFirestoreError('rewards hydrate', err).message);
   }
 }
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) out[k] = stripUndefinedDeep(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+export async function syncAnnapurnaCaseToFirebase(record: AnnapurnaCaseRecord): Promise<void> {
+  if (!record?.caseId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('Annapurna case write');
+  const safeId = sanitizeKey(record.caseId);
+  try {
+    await firestore
+      .collection('annapurnaCases')
+      .doc(safeId)
+      .set(
+        stripUndefinedDeep({
+          ...record,
+          recordId: record.caseId,
+          updatedByUid: record.createdByUid,
+        }),
+        { merge: true }
+      );
+  } catch (err) {
+    throw formatAdminFirestoreError(`annapurnaCases/${safeId}`, err);
+  }
+}
+
+export async function hydrateAnnapurnaCasesFromFirebase(target: {
+  cases: AnnapurnaCaseRecord[];
+  hydrateSnapshot: (snap: { cases: AnnapurnaCaseRecord[]; caseCounter: number }) => void;
+}): Promise<void> {
+  try {
+    const firestore = await getFirebaseAdminFirestore();
+    if (!firestore) return;
+    const snap = await firestore.collection('annapurnaCases').get();
+    if (snap.empty) return;
+    const map = new Map<string, AnnapurnaCaseRecord>();
+    let maxCounter = 0;
+    for (const c of target.cases) {
+      map.set(c.caseId, c);
+    }
+    for (const d of snap.docs) {
+      const data = d.data() as AnnapurnaCaseRecord;
+      if (!data?.caseId) continue;
+      map.set(data.caseId, data);
+      const match = /-(\d+)$/.exec(data.caseId);
+      if (match) {
+        maxCounter = Math.max(maxCounter, Number(match[1]) || 0);
+      }
+    }
+    target.hydrateSnapshot({
+      cases: Array.from(map.values()).sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      ),
+      caseCounter: maxCounter,
+    });
+  } catch (err) {
+    console.error(
+      '[Firestore Annapurna Hydration Error]',
+      formatAdminFirestoreError('annapurnaCases hydrate', err).message
+    );
+  }
+}
+
 
 

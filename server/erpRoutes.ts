@@ -1,7 +1,5 @@
 import { Express, Request, Response } from 'express';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import {
@@ -6780,29 +6778,22 @@ export function registerErpRoutes(
     if (actor.role === 'CUSTOMER' && rootFolder !== 'documents' && rootFolder !== 'customers') {
       return fail(res, 'Forbidden: customers cannot upload to this folder.', 403);
     }
-    const folder = String(req.body?.folder || 'documents');
-    const fileName = String(req.body?.fileName || `file_${Date.now()}.png`);
-    const storagePath = `${folder}/${fileName}`;
-    const fullDir = path.resolve(process.cwd(), 'storage', 'uploads', folder);
-    if (!fs.existsSync(fullDir)) {
-      fs.mkdirSync(fullDir, { recursive: true });
-    }
-    const fullPath = path.resolve(process.cwd(), 'storage', 'uploads', storagePath);
-    const base64Data = req.body.base64 ? String(req.body.base64).replace(/^data:image\/\w+;base64,/, '') : '';
-    try {
-      fs.writeFileSync(fullPath, Buffer.from(base64Data, 'base64'));
-      const metaPath = `${fullPath}.meta.json`;
-      fs.writeFileSync(metaPath, JSON.stringify({
-        customMetadata: {
-          uploadedByUid: String(actor.uid || actor.userId || actor.id),
-          uploadedByUserId: actor.userId,
-        }
-      }, null, 2));
-    } catch {
-      // ignore write errors in constrained test envs
-    }
+    const folder = rawFolder.join('/');
+    const safeFileName = sanitizeText(String(req.body?.fileName || `file_${Date.now()}.png`))
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 80);
+    const storagePath = `${folder}/${safeFileName || 'upload.bin'}`;
 
-    return ok(res, { storagePath, downloadURL: `/api/erp/storage/files/${storagePath}` }, 'File uploaded successfully.', 201);
+    return res.status(503).json({
+      success: false,
+      message:
+        'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Enable billing and bucket before uploading files.',
+      data: {
+        code: 'STORAGE_NOT_ENABLED',
+        storagePathRequested: storagePath,
+      },
+      meta: { timestamp: new Date().toISOString() },
+    });
   });
 
   app.use('/api/erp/storage/files', (_req: AuthedRequest, res) => {

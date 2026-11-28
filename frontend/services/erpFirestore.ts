@@ -16,6 +16,7 @@ import {
   ErpApplicationItem,
   ErpCustomerItem,
   ErpExpenseItem,
+  ErpNotificationDispatchItem,
   ErpPaymentItem,
   ErpRefundItem,
   ErpServiceItem,
@@ -1926,4 +1927,158 @@ export function subscribeMasterSettingsFromFirestore(
   );
 }
 
+// ============================================================================
+// 7. Consent-Gated Notifications (notifications/*)
+// ============================================================================
+export interface NotificationCloudRecord extends ErpNotificationDispatchItem {
+  notificationId: string;
+  recipientUid?: string;
+  recipientUserId?: string;
+  isRead: boolean;
+  readAt?: string | null;
+  createdByUid?: string;
+}
+
+function mapFirestoreNotificationDoc(
+  docId: string,
+  data: Record<string, unknown>
+): NotificationCloudRecord {
+  const numericId = Number(data.id);
+  return {
+    id: Number.isFinite(numericId) ? numericId : Date.now(),
+    notificationId: String(data.notificationId || docId),
+    applicationNo: typeof data.applicationNo === 'string' && data.applicationNo ? data.applicationNo : undefined,
+    customerId: String(data.customerId || data.recipient || 'SYSTEM'),
+    channel: (data.channel as ErpNotificationDispatchItem['channel']) || 'DASHBOARD',
+    eventKey: String(data.eventKey || 'SYSTEM_ALERT'),
+    recipient: String(data.recipient || data.customerId || 'SYSTEM'),
+    recipientUid: typeof data.recipientUid === 'string' && data.recipientUid ? data.recipientUid : undefined,
+    recipientUserId: typeof data.recipientUserId === 'string' && data.recipientUserId ? data.recipientUserId : undefined,
+    messagePreview: String(data.messagePreview || ''),
+    consentChecked: Boolean(data.consentChecked),
+    consentGranted: Boolean(data.consentGranted),
+    status: (data.status as ErpNotificationDispatchItem['status']) || 'Delivered (Internal)',
+    statusReason: String(data.statusReason || ''),
+    isRead: Boolean(data.isRead),
+    readAt: typeof data.readAt === 'string' ? data.readAt : null,
+    createdBy: String(data.createdBy || 'SYSTEM'),
+    createdByUid: typeof data.createdByUid === 'string' ? data.createdByUid : undefined,
+    createdAt: timestampToIso(data.createdAt),
+  };
+}
+
+export async function saveNotificationToFirestore(
+  item: ErpNotificationDispatchItem & {
+    notificationId?: string;
+    recipientUid?: string;
+    recipientUserId?: string;
+  }
+): Promise<NotificationCloudRecord> {
+  const notifId = String(item.notificationId || `NOTIF-${item.id}`)
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_');
+  return runStrictCloudWriteWithRetry(async (authUser) => {
+    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const ref = doc(db, 'notifications', notifId);
+    try {
+      const payload = stripUndefinedDeep({
+        id: item.id,
+        notificationId: notifId,
+        applicationNo: item.applicationNo || '',
+        customerId: item.customerId || item.recipient || 'SYSTEM',
+        channel: item.channel || 'DASHBOARD',
+        eventKey: item.eventKey || 'SYSTEM_ALERT',
+        recipient: item.recipient || item.customerId || 'SYSTEM',
+        ...(item.recipientUid ? { recipientUid: item.recipientUid } : {}),
+        ...(item.recipientUserId ? { recipientUserId: item.recipientUserId } : {}),
+        messagePreview: String(item.messagePreview || '').slice(0, 500),
+        consentChecked: Boolean(item.consentChecked),
+        consentGranted: Boolean(item.consentGranted),
+        status: item.status || 'Delivered (Internal)',
+        statusReason: item.statusReason || '',
+        isRead: false,
+        createdBy: item.createdBy || authUser.uid,
+        createdByUid: authUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(ref, payload);
+      const verified = await getDocFromServer(ref);
+      if (!verified.exists()) {
+        throw new Error(`[unavailable] Notification (${notifId}) could not be verified on Firestore server.`);
+      }
+      return mapFirestoreNotificationDoc(verified.id, verified.data() as Record<string, unknown>);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `notifications/${notifId}`);
+    }
+  });
+}
+
+export async function markNotificationReadInFirestore(
+  notificationId: string,
+  readAtIso = new Date().toISOString()
+): Promise<void> {
+  const safeId = String(notificationId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!safeId) return;
+  await runStrictCloudWriteWithRetry(async () => {
+    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const ref = doc(db, 'notifications', safeId);
+    try {
+      await updateDoc(ref, {
+        isRead: true,
+        readAt: readAtIso,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `notifications/${safeId}`);
+    }
+  });
+}
+
+export async function markAllNotificationsReadInFirestore(
+  notificationIds: string[],
+  readAtIso = new Date().toISOString()
+): Promise<void> {
+  if (!notificationIds.length) return;
+  await Promise.all(
+    notificationIds.map((nid) => markNotificationReadInFirestore(nid, readAtIso))
+  );
+}
+
+export function subscribeNotificationsFromFirestore(
+  onData: (items: NotificationCloudRecord[]) => void,
+  onError?: (err: unknown) => void,
+  options?: ListenerAccessOptions
+): Unsubscribe {
+  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+  const scope = resolveFirestoreListenerScope('notifications', options);
+  if (!scope.allowed) {
+    reportModuleSyncState('notifications', { phase: 'empty', count: 0 });
+    return () => {};
+  }
+  reportModuleSyncState('notifications', { phase: 'loading' });
+  return onSnapshot(
+    buildScopedCollectionQuery(collection(db, 'notifications'), scope),
+    (snap) => {
+      recordCloudSyncSuccess();
+      const items = snap.docs
+        .map((d) => mapFirestoreNotificationDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      reportModuleSyncState('notifications', {
+        phase: items.length > 0 ? 'ready' : 'empty',
+        count: items.length,
+      });
+      onData(items);
+    },
+    (error) => {
+      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      reportModuleSyncError('notifications', error);
+      if (onError) onError(error);
+    }
+  );
+}
+
 export * from './erpLedgerFirestore';
+
