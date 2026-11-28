@@ -2601,7 +2601,12 @@ export function registerErpRoutes(
           const batch = firestore.batch();
           snap.forEach((d) => batch.delete(d.ref));
           await batch.commit();
-        } catch {}
+        } catch (cleanupErr) {
+          console.warn(
+            '[Catalog Sync Warning] Failed to clear deleted_services:',
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+          );
+        }
       }
     }
     const activeServices = erp.services.filter((s) => !s.deletedAt);
@@ -3972,7 +3977,14 @@ export function registerErpRoutes(
         return fail(res, `Forbidden: ${svcPerm.reason}`, 403);
       }
 
-      const effectiveUnitCharge = round2(Number(svc.customerCharge || 0));
+      let effectiveUnitCharge = round2(Number(svc.customerCharge || 0));
+      if (rawItem?.unitCharge !== undefined && rawItem?.unitCharge !== null && !Number.isNaN(Number(rawItem.unitCharge))) {
+        const overrideCharge = Number(rawItem.unitCharge);
+        if (!Number.isFinite(overrideCharge) || overrideCharge < 0) {
+          return fail(res, 'Unit charge override must be a valid non-negative number.', 422);
+        }
+        effectiveUnitCharge = round2(overrideCharge);
+      }
 
       const formVer =
         svc.formVersions.find((v) => v.versionNo === svc.currentFormVersion) ??
@@ -4039,9 +4051,19 @@ export function registerErpRoutes(
       );
     }
 
-    // Validate optional initial document metadata (binary Base64 uploads are rejected while Storage is disabled)
+    // Validate optional initial document metadata first, then reject binary Base64 payloads while Storage is disabled
     const initialDocsInput = Array.isArray(b.initialDocuments) ? b.initialDocuments : [];
     for (const d of initialDocsInput) {
+      const mime = String(d.mimeType ?? '');
+      const name = String(d.originalName ?? '');
+      const ext = name.split('.').pop()?.toLowerCase() ?? '';
+      const declaredBytes = Number(d.fileSizeBytes ?? d.sizeBytes ?? 0);
+      if (BLOCKED_EXECUTABLE_EXTS.has(ext) || !ALLOWED_MIME_TYPES.has(mime) || !(ALLOWED_EXT_MAP[mime] ?? []).includes(ext)) {
+        return fail(res, `File "${name}" rejected: only PDF, JPG, JPEG, PNG are allowed.`, 422);
+      }
+      if (declaredBytes <= 0 || declaredBytes > MAX_UPLOAD_BYTES) {
+        return fail(res, `File "${name}" exceeds 10 MB limit or is empty.`, 422);
+      }
       const hasInlineBinary =
         typeof d?.contentBase64 === 'string' && d.contentBase64.trim().length > 0;
       if (hasInlineBinary) {
@@ -4052,16 +4074,6 @@ export function registerErpRoutes(
           data: { code: 'STORAGE_NOT_ENABLED' },
           meta: { timestamp: new Date().toISOString() },
         });
-      }
-      const mime = String(d.mimeType ?? '');
-      const name = String(d.originalName ?? '');
-      const ext = name.split('.').pop()?.toLowerCase() ?? '';
-      const declaredBytes = Number(d.fileSizeBytes ?? d.sizeBytes ?? 0);
-      if (BLOCKED_EXECUTABLE_EXTS.has(ext) || !ALLOWED_MIME_TYPES.has(mime) || !(ALLOWED_EXT_MAP[mime] ?? []).includes(ext)) {
-        return fail(res, `File "${name}" rejected: only PDF, JPG, JPEG, PNG are allowed.`, 422);
-      }
-      if (declaredBytes <= 0 || declaredBytes > MAX_UPLOAD_BYTES) {
-        return fail(res, `File "${name}" exceeds 10 MB limit or is empty.`, 422);
       }
     }
 
@@ -4388,7 +4400,7 @@ export function registerErpRoutes(
       actorUserId: actor.userId,
       actorRole: actor.role,
     });
-    erp.dispatchNotification({
+    const createDashNotif = erp.dispatchNotification({
       customer,
       applicationNo,
       channel: 'DASHBOARD',
@@ -4397,8 +4409,19 @@ export function registerErpRoutes(
       messagePreview: `Application ${applicationNo} (${combinedServiceName}) created with status ${mode}.`,
       actorUserId: actor.userId,
     });
+    trackFirestoreSync(
+      'notifications/application_create',
+      syncNotificationToFirebase({
+        ...createDashNotif,
+        recipientUid: customer.portalUid || '',
+        recipientUserId: customer.portalUid || '',
+        createdByUid: actor.firebaseUid || actor.userId,
+        isRead: false,
+        readAt: null,
+      })
+    );
     if (mode === 'Submitted') {
-      erp.dispatchNotification({
+      const smsNotif = erp.dispatchNotification({
         customer,
         applicationNo,
         channel: 'SMS',
@@ -4407,6 +4430,17 @@ export function registerErpRoutes(
         messagePreview: `Dear ${customer.fullName}, your application ${applicationNo} for ${combinedServiceName} is Submitted.`,
         actorUserId: actor.userId,
       });
+      trackFirestoreSync(
+        'notifications/application_submit_sms',
+        syncNotificationToFirebase({
+          ...smsNotif,
+          recipientUid: customer.portalUid || '',
+          recipientUserId: customer.portalUid || '',
+          createdByUid: actor.firebaseUid || actor.userId,
+          isRead: false,
+          readAt: null,
+        })
+      );
       if (customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted && customer.mobile) {
         void sendFast2SmsTemplateMessage({
           mobile: customer.mobile,
@@ -4414,7 +4448,9 @@ export function registerErpRoutes(
           variables: [applicationNo, combinedServiceName],
           fallbackText: `Dear ${customer.fullName}, your service request ${applicationNo} (${combinedServiceName}) is registered at MUN COMPUTER.`,
           runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn('[Fast2SMS Warning] application create SMS:', err instanceof Error ? err.message : String(err));
+        });
       }
     }
 
@@ -4520,7 +4556,7 @@ export function registerErpRoutes(
 
     const customer = erp.customers.find((c) => c.customerId === application.customerId);
     if (customer) {
-      erp.dispatchNotification({
+      const statusNotif = erp.dispatchNotification({
         customer,
         applicationNo: application.applicationNo,
         channel: 'DASHBOARD',
@@ -4529,6 +4565,17 @@ export function registerErpRoutes(
         messagePreview: `${application.applicationNo}: ${prevStatus} → ${targetStatus}.`,
         actorUserId: actor.userId,
       });
+      trackFirestoreSync(
+        'notifications/application_status',
+        syncNotificationToFirebase({
+          ...statusNotif,
+          recipientUid: customer.portalUid || '',
+          recipientUserId: customer.portalUid || '',
+          createdByUid: actor.firebaseUid || actor.userId,
+          isRead: false,
+          readAt: null,
+        })
+      );
       if (
         (targetStatus === 'Completed' || targetStatus === 'Approved') &&
         customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted &&
@@ -4540,7 +4587,9 @@ export function registerErpRoutes(
           variables: [application.applicationNo, application.serviceSnapshot.name],
           fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
           runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn('[Fast2SMS Warning] application status SMS:', err instanceof Error ? err.message : String(err));
+        });
       }
     }
 
@@ -6709,7 +6758,26 @@ export function registerErpRoutes(
   // ==========================================================================
   // Storage Endpoints Disabled (STORAGE_NOT_ENABLED)
   // ==========================================================================
-  app.post('/api/erp/storage/upload', requireAuth, (_req: AuthedRequest, res) => {
+  app.post('/api/erp/storage/upload', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const rawFolder = String(req.body?.folder || '')
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => Boolean(s) && s !== '.' && s !== '..');
+    const rootFolder = rawFolder[0] || '';
+    const allowedRoots = new Set(['customers', 'applications', 'financeAttachments', 'companyAssets', 'documents']);
+    if (!rootFolder || !allowedRoots.has(rootFolder)) {
+      return fail(res, 'Invalid or unpermitted storage folder.', 403);
+    }
+    if (rootFolder === 'financeAttachments' && !['ADMIN', 'MANAGER'].includes(actor.role)) {
+      return fail(res, 'Forbidden: financeAttachments requires Admin or Manager role.', 403);
+    }
+    if (rootFolder === 'companyAssets' && actor.role !== 'ADMIN') {
+      return fail(res, 'Forbidden: companyAssets requires Master Admin role.', 403);
+    }
+    if (actor.role === 'CUSTOMER' && rootFolder !== 'documents' && rootFolder !== 'customers') {
+      return fail(res, 'Forbidden: customers cannot upload to this folder.', 403);
+    }
     return res.status(503).json({
       success: false,
       message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',

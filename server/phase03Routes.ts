@@ -15,6 +15,11 @@ import {
   Fast2SmsTemplatePurpose,
   getDefaultFast2SmsGatewayConfig,
 } from './smsDefaults.js';
+import {
+  assertRequiredAdminFirestoreWrite,
+  logSafeFirestoreSyncError,
+  syncBranchToFirebase,
+} from './firebaseAdminDb.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -774,6 +779,98 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 8. BRANCHES, COUNTERS & DAILY CASH CLOSING
   // ==========================================================================
+  app.get('/api/branches', requireAuth, (_req: AuthedRequest, res) => {
+    return apiOk(res, p3.branches);
+  });
+
+  app.post('/api/branches', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const rawCode = sanitizeText(String(req.body?.branchCode || '')).toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    const name = sanitizeText(String(req.body?.name || '')).slice(0, 120);
+    const address = sanitizeText(String(req.body?.address || '')).slice(0, 240);
+    const pinCode = sanitizeText(String(req.body?.pinCode || '')).slice(0, 12);
+    const status = req.body?.status === 'inactive' ? 'inactive' : 'active';
+    if (!rawCode || !name) {
+      return apiFail(res, 'Branch code and branch name are required.', 422);
+    }
+    if (p3.branches.some((b) => b.branchCode === rawCode)) {
+      return apiFail(res, `Branch code ${rawCode} already exists.`, 409);
+    }
+    const created = {
+      id: p3.branches.reduce((max, b) => Math.max(max, Number(b.id) || 0), 0) + 1,
+      branchCode: rawCode,
+      name,
+      address,
+      pinCode,
+      status: status as 'active' | 'inactive',
+    };
+    p3.branches.push(created);
+    try {
+      await assertRequiredAdminFirestoreWrite(`branches/${created.branchCode}`, () =>
+        syncBranchToFirebase(created, actor.firebaseUid || actor.userId)
+      );
+    } catch (err) {
+      p3.branches = p3.branches.filter((b) => b.branchCode !== created.branchCode);
+      logSafeFirestoreSyncError(`POST /api/branches/${created.branchCode}`, err);
+      return apiFail(res, 'Failed to persist branch to Firestore.', 503);
+    }
+    p3.addHistory({
+      settingModule: 'Branches & Counters',
+      settingName: `Branch ${created.branchCode}`,
+      oldValue: 'None',
+      newValue: `${created.name} (${created.status})`,
+      changeReason: 'Branch created',
+      changedBy: actor.userId,
+      approvedBy: actor.userId,
+    });
+    persistSecurityState?.();
+    return apiOk(res, created, `Branch ${created.branchCode} created.`, 201);
+  });
+
+  app.put('/api/branches/:branchCode', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const branchCode = sanitizeText(String(req.params.branchCode || '')).toUpperCase();
+    const target = p3.branches.find((b) => b.branchCode === branchCode);
+    if (!target) {
+      return apiFail(res, 'Branch not found.', 404);
+    }
+    const prevSnapshot = { ...target };
+    if (req.body?.name !== undefined) {
+      const cleanedName = sanitizeText(String(req.body.name || '')).slice(0, 120);
+      if (!cleanedName) return apiFail(res, 'Branch name cannot be empty.', 422);
+      target.name = cleanedName;
+    }
+    if (req.body?.address !== undefined) {
+      target.address = sanitizeText(String(req.body.address || '')).slice(0, 240);
+    }
+    if (req.body?.pinCode !== undefined) {
+      target.pinCode = sanitizeText(String(req.body.pinCode || '')).slice(0, 12);
+    }
+    if (req.body?.status === 'active' || req.body?.status === 'inactive') {
+      target.status = req.body.status;
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite(`branches/${target.branchCode}`, () =>
+        syncBranchToFirebase(target, actor.firebaseUid || actor.userId)
+      );
+    } catch (err) {
+      Object.assign(target, prevSnapshot);
+      logSafeFirestoreSyncError(`PUT /api/branches/${target.branchCode}`, err);
+      return apiFail(res, 'Failed to update branch in Firestore.', 503);
+    }
+    p3.addHistory({
+      settingModule: 'Branches & Counters',
+      settingName: `Branch ${target.branchCode}`,
+      oldValue: `${prevSnapshot.name} (${prevSnapshot.status})`,
+      newValue: `${target.name} (${target.status})`,
+      changeReason: 'Branch updated',
+      changedBy: actor.userId,
+      approvedBy: actor.userId,
+    });
+    persistSecurityState?.();
+    return apiOk(res, target, `Branch ${target.branchCode} updated.`);
+  });
+
   app.post('/api/counters', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
     const { counterCode, name, assignedUserId } = req.body ?? {};
     if (!counterCode || !name) {

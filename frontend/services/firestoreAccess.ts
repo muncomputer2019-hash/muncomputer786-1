@@ -83,8 +83,8 @@ export type FirestoreListenerResource =
 
 export interface ListenerScopeResult {
   allowed: boolean;
-  scope: 'ALL' | 'CREATED_BY_UID' | 'CUSTOMER_UID' | 'SELF_UID' | 'NONE';
-  filterField?: 'createdByUid' | 'customerUid';
+  scope: 'ALL' | 'CREATED_BY_UID' | 'CUSTOMER_UID' | 'RECIPIENT_UID' | 'REFERRER_UID' | 'SELF_UID' | 'NONE';
+  filterField?: 'createdByUid' | 'customerUid' | 'recipientUid' | 'referrerUid';
   filterValue?: string;
   reason?: string;
 }
@@ -170,6 +170,8 @@ const CUSTOMER_UID_SCOPED_RESOURCES = new Set<FirestoreListenerResource>([
   'pvcOrders',
   'cscGrievances',
   'cscDocuments',
+  'rewardScratchCards',
+  'rewardLedger',
 ]);
 
 const CUSTOMER_CREATED_BY_UID_RESOURCES = new Set<FirestoreListenerResource>([
@@ -184,6 +186,7 @@ const PUBLIC_ACTIVE_ACCOUNT_CATALOG_RESOURCES = new Set<FirestoreListenerResourc
   'cscCustomCategories',
   'cscServiceOverrides',
   'pvcSlabs',
+  'rewardSettings',
 ]);
 
 const ACTIVE_TEAM_OPERATIONAL_RESOURCES = new Set<FirestoreListenerResource>([
@@ -200,11 +203,6 @@ const ACTIVE_TEAM_OPERATIONAL_RESOURCES = new Set<FirestoreListenerResource>([
   'cscRateHistory',
   'pvcRateHistory',
   'wholesaleShops',
-  'rewardSettings',
-  'rewardScratchCards',
-  'rewardReferralEarnings',
-  'rewardLedger',
-  'notifications',
   'settings_master',
   'catalogSeed',
 ]);
@@ -260,6 +258,49 @@ export function resolveFirestoreListenerScope(
     };
   }
 
+  const isManagementOrAuditor = role === 'ADMIN' || role === 'MANAGER' || role === 'AUDITOR';
+  const isStaff = role === 'STAFF' || role === 'EMPLOYEE';
+
+  if (resource === 'notifications') {
+    if (isManagementOrAuditor) {
+      return { allowed: true, scope: 'ALL' };
+    }
+    if (!uid) {
+      return {
+        allowed: false,
+        scope: 'NONE',
+        reason: 'Recipient UID is required to subscribe to notifications.',
+      };
+    }
+    return {
+      allowed: true,
+      scope: 'RECIPIENT_UID',
+      filterField: 'recipientUid',
+      filterValue: uid,
+    };
+  }
+
+  if (resource === 'rewardReferralEarnings') {
+    if (isManagementOrAuditor || isStaff) {
+      return { allowed: true, scope: 'ALL' };
+    }
+    if (role === 'CUSTOMER') {
+      if (!uid) {
+        return {
+          allowed: false,
+          scope: 'NONE',
+          reason: 'Customer UID is required to scope rewardReferralEarnings.',
+        };
+      }
+      return {
+        allowed: true,
+        scope: 'REFERRER_UID',
+        filterField: 'referrerUid',
+        filterValue: uid,
+      };
+    }
+  }
+
   if (role === 'CUSTOMER') {
     if (PUBLIC_ACTIVE_ACCOUNT_CATALOG_RESOURCES.has(resource)) {
       return { allowed: true, scope: 'ALL' };
@@ -300,9 +341,6 @@ export function resolveFirestoreListenerScope(
       reason: `CUSTOMER role cannot subscribe to ${resource}.`,
     };
   }
-
-  const isManagementOrAuditor = role === 'ADMIN' || role === 'MANAGER' || role === 'AUDITOR';
-  const isStaff = role === 'STAFF' || role === 'EMPLOYEE';
 
   if (MANAGEMENT_OR_AUDITOR_ONLY_RESOURCES.has(resource)) {
     if (isManagementOrAuditor) {

@@ -18,7 +18,11 @@ import {
   SecurityIncidentRecord,
 } from './phase08Types.js';
 import { parsePrivacyDeviceMetadata } from './phase08Crypto.js';
-import { syncSessionRecordToFirebase, syncUserRecordToFirebase } from '../firebaseAdminDb.js';
+import {
+  logSafeFirestoreSyncError,
+  syncSessionRecordToFirebase,
+  syncUserRecordToFirebase,
+} from '../firebaseAdminDb.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -79,7 +83,9 @@ export function registerPhase08Routes(
     session.status = 'REVOKED';
     if (tokenHashKey) securityStore.revokedTokenHashes.add(tokenHashKey);
     if (session.tokenHash) securityStore.revokedTokenHashes.add(session.tokenHash);
-    void syncSessionRecordToFirebase(session).catch(() => {});
+    void syncSessionRecordToFirebase(session).catch((err) =>
+      logSafeFirestoreSyncError(`phase08 revoke session (${session.sessionId})`, err)
+    );
   };
 
   const requireAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
@@ -469,7 +475,9 @@ export function registerPhase08Routes(
         revokedSessions += 1;
       }
     }
-    void syncUserRecordToFirebase(target).catch(() => {});
+    void syncUserRecordToFirebase(target).catch((err) =>
+      logSafeFirestoreSyncError(`phase08 emergency lock (${target.userId})`, err)
+    );
 
     p8.raiseSecurityAlert({
       category: 'ACCOUNT_LOCKOUT',
@@ -701,7 +709,9 @@ export function registerPhase08Routes(
     const prevCode = target.customRoleCode || null;
     target.customRoleCode = roleDef.roleCode;
     target.updatedAt = new Date().toISOString();
-    void syncUserRecordToFirebase(target).catch(() => {});
+    void syncUserRecordToFirebase(target).catch((err) =>
+      logSafeFirestoreSyncError(`phase08 custom role (${target.userId})`, err)
+    );
 
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -748,7 +758,9 @@ export function registerPhase08Routes(
       }
     }
     target.updatedAt = new Date().toISOString();
-    void syncUserRecordToFirebase(target).catch(() => {});
+    void syncUserRecordToFirebase(target).catch((err) =>
+      logSafeFirestoreSyncError(`phase08 apply permission group (${target.userId})`, err)
+    );
 
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -936,7 +948,9 @@ export function registerPhase08Routes(
         }
       }
       target.updatedAt = reqItem.reviewedAt;
-      void syncUserRecordToFirebase(target).catch(() => {});
+      void syncUserRecordToFirebase(target).catch((err) =>
+        logSafeFirestoreSyncError(`phase08 approve permission change (${target.userId})`, err)
+      );
     }
 
     p8.recordBeforeAfterAudit({

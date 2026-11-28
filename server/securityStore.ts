@@ -20,7 +20,11 @@ import {
 } from './types.js';
 import { encryptSensitiveField } from './crypto.js';
 import { UserIdSequenceService } from './sequenceService.js';
-import { syncSecurityLogToFirebase } from './firebaseAdminDb.js';
+import {
+  logSafeFirestoreSyncError,
+  syncNotificationToFirebase,
+  syncSecurityLogToFirebase,
+} from './firebaseAdminDb.js';
 
 // Precomputed bcrypt-12 hashes avoid 3.5s+ synchronous hashing during serverless cold starts
 export const SEEDED_HASHES = {
@@ -1406,9 +1410,32 @@ export class SecurityStore {
       notificationCode: `NTF-P2-${String(id).padStart(5, '0')}`,
       ...entry,
       isRead: false,
+      readAt: null,
       createdAt: new Date().toISOString(),
     };
     this.phase02Notifications.unshift(notif);
+    const recipientUser = this.findUserByUserId(notif.recipientUserId);
+    void syncNotificationToFirebase({
+      id: notif.id,
+      notificationId: notif.notificationCode,
+      customerId: notif.recipientUserId || 'SYSTEM',
+      channel: 'DASHBOARD',
+      eventKey: notif.triggerType,
+      recipient: notif.recipientUserId,
+      recipientUserId: notif.recipientUserId,
+      recipientUid: recipientUser?.firebaseUid || '',
+      messagePreview: `${notif.title}: ${notif.message}`,
+      consentChecked: true,
+      consentGranted: true,
+      status: 'Delivered (Internal)',
+      statusReason: notif.severity,
+      isRead: false,
+      readAt: null,
+      createdBy: 'SYSTEM',
+      createdAt: notif.createdAt,
+    }).catch((err) => {
+      logSafeFirestoreSyncError(`notifications/${notif.notificationCode}`, err);
+    });
     return notif;
   }
 
@@ -1421,7 +1448,12 @@ export class SecurityStore {
       createdAt: new Date().toISOString(),
     };
     this.securityLogs.unshift(record);
-    void syncSecurityLogToFirebase(record).catch(() => {});
+    void syncSecurityLogToFirebase(record).catch((err) => {
+      console.error(
+        '[Firestore Sync Warning] securityLogs write:',
+        err instanceof Error ? err.message : String(err)
+      );
+    });
     return record;
   }
 

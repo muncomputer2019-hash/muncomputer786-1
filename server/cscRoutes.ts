@@ -849,7 +849,9 @@ export function registerCscRoutes(
         variables: [uid, portalUser.fullName],
         fallbackText: `MUN COMPUTER: Customer Portal account created. User ID: ${uid}.`,
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('[Fast2SMS Warning] portal account SMS:', err instanceof Error ? err.message : 'SMS send failed');
+      });
     }
     return ok(res, { userId: uid, customerId: cust.customerId }, 'Customer portal account provisioned.', 201);
   });
@@ -981,7 +983,9 @@ export function registerCscRoutes(
           variables: [order.orderId, order.customerName],
           fallbackText: `Dear ${order.customerName}, service request ${order.orderId} registered at MUN COMPUTER.`,
           runtimeConfig: phase03Store.getSmsGatewayConfig(),
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn('[Fast2SMS Warning] csc order create SMS:', err instanceof Error ? err.message : 'SMS send failed');
+        });
       }
       onPersistRuntime?.();
       return ok(res, order, 'CSC Order created.', 201);
@@ -1024,7 +1028,9 @@ export function registerCscRoutes(
           variables: [updated.orderId, updated.applicationStatus],
           fallbackText: `Dear ${updated.customerName}, your CSC order ${updated.orderId} is ${updated.applicationStatus} at MUN COMPUTER.`,
           runtimeConfig: phase03Store.getSmsGatewayConfig(),
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn('[Fast2SMS Warning] csc order status SMS:', err instanceof Error ? err.message : 'SMS send failed');
+        });
       }
       onPersistRuntime?.();
       return ok(res, updated, `Order moved to '${updated.applicationStatus}'.`);
@@ -1063,7 +1069,9 @@ export function registerCscRoutes(
           variables: [String(paidAmt), result.order.orderId],
           fallbackText: `MUN COMPUTER: Payment of Rs.${paidAmt} received for CSC order ${result.order.orderId}.`,
           runtimeConfig: phase03Store.getSmsGatewayConfig(),
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn('[Fast2SMS Warning] csc payment SMS:', err instanceof Error ? err.message : 'SMS send failed');
+        });
       }
       onPersistRuntime?.();
       return ok(res, result, 'Order payment updated.', 201);
@@ -1104,7 +1112,12 @@ export function registerCscRoutes(
     }
     const rawBody = req.body ?? {};
     if (typeof rawBody.contentBase64 === 'string' && rawBody.contentBase64.trim().length > 0) {
-      return fail(res, 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Base64 document uploads are blocked.', 503);
+      return res.status(503).json({
+        success: false,
+        message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Base64 document uploads are blocked.',
+        data: { code: 'STORAGE_NOT_ENABLED' },
+        meta: { timestamp: new Date().toISOString() },
+      });
     }
     try {
       const { contentBase64: _omitBase64, ...metadataOnly } = rawBody;

@@ -302,7 +302,7 @@ export class ErpStore {
     publicBookingEnabled: true,
     confirmationMode: 'AUTOMATIC',
     otpRequired: true,
-    dailyCapacity: 33,
+    dailyCapacity: 30,
     slotDurationMinutes: DEFAULT_SLOT_DURATION_MINUTES,
     timezone: 'Asia/Kolkata',
     workingDays: [1, 2, 3, 4, 5, 6],
@@ -929,11 +929,11 @@ export class ErpStore {
         ...snapshot.appointmentSettings,
         dailyCapacity: Math.max(
           1,
-          Number(snapshot.appointmentSettings.dailyCapacity ?? this.appointmentSettings.dailyCapacity ?? 33)
+          Number(snapshot.appointmentSettings.dailyCapacity ?? this.appointmentSettings.dailyCapacity ?? 30)
         ),
         slotDurationMinutes: Math.max(
           5,
-          Number(snapshot.appointmentSettings.slotDurationMinutes ?? this.appointmentSettings.slotDurationMinutes ?? 10)
+          Number(snapshot.appointmentSettings.slotDurationMinutes ?? this.appointmentSettings.slotDurationMinutes ?? 15)
         ),
         timezone: 'Asia/Kolkata',
         workingDays:

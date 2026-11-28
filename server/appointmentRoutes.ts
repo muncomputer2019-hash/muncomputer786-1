@@ -26,8 +26,13 @@ import {
   sendFast2SmsTemplateMessage,
 } from './fast2smsService.js';
 import {
+  assertRequiredAdminFirestoreWrite,
+  FirestorePersistenceError,
+  logSafeFirestoreSyncError,
   syncAppointmentSettingsToFirebase,
   syncAppointmentToFirebase,
+  syncNotificationToFirebase,
+  trackFirestoreSync,
 } from './firebaseAdminDb.js';
 import {
   AppointmentHolidayRecord,
@@ -314,7 +319,7 @@ function buildConfirmationSlip(
     slotEndTime: record.slotEndTime,
     slotStartTimeDisplay: formatTime12h(record.slotStartTime),
     slotEndTimeDisplay: formatTime12h(record.slotEndTime),
-    appointmentTimeDisplay: `${formatTime12h(record.slotStartTime)} IST`,
+    appointmentTimeDisplay: `${record.slotStartTime} IST`,
     slotRangeIst: `${formatSlotRange12h(record.slotStartTime, record.slotEndTime)} IST`,
     slotLabel: formatSlotRange12h(record.slotStartTime, record.slotEndTime),
     slotDurationMinutes: record.slotDurationMinutes,
@@ -878,21 +883,30 @@ export function registerAppointmentRoutes(
       ? erp.customers.find((c) => c.customerId === record.existingCustomerId && !c.deletedAt)
       : erp.customers.find((c) => c.mobile.slice(-10) === record.mobile && !c.deletedAt);
 
-    erp.notifications.unshift({
-      id: erp.nextNumericId('notif'),
+    const dashNotifId = erp.nextNumericId('notif');
+    const dashNotificationId = `NOTIF-${dashNotifId}`;
+    const dashNotif = {
+      id: dashNotifId,
+      notificationId: dashNotificationId,
       applicationNo: record.appointmentId,
       customerId: matchedCust?.customerId || record.appointmentId,
-      channel: 'DASHBOARD',
+      channel: 'DASHBOARD' as const,
       eventKey,
       recipient: record.mobile,
+      recipientUserId: matchedCust?.portalUid || '',
+      recipientUid: matchedCust?.portalUid || '',
       messagePreview: sanitizeText(messagePreview),
       consentChecked: true,
       consentGranted: true,
-      status: 'Delivered (Internal)',
+      status: 'Delivered (Internal)' as const,
       statusReason: `Recorded inside MUN COMPUTER Appointments desk (${record.bookingSource}).`,
+      isRead: false,
+      readAt: null,
       createdBy: actorUserId,
       createdAt: new Date().toISOString(),
-    });
+    };
+    erp.notifications.unshift(dashNotif);
+    trackFirestoreSync(`notifications/${dashNotificationId}`, syncNotificationToFirebase(dashNotif));
 
     let smsDispatched = false;
     let smsSummary = 'Dashboard alert recorded';
@@ -905,30 +919,45 @@ export function registerAppointmentRoutes(
         variables: [record.customerName, record.appointmentId, record.tokenNumber],
         fallbackText: messagePreview,
         runtimeConfig: smsCfg,
-      }).catch(() => ({
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        detail: 'SMS dispatch failed',
-      }));
+      }).catch((err) => {
+        console.warn(
+          '[Fast2SMS Warning] appointment notification SMS:',
+          err instanceof Error ? err.message : 'SMS dispatch failed'
+        );
+        return {
+          sent: false,
+          providerConfigured: true,
+          sandboxMode: false,
+          detail: 'SMS dispatch failed',
+        };
+      });
 
       smsDispatched = Boolean(smsRes.sent && !smsRes.sandboxMode);
       smsSummary = smsDispatched ? 'Dashboard + Fast2SMS SMS sent' : `Dashboard (${smsRes.detail})`;
-      erp.notifications.unshift({
-        id: erp.nextNumericId('notif'),
+      const smsNotifId = erp.nextNumericId('notif');
+      const smsNotificationId = `NOTIF-${smsNotifId}`;
+      const smsNotif = {
+        id: smsNotifId,
+        notificationId: smsNotificationId,
         applicationNo: record.appointmentId,
         customerId: matchedCust?.customerId || record.appointmentId,
-        channel: 'SMS',
+        channel: 'SMS' as const,
         eventKey,
         recipient: record.mobile,
+        recipientUserId: matchedCust?.portalUid || '',
+        recipientUid: matchedCust?.portalUid || '',
         messagePreview: sanitizeText(messagePreview),
         consentChecked: true,
         consentGranted: true,
-        status: smsDispatched ? 'Pending Provider' : 'Failed',
+        status: (smsDispatched ? 'Pending Provider' : 'Failed') as 'Pending Provider' | 'Failed',
         statusReason: smsRes.detail,
+        isRead: false,
+        readAt: null,
         createdBy: actorUserId,
         createdAt: new Date().toISOString(),
-      });
+      };
+      erp.notifications.unshift(smsNotif);
+      trackFirestoreSync(`notifications/${smsNotificationId}`, syncNotificationToFirebase(smsNotif));
     }
 
     record.notificationDispatched = true;
@@ -1476,6 +1505,17 @@ export function registerAppointmentRoutes(
       };
 
       erp.appointments.unshift(record);
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        if (tokenRecord) tokenRecord.consumed = false;
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment booking to Cloud Firestore.';
+        return { errorStatus: 503, errorMessage: msg };
+      }
 
       await dispatchAppointmentNotifications({
         record,
@@ -1485,7 +1525,6 @@ export function registerAppointmentRoutes(
       });
 
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record).catch(() => {});
 
       return {
         record,
@@ -1616,7 +1655,7 @@ export function registerAppointmentRoutes(
     });
   });
 
-  app.put('/api/appointments/settings', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/appointments/settings', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (actor.role !== 'ADMIN') {
       return fail(res, 'Only Master Admin can modify appointment settings.', 403);
@@ -1764,7 +1803,18 @@ export function registerAppointmentRoutes(
       updatedBy: actor.userId,
     };
 
+    const prevSettingsRef = erp.appointmentSettings;
     erp.appointmentSettings = updated;
+
+    try {
+      await assertRequiredAdminFirestoreWrite('appointmentSettings/default', () =>
+        syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      erp.appointmentSettings = prevSettingsRef;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Unable to persist appointment settings to Cloud Firestore.', status);
+    }
 
     p3.addHistory({
       settingModule: 'Global Configuration',
@@ -1785,11 +1835,10 @@ export function registerAppointmentRoutes(
     });
 
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok(res, { settings: updated }, 'Appointment settings saved.');
   });
 
-  app.put('/api/appointments/services/:serviceId/settings', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/appointments/services/:serviceId/settings', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
       return fail(res, 'Only Admin or Manager can configure service-wise appointment settings.', 403);
@@ -1868,10 +1917,19 @@ export function registerAppointmentRoutes(
       updatedBy: actor.userId,
     };
 
+    const prevPerService = cur.perServiceSettings ? { ...cur.perServiceSettings } : undefined;
     if (!cur.perServiceSettings) cur.perServiceSettings = {};
     cur.perServiceSettings[service.serviceId] = entry;
+    try {
+      await assertRequiredAdminFirestoreWrite(`appointmentSettings/service/${service.serviceId}`, () =>
+        syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      cur.perServiceSettings = prevPerService;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Unable to persist service appointment settings.', status);
+    }
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok(
       res,
       { serviceSetting: entry, perServiceSettings: cur.perServiceSettings },
@@ -1889,7 +1947,7 @@ export function registerAppointmentRoutes(
     return ok(res, list);
   });
 
-  app.post('/api/appointments/holidays', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/appointments/holidays', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (actor.role !== 'ADMIN') {
       return fail(res, 'Only Master Admin can manage office holidays and special working days.', 403);
@@ -1938,13 +1996,23 @@ export function registerAppointmentRoutes(
       updatedAt: nowIso,
     };
 
+    const prevHolidays = [...(erp.appointmentSettings.holidays || [])];
     if (!erp.appointmentSettings.holidays) erp.appointmentSettings.holidays = [];
-    // Replace any existing entry of same date+type (or replace closed holiday if adding special working day override if explicit, or keep both so special overrides closed)
     erp.appointmentSettings.holidays = erp.appointmentSettings.holidays.filter(
       (h) => !(h.date === date && h.type === type)
     );
     erp.appointmentSettings.holidays.push(record);
     erp.appointmentSettings.holidays.sort((a, b) => a.date.localeCompare(b.date));
+
+    try {
+      await assertRequiredAdminFirestoreWrite(`appointmentSettings/holiday/${record.holidayId}`, () =>
+        syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      erp.appointmentSettings.holidays = prevHolidays;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Unable to persist holiday record to Cloud Firestore.', status);
+    }
 
     // Check active appointments on this date without deleting/cancelling them!
     const affectedAppointments = erp.appointments
@@ -1958,25 +2026,33 @@ export function registerAppointmentRoutes(
       .map(sanitizeAppointmentForResponse);
 
     if (isClosed && affectedAppointments.length > 0) {
-      erp.notifications.unshift({
-        id: erp.nextNumericId('notif'),
+      const holNotifId = erp.nextNumericId('notif');
+      const holNotificationId = `NOTIF-${holNotifId}`;
+      const holNotif = {
+        id: holNotifId,
+        notificationId: holNotificationId,
         applicationNo: record.holidayId,
         customerId: 'ADMIN_ALERT',
-        channel: 'DASHBOARD',
+        channel: 'DASHBOARD' as const,
         eventKey: 'HOLIDAY_CONFLICT_NOTICE',
         recipient: actor.userId,
+        recipientUserId: actor.userId,
+        recipientUid: actor.firebaseUid || '',
         messagePreview: `Holiday "${name}" added for ${formatDateDdMmYyyy(date)}. ${affectedAppointments.length} active appointment(s) already exist and were preserved for Admin review/reschedule.`,
         consentChecked: true,
         consentGranted: true,
-        status: 'Delivered (Internal)',
+        status: 'Delivered (Internal)' as const,
         statusReason: 'Non-destructive holiday notice for existing appointments.',
+        isRead: false,
+        readAt: null,
         createdBy: actor.userId,
         createdAt: nowIso,
-      });
+      };
+      erp.notifications.unshift(holNotif);
+      trackFirestoreSync(`notifications/${holNotificationId}`, syncNotificationToFirebase(holNotif));
     }
 
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok(
       res,
       {
@@ -1992,7 +2068,7 @@ export function registerAppointmentRoutes(
     );
   });
 
-  app.put('/api/appointments/holidays/:holidayId', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/appointments/holidays/:holidayId', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (actor.role !== 'ADMIN') {
       return fail(res, 'Only Master Admin can edit holidays.', 403);
@@ -2000,6 +2076,7 @@ export function registerAppointmentRoutes(
     const list = erp.appointmentSettings.holidays || [];
     const target = list.find((h) => h.holidayId === req.params.holidayId);
     if (!target) return fail(res, 'Holiday record not found.', 404);
+    const prevHoliday = { ...target };
     if (req.body?.name !== undefined) {
       const cleaned = sanitizeText(String(req.body.name || '')).slice(0, 140);
       if (cleaned.length < 2) return fail(res, 'Holiday name is too short.', 400);
@@ -2013,12 +2090,20 @@ export function registerAppointmentRoutes(
     if (req.body?.customEndTime !== undefined) target.customEndTime = req.body.customEndTime || undefined;
     if (req.body?.notes !== undefined) target.notes = sanitizeText(String(req.body.notes || '')).slice(0, 240);
     target.updatedAt = new Date().toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(`appointmentSettings/holiday/${target.holidayId}`, () =>
+        syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      Object.assign(target, prevHoliday);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Unable to persist holiday update.', status);
+    }
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok(res, { holiday: target, holidays: list }, 'Holiday updated.');
   });
 
-  app.delete('/api/appointments/holidays/:holidayId', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/appointments/holidays/:holidayId', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (actor.role !== 'ADMIN') {
       return fail(res, 'Only Master Admin can delete holidays.', 403);
@@ -2027,8 +2112,16 @@ export function registerAppointmentRoutes(
     const idx = list.findIndex((h) => h.holidayId === req.params.holidayId);
     if (idx === -1) return fail(res, 'Holiday record not found.', 404);
     const [removed] = list.splice(idx, 1);
+    try {
+      await assertRequiredAdminFirestoreWrite(`appointmentSettings/holiday/delete/${removed.holidayId}`, () =>
+        syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      list.splice(idx, 0, removed);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Unable to persist holiday deletion.', status);
+    }
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok(res, { removed, holidays: list }, 'Holiday removed from calendar.');
   });
 
@@ -2230,8 +2323,8 @@ export function registerAppointmentRoutes(
     }
 
     if (capacityOverride) {
-      if (!['ADMIN', 'MANAGER', 'STAFF'].includes(actor.role)) {
-        return fail(res, 'Only ADMIN, MANAGER, and STAFF can override appointment time, capacity, or schedule limits.', 403);
+      if (actor.role !== 'ADMIN') {
+        return fail(res, 'Only Master Admin can override appointment time, capacity, or schedule limits.', 403);
       }
       if (!overrideReason || overrideReason.length < 5) {
         return fail(res, 'Time and capacity override requires a detailed justification reason (min 5 characters).', 422);
@@ -2400,6 +2493,17 @@ export function registerAppointmentRoutes(
       };
 
       erp.appointments.unshift(record);
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment to Cloud Firestore.';
+        return { errorStatus: 503, errorMessage: msg };
+      }
+
       await dispatchAppointmentNotifications({
         record,
         eventKey: 'APPOINTMENT_CONFIRMED',
@@ -2408,7 +2512,6 @@ export function registerAppointmentRoutes(
       });
 
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record).catch(() => {});
 
       return { record, trackingToken };
     });
@@ -2438,8 +2541,8 @@ export function registerAppointmentRoutes(
     const actor = req.authUser!;
     const appointmentId = sanitizeText(String(req.params.appointmentId || '')).toUpperCase();
     const capacityOverride = Boolean(req.body?.capacityOverride);
-    if (capacityOverride && !['ADMIN', 'MANAGER', 'STAFF'].includes(actor.role)) {
-      return fail(res, 'Only ADMIN, MANAGER, and STAFF can apply capacity/time override while editing.', 403);
+    if (capacityOverride && actor.role !== 'ADMIN') {
+      return fail(res, 'Only Master Admin can apply capacity/time override while editing.', 403);
     }
 
     const result = await erp.runAppointmentAtomic(async () => {
@@ -2449,6 +2552,10 @@ export function registerAppointmentRoutes(
       if (!record) {
         return { errorStatus: 404, errorMessage: 'Appointment not found.' };
       }
+      const prevRecordSnapshot = {
+        ...record,
+        auditHistory: [...record.auditHistory],
+      };
       if (record.status === 'Completed' || record.status === 'Cancelled') {
         return {
           errorStatus: 400,
@@ -2668,8 +2775,17 @@ export function registerAppointmentRoutes(
             : 'Appointment details saved',
       });
 
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        Object.assign(record, prevRecordSnapshot);
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment edit to Cloud Firestore.';
+        return { errorStatus: 503, errorMessage: msg };
+      }
+
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record).catch(() => {});
 
       return { record };
     });
@@ -2768,6 +2884,18 @@ export function registerAppointmentRoutes(
         };
       }
 
+      const prevDateVal = record.appointmentDate;
+      const prevSlotVal = record.slotStartTime;
+      const prevEndVal = record.slotEndTime;
+      const prevDurVal = record.slotDurationMinutes;
+      const prevTokenNum = record.tokenNumber;
+      const prevTokenSeq = record.tokenSequence;
+      const prevReschDate = record.rescheduledFromDate;
+      const prevReschSlot = record.rescheduledFromSlot;
+      const prevStatusVal = record.status;
+      const prevUpdatedVal = record.updatedAt;
+      const prevAuditLen = record.auditHistory.length;
+
       const prevDate = record.appointmentDate;
       const prevSlot = record.slotStartTime;
       const nowIso = new Date().toISOString();
@@ -2786,7 +2914,7 @@ export function registerAppointmentRoutes(
         matchingSlot?.slotEndTime ||
         formatMinutesToHhMm(
           parseHhMmToMinutes(newSlotStart) +
-            Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 10)
+            Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 15)
         );
       record.slotDurationMinutes = dayInfo.slotDurationMinutes;
       record.status = 'Confirmed';
@@ -2801,6 +2929,26 @@ export function registerAppointmentRoutes(
         reason,
       });
 
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        record.appointmentDate = prevDateVal;
+        record.slotStartTime = prevSlotVal;
+        record.slotEndTime = prevEndVal;
+        record.slotDurationMinutes = prevDurVal;
+        record.tokenNumber = prevTokenNum;
+        record.tokenSequence = prevTokenSeq;
+        record.rescheduledFromDate = prevReschDate;
+        record.rescheduledFromSlot = prevReschSlot;
+        record.status = prevStatusVal;
+        record.updatedAt = prevUpdatedVal;
+        record.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist reschedule to Cloud Firestore.';
+        return { errorStatus: 503, errorMessage: msg };
+      }
+
       await dispatchAppointmentNotifications({
         record,
         eventKey: 'APPOINTMENT_RESCHEDULED',
@@ -2809,7 +2957,6 @@ export function registerAppointmentRoutes(
       });
 
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record).catch(() => {});
 
       return { record };
     });
@@ -2866,6 +3013,9 @@ export function registerAppointmentRoutes(
       }
 
       const prevStatus = record.status;
+      const prevCancelReason = record.cancelReason;
+      const prevUpdatedAt = record.updatedAt;
+      const prevAuditLen = record.auditHistory.length;
       const nowIso = new Date().toISOString();
       record.status = targetStatus;
       if (targetStatus === 'Cancelled') {
@@ -2883,6 +3033,19 @@ export function registerAppointmentRoutes(
         notes: notes || undefined,
       });
 
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        record.status = prevStatus;
+        record.cancelReason = prevCancelReason;
+        record.updatedAt = prevUpdatedAt;
+        record.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment status to Cloud Firestore.';
+        return { errorStatus: 503, errorMessage: msg };
+      }
+
       if (targetStatus === 'Cancelled') {
         await dispatchAppointmentNotifications({
           record,
@@ -2893,7 +3056,6 @@ export function registerAppointmentRoutes(
       }
 
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record).catch(() => {});
       return { record };
     });
 
@@ -2909,7 +3071,7 @@ export function registerAppointmentRoutes(
     );
   });
 
-  app.patch('/api/appointments/:appointmentId/assign', requireAuth, requireAppointmentPerm('EDIT'), (req: AuthedRequest, res) => {
+  app.patch('/api/appointments/:appointmentId/assign', requireAuth, requireAppointmentPerm('EDIT'), async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const appointmentId = sanitizeText(String(req.params.appointmentId || '')).toUpperCase();
     const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || '')) || null;
@@ -2928,6 +3090,12 @@ export function registerAppointmentRoutes(
       return fail(res, 'Selected staff user not found.', 404);
     }
 
+    const prevStaffId = record.assignedStaffId;
+    const prevStaffName = record.assignedStaffName;
+    const prevCounter = record.assignedCounterCode;
+    const prevUpdatedAt = record.updatedAt;
+    const prevAuditLen = record.auditHistory.length;
+
     const prevAssign = `${record.assignedStaffId || 'Unassigned'} / ${record.assignedCounterCode || 'No Counter'}`;
     record.assignedStaffId = staffUser?.userId || null;
     record.assignedStaffName = staffUser?.fullName || null;
@@ -2943,8 +3111,21 @@ export function registerAppointmentRoutes(
       notes: notes || undefined,
     });
 
+    try {
+      await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+        syncAppointmentToFirebase(record)
+      );
+    } catch (err) {
+      record.assignedStaffId = prevStaffId;
+      record.assignedStaffName = prevStaffName;
+      record.assignedCounterCode = prevCounter;
+      record.updatedAt = prevUpdatedAt;
+      record.auditHistory.length = prevAuditLen;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Unable to persist assignment to Cloud Firestore.', status);
+    }
+
     onPersistRuntime?.();
-    void syncAppointmentToFirebase(record).catch(() => {});
 
     return ok(
       res,
@@ -3351,6 +3532,17 @@ export function registerAppointmentRoutes(
       };
 
       erp.appointments.unshift(record);
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment to Cloud Firestore.';
+        return { errorStatus: 503, errorMessage: msg };
+      }
+
       await dispatchAppointmentNotifications({
         record,
         eventKey: 'APPOINTMENT_CONFIRMED',
@@ -3359,7 +3551,6 @@ export function registerAppointmentRoutes(
       });
 
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record).catch(() => {});
 
       return { record, trackingToken };
     });
@@ -3401,6 +3592,9 @@ export function registerAppointmentRoutes(
       }
 
       const prevStatus = record.status;
+      const prevCancelReason = record.cancelReason;
+      const prevUpdatedAt = record.updatedAt;
+      const prevAuditLen = record.auditHistory.length;
       const nowIso = new Date().toISOString();
       record.status = 'Cancelled';
       record.cancelReason = reason;
@@ -3416,6 +3610,19 @@ export function registerAppointmentRoutes(
         notes: 'Cancelled via Customer Portal',
       });
 
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        record.status = prevStatus;
+        record.cancelReason = prevCancelReason;
+        record.updatedAt = prevUpdatedAt;
+        record.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist appointment cancellation to Cloud Firestore.';
+        return { errorStatus: 503, errorMessage: msg };
+      }
+
       await dispatchAppointmentNotifications({
         record,
         eventKey: 'APPOINTMENT_CANCELLED',
@@ -3424,7 +3631,6 @@ export function registerAppointmentRoutes(
       });
 
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record).catch(() => {});
       return { record };
     });
 
@@ -3486,6 +3692,16 @@ export function registerAppointmentRoutes(
         return { errorStatus: 409, errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity.` };
       }
 
+      const prevReschDate = record.rescheduledFromDate;
+      const prevReschSlot = record.rescheduledFromSlot;
+      const prevEndTime = record.slotEndTime;
+      const prevDuration = record.slotDurationMinutes;
+      const prevStatusVal = record.status;
+      const prevTokenNum = record.tokenNumber;
+      const prevTokenSeq = record.tokenSequence;
+      const prevUpdatedVal = record.updatedAt;
+      const prevAuditLen = record.auditHistory.length;
+
       const prevDate = record.appointmentDate;
       const prevSlot = record.slotStartTime;
       const nowIso = new Date().toISOString();
@@ -3514,6 +3730,26 @@ export function registerAppointmentRoutes(
         notes: 'Rescheduled via Customer Portal',
       });
 
+      try {
+        await assertRequiredAdminFirestoreWrite(`appointments/${record.appointmentId}`, () =>
+          syncAppointmentToFirebase(record)
+        );
+      } catch (err) {
+        record.rescheduledFromDate = prevReschDate;
+        record.rescheduledFromSlot = prevReschSlot;
+        record.appointmentDate = prevDate;
+        record.slotStartTime = prevSlot;
+        record.slotEndTime = prevEndTime;
+        record.slotDurationMinutes = prevDuration;
+        record.status = prevStatusVal;
+        record.tokenNumber = prevTokenNum;
+        record.tokenSequence = prevTokenSeq;
+        record.updatedAt = prevUpdatedVal;
+        record.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : 'Unable to persist reschedule to Cloud Firestore.';
+        return { errorStatus: 503, errorMessage: msg };
+      }
+
       await dispatchAppointmentNotifications({
         record,
         eventKey: 'APPOINTMENT_RESCHEDULED',
@@ -3522,7 +3758,6 @@ export function registerAppointmentRoutes(
       });
 
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record).catch(() => {});
       return { record };
     });
 

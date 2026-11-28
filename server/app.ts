@@ -33,21 +33,29 @@ import {
 } from './fast2smsService.js';
 import { getDefaultFast2SmsGatewayConfig } from './smsDefaults.js';
 import {
+  assertRequiredAdminFirestoreWrite,
   checkFirebaseConnectionHealth,
   fetchFirestoreUserDocWithIdToken,
+  FirestorePersistenceError,
   getResolvedFirebaseAdminConfig,
   hydrateAppointmentSettingsFromFirebase,
   hydrateAppointmentsFromFirebase,
   hydrateAuthStateFromFirebase,
+  hydrateBranchesFromFirebase,
   hydrateErpCustomersFromFirebase,
   hydrateDeletedServicesFromFirebase,
   hydrateFullRuntimeSnapshotFromFirebase,
+  hydrateNotificationsFromFirebase,
+  hydrateRewardsFromFirebase,
   isFirebaseAdminActive,
+  logSafeFirestoreSyncError,
+  markNotificationReadInFirebase,
   preloadFirebaseAdminModules,
   purgeDemoDataFromFirebaseAdmin,
   syncFullRuntimeSnapshotToFirebase,
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
+  trackFirestoreSync,
   type VerifiedFirestoreUserProfile,
   verifyFirebaseIdToken,
 } from './firebaseAdminDb.js';
@@ -266,7 +274,7 @@ export function createApp(
       const sanitized = sanitizeRuntimeStateForBrowser(
         exportRuntimeStoresSnapshot(erpStore, phase03Store, extraOpts)
       );
-      void syncFullRuntimeSnapshotToFirebase(sanitized).catch(() => {});
+      trackFirestoreSync('systemRuntime/current', syncFullRuntimeSnapshotToFirebase(sanitized));
     }
   };
   const backupScheduler = new BackupSchedulerService(phase08Store);
@@ -493,7 +501,9 @@ export function createApp(
               }
               return undefined;
             })
-            .catch(() => {});
+            .catch((err) => {
+              logSafeFirestoreSyncError('session-status preload', err);
+            });
           return next();
         }
         await Promise.race([
@@ -534,6 +544,12 @@ export function createApp(
               seedTokenSequence: (dt, seq) => erpStore.seedAppointmentTokenSequence(dt, seq),
             }),
             hydrateAppointmentSettingsFromFirebase(erpStore),
+            hydrateBranchesFromFirebase(phase03Store),
+            hydrateNotificationsFromFirebase(erpStore),
+            hydrateRewardsFromFirebase(erpStore),
+            hydrateBranchesFromFirebase(phase03Store),
+            hydrateNotificationsFromFirebase(erpStore),
+            hydrateRewardsFromFirebase(erpStore),
             (!firebaseRuntimeHydrationAttempted && isServerCold()
               ? (async () => {
                   firebaseRuntimeHydrationAttempted = true;
@@ -1458,7 +1474,9 @@ export function createApp(
       persistSecurityState();
       if (isFirebaseAdminActive()) {
         await Promise.race([
-          syncUserRecordToFirebase(newUser).catch(() => {}),
+          syncUserRecordToFirebase(newUser).catch((err) => {
+            logSafeFirestoreSyncError(`auth_users/${newUser.userId}`, err);
+          }),
           new Promise((resolve) => setTimeout(resolve, 2500)),
         ]);
       }
@@ -1493,7 +1511,9 @@ export function createApp(
         variables: [newUser.userId, newUser.fullName],
         fallbackText: `MUN COMPUTER: Account registered successfully. User ID: ${newUser.userId}.`,
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('[Fast2SMS Warning] create user SMS:', err instanceof Error ? err.message : 'SMS dispatch failed');
+      });
 
       return apiSuccess(
         res,
@@ -1580,7 +1600,7 @@ export function createApp(
     }
     target.updatedAt = new Date().toISOString();
     persistSecurityState();
-    void syncUserRecordToFirebase(target).catch(() => {});
+    trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
 
     store.addAuditLog({
       actorUserId: actor.userId,
@@ -1724,7 +1744,7 @@ export function createApp(
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(tokenHashKey);
         if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        void syncSessionRecordToFirebase(session).catch(() => {});
+        trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
       }
     }
 
@@ -1735,7 +1755,7 @@ export function createApp(
       if (currentSess.tokenHash) {
         store.revokedTokenHashes.add(currentSess.tokenHash);
       }
-      void syncSessionRecordToFirebase(currentSess).catch(() => {});
+      trackFirestoreSync(`auth_sessions/${currentSess.id}`, syncSessionRecordToFirebase(currentSess));
     } else {
       const remainingTtlMs = Math.max(1000, currentSess.maxAllowedExpiresAt - Date.now());
       refreshedCsrf = generateToken(24);
@@ -1804,8 +1824,12 @@ export function createApp(
     if (isFirebaseAdminActive()) {
       await Promise.race([
         Promise.allSettled([
-          syncUserRecordToFirebase(target).catch(() => {}),
-          syncSessionRecordToFirebase(currentSess).catch(() => {}),
+          syncUserRecordToFirebase(target).catch((err) => {
+            logSafeFirestoreSyncError(`auth_users/${target.userId}`, err);
+          }),
+          syncSessionRecordToFirebase(currentSess).catch((err) => {
+            logSafeFirestoreSyncError(`auth_sessions/${currentSess.id}`, err);
+          }),
         ]),
         new Promise((resolve) => setTimeout(resolve, 2500)),
       ]);
@@ -1822,7 +1846,9 @@ export function createApp(
       variables: [target.userId],
       fallbackText: `MUN COMPUTER: Your account password (${target.userId}) was changed successfully.`,
       runtimeConfig: phase03Store.getSmsGatewayConfig(),
-    }).catch(() => {});
+    }).catch((err) => {
+      console.warn('[Fast2SMS Warning] password change SMS:', err instanceof Error ? err.message : 'SMS dispatch failed');
+    });
 
     return apiSuccess(
       res,
@@ -1927,7 +1953,7 @@ export function createApp(
           store.revokedTokenHashes.add(tokenHashKey);
           if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
           revokedSessions += 1;
-          void syncSessionRecordToFirebase(session).catch(() => {});
+          trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
         }
       }
 
@@ -2037,7 +2063,7 @@ export function createApp(
         target.failedLoginAttempts = 0;
         target.lockedUntil = null;
       }
-      void syncUserRecordToFirebase(target).catch(() => {});
+      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
 
       // Immediately revoke sessions if suspended or deactivated
       if (nextStatus === 'SUSPENDED' || nextStatus === 'DEACTIVATED') {
@@ -2045,7 +2071,7 @@ export function createApp(
           if (s.userId === target.userId && s.status === 'ACTIVE') {
             s.status = 'REVOKED';
             store.revokedTokenHashes.add(s.tokenHash);
-            void syncSessionRecordToFirebase(s).catch(() => {});
+            trackFirestoreSync(`auth_sessions/${s.id}`, syncSessionRecordToFirebase(s));
           }
         }
       }
@@ -2119,12 +2145,12 @@ export function createApp(
       const prev = target.status;
       target.status = 'DEACTIVATED';
       target.updatedAt = new Date().toISOString();
-      void syncUserRecordToFirebase(target).catch(() => {});
+      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
       for (const s of store.sessions.values()) {
         if (s.userId === target.userId && s.status === 'ACTIVE') {
           s.status = 'REVOKED';
           store.revokedTokenHashes.add(s.tokenHash);
-          void syncSessionRecordToFirebase(s).catch(() => {});
+          trackFirestoreSync(`auth_sessions/${s.id}`, syncSessionRecordToFirebase(s));
         }
       }
       persistSecurityState();
@@ -2433,7 +2459,9 @@ export function createApp(
       persistSecurityState();
       if (isFirebaseAdminActive()) {
         await Promise.race([
-          syncUserRecordToFirebase(newUser).catch(() => {}),
+          syncUserRecordToFirebase(newUser).catch((err) => {
+            logSafeFirestoreSyncError(`auth_users/${newUser.userId}`, err);
+          }),
           new Promise((resolve) => setTimeout(resolve, 2500)),
         ]);
       }
@@ -2459,7 +2487,9 @@ export function createApp(
         variables: [issuedUserId, newUser.fullName],
         fallbackText: `MUN COMPUTER: Account approved & activated. User ID: ${issuedUserId}.`,
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('[Fast2SMS Warning] approve registration SMS:', err instanceof Error ? err.message : 'SMS dispatch failed');
+      });
 
       return apiSuccess(
         res,
@@ -2615,7 +2645,7 @@ export function createApp(
 
       target.updatedAt = new Date().toISOString();
       persistSecurityState();
-      void syncUserRecordToFirebase(target).catch(() => {});
+      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
 
       if (changedCount > 0) {
         store.addSecurityLog({
@@ -2743,7 +2773,7 @@ export function createApp(
       store.revokedTokenHashes.add(targetSession.tokenHash);
     }
     persistSecurityState();
-    void syncSessionRecordToFirebase(targetSession).catch(() => {});
+    trackFirestoreSync(`auth_sessions/${targetSession.id}`, syncSessionRecordToFirebase(targetSession));
     if (targetSession.id === req.authSession!.id) {
       clearSessionCookies(res);
     }
@@ -3059,14 +3089,33 @@ export function createApp(
     return apiSuccess(res, list);
   });
 
-  app.patch('/api/notifications/security/:code/read', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/notifications/security/:code/read', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const notif = store.phase02Notifications.find((n) => n.notificationCode === req.params.code);
     if (!notif) return apiError(res, 'Notification not found.', 404);
     if (notif.recipientUserId !== actor.userId) {
       return apiError(res, 'Forbidden: only the recipient user may update notification read state.', 403);
     }
+    const prevRead = notif.isRead;
+    const prevReadAt = notif.readAt ?? null;
+    const readAt = new Date().toISOString();
     notif.isRead = true;
+    notif.readAt = readAt;
+    try {
+      await assertRequiredAdminFirestoreWrite(`notifications/${notif.notificationCode}`, () =>
+        markNotificationReadInFirebase(notif.notificationCode, readAt)
+      );
+    } catch (err) {
+      notif.isRead = prevRead;
+      notif.readAt = prevReadAt;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist notification read state.',
+        status
+      );
+    }
+    persistSecurityState();
     return apiSuccess(res, notif, 'Notification marked read.');
   });
 
@@ -3134,7 +3183,9 @@ export function createApp(
   const firebaseBackupOrchestrator =
     options.firebaseBackupOrchestrator ?? new BackupOrchestrator();
   if (process.env.NODE_ENV !== 'test' && options.enableBackupScheduler !== false) {
-    void firebaseBackupOrchestrator.store.hydrateFromFirestore().catch(() => {});
+    void firebaseBackupOrchestrator.store.hydrateFromFirestore().catch((err) => {
+      logSafeFirestoreSyncError('firebaseBackupOrchestrator hydrateFromFirestore', err);
+    });
   }
   registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator);
 

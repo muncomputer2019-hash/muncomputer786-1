@@ -17,6 +17,7 @@ import {
   updateRewardCampaignSettings,
 } from './rewardsService.js';
 import type { RewardWalletType } from '../shared/rewardsTypes.js';
+import { FirestorePersistenceError } from './firebaseAdminDb.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -238,7 +239,8 @@ export function registerRewardsRoutes(
           : result.card.message
       );
     } catch (err) {
-      return fail(res, err instanceof Error ? err.message : 'Unable to scratch card.', 422);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 422;
+      return fail(res, err instanceof Error ? err.message : 'Unable to scratch card.', status);
     }
   });
 
@@ -271,7 +273,8 @@ export function registerRewardsRoutes(
       onPersistRuntime?.();
       return ok(res, result, 'Reward campaign & referral settings saved.');
     } catch (err) {
-      return fail(res, err instanceof Error ? err.message : 'Invalid reward campaign configuration.', 422);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 422;
+      return fail(res, err instanceof Error ? err.message : 'Invalid reward campaign configuration.', status);
     }
   });
 
@@ -323,7 +326,8 @@ export function registerRewardsRoutes(
       const overview = getCustomerRewardsOverview(erp, entry.customerId);
       return ok(res, { entry, overview }, `Wallet adjustment posted (${entry.ledgerId}).`, 201);
     } catch (err) {
-      return fail(res, err instanceof Error ? err.message : 'Unable to adjust reward wallet.', 422);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 422;
+      return fail(res, err instanceof Error ? err.message : 'Unable to adjust reward wallet.', status);
     }
   });
 

@@ -27,10 +27,12 @@ import {
 import {
   fetchFirestoreUserDocWithIdToken,
   isFirebaseAdminActive,
+  logSafeFirestoreSyncError,
   removeAuthChallengeFromFirebase,
   syncAuthChallengeToFirebase,
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
+  trackFirestoreSync,
   type VerifiedFirestoreUserProfile,
   verifyFirebaseIdToken,
 } from './firebaseAdminDb.js';
@@ -303,7 +305,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
     if (challenge.expiresAt <= Date.now()) {
       store.authChallenges.delete(id);
-      void removeAuthChallengeFromFirebase(id).catch(() => {});
+      trackFirestoreSync(`auth_challenges delete ${id}`, removeAuthChallengeFromFirebase(id));
       apiError(res, 'Authentication challenge timed out. Restart login from Step 1.', 401);
       return null;
     }
@@ -619,7 +621,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           }
         }
         persistSecurityState?.();
-        void syncUserRecordToFirebase(user).catch(() => {});
+        trackFirestoreSync(`auth_users/${user.userId}`, syncUserRecordToFirebase(user));
         return apiError(
           res,
           shouldLock
@@ -673,7 +675,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
       }
       persistSecurityState?.();
-      void syncUserRecordToFirebase(user).catch(() => {});
+      trackFirestoreSync(`auth_users/${user.userId}`, syncUserRecordToFirebase(user));
 
       const now = Date.now();
       const userAgentHash = sha256(getDeviceInfo(req));
@@ -705,7 +707,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         expiresAt: now + CHALLENGE_TTL_MS,
       };
       store.authChallenges.set(challengeId, challenge);
-      void syncAuthChallengeToFirebase(challenge).catch(() => {});
+      trackFirestoreSync(`auth_challenges/${challengeId}`, syncAuthChallengeToFirebase(challenge));
 
       const captchaCfg = getCaptchaConfig();
       const svgChallenge = issueSvgCaptcha(store);
@@ -896,7 +898,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
       const nextChallenge: AuthChallenge = { ...challenge, id: ch2Id };
       store.authChallenges.set(ch2Id, nextChallenge);
-      void syncAuthChallengeToFirebase(nextChallenge).catch(() => {});
+      trackFirestoreSync(`auth_challenges/${ch2Id}`, syncAuthChallengeToFirebase(nextChallenge));
 
       phase08Store.recordOtpLog({
         challengeId: ch2Id,
@@ -1009,7 +1011,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         // Burn superseded challenge token to prevent old OTP replay across workers
         store.revokedTokenHashes.add(sha256(`ch2-used:${authChallenge.id}`));
         store.authChallenges.delete(authChallenge.id);
-        void removeAuthChallengeFromFirebase(authChallenge.id).catch(() => {});
+        trackFirestoreSync(`auth_challenges delete ${authChallenge.id}`, removeAuthChallengeFromFirebase(authChallenge.id));
 
         const now = otpSentAt;
         const otpSaltId = authChallenge.otpSaltId || authChallenge.id;
@@ -1037,7 +1039,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
         const updatedChallenge: AuthChallenge = { ...authChallenge, id: updatedCh2Id };
         store.authChallenges.set(updatedCh2Id, updatedChallenge);
-        void syncAuthChallengeToFirebase(updatedChallenge).catch(() => {});
+        trackFirestoreSync(`auth_challenges/${updatedCh2Id}`, syncAuthChallengeToFirebase(updatedChallenge));
 
         store.addSecurityLog({
           actorUserId: user.userId,
@@ -1255,7 +1257,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           deviceInfo: getDeviceInfo(req),
           summary: `Step 3 SMS OTP failed (${challenge.otpAttempts}/${challenge.otpMaxAttempts}).`,
         });
-        void syncAuthChallengeToFirebase(challenge).catch(() => {});
+        trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
         return apiError(
           res,
           `Invalid SMS OTP. ${Math.max(0, challenge.otpMaxAttempts - challenge.otpAttempts)} attempt(s) remaining.`,
@@ -1273,7 +1275,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       challenge.stage = 'TOTP';
       store.revokedTokenHashes.add(sha256(`ch2-used:${challenge.id}`));
       store.authChallenges.delete(challenge.id);
-      void removeAuthChallengeFromFirebase(challenge.id).catch(() => {});
+      trackFirestoreSync(`auth_challenges delete ${challenge.id}`, removeAuthChallengeFromFirebase(challenge.id));
       if (otpLog) {
         otpLog.outcome = 'VERIFIED';
         otpLog.verifiedAt = new Date().toISOString();
@@ -1307,7 +1309,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           user.totpSecretEncrypted = encryptTotpSecret(base32Secret);
           user.totpEnabled = false;
           persistSecurityState?.();
-          void syncUserRecordToFirebase(user).catch(() => {});
+          trackFirestoreSync(`users ${user.userId}`, syncUserRecordToFirebase(user));
         }
 
         const totp = createTotpInstance(user, base32Secret);
@@ -1335,7 +1337,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
       const totpChallenge: AuthChallenge = { ...challenge, id: ch3Id };
       store.authChallenges.set(ch3Id, totpChallenge);
-      void syncAuthChallengeToFirebase(totpChallenge).catch(() => {});
+      trackFirestoreSync(`auth_challenges ${totpChallenge.id}`, syncAuthChallengeToFirebase(totpChallenge));
 
       return apiSuccess(
         res,
@@ -1418,7 +1420,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             deviceInfo: getDeviceInfo(req),
             summary: `Invalid TOTP recovery code (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`,
           });
-          void syncAuthChallengeToFirebase(challenge).catch(() => {});
+          trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
           return apiError(
             res,
             `Invalid recovery code. ${Math.max(0, challenge.totpMaxAttempts - challenge.totpAttempts)} attempt(s) remaining.`,
@@ -1461,7 +1463,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             deviceInfo: getDeviceInfo(req),
             summary: `Step 4 Google Authenticator code failed (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`,
           });
-          void syncAuthChallengeToFirebase(challenge).catch(() => {});
+          trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
           return apiError(
             res,
             `Invalid 6-digit Google Authenticator code. ${Math.max(0, challenge.totpMaxAttempts - challenge.totpAttempts)} attempt(s) remaining.`,
@@ -1542,7 +1544,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         const oldest = activeUserSessions.shift();
         if (oldest) {
           oldest.status = 'REVOKED';
-          void syncSessionRecordToFirebase(oldest).catch(() => {});
+          trackFirestoreSync(`sessions ${oldest.id}`, syncSessionRecordToFirebase(oldest));
         }
       }
 
@@ -1594,9 +1596,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       store.authChallenges.delete(challenge.id);
 
       persistSecurityState?.();
-      void syncUserRecordToFirebase(user).catch(() => {});
-      void syncSessionRecordToFirebase(session).catch(() => {});
-      void removeAuthChallengeFromFirebase(challenge.id).catch(() => {});
+      trackFirestoreSync(`users ${user.userId}`, syncUserRecordToFirebase(user));
+      trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+      trackFirestoreSync(`auth_challenges delete ${challenge.id}`, removeAuthChallengeFromFirebase(challenge.id));
 
       setSessionCookies(res, rawToken, csrfToken, ttl);
 
@@ -2073,7 +2075,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(tokenHashKey);
         if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        void syncSessionRecordToFirebase(session).catch(() => {});
+        trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
       }
     }
 
@@ -2116,7 +2118,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       variables: [user.userId],
       fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
       runtimeConfig: phase03Store.getSmsGatewayConfig(),
-    }).catch(() => {});
+    }).catch((err) => {
+      console.warn(
+        '[Auth Password Change SMS Warning]',
+        err instanceof Error ? err.message : String(err)
+      );
+    });
 
     return apiSuccess(res, { reset: true }, 'Password has been reset. Please sign in.');
   });
@@ -2187,7 +2194,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(tokenHashKey);
         if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        void syncSessionRecordToFirebase(session).catch(() => {});
+        trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
       }
     }
 
@@ -2236,7 +2243,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       actor.totpEnabled = false;
       actor.updatedAt = new Date().toISOString();
       persistSecurityState?.();
-      void syncUserRecordToFirebase(actor).catch(() => {});
+      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
 
       const totp = createTotpInstance(actor, base32Secret);
       const qrCodeDataUrl = await QRCode.toDataURL(totp.toString(), { width: 220, margin: 1 });
@@ -2290,7 +2297,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
       actor.updatedAt = actor.totpEnrolledAt;
       persistSecurityState?.();
-      void syncUserRecordToFirebase(actor).catch(() => {});
+      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
 
       store.addSecurityLog({
         actorUserId: actor.userId,
@@ -2347,7 +2354,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       actor.lastTotpStepUsed = currentStep;
       actor.updatedAt = new Date().toISOString();
       persistSecurityState?.();
-      void syncUserRecordToFirebase(actor).catch(() => {});
+      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
       return apiSuccess(res, { verified: true }, 'Google Authenticator code verified.');
     } catch {
       return apiError(res, 'Unable to verify Google Authenticator code.', 500);
@@ -2370,7 +2377,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     actor.recoveryCodeHashes = undefined;
     actor.updatedAt = new Date().toISOString();
     persistSecurityState?.();
-    void syncUserRecordToFirebase(actor).catch(() => {});
+    trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
 
     store.addSecurityLog({
       actorUserId: actor.userId,
@@ -2401,7 +2408,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
     actor.updatedAt = new Date().toISOString();
     persistSecurityState?.();
-    void syncUserRecordToFirebase(actor).catch(() => {});
+    trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
 
     store.addSecurityLog({
       actorUserId: actor.userId,
@@ -2450,11 +2457,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           store.revokedTokenHashes.add(tokenHashKey);
           if (s.tokenHash) store.revokedTokenHashes.add(s.tokenHash);
           revokedCount += 1;
-          void syncSessionRecordToFirebase(s).catch(() => {});
+          trackFirestoreSync(`sessions ${s.id}`, syncSessionRecordToFirebase(s));
         }
       }
       persistSecurityState?.();
-      void syncUserRecordToFirebase(target).catch(() => {});
+      trackFirestoreSync(`users ${target.userId}`, syncUserRecordToFirebase(target));
 
       store.addSecurityLog({
         actorUserId: actor.userId,
@@ -2518,7 +2525,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     currentSession.status = 'REVOKED';
     store.revokedTokenHashes.add(currentSession.tokenHash);
     store.sessions.delete(currentSession.tokenHash);
-    void syncSessionRecordToFirebase(currentSession).catch(() => {});
+    trackFirestoreSync(`sessions ${currentSession.id}`, syncSessionRecordToFirebase(currentSession));
 
     const rotatedSession: ServerSession = {
       ...currentSession,
@@ -2531,7 +2538,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     };
     store.sessions.set(rotatedSession.tokenHash, rotatedSession);
     persistSecurityState?.();
-    void syncSessionRecordToFirebase(rotatedSession).catch(() => {});
+    trackFirestoreSync(`sessions ${rotatedSession.id}`, syncSessionRecordToFirebase(rotatedSession));
 
     setSessionCookies(res, rotatedRawToken, rotatedCsrf, remainingTtlMs);
 
@@ -2575,7 +2582,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     if (session.tokenHash) {
       store.revokedTokenHashes.add(session.tokenHash);
     }
-    void syncSessionRecordToFirebase(session).catch(() => {});
+    trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
     clearSessionCookies(res);
 
     store.otpStep1Cooldowns.delete(user.userId);
@@ -2888,7 +2895,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       store.sessions.set(session.tokenHash, session);
       persistSecurityState?.();
-      void syncSessionRecordToFirebase(session).catch(() => {});
+      trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
       setSessionCookies(res, rawToken, csrfToken, ttl);
 
       return apiSuccess(
@@ -3094,7 +3101,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     targetSession.status = 'REVOKED';
     store.revokedTokenHashes.add(targetSession.tokenHash);
     persistSecurityState?.();
-    void syncSessionRecordToFirebase(targetSession).catch(() => {});
+    trackFirestoreSync(`auth_sessions/${targetSession.id}`, syncSessionRecordToFirebase(targetSession));
     if (targetSession.id === req.authSession!.id) {
       clearSessionCookies(res);
     }

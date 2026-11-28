@@ -105,10 +105,7 @@ function getStoredSessionId(): string | null {
   if (inMemorySessionId) return inMemorySessionId;
   if (typeof window === 'undefined') return null;
   try {
-    const val =
-      window.sessionStorage?.getItem(ACTIVE_SESSION_ID_KEY)?.trim() ||
-      window.localStorage?.getItem(ACTIVE_SESSION_ID_KEY)?.trim() ||
-      null;
+    const val = window.sessionStorage?.getItem(ACTIVE_SESSION_ID_KEY)?.trim() || null;
     inMemorySessionId = val;
     return val;
   } catch {
@@ -116,20 +113,14 @@ function getStoredSessionId(): string | null {
   }
 }
 
-function setStoredSessionId(sessionId: string | null, persistLocal = true): void {
+function setStoredSessionId(sessionId: string | null, _persistLocal = true): void {
   inMemorySessionId = sessionId;
   if (typeof window === 'undefined') return;
   try {
     if (sessionId) {
       window.sessionStorage?.setItem(ACTIVE_SESSION_ID_KEY, sessionId);
-      if (persistLocal) {
-        window.localStorage?.setItem(ACTIVE_SESSION_ID_KEY, sessionId);
-      } else {
-        window.localStorage?.removeItem(ACTIVE_SESSION_ID_KEY);
-      }
     } else {
       window.sessionStorage?.removeItem(ACTIVE_SESSION_ID_KEY);
-      window.localStorage?.removeItem(ACTIVE_SESSION_ID_KEY);
     }
   } catch {
     // Ignore restricted web storage contexts
@@ -402,7 +393,10 @@ export function subscribeCurrentUserFromFirestore(
         return;
       }
       const uidRef = doc(db, USERS_COLLECTION, uid);
-      const uidSnap = await getDocFromServer(uidRef).catch(() => null);
+      const uidSnap = await getDocFromServer(uidRef).catch((err) => {
+        console.warn('[usersFirestore] UID profile lookup failed:', err instanceof Error ? err.message : String(err));
+        return null;
+      });
       if (!active || !db) return;
 
       if (uidSnap?.exists()) {
@@ -674,7 +668,9 @@ export async function createUserInFirestore(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         })
-      ).catch(() => {});
+      ).catch((err) => {
+        console.warn('[usersFirestore] Private info sync warning:', err instanceof Error ? err.message : String(err));
+      });
 
       cacheClientUserDirectoryEntry({
         userId,
@@ -942,7 +938,10 @@ export async function verifyUserCredentialsInFirestore(
   const resolvedDoc =
     (await resolveUserDocRefByKey(fbUser.uid)) ||
     (canonicalLoginCandidate
-      ? await resolveUserDocRefByKey(canonicalLoginCandidate.userId).catch(() => null)
+      ? await resolveUserDocRefByKey(canonicalLoginCandidate.userId).catch((err) => {
+          console.warn('[usersFirestore] Canonical profile lookup warning:', err instanceof Error ? err.message : String(err));
+          return null;
+        })
       : null);
 
   let profile: UserProfile;
@@ -1032,7 +1031,9 @@ export async function verifyUserCredentialsInFirestore(
     expiresAt,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  }).catch(() => {});
+  }).catch((err) => {
+    console.warn('[usersFirestore] Session audit doc write warning:', err instanceof Error ? err.message : String(err));
+  });
   setStoredSessionId(sessionId, rememberMe);
 
   if (userRef) {
@@ -1048,7 +1049,9 @@ export async function verifyUserCredentialsInFirestore(
             lastLoginAt: new Date().toISOString(),
             updatedAt: serverTimestamp(),
           }
-    ).catch(() => {});
+    ).catch((err) => {
+      console.warn('[usersFirestore] lastLoginAt update warning:', err instanceof Error ? err.message : String(err));
+    });
   }
 
   let bridged;
@@ -1065,8 +1068,12 @@ export async function verifyUserCredentialsInFirestore(
     await updateDoc(doc(db, SESSIONS_COLLECTION, sessionId), {
       status: 'REVOKED',
       updatedAt: serverTimestamp(),
-    }).catch(() => {});
-    await signOutFirebase().catch(() => {});
+    }).catch((err) => {
+      console.warn('[usersFirestore] Session revoke warning:', err instanceof Error ? err.message : String(err));
+    });
+    await signOutFirebase().catch((err) => {
+      console.warn('[usersFirestore] Firebase signout cleanup warning:', err instanceof Error ? err.message : String(err));
+    });
     throw bridgeErr;
   }
 
@@ -1124,7 +1131,10 @@ export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestore
   let existingRememberMe = true;
   if (existingSessId) {
     const sessSnap = await getDocFromServer(doc(db, SESSIONS_COLLECTION, existingSessId)).catch(
-      () => null
+      (err) => {
+        console.warn('[usersFirestore] Session status lookup warning:', err instanceof Error ? err.message : String(err));
+        return null;
+      }
     );
     if (sessSnap?.exists()) {
       const sessData = sessSnap.data() as Record<string, unknown>;
@@ -1136,7 +1146,9 @@ export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestore
         setStoredSessionId(null);
         setAuthToken(null);
         setCsrfToken(null);
-        await signOutFirebase().catch(() => {});
+        await signOutFirebase().catch((err) => {
+          console.warn('[usersFirestore] Session cleanup signout warning:', err instanceof Error ? err.message : String(err));
+        });
         return null;
       }
       if (typeof sessData.rememberMe === 'boolean') {
@@ -1152,7 +1164,10 @@ export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestore
   const resolvedDoc =
     (await resolveUserDocRefByKey(fbUser.uid)) ||
     (canonicalRestoreCandidate
-      ? await resolveUserDocRefByKey(canonicalRestoreCandidate.userId).catch(() => null)
+      ? await resolveUserDocRefByKey(canonicalRestoreCandidate.userId).catch((err) => {
+          console.warn('[usersFirestore] Restore profile fallback lookup warning:', err instanceof Error ? err.message : String(err));
+          return null;
+        })
       : null);
 
   let profile: UserProfile;
@@ -1234,7 +1249,9 @@ export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestore
       expiresAt,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    }).catch(() => {});
+    }).catch((err) => {
+      console.warn('[usersFirestore] Restore session write warning:', err instanceof Error ? err.message : String(err));
+    });
     setStoredSessionId(sessionId, existingRememberMe);
   }
 

@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  FirestorePersistenceError,
   getFirebaseAdminFirestore,
   getResolvedFirebaseAdminConfig,
+  isFirebaseAdminActive,
+  logSafeFirestoreSyncError,
 } from '../firebaseAdminDb.js';
 import {
   BackupExecutionLock,
@@ -86,12 +89,14 @@ export class BackupMetadataStore {
         .trim();
 
     this.useAdminFirestore = options?.useAdminFirestore ?? process.env.NODE_ENV !== 'test';
+    const isTestRuntime =
+      process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT);
     if (options?.persistencePath !== undefined) {
-      this.persistencePath = options.persistencePath;
-    } else if (process.env.MUN_FIREBASE_BACKUP_PERSISTENCE_PATH) {
+      this.persistencePath = isTestRuntime ? options.persistencePath : null;
+    } else if (isTestRuntime && process.env.MUN_FIREBASE_BACKUP_PERSISTENCE_PATH) {
       this.persistencePath = process.env.MUN_FIREBASE_BACKUP_PERSISTENCE_PATH;
     } else {
-      // Production backup metadata uses Firestore / Cloud Run rather than /tmp or workspace disk.
+      // Production backup metadata uses Firestore rather than /tmp or workspace disk.
       this.persistencePath = null;
     }
 
@@ -142,44 +147,51 @@ export class BackupMetadataStore {
       if (Array.isArray(raw.restoreHistory)) this.restoreHistory = raw.restoreHistory;
       if (Array.isArray(raw.alerts)) this.alerts = raw.alerts;
       if (Array.isArray(raw.auditLogs)) this.auditLogs = raw.auditLogs;
-    } catch {
-      // Ignore corrupt local cache; fresh metadata remains valid
+    } catch (err) {
+      logSafeFirestoreSyncError('BackupMetadataStore.loadFromDisk', err);
     }
   }
 
   private persistToDisk(): void {
     if (!this.persistencePath) return;
-    try {
-      const dir = path.dirname(this.persistencePath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-      const snapshot: PersistedBackupSnapshot = stripSensitiveBackupFields({
-        config: this.config,
-        jobs: this.jobs.slice(0, 200),
-        history: this.history.slice(0, 500),
-        manifests: this.manifests.slice(0, 200),
-        restoreHistory: this.restoreHistory.slice(0, 200),
-        alerts: this.alerts.slice(0, 200),
-        auditLogs: this.auditLogs.slice(0, 500),
-      });
-      fs.writeFileSync(this.persistencePath, JSON.stringify(snapshot, null, 2), 'utf8');
-    } catch {
-      // Ignore readonly filesystem edge cases on serverless environments
+    const dir = path.dirname(this.persistencePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
     }
+    const snapshot: PersistedBackupSnapshot = stripSensitiveBackupFields({
+      config: this.config,
+      jobs: this.jobs.slice(0, 200),
+      history: this.history.slice(0, 500),
+      manifests: this.manifests.slice(0, 200),
+      restoreHistory: this.restoreHistory.slice(0, 200),
+      alerts: this.alerts.slice(0, 200),
+      auditLogs: this.auditLogs.slice(0, 500),
+    });
+    fs.writeFileSync(this.persistencePath, JSON.stringify(snapshot, null, 2), 'utf8');
   }
 
   private async writeFirestoreDoc(collectionName: string, docId: string, data: unknown): Promise<void> {
     if (!this.useAdminFirestore) return;
     const db = getFirebaseAdminFirestore();
-    if (!db) return;
+    if (!db) {
+      if (isFirebaseAdminActive()) {
+        throw new FirestorePersistenceError(
+          `Firestore unavailable for ${collectionName}/${docId}.`,
+          503,
+          'FIRESTORE_UNAVAILABLE'
+        );
+      }
+      return;
+    }
     try {
       const clean = stripSensitiveBackupFields(data) as Record<string, unknown>;
       await db.collection(collectionName).doc(docId).set(clean, { merge: true });
     } catch (err) {
-      console.warn(
-        `[BackupMetadataStore] Firestore sync skipped (${collectionName}/${docId}):`,
-        err instanceof Error ? err.message : String(err)
+      logSafeFirestoreSyncError(`BackupMetadataStore(${collectionName}/${docId})`, err);
+      throw new FirestorePersistenceError(
+        `Failed to persist backup metadata (${collectionName}/${docId}).`,
+        503,
+        'FIRESTORE_WRITE_FAILED'
       );
     }
   }
@@ -208,8 +220,13 @@ export class BackupMetadataStore {
       if (!alertSnap.empty) this.alerts = alertSnap.docs.map((d) => d.data() as SystemBackupAlert);
       if (!auditSnap.empty) this.auditLogs = auditSnap.docs.map((d) => d.data() as SystemBackupAuditLog);
       this.persistToDisk();
-    } catch {
-      // Fallback safely to in-memory / local disk cache when Firestore collections are not initialized yet
+    } catch (err) {
+      logSafeFirestoreSyncError('BackupMetadataStore.hydrateFromFirestore', err);
+      throw new FirestorePersistenceError(
+        'Failed to hydrate backup metadata from Firestore.',
+        503,
+        'FIRESTORE_READ_FAILED'
+      );
     }
   }
 
@@ -339,8 +356,15 @@ export class BackupMetadataStore {
             return true;
           });
           if (!acquired) return false;
-        } catch {
-          // Proceed with local lock if Firestore transaction cannot execute in offline/unprovisioned dev env
+        } catch (err) {
+          logSafeFirestoreSyncError(`BackupMetadataStore.tryAcquireFirestoreLock(${lockId})`, err);
+          if (isFirebaseAdminActive()) {
+            throw new FirestorePersistenceError(
+              `Unable to acquire Firestore distributed backup lock (${lockId}).`,
+              503,
+              'FIRESTORE_LOCK_FAILED'
+            );
+          }
         }
       }
     }
@@ -365,8 +389,8 @@ export class BackupMetadataStore {
               tx.delete(ref);
             }
           });
-        } catch {
-          // Ignore cleanup errors
+        } catch (err) {
+          logSafeFirestoreSyncError(`BackupMetadataStore.releaseLock(${lockId})`, err);
         }
       }
     }

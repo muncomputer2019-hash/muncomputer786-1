@@ -326,6 +326,7 @@ export interface Phase02NotificationRecord {
   message: string;
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
   isRead: boolean;
+  readAt?: string | null;
   createdAt: string;
 }
 

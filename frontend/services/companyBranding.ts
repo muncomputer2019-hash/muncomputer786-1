@@ -11,8 +11,6 @@ import { subscribeMasterSettingsFromFirestore } from './erpFirestore';
 import { hasVerifiedFirebaseUser } from './firebase';
 import { getActiveCloudUserContext, resolveFirestoreListenerScope } from './firestoreAccess';
 
-const CACHE_KEY = 'mun_company_branding_cache_v1';
-
 export const DEFAULT_COMPANY_PROFILE: CompanyProfileSettings = {
   companyName: BRAND.name,
   addressLine: 'Village Mamudpur (Chowmatha More)',
@@ -112,25 +110,7 @@ function normalizePaymentQrSettings(raw?: Partial<PaymentQrSettings> | null): Pa
   return merged;
 }
 
-function readCachedBranding(): CachedBrandingState {
-  try {
-    const raw = typeof window !== 'undefined' ? window.localStorage.getItem(CACHE_KEY) : null;
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<CachedBrandingState>;
-      const rawMax = parsed.maxDiscountPercent;
-      return {
-        companyProfile: normalizeCompanyProfile(parsed.companyProfile),
-        printSettings: { ...DEFAULT_PRINT_SETTINGS, ...(parsed.printSettings || {}) },
-        paymentQrSettings: normalizePaymentQrSettings(parsed.paymentQrSettings),
-        maxDiscountPercent:
-          typeof rawMax === 'number' && Number.isFinite(rawMax)
-            ? Math.max(0, Math.min(100, rawMax))
-            : 100,
-      };
-    }
-  } catch {
-    // Ignore storage read errors
-  }
+function defaultBrandingState(): CachedBrandingState {
   return {
     companyProfile: DEFAULT_COMPANY_PROFILE,
     printSettings: DEFAULT_PRINT_SETTINGS,
@@ -139,7 +119,7 @@ function readCachedBranding(): CachedBrandingState {
   };
 }
 
-let memoryCache: CachedBrandingState = readCachedBranding();
+let memoryCache: CachedBrandingState = defaultBrandingState();
 
 function writeCachedBranding(next: Partial<CachedBrandingState>): CachedBrandingState {
   const merged: CachedBrandingState = {
@@ -158,13 +138,6 @@ function writeCachedBranding(next: Partial<CachedBrandingState>): CachedBranding
         : memoryCache.maxDiscountPercent,
   };
   memoryCache = merged;
-  try {
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(CACHE_KEY, JSON.stringify(merged));
-    }
-  } catch {
-    // Ignore storage write errors
-  }
   return merged;
 }
 
@@ -237,8 +210,11 @@ export function useCompanyBranding(
           });
           setState(next);
         })
-        .catch(() => {
-          // Silent fallback to cache / Firestore
+        .catch((err) => {
+          console.warn(
+            '[companyBranding] Master settings overview fetch warning:',
+            err instanceof Error ? err.message : String(err)
+          );
         });
     }
 

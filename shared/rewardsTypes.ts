@@ -74,6 +74,7 @@ export interface ScratchCardRecord {
   scratchedAt?: string | null;
   expiresAt: string;
   idempotencyKey: string;
+  customerUid?: string;
 }
 
 export interface RewardLedgerEntry {
@@ -96,6 +97,7 @@ export interface RewardLedgerEntry {
   actorUserId: string;
   idempotencyKey: string;
   createdAt: string;
+  customerUid?: string;
 }
 
 export interface ReferralEarningRecord {
@@ -116,6 +118,8 @@ export interface ReferralEarningRecord {
   status: 'CREDITED' | 'PENDING' | 'REVERSED';
   idempotencyKey: string;
   createdAt: string;
+  referrerUid?: string;
+  customerUid?: string;
 }
 
 export interface CampaignRateAuditRecord {

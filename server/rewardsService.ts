@@ -17,8 +17,35 @@ import type {
   ScratchPrizeTier,
 } from '../shared/rewardsTypes.js';
 
+import {
+  assertRequiredAdminFirestoreWrite,
+  syncReferralEarningToFirebase,
+  syncRewardAuditLogToFirebase,
+  syncRewardLedgerEntryToFirebase,
+  syncRewardSettingsToFirebase,
+  syncScratchCardToFirebase,
+  trackFirestoreSync,
+} from './firebaseAdminDb.js';
+
 function round2(n: number): number {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
+}
+
+export function resolveCustomerFirebaseUid(erp: ErpStore, customerId: string): string {
+  const customer = erp.customers.find((c) => c.customerId === customerId && !c.deletedAt);
+  if (customer?.portalUid && customer.portalUid.trim()) {
+    return customer.portalUid.trim();
+  }
+  const normMob = String(customer?.mobile || '').replace(/\D/g, '').slice(-10);
+  const users = erp.securityStore?.users || [];
+  const matchedUser = users.find((u) => {
+    if (u.userId === customer?.portalUid || u.userId === customerId) return true;
+    if (normMob && u.role === 'CUSTOMER') {
+      return String(u.mobile || '').replace(/\D/g, '').slice(-10) === normMob;
+    }
+    return false;
+  });
+  return matchedUser?.firebaseUid?.trim() || '';
 }
 
 export function getTodayIstDateStr(date = new Date()): string {
@@ -170,16 +197,20 @@ export function expireDueScratchCardsForCustomer(
     if (!Number.isFinite(expMs) || expMs > nowMs) continue;
 
     const remaining = round2(Math.max(0, card.remainingAmount));
+    const ownerUid = card.customerUid || resolveCustomerFirebaseUid(erp, card.customerId);
+    if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
     card.status = 'EXPIRED';
+    let createdExpiryLedger: RewardLedgerEntry | null = null;
     if (card.outcome === 'WON' && remaining > 0) {
       card.redemptionStatus = 'EXPIRED';
       const idemKey = `EXPIRY:${card.cardId}`;
       if (!erp.rewardLedger.some((e) => e.idempotencyKey === idemKey)) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, 'SCRATCH');
         const nextBal = round2(Math.max(0, currentBal - remaining));
-        erp.rewardLedger.unshift({
+        createdExpiryLedger = {
           ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
           customerId: card.customerId,
+          ...(ownerUid ? { customerUid: ownerUid } : {}),
           walletType: 'SCRATCH',
           entryType: 'EXPIRY',
           amount: remaining,
@@ -196,12 +227,20 @@ export function expireDueScratchCardsForCustomer(
           actorUserId,
           idempotencyKey: idemKey,
           createdAt: nowIso,
-        });
+        };
+        erp.rewardLedger.unshift(createdExpiryLedger);
       }
       expiredCount += 1;
     } else if (card.outcome === 'CONSOLATION') {
       card.redemptionStatus = 'NONE';
     }
+    trackFirestoreSync(
+      `reward card expiry ${card.cardId}`,
+      Promise.all([
+        syncScratchCardToFirebase(card),
+        createdExpiryLedger ? syncRewardLedgerEntryToFirebase(createdExpiryLedger) : Promise.resolve(),
+      ])
+    );
   }
   return expiredCount;
 }
@@ -582,7 +621,7 @@ export async function redeemRewardsForInvoice(
   scratchRedeemed: number;
   referralRedeemed: number;
 }> {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const idemScratch = `REDEEM-SCRATCH:${params.invoiceRef}`;
     const idemReferral = `REDEEM-REFERRAL:${params.invoiceRef}`;
     const existingScratch = erp.rewardLedger.find((e) => e.idempotencyKey === idemScratch);
@@ -597,9 +636,18 @@ export async function redeemRewardsForInvoice(
 
     const nowIso = new Date().toISOString();
     expireDueScratchCardsForCustomer(erp, params.customerId, nowIso, params.actorUserId);
+    const ownerUid = resolveCustomerFirebaseUid(erp, params.customerId);
 
     const targetScratch = round2(Math.max(0, params.scratchDiscountAmount));
     const targetReferral = round2(Math.max(0, params.referralDiscountAmount));
+
+    const touchedCards: Array<{
+      card: ScratchCardRecord;
+      prevRedeemed: number;
+      prevRemaining: number;
+      prevRedemptionStatus: ScratchCardRecord['redemptionStatus'];
+    }> = [];
+    const createdLedgerEntries: RewardLedgerEntry[] = [];
 
     let scratchRedeemed = 0;
     if (targetScratch > 0) {
@@ -625,6 +673,13 @@ export async function redeemRewardsForInvoice(
         if (remainingNeed <= 0) break;
         const deduct = round2(Math.min(remainingNeed, card.remainingAmount));
         if (deduct <= 0) continue;
+        touchedCards.push({
+          card,
+          prevRedeemed: card.redeemedAmount,
+          prevRemaining: card.remainingAmount,
+          prevRedemptionStatus: card.redemptionStatus,
+        });
+        if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
         card.redeemedAmount = round2(card.redeemedAmount + deduct);
         card.remainingAmount = round2(Math.max(0, card.remainingAmount - deduct));
         card.redemptionStatus = card.remainingAmount <= 0 ? 'REDEEMED' : 'PARTIALLY_REDEEMED';
@@ -635,9 +690,10 @@ export async function redeemRewardsForInvoice(
       if (scratchRedeemed > 0) {
         const currBal = getWalletBalanceFromLedger(erp, params.customerId, 'SCRATCH');
         const balAfter = round2(Math.max(0, currBal - scratchRedeemed));
-        erp.rewardLedger.unshift({
+        const ledgerEntry: RewardLedgerEntry = {
           ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
           customerId: params.customerId,
+          ...(ownerUid ? { customerUid: ownerUid } : {}),
           walletType: 'SCRATCH',
           entryType: 'REDEEM',
           amount: scratchRedeemed,
@@ -651,7 +707,9 @@ export async function redeemRewardsForInvoice(
           actorUserId: params.actorUserId,
           idempotencyKey: idemScratch,
           createdAt: nowIso,
-        });
+        };
+        erp.rewardLedger.unshift(ledgerEntry);
+        createdLedgerEntries.push(ledgerEntry);
       }
     }
 
@@ -659,15 +717,25 @@ export async function redeemRewardsForInvoice(
     if (targetReferral > 0) {
       const availableReferral = getCustomerAvailableReferralBalance(erp, params.customerId);
       if (targetReferral > availableReferral + 0.009) {
+        for (const t of touchedCards) {
+          t.card.redeemedAmount = t.prevRedeemed;
+          t.card.remainingAmount = t.prevRemaining;
+          t.card.redemptionStatus = t.prevRedemptionStatus;
+        }
+        for (const le of createdLedgerEntries) {
+          const idx = erp.rewardLedger.indexOf(le);
+          if (idx >= 0) erp.rewardLedger.splice(idx, 1);
+        }
         throw new Error(
           `Insufficient Referral Reward balance (available ₹${availableReferral}, required ₹${targetReferral}).`
         );
       }
       referralRedeemed = targetReferral;
       const balAfter = round2(Math.max(0, availableReferral - referralRedeemed));
-      erp.rewardLedger.unshift({
+      const refEntry: RewardLedgerEntry = {
         ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
         customerId: params.customerId,
+        ...(ownerUid ? { customerUid: ownerUid } : {}),
         walletType: 'REFERRAL',
         entryType: 'REDEEM',
         amount: referralRedeemed,
@@ -681,7 +749,29 @@ export async function redeemRewardsForInvoice(
         actorUserId: params.actorUserId,
         idempotencyKey: idemReferral,
         createdAt: nowIso,
-      });
+      };
+      erp.rewardLedger.unshift(refEntry);
+      createdLedgerEntries.push(refEntry);
+    }
+
+    try {
+      await assertRequiredAdminFirestoreWrite('rewards redeem invoice', () =>
+        Promise.all([
+          ...touchedCards.map((t) => syncScratchCardToFirebase(t.card)),
+          ...createdLedgerEntries.map((le) => syncRewardLedgerEntryToFirebase(le)),
+        ])
+      );
+    } catch (err) {
+      for (const t of touchedCards) {
+        t.card.redeemedAmount = t.prevRedeemed;
+        t.card.remainingAmount = t.prevRemaining;
+        t.card.redemptionStatus = t.prevRedemptionStatus;
+      }
+      for (const le of createdLedgerEntries) {
+        const idx = erp.rewardLedger.indexOf(le);
+        if (idx >= 0) erp.rewardLedger.splice(idx, 1);
+      }
+      throw err;
     }
 
     return {
@@ -737,7 +827,7 @@ export async function issueScratchCardForInvoice(
     actorUserId: string;
   }
 ): Promise<{ card: ScratchCardRecord | null; alreadyIssued: boolean; skippedReason?: string }> {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const idemKey = `SCRATCH-CARD:${params.invoiceRef}`;
     const existing = erp.scratchCards.find((c) => c.idempotencyKey === idemKey);
     if (existing) {
@@ -768,6 +858,7 @@ export async function issueScratchCardForInvoice(
     if (!customer) {
       return { card: null, alreadyIssued: false, skippedReason: 'Customer not found.' };
     }
+    const ownerUid = resolveCustomerFirebaseUid(erp, customer.customerId);
 
     const stats = getDailyScratchPoolStats(erp, campaignDate);
     const remainingPrizes: number[] = [];
@@ -803,6 +894,7 @@ export async function issueScratchCardForInvoice(
     const card: ScratchCardRecord = {
       cardId,
       customerId: customer.customerId,
+      ...(ownerUid ? { customerUid: ownerUid } : {}),
       customerName: customer.fullName,
       invoiceNo: params.invoiceNo,
       applicationNo: params.applicationNo,
@@ -827,6 +919,15 @@ export async function issueScratchCardForInvoice(
     };
 
     erp.scratchCards.unshift(card);
+    try {
+      await assertRequiredAdminFirestoreWrite(`rewardScratchCards/${card.cardId}`, () =>
+        syncScratchCardToFirebase(card)
+      );
+    } catch (err) {
+      const idx = erp.scratchCards.indexOf(card);
+      if (idx >= 0) erp.scratchCards.splice(idx, 1);
+      throw err;
+    }
     return { card, alreadyIssued: false };
   });
 }
@@ -836,7 +937,7 @@ export async function revealScratchCard(
   cardId: string,
   actorUserId: string
 ): Promise<{ card: ScratchCardRecord; newlyScratched: boolean }> {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const card = erp.scratchCards.find((c) => c.cardId === cardId);
     if (!card) {
       throw new Error('Scratch card not found.');
@@ -853,17 +954,24 @@ export async function revealScratchCard(
       return { card, newlyScratched: false };
     }
 
+    const prevStatus = card.status;
+    const prevScratchedAt = card.scratchedAt;
+    const ownerUid = card.customerUid || resolveCustomerFirebaseUid(erp, card.customerId);
+    if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
+
     card.status = 'SCRATCHED';
     card.scratchedAt = nowIso;
 
+    let createdLedger: RewardLedgerEntry | null = null;
     if (card.outcome === 'WON' && card.prizeAmount > 0) {
       const idemKey = `EARN-SCRATCH:${card.cardId}`;
       if (!erp.rewardLedger.some((e) => e.idempotencyKey === idemKey)) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, 'SCRATCH');
         const nextBal = round2(currentBal + card.prizeAmount);
-        erp.rewardLedger.unshift({
+        createdLedger = {
           ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
           customerId: card.customerId,
+          ...(ownerUid ? { customerUid: ownerUid } : {}),
           walletType: 'SCRATCH',
           entryType: 'EARN',
           amount: card.prizeAmount,
@@ -880,8 +988,26 @@ export async function revealScratchCard(
           actorUserId,
           idempotencyKey: idemKey,
           createdAt: nowIso,
-        });
+        };
+        erp.rewardLedger.unshift(createdLedger);
       }
+    }
+
+    try {
+      await assertRequiredAdminFirestoreWrite(`revealScratchCard/${card.cardId}`, () =>
+        Promise.all([
+          syncScratchCardToFirebase(card),
+          createdLedger ? syncRewardLedgerEntryToFirebase(createdLedger) : Promise.resolve(),
+        ])
+      );
+    } catch (err) {
+      card.status = prevStatus;
+      card.scratchedAt = prevScratchedAt;
+      if (createdLedger) {
+        const idx = erp.rewardLedger.indexOf(createdLedger);
+        if (idx >= 0) erp.rewardLedger.splice(idx, 1);
+      }
+      throw err;
     }
 
     return { card, newlyScratched: true };
@@ -903,7 +1029,7 @@ export async function creditReferralIncomeForInvoice(
     actorUserId: string;
   }
 ): Promise<{ earning: ReferralEarningRecord | null; alreadyCredited: boolean; skippedReason?: string }> {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const idemKey = `REFERRAL-EARN:${params.invoiceRef}`;
     const existing = erp.referralEarnings.find((r) => r.idempotencyKey === idemKey);
     if (existing) {
@@ -962,9 +1088,11 @@ export async function creditReferralIncomeForInvoice(
 
     const nowIso = new Date().toISOString();
     const earningId = `REFE-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const referrerUid = resolveCustomerFirebaseUid(erp, referrer.customerId);
     const earning: ReferralEarningRecord = {
       earningId,
       referrerCustomerId: referrer.customerId,
+      ...(referrerUid ? { referrerUid, customerUid: referrerUid } : {}),
       referredCustomerId: referredCustomer.customerId,
       referredCustomerName: referredCustomer.fullName,
       applicationNo: params.applicationNo,
@@ -985,9 +1113,10 @@ export async function creditReferralIncomeForInvoice(
 
     const prevBal = getWalletBalanceFromLedger(erp, referrer.customerId, 'REFERRAL');
     const nextBal = round2(prevBal + earnedAmount);
-    erp.rewardLedger.unshift({
+    const ledgerEntry: RewardLedgerEntry = {
       ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
       customerId: referrer.customerId,
+      ...(referrerUid ? { customerUid: referrerUid } : {}),
       walletType: 'REFERRAL',
       entryType: 'EARN',
       amount: earnedAmount,
@@ -1002,7 +1131,23 @@ export async function creditReferralIncomeForInvoice(
       actorUserId: params.actorUserId,
       idempotencyKey: `LED-REF-EARN:${params.invoiceRef}`,
       createdAt: nowIso,
-    });
+    };
+    erp.rewardLedger.unshift(ledgerEntry);
+
+    try {
+      await assertRequiredAdminFirestoreWrite(`rewardReferralEarnings/${earning.earningId}`, () =>
+        Promise.all([
+          syncReferralEarningToFirebase(earning),
+          syncRewardLedgerEntryToFirebase(ledgerEntry),
+        ])
+      );
+    } catch (err) {
+      const eIdx = erp.referralEarnings.indexOf(earning);
+      if (eIdx >= 0) erp.referralEarnings.splice(eIdx, 1);
+      const lIdx = erp.rewardLedger.indexOf(ledgerEntry);
+      if (lIdx >= 0) erp.rewardLedger.splice(lIdx, 1);
+      throw err;
+    }
 
     return { earning, alreadyCredited: false };
   });
@@ -1020,11 +1165,15 @@ export async function reverseRewardsForInvoice(
   reversedReferralEarnings: number;
   reversedCards: number;
 }> {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const nowIso = new Date().toISOString();
     let reversedRedemptions = 0;
     let reversedReferralEarnings = 0;
     let reversedCards = 0;
+
+    const touchedCards: ScratchCardRecord[] = [];
+    const touchedEarnings: ReferralEarningRecord[] = [];
+    const createdLedgerEntries: RewardLedgerEntry[] = [];
 
     // 1. Reverse redeemed Scratch Card & Referral discounts back to the buyer's wallet
     const redeemEntries = erp.rewardLedger.filter(
@@ -1038,9 +1187,9 @@ export async function reverseRewardsForInvoice(
       if (erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) continue;
       const revAmount = round2(Math.abs(entry.signedAmount));
       if (revAmount <= 0) continue;
+      const ownerUid = entry.customerUid || resolveCustomerFirebaseUid(erp, entry.customerId);
 
       if (entry.walletType === 'SCRATCH') {
-        // Restore FIFO back onto customer's most recently redeemed cards for this customer
         let left = revAmount;
         const candidateCards = erp.scratchCards
           .filter((c) => c.customerId === entry.customerId && c.outcome === 'WON' && c.redeemedAmount > 0 && c.status !== 'REVERSED')
@@ -1056,14 +1205,17 @@ export async function reverseRewardsForInvoice(
               : card.redeemedAmount > 0
                 ? 'PARTIALLY_REDEEMED'
                 : 'AVAILABLE';
+          if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
+          touchedCards.push(card);
           left = round2(left - restore);
         }
       }
 
       const currBal = getWalletBalanceFromLedger(erp, entry.customerId, entry.walletType);
-      erp.rewardLedger.unshift({
+      const revLedger: RewardLedgerEntry = {
         ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
         customerId: entry.customerId,
+        ...(ownerUid ? { customerUid: ownerUid } : {}),
         walletType: entry.walletType,
         entryType: 'REVERSAL',
         amount: revAmount,
@@ -1077,7 +1229,9 @@ export async function reverseRewardsForInvoice(
         actorUserId: params.actorUserId,
         idempotencyKey: idemKey,
         createdAt: nowIso,
-      });
+      };
+      erp.rewardLedger.unshift(revLedger);
+      createdLedgerEntries.push(revLedger);
       reversedRedemptions = round2(reversedRedemptions + revAmount);
     }
 
@@ -1093,12 +1247,19 @@ export async function reverseRewardsForInvoice(
     for (const earning of refEarnings) {
       const idemKey = `REFERRAL-REV:${earning.earningId}`;
       if (erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) continue;
+      const referrerUid = earning.referrerUid || resolveCustomerFirebaseUid(erp, earning.referrerCustomerId);
       earning.status = 'REVERSED';
+      if (referrerUid && !earning.referrerUid) {
+        earning.referrerUid = referrerUid;
+        earning.customerUid = referrerUid;
+      }
+      touchedEarnings.push(earning);
       const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, 'REFERRAL');
       const nextBal = round2(Math.max(0, currBal - earning.earnedAmount));
-      erp.rewardLedger.unshift({
+      const revLedger: RewardLedgerEntry = {
         ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
         customerId: earning.referrerCustomerId,
+        ...(referrerUid ? { customerUid: referrerUid } : {}),
         walletType: 'REFERRAL',
         entryType: 'REVERSAL',
         amount: earning.earnedAmount,
@@ -1113,7 +1274,9 @@ export async function reverseRewardsForInvoice(
         actorUserId: params.actorUserId,
         idempotencyKey: idemKey,
         createdAt: nowIso,
-      });
+      };
+      erp.rewardLedger.unshift(revLedger);
+      createdLedgerEntries.push(revLedger);
       reversedReferralEarnings = round2(reversedReferralEarnings + earning.earnedAmount);
     }
 
@@ -1129,16 +1292,20 @@ export async function reverseRewardsForInvoice(
     for (const card of issuedCards) {
       const prevStatus = card.status;
       const revAmt = round2(card.remainingAmount);
+      const ownerUid = card.customerUid || resolveCustomerFirebaseUid(erp, card.customerId);
+      if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
       card.status = 'REVERSED';
       card.redemptionStatus = 'REVERSED';
       card.remainingAmount = 0;
+      touchedCards.push(card);
       if (prevStatus === 'SCRATCHED' && card.outcome === 'WON' && revAmt > 0) {
         const idemKey = `SCRATCH-CARD-REV:${card.cardId}`;
         if (!erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) {
           const currBal = getWalletBalanceFromLedger(erp, card.customerId, 'SCRATCH');
-          erp.rewardLedger.unshift({
+          const revLedger: RewardLedgerEntry = {
             ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
             customerId: card.customerId,
+            ...(ownerUid ? { customerUid: ownerUid } : {}),
             walletType: 'SCRATCH',
             entryType: 'REVERSAL',
             amount: revAmt,
@@ -1153,11 +1320,21 @@ export async function reverseRewardsForInvoice(
             actorUserId: params.actorUserId,
             idempotencyKey: idemKey,
             createdAt: nowIso,
-          });
+          };
+          erp.rewardLedger.unshift(revLedger);
+          createdLedgerEntries.push(revLedger);
         }
       }
       reversedCards += 1;
     }
+
+    await assertRequiredAdminFirestoreWrite(`rewards reversal ${params.invoiceRef}`, () =>
+      Promise.all([
+        ...touchedCards.map((c) => syncScratchCardToFirebase(c)),
+        ...touchedEarnings.map((e) => syncReferralEarningToFirebase(e)),
+        ...createdLedgerEntries.map((l) => syncRewardLedgerEntryToFirebase(l)),
+      ])
+    );
 
     return {
       reversedRedemptions,
@@ -1180,7 +1357,7 @@ export async function updateRewardCampaignSettings(
     totalAdjustmentDelta: number;
   };
 }> {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const prev = erp.rewardCampaignSettings;
     const nowIso = new Date().toISOString();
 
@@ -1283,6 +1460,14 @@ export async function updateRewardCampaignSettings(
       | { affectedEarnings: number; affectedReferrers: number; totalAdjustmentDelta: number }
       | undefined;
 
+    const touchedEarnings: Array<{
+      earning: ReferralEarningRecord;
+      prevAmt: number;
+      prevType: ReferralRateType;
+      prevVal: number;
+    }> = [];
+    const createdAdjLedger: RewardLedgerEntry[] = [];
+
     if (rateChanged && referralRatePolicy === 'LIFETIME_RECALCULATION') {
       let affectedEarnings = 0;
       let totalAdjustmentDelta = 0;
@@ -1290,7 +1475,6 @@ export async function updateRewardCampaignSettings(
 
       for (const earning of erp.referralEarnings) {
         if (earning.status !== 'CREDITED') continue;
-        // Skip invoices that were subsequently cancelled or refunded
         if (earning.applicationNo) {
           const appObj = erp.applications.find((a) => a.applicationNo === earning.applicationNo);
           if (appObj && (appObj.status === 'Cancelled' || appObj.status === 'Rejected')) {
@@ -1305,11 +1489,24 @@ export async function updateRewardCampaignSettings(
         const delta = round2(newAmt - earning.earnedAmount);
         if (Math.abs(delta) < 0.01) continue;
 
+        const referrerUid = earning.referrerUid || resolveCustomerFirebaseUid(erp, earning.referrerCustomerId);
+        if (referrerUid && !earning.referrerUid) {
+          earning.referrerUid = referrerUid;
+          earning.customerUid = referrerUid;
+        }
+        touchedEarnings.push({
+          earning,
+          prevAmt: earning.earnedAmount,
+          prevType: earning.rateType,
+          prevVal: earning.rateValue,
+        });
+
         const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, 'REFERRAL');
         const nextBal = round2(Math.max(0, currBal + delta));
-        erp.rewardLedger.unshift({
+        const adjEntry: RewardLedgerEntry = {
           ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
           customerId: earning.referrerCustomerId,
+          ...(referrerUid ? { customerUid: referrerUid } : {}),
           walletType: 'REFERRAL',
           entryType: 'ADJUSTMENT',
           amount: Math.abs(delta),
@@ -1324,8 +1521,9 @@ export async function updateRewardCampaignSettings(
           actorUserId,
           idempotencyKey: `LIFETIME-ADJ:${auditId}:${earning.earningId}`,
           createdAt: nowIso,
-        });
-        // Update current effective earned amount marker without overwriting historical ledger or invoices
+        };
+        erp.rewardLedger.unshift(adjEntry);
+        createdAdjLedger.push(adjEntry);
         earning.earnedAmount = newAmt;
         earning.rateType = updated.referralRateType;
         earning.rateValue = updated.referralRateValue;
@@ -1358,6 +1556,31 @@ export async function updateRewardCampaignSettings(
     };
     erp.campaignAuditLogs.unshift(auditRecord);
 
+    try {
+      await assertRequiredAdminFirestoreWrite('rewardSettings/default', () =>
+        Promise.all([
+          syncRewardSettingsToFirebase(updated),
+          syncRewardAuditLogToFirebase(auditRecord),
+          ...touchedEarnings.map((t) => syncReferralEarningToFirebase(t.earning)),
+          ...createdAdjLedger.map((l) => syncRewardLedgerEntryToFirebase(l)),
+        ])
+      );
+    } catch (err) {
+      erp.rewardCampaignSettings = prev;
+      const aIdx = erp.campaignAuditLogs.indexOf(auditRecord);
+      if (aIdx >= 0) erp.campaignAuditLogs.splice(aIdx, 1);
+      for (const t of touchedEarnings) {
+        t.earning.earnedAmount = t.prevAmt;
+        t.earning.rateType = t.prevType;
+        t.earning.rateValue = t.prevVal;
+      }
+      for (const l of createdAdjLedger) {
+        const lIdx = erp.rewardLedger.indexOf(l);
+        if (lIdx >= 0) erp.rewardLedger.splice(lIdx, 1);
+      }
+      throw err;
+    }
+
     return {
       settings: updated,
       auditRecord,
@@ -1377,9 +1600,10 @@ export async function manualAdjustCustomerWallet(
     actorUserId: string;
   }
 ): Promise<RewardLedgerEntry> {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const customer = erp.customers.find((c) => c.customerId === params.customerId && !c.deletedAt);
     if (!customer) throw new Error('Customer not found.');
+    const ownerUid = resolveCustomerFirebaseUid(erp, customer.customerId);
     const amount = round2(Number(params.amount));
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error('Adjustment amount must be greater than zero.');
@@ -1392,6 +1616,14 @@ export async function manualAdjustCustomerWallet(
     const nowIso = new Date().toISOString();
     const signedAmount = params.direction === 'CREDIT' ? amount : -amount;
 
+    let createdCard: ScratchCardRecord | null = null;
+    const touchedCards: Array<{
+      card: ScratchCardRecord;
+      prevRem: number;
+      prevRed: number;
+      prevSt: ScratchCardRecord['redemptionStatus'];
+    }> = [];
+
     if (params.walletType === 'SCRATCH') {
       const currScratch = getCustomerAvailableScratchBalance(erp, customer.customerId, nowIso);
       if (params.direction === 'DEBIT' && amount > currScratch + 0.001) {
@@ -1399,9 +1631,10 @@ export async function manualAdjustCustomerWallet(
       }
       if (params.direction === 'CREDIT') {
         const expAt = addDaysToIsoTimestamp(nowIso, erp.rewardCampaignSettings.scratchExpiryDays || 30);
-        erp.scratchCards.unshift({
+        createdCard = {
           cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
           customerId: customer.customerId,
+          ...(ownerUid ? { customerUid: ownerUid } : {}),
           customerName: customer.fullName,
           serviceName: 'Admin Reward Adjustment',
           campaignDate: getTodayIstDateStr(),
@@ -1416,7 +1649,8 @@ export async function manualAdjustCustomerWallet(
           scratchedAt: nowIso,
           expiresAt: expAt,
           idempotencyKey: `SC-ADJ:${nowIso}:${crypto.randomBytes(4).toString('hex')}`,
-        });
+        };
+        erp.scratchCards.unshift(createdCard);
       } else {
         let left = amount;
         const activeCards = erp.scratchCards
@@ -1432,6 +1666,13 @@ export async function manualAdjustCustomerWallet(
         for (const card of activeCards) {
           if (left <= 0) break;
           const take = round2(Math.min(left, card.remainingAmount));
+          touchedCards.push({
+            card,
+            prevRem: card.remainingAmount,
+            prevRed: card.redeemedAmount,
+            prevSt: card.redemptionStatus,
+          });
+          if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
           card.remainingAmount = round2(card.remainingAmount - take);
           card.redeemedAmount = round2(card.redeemedAmount + take);
           card.redemptionStatus = card.remainingAmount <= 0 ? 'REDEEMED' : 'PARTIALLY_REDEEMED';
@@ -1450,6 +1691,7 @@ export async function manualAdjustCustomerWallet(
     const entry: RewardLedgerEntry = {
       ledgerId: `LED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
       customerId: customer.customerId,
+      ...(ownerUid ? { customerUid: ownerUid } : {}),
       walletType: params.walletType,
       entryType: 'ADJUSTMENT',
       amount,
@@ -1463,7 +1705,7 @@ export async function manualAdjustCustomerWallet(
     };
     erp.rewardLedger.unshift(entry);
 
-    erp.campaignAuditLogs.unshift({
+    const auditLog: CampaignRateAuditRecord = {
       auditId: `AUD-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
       changeType: 'WALLET_ADJUSTMENT',
       targetCustomerId: customer.customerId,
@@ -1472,7 +1714,34 @@ export async function manualAdjustCustomerWallet(
       reason,
       actorUserId: params.actorUserId,
       createdAt: nowIso,
-    });
+    };
+    erp.campaignAuditLogs.unshift(auditLog);
+
+    try {
+      await assertRequiredAdminFirestoreWrite(`manualRewardAdjust/${entry.ledgerId}`, () =>
+        Promise.all([
+          createdCard ? syncScratchCardToFirebase(createdCard) : Promise.resolve(),
+          ...touchedCards.map((t) => syncScratchCardToFirebase(t.card)),
+          syncRewardLedgerEntryToFirebase(entry),
+          syncRewardAuditLogToFirebase(auditLog),
+        ])
+      );
+    } catch (err) {
+      if (createdCard) {
+        const cIdx = erp.scratchCards.indexOf(createdCard);
+        if (cIdx >= 0) erp.scratchCards.splice(cIdx, 1);
+      }
+      for (const t of touchedCards) {
+        t.card.remainingAmount = t.prevRem;
+        t.card.redeemedAmount = t.prevRed;
+        t.card.redemptionStatus = t.prevSt;
+      }
+      const lIdx = erp.rewardLedger.indexOf(entry);
+      if (lIdx >= 0) erp.rewardLedger.splice(lIdx, 1);
+      const aIdx = erp.campaignAuditLogs.indexOf(auditLog);
+      if (aIdx >= 0) erp.campaignAuditLogs.splice(aIdx, 1);
+      throw err;
+    }
 
     return entry;
   });
