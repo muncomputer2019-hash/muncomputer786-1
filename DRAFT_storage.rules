@@ -1,0 +1,227 @@
+rules_version = '2';
+
+// PROPOSED DRAFT STORAGE RULES FOR PROJECT: appmuncomputerorg
+// Target Firestore Database for cross-service RBAC lookup: (default)
+// DO NOT DEPLOY without verifying Firebase Auth email_verified / users/{uid} documents.
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Pillar 0: Default deny for all unspecified paths
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Identity & Cross-Service Firestore (default) RBAC Helpers
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null &&
+        (!('firebase' in request.auth.token) ||
+         !('sign_in_provider' in request.auth.token.firebase) ||
+         request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function authEmailLower() {
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() &&
+        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isCoreAdminEmail() {
+      return isEmailVerified() && authEmailLower() == 'sarminakhatun482@gmail.com';
+    }
+
+    function isCoreManagerEmail() {
+      return isEmailVerified() && authEmailLower() == 'mamunreja482@gmail.com';
+    }
+
+    function isAdmin() {
+      return isCoreAdminEmail() ||
+        (
+          !isCoreManagerEmail() &&
+          authEmailLower() != 'mamunreja482@gmail.com' &&
+          hasUserDoc() &&
+          userData().status == 'ACTIVE' &&
+          userData().role == 'ADMIN' &&
+          userData().userId != 'MC2627110002' &&
+          (!('email' in userData()) || !(userData().email is string) || userData().email.lower() != 'mamunreja482@gmail.com')
+        );
+    }
+
+    function isAdminOrManager() {
+      return isAdmin() ||
+        isCoreManagerEmail() ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'MANAGER');
+    }
+
+    function isAuditorOrAdmin() {
+      return isAdmin() ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'AUDITOR');
+    }
+
+    function isActiveStaff() {
+      return hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'STAFF';
+    }
+
+    function isActiveOperator() {
+      return isAdminOrManager() || isActiveStaff();
+    }
+
+    function isActiveTeamMember() {
+      return isAdmin() ||
+        isCoreManagerEmail() ||
+        (hasUserDoc() &&
+         userData().status == 'ACTIVE' &&
+         userData().role in ['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR']);
+    }
+
+    function isActiveCustomer() {
+      return hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'CUSTOMER';
+    }
+
+    function isUploaderOwner() {
+      return resource != null &&
+        resource.metadata != null &&
+        'uploadedByUid' in resource.metadata &&
+        resource.metadata.uploadedByUid == request.auth.uid;
+    }
+
+    function hasValidUploadOwnerMetadata() {
+      return request.resource != null &&
+        request.resource.metadata != null &&
+        'uploadedByUid' in request.resource.metadata &&
+        request.resource.metadata.uploadedByUid == request.auth.uid;
+    }
+
+    function isAllowedImageUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType != null &&
+        request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+    }
+
+    function isAllowedDocumentUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 10 * 1024 * 1024 &&
+        request.resource.contentType != null &&
+        request.resource.contentType.matches('(application/pdf|image/(jpeg|jpg|png|webp)|text/csv|application/vnd\\.openxmlformats-officedocument\\.spreadsheetml\\.sheet)');
+    }
+
+    // =========================================================================
+    // Storage Path Rules
+    // =========================================================================
+
+    // Customer profile photographs: Active team read; operators upload (5MB image); Admin/Manager delete
+    match /customers/{customerId}/{fileName} {
+      allow read: if isActiveTeamMember() &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$');
+      allow create, update: if isActiveOperator() &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        isAllowedImageUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow delete: if isAdminOrManager() &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$');
+    }
+
+    // Employee photographs: Admin/Manager/Auditor read; Admin-only write/delete (5MB image)
+    match /employees/{empId}/{fileName} {
+      allow read: if (isAdminOrManager() || isAuditorOrAdmin()) &&
+        empId.matches('^[a-zA-Z0-9_-]{2,64}$');
+      allow create, update: if isAdmin() &&
+        empId.matches('^[a-zA-Z0-9_-]{2,64}$') &&
+        isAllowedImageUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow delete: if isAdmin() &&
+        empId.matches('^[a-zA-Z0-9_-]{2,64}$');
+    }
+
+    // Center branding assets (logo, signature, stamp, static UPI QR): Admin-only tamper protection
+    match /companyAssets/{allPaths=**} {
+      allow read: if isActiveTeamMember();
+      allow create, update: if isAdmin() && isAllowedImageUpload() && hasValidUploadOwnerMetadata();
+      allow delete: if isAdmin();
+    }
+
+    // Application KYC & supporting documents (applications/{customerId}/{applicationNo}/{fileName})
+    match /applications/{customerId}/{allPaths=**} {
+      allow read: if isActiveTeamMember() &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$');
+      allow create: if isActiveOperator() &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow update: if (isAdminOrManager() || (isActiveStaff() && isUploaderOwner())) &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow delete: if isAdminOrManager() &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$');
+    }
+
+    // CSC order & customer portal private document vault uploads
+    match /csc-documents/{customerId}/{allPaths=**} {
+      allow read: if customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        (isActiveTeamMember() || (isActiveCustomer() && isUploaderOwner()));
+      allow create: if customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        (isActiveOperator() || isActiveCustomer()) &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow update: if customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        (isAdminOrManager() || ((isActiveStaff() || isActiveCustomer()) && isUploaderOwner())) &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow delete: if isAdminOrManager() &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$');
+    }
+
+    match /cscDocuments/{customerId}/{allPaths=**} {
+      allow read: if customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        (isActiveTeamMember() || (isActiveCustomer() && isUploaderOwner()));
+      allow create: if customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        (isActiveOperator() || isActiveCustomer()) &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow update: if customerId.matches('^[a-zA-Z0-9_-]{3,64}$') &&
+        (isAdminOrManager() || ((isActiveStaff() || isActiveCustomer()) && isUploaderOwner())) &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow delete: if isAdminOrManager() &&
+        customerId.matches('^[a-zA-Z0-9_-]{3,64}$');
+    }
+
+    // Master Document Vault & general CRM uploads
+    match /documents/{allPaths=**} {
+      allow read: if isActiveTeamMember();
+      allow create: if isActiveOperator() &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow update: if (isAdminOrManager() || (isActiveStaff() && isUploaderOwner())) &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow delete: if isAdminOrManager();
+    }
+
+    // Financial Engine bank statements, voucher & OCR attachments (STAFF & CUSTOMER blocked)
+    match /financeAttachments/{allPaths=**} {
+      allow read: if isAdminOrManager() || isAuditorOrAdmin();
+      allow create, update: if isAdminOrManager() &&
+        isAllowedDocumentUpload() &&
+        hasValidUploadOwnerMetadata();
+      allow delete: if isAdmin();
+    }
+  }
+}

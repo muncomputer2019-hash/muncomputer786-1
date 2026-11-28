@@ -1,0 +1,332 @@
+import { ApiResponseEnvelope } from '../modules/types';
+import {
+  getAuthToken,
+  getCsrfToken,
+  resolveApiUrl,
+  setAuthToken,
+  setCsrfToken,
+} from './authTokenStorage';
+import { auth } from './firebase';
+import { refreshExpressSessionFromFirebaseAuth } from './firebaseSessionBridge';
+
+export { getAuthToken, getCsrfToken, setAuthToken, setCsrfToken };
+
+export function isExpressBackendOffline(): boolean {
+  return false;
+}
+
+export interface SecurityRequestOptions extends RequestInit {
+  timeoutMs?: number;
+  suppressNetworkErrorLog?: boolean;
+}
+
+export class SecurityApiError extends Error {
+  public readonly status?: number;
+  public readonly code?: string;
+  public readonly endpoint?: string;
+  public readonly errors?: Record<string, string[]>;
+  public readonly data?: unknown;
+
+  constructor(
+    message: string,
+    details: {
+      status?: number;
+      code?: string;
+      endpoint?: string;
+      errors?: Record<string, string[]>;
+      data?: unknown;
+    } = {}
+  ) {
+    super(message);
+    this.name = 'SecurityApiError';
+    this.status = details.status;
+    this.code = details.code;
+    this.endpoint = details.endpoint;
+    this.errors = details.errors;
+    this.data = details.data;
+  }
+}
+
+async function performFetchWithTimeout(
+  targetUrl: string,
+  fetchOptions: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller
+    ? setTimeout(() => {
+        try {
+          controller.abort(
+            typeof DOMException !== 'undefined'
+              ? new DOMException('Request timed out', 'TimeoutError')
+              : new Error('Request timed out')
+          );
+        } catch {
+          controller.abort();
+        }
+      }, timeoutMs)
+    : null;
+  try {
+    return await fetch(targetUrl, {
+      ...fetchOptions,
+      credentials: 'include',
+      signal: fetchOptions.signal ?? controller?.signal,
+    });
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
+}
+
+function buildNetworkError(
+  endpoint: string,
+  err: unknown,
+  suppressLog = false,
+  callerAborted = false
+): SecurityApiError {
+  const errName = err instanceof Error ? err.name : typeof err;
+  const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
+  const isSilentSessionProbe = endpoint === 'GET /api/auth/session-status';
+  if (!suppressLog && !isSilentSessionProbe && !(callerAborted && isTimeout)) {
+    console.error(`[API Network Error] ${endpoint}`, {
+      name: errName,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+  return new SecurityApiError(
+    isTimeout
+      ? `Request timed out while contacting ${endpoint}. Please retry.`
+      : `Unable to reach authentication & ERP backend API (${endpoint}). Check your connection and retry.`,
+    {
+      code: isTimeout ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR',
+      endpoint,
+    }
+  );
+}
+
+export async function securityRequest<T>(
+  path: string,
+  options: SecurityRequestOptions = {}
+): Promise<ApiResponseEnvelope<T>> {
+  const {
+    timeoutMs: overrideTimeoutMs,
+    suppressNetworkErrorLog = false,
+    ...fetchOptions
+  } = options;
+  const method = (fetchOptions.method || 'GET').toUpperCase();
+  const endpoint = `${method} ${path}`;
+
+  const targetUrl = resolveApiUrl(path);
+  const timeoutMs =
+    overrideTimeoutMs ??
+    (path === '/api/auth/me' || path === '/api/auth/session-status'
+      ? Number(import.meta.env.VITE_AUTH_PROBE_TIMEOUT_MS || 8000)
+      : Number(import.meta.env.VITE_API_TIMEOUT_MS || 15000));
+
+  const buildRequestInit = (): RequestInit => {
+    const csrf = getCsrfToken();
+    const authToken = getAuthToken();
+    return {
+      ...fetchOptions,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        ...(csrf && method !== 'GET' ? { 'X-CSRF-Token': csrf } : {}),
+        ...fetchOptions.headers,
+      },
+    };
+  };
+
+  const executeFetch = async (): Promise<Response> => {
+    const requestInit = buildRequestInit();
+    let res: Response;
+    try {
+      res = await performFetchWithTimeout(targetUrl, requestInit, timeoutMs);
+    } catch (firstErr) {
+      const firstErrName = firstErr instanceof Error ? firstErr.name : '';
+      if (
+        path === '/api/auth/session-status' &&
+        !fetchOptions.signal?.aborted &&
+        (firstErrName === 'AbortError' || firstErrName === 'TimeoutError')
+      ) {
+        await new Promise((r) => setTimeout(r, 350));
+        res = await performFetchWithTimeout(targetUrl, buildRequestInit(), timeoutMs);
+      } else {
+        throw firstErr;
+      }
+    }
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const isTransientProxyHtml =
+      (res.status === 200 && ct.includes('text/html')) ||
+      ((res.status === 502 || res.status === 503 || res.status === 504) &&
+        !ct.includes('application/json'));
+    if (isTransientProxyHtml && !fetchOptions.signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 700));
+      res = await performFetchWithTimeout(targetUrl, buildRequestInit(), timeoutMs);
+    }
+    return res;
+  };
+
+  const shouldAttemptFirebaseRefresh =
+    !path.startsWith('/api/auth/login') &&
+    !path.startsWith('/api/auth/verify-') &&
+    !path.startsWith('/api/auth/firebase-session') &&
+    !path.startsWith('/api/auth/me') &&
+    !path.startsWith('/api/auth/session-status') &&
+    !path.startsWith('/api/auth/reset-password') &&
+    !path.startsWith('/api/auth/reauthenticate') &&
+    !path.endsWith('/change-password');
+
+  let response: Response;
+  let hasRetriedAuth = false;
+
+  const parseResponsePayload = async (
+    res: Response
+  ): Promise<{ contentType: string; payload: ApiResponseEnvelope<T> }> => {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text();
+    const trimmed = rawText.trimStart();
+    const looksLikeJson =
+      contentType.includes('application/json') ||
+      trimmed.startsWith('{') ||
+      trimmed.startsWith('[');
+
+    if (!looksLikeJson) {
+      const bodySnippet = trimmed.replace(/\s+/g, ' ').slice(0, 180);
+      console.error(`[API Non-JSON Error] ${endpoint} -> HTTP ${res.status}`, {
+        status: res.status,
+        contentType: contentType || 'unknown',
+        redirected: res.redirected,
+        bodySnippet,
+      });
+
+      if (res.redirected) {
+        throw new SecurityApiError(
+          `Session proxy redirected API request (${endpoint}). Refresh the portal page and retry.`,
+          { status: res.status, code: 'PROXY_REDIRECT', endpoint }
+        );
+      }
+      if (contentType.includes('text/html') || trimmed.startsWith('<')) {
+        throw new SecurityApiError(
+          `Backend API returned HTML instead of JSON (HTTP ${res.status} on ${endpoint}). Refresh the page or verify backend routing.`,
+          { status: res.status, code: 'HTML_RESPONSE', endpoint }
+        );
+      }
+      const isVercelOrGeneric500 =
+        res.status >= 500 || /server error has occurred|function_invocation_failed/i.test(bodySnippet);
+      if (isVercelOrGeneric500) {
+        throw new SecurityApiError(
+          `Backend runtime returned HTTP ${res.status} on ${endpoint}${bodySnippet ? ` (${bodySnippet})` : ''}. Please retry in a moment.`,
+          { status: res.status, code: 'SERVER_NON_JSON_5XX', endpoint }
+        );
+      }
+      throw new SecurityApiError(
+        `Unexpected non-JSON response from server (HTTP ${res.status}) for ${endpoint}.`,
+        { status: res.status, code: 'NON_JSON_RESPONSE', endpoint }
+      );
+    }
+
+    try {
+      return {
+        contentType,
+        payload: JSON.parse(rawText) as ApiResponseEnvelope<T>,
+      };
+    } catch (parseErr) {
+      console.error(`[API Invalid JSON Error] ${endpoint} -> HTTP ${res.status}`, {
+        status: res.status,
+        error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+        bodySnippet: trimmed.slice(0, 180),
+      });
+      throw new SecurityApiError(
+        `Invalid JSON payload from server (HTTP ${res.status}) for ${endpoint}.`,
+        { status: res.status, code: 'INVALID_JSON', endpoint }
+      );
+    }
+  };
+
+  try {
+    response = await executeFetch();
+  } catch (err) {
+    throw buildNetworkError(
+      endpoint,
+      err,
+      suppressNetworkErrorLog,
+      Boolean(fetchOptions.signal?.aborted)
+    );
+  }
+
+  let parsed = await parseResponsePayload(response);
+
+  if (
+    response.status === 401 &&
+    !hasRetriedAuth &&
+    shouldAttemptFirebaseRefresh &&
+    !fetchOptions.signal?.aborted &&
+    auth?.currentUser &&
+    !auth.currentUser.isAnonymous
+  ) {
+    hasRetriedAuth = true;
+    try {
+      await refreshExpressSessionFromFirebaseAuth({ forceRefresh: true });
+      response = await executeFetch();
+      parsed = await parseResponsePayload(response);
+    } catch {
+      // Fall through to standard 401 expiry handling
+    }
+  }
+
+  const { contentType, payload } = parsed;
+
+  if (!response.ok || !payload.success) {
+    const nestedErrObj = (payload as unknown as { error?: { message?: string; code?: string } })?.error;
+    const errCode = nestedErrObj?.code
+      ? String(nestedErrObj.code)
+      : `HTTP_${response.status}`;
+    const rawErrMessage =
+      payload.message || nestedErrObj?.message || `Request failed (HTTP ${response.status})`;
+    const errMessage =
+      response.status >= 500 && /^a server error has occurred$/i.test(rawErrMessage.trim())
+        ? `Server runtime returned HTTP ${response.status} (${errCode}) on ${endpoint}. Please retry or check server logs.`
+        : rawErrMessage;
+    const vercelId = response.headers.get('x-vercel-id') || undefined;
+    const runtimeBootId = response.headers.get('x-runtime-boot-id') || undefined;
+
+    if (response.status >= 500) {
+      console.error(`[API HTTP Error] ${endpoint} -> HTTP ${response.status}`, {
+        status: response.status,
+        code: errCode,
+        message: errMessage,
+        contentType: contentType || 'unknown',
+        ...(vercelId ? { vercelId } : {}),
+        ...(runtimeBootId ? { runtimeBootId } : {}),
+        ...(payload.errors ? { errors: payload.errors } : {}),
+      });
+    }
+
+    if (response.status === 401 && shouldAttemptFirebaseRefresh) {
+      setAuthToken(null);
+      setCsrfToken(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('mun:auth-expired', { detail: payload.message }));
+      }
+    }
+    if (
+      response.status === 403 &&
+      payload.data &&
+      typeof payload.data === 'object' &&
+      (payload.data as { passwordChangeRequired?: boolean }).passwordChangeRequired &&
+      typeof window !== 'undefined'
+    ) {
+      window.dispatchEvent(new CustomEvent('mun:password-change-required', { detail: payload.data }));
+    }
+    throw new SecurityApiError(errMessage, {
+      status: response.status,
+      code: errCode,
+      endpoint,
+      errors: payload.errors,
+      data: payload.data,
+    });
+  }
+
+  return payload;
+}

@@ -1,0 +1,1901 @@
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import type { App, ServiceAccount } from 'firebase-admin/app';
+import type { Firestore } from 'firebase-admin/firestore';
+import type { Storage } from 'firebase-admin/storage';
+import type { AppointmentRecord, AppointmentSettings, ErpCustomer } from './erpTypes.js';
+import {
+  applyPermanentOtpConsentLockToCustomer,
+  isCustomerOtpConsentLocked,
+} from './erpStore.js';
+import { AuthChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
+
+type FirebaseAppModule = typeof import('firebase-admin/app');
+type FirebaseFirestoreModule = typeof import('firebase-admin/firestore');
+type FirebaseStorageModule = typeof import('firebase-admin/storage');
+type GoogleAuthLibraryModule = typeof import('google-auth-library');
+
+export const SINGLE_DESIGNATED_ADMIN_EMAIL = 'sarminakhatun482@gmail.com';
+export const SINGLE_DESIGNATED_ADMIN_NAME = 'SARMINA KHATUN';
+export const SINGLE_DESIGNATED_ADMIN_MOBILE = '+919735407045';
+export const SINGLE_DESIGNATED_MANAGER_EMAIL = 'mamunreja482@gmail.com';
+export const SINGLE_DESIGNATED_MANAGER_NAME = 'MAMUN REJA';
+export const SINGLE_DESIGNATED_MANAGER_MOBILE = '+918101352105';
+export const SINGLE_DESIGNATED_ADDRESS =
+  'Vill Mamudpur, PO Juginda, PS Domkal, Dist Murshidabad, State West Bengal, Pin Code 742406';
+
+export class FirestorePersistenceError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+
+  constructor(message: string, statusCode = 503, code = 'FIRESTORE_PERSISTENCE_ERROR') {
+    super(message);
+    this.name = 'FirestorePersistenceError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+export function isTestRuntimeWithoutEmulator(): boolean {
+  return (
+    (process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT)) &&
+    !process.env.FIRESTORE_EMULATOR_HOST
+  );
+}
+
+const preloadedRuntimeModules: {
+  app?: FirebaseAppModule;
+  firestore?: FirebaseFirestoreModule;
+  storage?: FirebaseStorageModule;
+  googleAuth?: GoogleAuthLibraryModule;
+} = {};
+
+let preloadPromise: Promise<void> | null = null;
+let firebaseJwks: ReturnType<typeof import('jose').createRemoteJWKSet> | null = null;
+
+export async function preloadFirebaseAdminModules(): Promise<void> {
+  if (preloadPromise) return preloadPromise;
+  preloadPromise = (async () => {
+    const loaders: Array<Promise<void>> = [
+      import('firebase-admin/app')
+        .then((mod) => {
+          preloadedRuntimeModules.app = mod;
+        })
+        .catch(() => {}),
+      import('firebase-admin/firestore')
+        .then((mod) => {
+          preloadedRuntimeModules.firestore = mod;
+        })
+        .catch(() => {}),
+      import('firebase-admin/storage')
+        .then((mod) => {
+          preloadedRuntimeModules.storage = mod;
+        })
+        .catch(() => {}),
+      import('google-auth-library')
+        .then((mod) => {
+          preloadedRuntimeModules.googleAuth = mod;
+        })
+        .catch(() => {}),
+    ];
+    await Promise.allSettled(loaders);
+  })();
+  return preloadPromise;
+}
+
+function getRuntimeRequire(): NodeRequire {
+  if (typeof require === 'function') {
+    return require;
+  }
+  return createRequire(path.resolve(process.cwd(), 'package.json'));
+}
+
+function loadRuntimeModule<T>(specifier: string): T {
+  if (specifier === 'firebase-admin/app' && preloadedRuntimeModules.app) {
+    return preloadedRuntimeModules.app as unknown as T;
+  }
+  if (specifier === 'firebase-admin/firestore' && preloadedRuntimeModules.firestore) {
+    return preloadedRuntimeModules.firestore as unknown as T;
+  }
+  if (specifier === 'firebase-admin/storage' && preloadedRuntimeModules.storage) {
+    return preloadedRuntimeModules.storage as unknown as T;
+  }
+  if (specifier === 'google-auth-library' && preloadedRuntimeModules.googleAuth) {
+    return preloadedRuntimeModules.googleAuth as unknown as T;
+  }
+  return getRuntimeRequire()(specifier) as T;
+}
+
+export interface ResolvedFirebaseAdminConfig {
+  projectId: string;
+  firestoreDatabaseId: string;
+  storageBucket: string;
+  authMode: 'service_account_json' | 'service_account_env' | 'application_default' | 'unconfigured';
+  initialized: boolean;
+  error: string | null;
+}
+
+interface AppletConfigShape {
+  projectId?: string;
+  firestoreDatabaseId?: string;
+  storageBucket?: string;
+}
+
+function readAppletConfigFile(): AppletConfigShape {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      return JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as AppletConfigShape;
+    }
+  } catch {
+    // Ignore parse error; fallback to env vars
+  }
+  return {};
+}
+
+function readValidAppletConfig(): AppletConfigShape {
+  const parsed = readAppletConfigFile();
+  const pid = (parsed.projectId || '').trim();
+  if (!pid || pid === 'remixed-project-id' || pid.includes('placeholder')) {
+    return {};
+  }
+  const dbId = (parsed.firestoreDatabaseId || '').trim();
+  return {
+    projectId: pid,
+    firestoreDatabaseId:
+      dbId && dbId !== 'remixed-firestore-database-id' && dbId !== '(default)' ? dbId : undefined,
+    storageBucket: (parsed.storageBucket || '').replace(/^gs:\/\//i, '').trim() || undefined,
+  };
+}
+
+function resolveDefaultProjectId(): string {
+  const appletCfg = readValidAppletConfig();
+  return (
+    (process.env.FIREBASE_PROJECT_ID || '').trim() ||
+    (process.env.VITE_FIREBASE_PROJECT_ID || '').trim() ||
+    appletCfg.projectId ||
+    (process.env.GOOGLE_CLOUD_PROJECT || '').trim() ||
+    (process.env.GCP_PROJECT || '').trim() ||
+    'appmuncomputerorg'
+  );
+}
+
+function resolveFirestoreDatabaseId(serviceProjectId?: string): string | undefined {
+  const envDb = (process.env.FIREBASE_DATABASE_ID || process.env.VITE_FIREBASE_DATABASE_ID || '').trim();
+  if (envDb) {
+    return envDb === '(default)' ? undefined : envDb;
+  }
+  const parsed = readValidAppletConfig();
+  const pid = (serviceProjectId || resolveDefaultProjectId()).trim();
+  if (parsed.projectId && pid === parsed.projectId && parsed.firestoreDatabaseId) {
+    return parsed.firestoreDatabaseId;
+  }
+  return undefined;
+}
+
+function resolveDefaultStorageBucket(serviceProjectId?: string): string {
+  const envBucket = (
+    process.env.FIREBASE_STORAGE_BUCKET ||
+    process.env.VITE_FIREBASE_STORAGE_BUCKET ||
+    ''
+  )
+    .replace(/^gs:\/\//i, '')
+    .trim();
+  if (envBucket) return envBucket;
+  const parsed = readValidAppletConfig();
+  const pid = (serviceProjectId || resolveDefaultProjectId()).trim();
+  if (parsed.projectId && pid === parsed.projectId && parsed.storageBucket) {
+    return parsed.storageBucket;
+  }
+  return pid ? `${pid}.firebasestorage.app` : '';
+}
+
+let initialized = false;
+let initAttempted = false;
+let adminAppInstance: App | null = null;
+let firestoreInstance: Firestore | null = null;
+let storageInstance: Storage | null = null;
+let resolvedAuthMode: ResolvedFirebaseAdminConfig['authMode'] = 'unconfigured';
+let resolvedProjectId = '';
+let resolvedDbId = '(default)';
+let resolvedStorageBucket = '';
+let lastInitError: string | null = null;
+let cachedServiceAccount: (ServiceAccount & {
+  project_id?: string;
+  client_email?: string;
+  private_key?: string;
+}) | null = null;
+
+function unwrapQuotedEnv(raw?: string): string {
+  let val = (raw || '').trim();
+  if (
+    (val.startsWith('"') && val.endsWith('"')) ||
+    (val.startsWith("'") && val.endsWith("'"))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
+function normalizePrivateKey(raw?: string): string {
+  return unwrapQuotedEnv(raw).replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').trim();
+}
+
+function parseServiceAccount(): (ServiceAccount & {
+  project_id?: string;
+  client_email?: string;
+  private_key?: string;
+}) | null {
+  const rawJsonEnv = unwrapQuotedEnv(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (rawJsonEnv) {
+    const candidates = [rawJsonEnv];
+    if (!rawJsonEnv.startsWith('{')) {
+      try {
+        const decoded = Buffer.from(rawJsonEnv, 'base64').toString('utf8').trim();
+        if (decoded.startsWith('{')) candidates.push(decoded);
+      } catch {
+        // Ignore base64 decode failure
+      }
+    }
+    for (const candidate of candidates) {
+      try {
+        const parsed = JSON.parse(candidate) as ServiceAccount & {
+          project_id?: string;
+          client_email?: string;
+          private_key?: string;
+        };
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.private_key && typeof parsed.private_key === 'string') {
+            parsed.private_key = normalizePrivateKey(parsed.private_key);
+          }
+          resolvedAuthMode = 'service_account_json';
+          return parsed;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    console.warn('Invalid FIREBASE_SERVICE_ACCOUNT_JSON format; skipping Firebase Admin SDK.');
+    return null;
+  }
+
+  const projectId = unwrapQuotedEnv(process.env.FIREBASE_PROJECT_ID) || resolveDefaultProjectId();
+  const clientEmail = unwrapQuotedEnv(process.env.FIREBASE_CLIENT_EMAIL);
+  const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);
+  if (projectId && clientEmail && privateKey) {
+    resolvedAuthMode = 'service_account_env';
+    return {
+      projectId,
+      clientEmail,
+      privateKey,
+    };
+  }
+  return null;
+}
+
+export function validateAdminTargetProjectAlignment(
+  serviceAccountProjectId?: string | null,
+  expectedProjectId?: string | null
+): { ok: boolean; error?: string } {
+  const saPid = String(serviceAccountProjectId || '').trim();
+  const expPid = String(expectedProjectId || '').trim();
+  if (saPid && expPid && saPid !== expPid) {
+    return {
+      ok: false,
+      error: `Firebase Admin service account project_id (${saPid}) does not match configured target project (${expPid}). Refusing fallback connection.`,
+    };
+  }
+  return { ok: true };
+}
+
+function shouldUseApplicationDefaultCredentials(): boolean {
+  if (process.env.NODE_ENV === 'test' && !process.env.FIRESTORE_EMULATOR_HOST) {
+    return (process.env.FIREBASE_USE_ADC || '').trim().toLowerCase() === 'true';
+  }
+  return Boolean(
+    (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim() ||
+      (process.env.FIREBASE_USE_ADC || '').trim().toLowerCase() === 'true' ||
+      process.env.FIRESTORE_EMULATOR_HOST
+  );
+}
+
+export function ensureFirebaseAdminInitialized(): {
+  enabled: boolean;
+  app: App | null;
+  firestore: Firestore | null;
+  storage: Storage | null;
+} {
+  if (initAttempted) {
+    return {
+      enabled: initialized,
+      app: adminAppInstance,
+      firestore: firestoreInstance,
+      storage: storageInstance,
+    };
+  }
+  initAttempted = true;
+
+  const serviceAccount = parseServiceAccount();
+  cachedServiceAccount = serviceAccount;
+  const useAdc = !serviceAccount && shouldUseApplicationDefaultCredentials();
+
+  const expectedConfiguredProjectId =
+    (process.env.FIREBASE_PROJECT_ID || '').trim() ||
+    (process.env.VITE_FIREBASE_PROJECT_ID || '').trim() ||
+    readValidAppletConfig().projectId ||
+    '';
+  const saProjectId =
+    (serviceAccount as { project_id?: string } | null)?.project_id ||
+    serviceAccount?.projectId ||
+    '';
+
+  const alignmentCheck = validateAdminTargetProjectAlignment(
+    saProjectId,
+    expectedConfiguredProjectId
+  );
+  if (!alignmentCheck.ok) {
+    resolvedProjectId = expectedConfiguredProjectId || saProjectId;
+    resolvedStorageBucket = resolveDefaultStorageBucket(resolvedProjectId);
+    resolvedDbId = resolveFirestoreDatabaseId(resolvedProjectId) || '(default)';
+    lastInitError = alignmentCheck.error || 'Mismatched Firebase Admin project configuration.';
+    initialized = false;
+    return { enabled: false, app: null, firestore: null, storage: null };
+  }
+
+  const candidateProjectId = saProjectId || resolveDefaultProjectId();
+
+  resolvedProjectId = candidateProjectId;
+  resolvedStorageBucket = resolveDefaultStorageBucket(candidateProjectId);
+  const firestoreDbId = resolveFirestoreDatabaseId(candidateProjectId);
+  resolvedDbId = firestoreDbId || '(default)';
+
+  if (!serviceAccount && !useAdc) {
+    resolvedAuthMode = 'unconfigured';
+    return { enabled: false, app: null, firestore: null, storage: null };
+  }
+
+  try {
+    const fbApp = loadRuntimeModule<typeof import('firebase-admin/app')>('firebase-admin/app');
+    const fbFirestore = loadRuntimeModule<typeof import('firebase-admin/firestore')>('firebase-admin/firestore');
+    const fbStorage = loadRuntimeModule<typeof import('firebase-admin/storage')>('firebase-admin/storage');
+
+    const existingApps = fbApp.getApps();
+    const defaultApp = existingApps.find((a) => a.name === '[DEFAULT]');
+    if (defaultApp) {
+      adminAppInstance = defaultApp;
+    } else if (serviceAccount) {
+      adminAppInstance = fbApp.initializeApp({
+        credential: fbApp.cert(serviceAccount),
+        ...(candidateProjectId ? { projectId: candidateProjectId } : {}),
+        ...(resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}),
+      });
+    } else {
+      resolvedAuthMode = 'application_default';
+      adminAppInstance = fbApp.initializeApp({
+        credential: fbApp.applicationDefault(),
+        ...(candidateProjectId ? { projectId: candidateProjectId } : {}),
+        ...(resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}),
+      });
+    }
+
+    firestoreInstance = firestoreDbId
+      ? fbFirestore.getFirestore(adminAppInstance, firestoreDbId)
+      : fbFirestore.getFirestore(adminAppInstance);
+    try {
+      storageInstance = fbStorage.getStorage(adminAppInstance);
+    } catch {
+      storageInstance = null;
+    }
+    initialized = true;
+    lastInitError = null;
+  } catch (err) {
+    lastInitError = err instanceof Error ? err.message : String(err);
+    console.warn('Firebase Admin initialization warning:', lastInitError);
+    initialized = false;
+  }
+
+  return {
+    enabled: initialized,
+    app: adminAppInstance,
+    firestore: firestoreInstance,
+    storage: storageInstance,
+  };
+}
+
+function formatAdminFirestoreError(area: string, err: unknown): FirestorePersistenceError {
+  const msg = err instanceof Error ? err.message : String(err);
+  const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(msg);
+  const permDenied =
+    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) ||
+    (err as { code?: number } | null)?.code === 7;
+
+  const friendly = serviceDisabled
+    ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || 'appmuncomputerorg'}.`
+    : permDenied
+      ? `Firebase Admin SDK lacks Cloud Datastore User (roles/datastore.user) permission on Firestore (${area}).`
+      : `Cloud Firestore ${area} failed: ${msg}`;
+
+  lastInitError = friendly;
+  return new FirestorePersistenceError(friendly, 503, serviceDisabled ? 'FIRESTORE_API_DISABLED' : 'FIRESTORE_WRITE_FAILED');
+}
+
+export async function requireAdminFirestore(area = 'operation'): Promise<Firestore> {
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) {
+    throw new FirestorePersistenceError(
+      lastInitError ||
+        `Cloud Firestore Admin SDK is not initialized (${area}). Configure Firebase Admin credentials/ADC.`,
+      503,
+      'FIRESTORE_UNCONFIGURED'
+    );
+  }
+  return firestore;
+}
+
+export function isFirebaseAdminActive(): boolean {
+  return ensureFirebaseAdminInitialized().enabled;
+}
+
+export function getFirebaseAdminApp(): App | null {
+  return ensureFirebaseAdminInitialized().app;
+}
+
+export function getFirebaseAdminFirestore(): Firestore | null {
+  return ensureFirebaseAdminInitialized().firestore;
+}
+
+export function getFirebaseAdminStorage(): Storage | null {
+  return ensureFirebaseAdminInitialized().storage;
+}
+
+const TOKEN_VERIFIER_APP_NAME = 'mun-firebase-idtoken-verifier';
+
+export async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email?: string; emailVerified: boolean; authTime?: number } | null> {
+  const cleanToken = typeof idToken === 'string' ? idToken.trim() : '';
+  if (!cleanToken || cleanToken.split('.').length !== 3) {
+    return null;
+  }
+  try {
+    await preloadFirebaseAdminModules();
+    const cfg = getResolvedFirebaseAdminConfig();
+    const { app } = ensureFirebaseAdminInitialized();
+    if (!app && !cfg.projectId) {
+      return null;
+    }
+    try {
+      const fbApp = preloadedRuntimeModules.app ?? (await import('firebase-admin/app'));
+      const fbAuth = await import('firebase-admin/auth');
+      const verifierApp =
+        app ??
+        fbApp.getApps().find((a) => a.name === TOKEN_VERIFIER_APP_NAME) ??
+        fbApp.initializeApp({ projectId: cfg.projectId }, TOKEN_VERIFIER_APP_NAME);
+      const decoded = await Promise.race([
+        fbAuth.getAuth(verifierApp).verifyIdToken(cleanToken),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+      ]);
+      if (!decoded) return null;
+      return {
+        uid: decoded.uid,
+        email: typeof decoded.email === 'string' ? decoded.email : undefined,
+        emailVerified: Boolean(decoded.email_verified),
+        authTime: typeof decoded.auth_time === 'number' ? decoded.auth_time : undefined,
+      };
+    } catch {
+      if (!cfg.projectId) return null;
+      const { createRemoteJWKSet, jwtVerify } = await import('jose');
+      if (!firebaseJwks) {
+        firebaseJwks = createRemoteJWKSet(
+          new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
+        );
+      }
+      const { payload } = await Promise.race([
+        jwtVerify(cleanToken, firebaseJwks, {
+          audience: cfg.projectId,
+          issuer: `https://securetoken.google.com/${cfg.projectId}`,
+        }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Token verification timeout')), 2500)),
+      ]);
+      const uid = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+      if (!uid) return null;
+      return {
+        uid,
+        email: typeof payload.email === 'string' ? payload.email : undefined,
+        emailVerified: Boolean(payload.email_verified),
+        authTime: typeof payload.auth_time === 'number' ? payload.auth_time : undefined,
+      };
+    }
+  } catch {
+    return null;
+  }
+}
+
+export interface VerifiedFirestoreUserProfile {
+  uid: string;
+  userId?: string;
+  fullName?: string;
+  role?: string;
+  status?: string;
+  branch?: string;
+  designation?: string;
+  isFirstLogin?: boolean;
+  passwordChanged?: boolean;
+  mustChangePassword?: boolean;
+  passwordChangedAt?: string;
+}
+
+function readFirestoreRestScalar(
+  field: Record<string, unknown> | undefined
+): string | boolean | number | undefined {
+  if (!field || typeof field !== 'object') return undefined;
+  if (typeof field.stringValue === 'string') return field.stringValue;
+  if (typeof field.booleanValue === 'boolean') return field.booleanValue;
+  if (typeof field.integerValue === 'string' || typeof field.integerValue === 'number') {
+    const n = Number(field.integerValue);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  if (typeof field.timestampValue === 'string') return field.timestampValue;
+  return undefined;
+}
+
+export async function fetchFirestoreUserDocWithIdToken(
+  uid: string,
+  idToken: string
+): Promise<VerifiedFirestoreUserProfile | null> {
+  if (isTestRuntimeWithoutEmulator()) {
+    return null;
+  }
+  const cleanUid = uid.trim();
+  const cleanToken = idToken.trim();
+  if (!cleanUid || !cleanToken) return null;
+
+  const cfg = getResolvedFirebaseAdminConfig();
+  if (!cfg.projectId) return null;
+
+  try {
+    const dbId = cfg.firestoreDatabaseId || '(default)';
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents/users/${encodeURIComponent(cleanUid)}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+      },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { fields?: Record<string, Record<string, unknown>> };
+    const fields = json?.fields;
+    if (!fields || typeof fields !== 'object') return null;
+
+    const str = (key: string): string | undefined => {
+      const v = readFirestoreRestScalar(fields[key]);
+      return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    };
+    const bool = (key: string): boolean | undefined => {
+      const v = readFirestoreRestScalar(fields[key]);
+      return typeof v === 'boolean' ? v : undefined;
+    };
+
+    return {
+      uid: cleanUid,
+      userId: str('userId'),
+      fullName: str('fullName'),
+      role: str('role'),
+      status: str('status'),
+      branch: str('branch'),
+      designation: str('designation'),
+      isFirstLogin: bool('isFirstLogin'),
+      passwordChanged: bool('passwordChanged'),
+      mustChangePassword: bool('mustChangePassword'),
+      passwordChangedAt: str('passwordChangedAt'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getFirebaseAdminBucket(bucketName?: string) {
+  const storage = getFirebaseAdminStorage();
+  if (!storage) return null;
+  const target = (bucketName || resolvedStorageBucket || '').replace(/^gs:\/\//i, '').trim();
+  return target ? storage.bucket(target) : storage.bucket();
+}
+
+export function getResolvedFirebaseAdminConfig(): ResolvedFirebaseAdminConfig {
+  ensureFirebaseAdminInitialized();
+  const fallbackPid = resolvedProjectId || resolveDefaultProjectId();
+  return {
+    projectId: fallbackPid,
+    firestoreDatabaseId: resolvedDbId || '(default)',
+    storageBucket: resolvedStorageBucket || (fallbackPid ? `${fallbackPid}.firebasestorage.app` : ''),
+    authMode: resolvedAuthMode,
+    initialized,
+    error: lastInitError,
+  };
+}
+
+export async function getGoogleCloudAccessToken(
+  scopes: string[] = ['https://www.googleapis.com/auth/cloud-platform']
+): Promise<string> {
+  await preloadFirebaseAdminModules();
+  ensureFirebaseAdminInitialized();
+  const { GoogleAuth } = preloadedRuntimeModules.googleAuth ?? (await import('google-auth-library'));
+  const sa = cachedServiceAccount;
+  const auth = sa
+    ? new GoogleAuth({
+        credentials: {
+          client_email: (sa as { client_email?: string }).client_email || sa.clientEmail,
+          private_key: (sa as { private_key?: string }).private_key || sa.privateKey,
+        },
+        projectId: resolvedProjectId || (sa as { project_id?: string }).project_id || sa.projectId,
+        scopes,
+      })
+    : new GoogleAuth({
+        ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+        scopes,
+      });
+
+  const client = await auth.getClient();
+  const tokenRes = await client.getAccessToken();
+  const token = typeof tokenRes === 'string' ? tokenRes : tokenRes?.token;
+  if (!token) {
+    throw new Error('Failed to acquire Google Cloud OAuth2 access token.');
+  }
+  return token;
+}
+
+export async function checkFirebaseConnectionHealth(): Promise<{
+  adminInitialized: boolean;
+  firestoreConnected: boolean;
+  storageConnected: boolean;
+  projectId: string;
+  firestoreDatabaseId: string;
+  storageBucket: string;
+  authMode: ResolvedFirebaseAdminConfig['authMode'];
+  error: string | null;
+}> {
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  const cfg = getResolvedFirebaseAdminConfig();
+  if (!enabled) {
+    return {
+      adminInitialized: false,
+      firestoreConnected: false,
+      storageConnected: false,
+      projectId: cfg.projectId,
+      firestoreDatabaseId: cfg.firestoreDatabaseId,
+      storageBucket: cfg.storageBucket,
+      authMode: cfg.authMode,
+      error:
+        cfg.error ||
+        'Firebase Admin SDK credentials not configured on this runtime (set FIREBASE_SERVICE_ACCOUNT_JSON or run with ADC).',
+    };
+  }
+
+  let firestoreConnected = false;
+  let storageConnected = false;
+  let errMsg: string | null = null;
+
+  try {
+    if (firestore) {
+      await Promise.race([
+        firestore.collection('system_backup_config').limit(1).get(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Firestore Admin health probe timed out after 3000ms.')), 3000)
+        ),
+      ]);
+      firestoreConnected = true;
+      lastInitError = null;
+    }
+  } catch (err) {
+    const formatted = formatAdminFirestoreError('health check', err);
+    errMsg = formatted.message;
+  }
+
+  try {
+    const bucket = getFirebaseAdminBucket(cfg.storageBucket);
+    if (bucket) {
+      await Promise.race([
+        bucket.getFiles({ maxResults: 1, autoPaginate: false }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Storage Admin health probe timed out after 3000ms.')), 3000)
+        ),
+      ]);
+      storageConnected = true;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    errMsg = errMsg ? `${errMsg}; ${msg}` : msg;
+  }
+
+  return {
+    adminInitialized: true,
+    firestoreConnected,
+    storageConnected,
+    projectId: cfg.projectId,
+    firestoreDatabaseId: cfg.firestoreDatabaseId,
+    storageBucket: cfg.storageBucket,
+    authMode: cfg.authMode,
+    error: errMsg,
+  };
+}
+
+function sanitizeKey(raw: string): string {
+  return raw.replace(/[.#$/[\]]/g, '_');
+}
+
+export async function syncUserRecordToFirebase(user: ServerUser): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('auth user write');
+
+  const safeId = sanitizeKey(user.userId);
+  const record: Record<string, unknown> = {
+    id: user.id,
+    userId: user.userId,
+    isMasterAdmin: Boolean(user.isMasterAdmin),
+    fullName: user.fullName,
+    role: user.role,
+    mobile: user.mobile,
+    email: user.email || '',
+    address: user.address,
+    designation: user.designation || '',
+    departmentCode: user.departmentCode || 'DEPT-CSC',
+    joiningDate: user.joiningDate || '',
+    branch: user.branch,
+    status: user.status,
+    mobileVerified: Boolean(user.mobileVerified),
+    emailVerified: Boolean(user.emailVerified),
+    passwordHash: user.passwordHash,
+    passwordAlgo: user.passwordAlgo || 'bcrypt-12',
+    mustChangePassword: Boolean(user.mustChangePassword),
+    passwordMigrationRequired: Boolean(user.passwordMigrationRequired),
+    isFirstLogin:
+      typeof user.isFirstLogin === 'boolean'
+        ? user.isFirstLogin
+        : Boolean(user.mustChangePassword || user.passwordMigrationRequired),
+    passwordChanged:
+      typeof user.passwordChanged === 'boolean'
+        ? user.passwordChanged
+        : !(user.mustChangePassword || user.passwordMigrationRequired),
+    totpEnabled: Boolean(user.totpEnabled),
+    totpSecretEncrypted: user.totpSecretEncrypted || '',
+    totpEnrolledAt: user.totpEnrolledAt || '',
+    lastTotpStepUsed: user.lastTotpStepUsed ?? null,
+    recoveryCodeHashes: user.recoveryCodeHashes ?? [],
+    failedLoginAttempts: user.failedLoginAttempts,
+    lockedUntil: user.lockedUntil ?? null,
+    createdBy: user.createdBy ?? null,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+    passwordChangedAt: user.passwordChangedAt,
+    customPermissions: user.customPermissions || {},
+    customRoleCode: user.customRoleCode || '',
+    firebaseUid: user.firebaseUid || '',
+  };
+
+  try {
+    await firestore.collection('auth_users').doc(safeId).set(record, { merge: true });
+  } catch (err) {
+    throw formatAdminFirestoreError(`auth_users/${safeId}`, err);
+  }
+}
+
+export async function syncSessionRecordToFirebase(session: ServerSession): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('auth session write');
+
+  const safeKey = sanitizeKey(session.tokenHash);
+  const payload = {
+    id: session.id,
+    tokenHash: session.tokenHash,
+    userId: session.userId,
+    role: session.role,
+    ipAddress: session.ipAddress,
+    deviceInfo: session.deviceInfo,
+    deviceId: session.deviceId || '',
+    lastActiveAt: session.lastActiveAt || session.createdAt,
+    rotatedFromSessionId: session.rotatedFromSessionId || '',
+    rememberMe: session.rememberMe,
+    status: session.status,
+    createdAt: session.createdAt,
+    expiresAt: session.expiresAt,
+    maxAllowedExpiresAt: session.maxAllowedExpiresAt,
+    reauthenticatedUntil: session.reauthenticatedUntil ?? null,
+  };
+
+  try {
+    await firestore.collection('auth_sessions').doc(safeKey).set(payload, { merge: true });
+  } catch (err) {
+    throw formatAdminFirestoreError(`auth_sessions/${safeKey}`, err);
+  }
+}
+
+export async function syncAuthChallengeToFirebase(challenge: AuthChallenge): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('auth challenge write');
+
+  const safeId = sanitizeKey(challenge.id);
+  const payload = Object.fromEntries(
+    Object.entries(challenge).filter(([, value]) => value !== undefined)
+  );
+  try {
+    await firestore.collection('auth_challenges').doc(safeId).set(payload, { merge: true });
+  } catch (err) {
+    throw formatAdminFirestoreError(`auth_challenges/${safeId}`, err);
+  }
+}
+
+export async function removeAuthChallengeFromFirebase(challengeId: string): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('auth challenge delete');
+  const safeId = sanitizeKey(challengeId);
+  try {
+    await firestore.collection('auth_challenges').doc(safeId).delete();
+  } catch (err) {
+    throw formatAdminFirestoreError(`auth_challenges delete ${safeId}`, err);
+  }
+}
+
+export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  const key = `log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`;
+  try {
+    await firestore.collection('auth_audit_logs').doc(key).set(log);
+  } catch (err) {
+    console.warn('[Firestore security log sync error]', err instanceof Error ? err.message : String(err));
+  }
+}
+
+let hydrationPromise: Promise<void> | null = null;
+
+export async function hydrateAuthStateFromFirebase(target: {
+  users: ServerUser[];
+  sessions: Map<string, ServerSession>;
+  authChallenges: Map<string, AuthChallenge>;
+}): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  if (hydrationPromise) return hydrationPromise;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+
+  hydrationPromise = (async () => {
+    try {
+      const withTimeout = <T>(p: Promise<T>, label: string): Promise<T> =>
+        Promise.race([
+          p,
+          new Promise<T>((_, reject) =>
+            setTimeout(() => reject(new Error(`Firestore ${label} read timed out`)), 4500)
+          ),
+        ]);
+
+      const [uSnap, sSnap, cSnap] = await withTimeout(
+        Promise.all([
+          firestore.collection('auth_users').get(),
+          firestore.collection('auth_sessions').where('status', '==', 'ACTIVE').get(),
+          firestore.collection('auth_challenges').get(),
+        ]),
+        'auth state'
+      );
+
+      const rawUsers: Record<string, Partial<ServerUser>> = {};
+      uSnap.forEach((d) => {
+        rawUsers[d.id] = d.data() as Partial<ServerUser>;
+      });
+
+      const rawSessions: Record<string, ServerSession> = {};
+      sSnap.forEach((d) => {
+        rawSessions[d.id] = d.data() as ServerSession;
+      });
+
+      const rawChallenges: Record<string, AuthChallenge> = {};
+      cSnap.forEach((d) => {
+        rawChallenges[d.id] = d.data() as AuthChallenge;
+      });
+
+      for (const rec of Object.values(rawUsers)) {
+        if (!rec || typeof rec.userId !== 'string' || !rec.userId.trim()) continue;
+        const upperId = rec.userId.toUpperCase();
+        if (
+          (upperId === 'MC2627110003' ||
+            upperId === 'MC2627110004' ||
+            upperId === 'MC2627110005') &&
+          (rec.createdBy === 'SYSTEM' || !rec.createdBy)
+        ) {
+          continue;
+        }
+        const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
+        if (existing) {
+          const seededHashes = new Set<string>([
+            '$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS',
+            '$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe',
+          ]);
+          const existingIsSeed = seededHashes.has(existing.passwordHash);
+          const existingChanged =
+            !existingIsSeed &&
+            (existing.passwordChanged === true ||
+              (!existing.mustChangePassword &&
+                !existing.passwordMigrationRequired &&
+                !existing.isFirstLogin));
+          const recIsSeed =
+            (typeof rec.passwordHash === 'string' && seededHashes.has(rec.passwordHash)) ||
+            ((Boolean(rec.mustChangePassword) ||
+              Boolean(rec.passwordMigrationRequired) ||
+              Boolean(rec.isFirstLogin)) &&
+              rec.passwordChanged !== true);
+          const recHasChangedPwd =
+            (typeof rec.passwordHash === 'string' &&
+              rec.passwordHash.length > 0 &&
+              !seededHashes.has(rec.passwordHash)) ||
+            rec.passwordChanged === true ||
+            (rec.mustChangePassword === false && rec.isFirstLogin === false);
+
+          const recPwdTime = Date.parse(String(rec.passwordChangedAt || ''));
+          const curPwdTime = Date.parse(String(existing.passwordChangedAt || ''));
+          const canOverwritePassword = existingChanged
+            ? !recIsSeed &&
+              (!Number.isFinite(curPwdTime) ||
+                (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime))
+            : recHasChangedPwd ||
+              !Number.isFinite(curPwdTime) ||
+              (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime);
+
+          if (canOverwritePassword) {
+            if (typeof rec.passwordHash === 'string' && rec.passwordHash) {
+              existing.passwordHash = rec.passwordHash;
+            }
+            if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
+            if (typeof rec.passwordChangedAt === 'string' && rec.passwordChangedAt) {
+              existing.passwordChangedAt = rec.passwordChangedAt;
+            }
+            if (typeof rec.mustChangePassword === 'boolean') {
+              existing.mustChangePassword = rec.mustChangePassword;
+            }
+            if (typeof rec.passwordMigrationRequired === 'boolean') {
+              existing.passwordMigrationRequired = rec.passwordMigrationRequired;
+            }
+            if (typeof rec.isFirstLogin === 'boolean') {
+              existing.isFirstLogin = rec.isFirstLogin;
+            }
+            if (typeof rec.passwordChanged === 'boolean') {
+              existing.passwordChanged = rec.passwordChanged;
+            }
+          }
+          if (typeof rec.totpEnabled === 'boolean') existing.totpEnabled = rec.totpEnabled;
+          if (typeof rec.totpSecretEncrypted === 'string' && rec.totpSecretEncrypted) {
+            existing.totpSecretEncrypted = rec.totpSecretEncrypted;
+          }
+          if (typeof rec.totpEnrolledAt === 'string' && rec.totpEnrolledAt) {
+            existing.totpEnrolledAt = rec.totpEnrolledAt;
+          }
+          if (typeof rec.lastTotpStepUsed === 'number') {
+            existing.lastTotpStepUsed = rec.lastTotpStepUsed;
+          }
+          if (Array.isArray(rec.recoveryCodeHashes)) {
+            existing.recoveryCodeHashes = rec.recoveryCodeHashes;
+          }
+          if (rec.status) existing.status = rec.status;
+          const normalizedExistingMobile =
+            typeof rec.mobile === 'string'
+              ? rec.mobile.trim()
+              : typeof rec.mobile === 'number'
+                ? String(rec.mobile).trim()
+                : '';
+          if (normalizedExistingMobile && !existing.mobile) {
+            existing.mobile = normalizedExistingMobile;
+          }
+          if (typeof rec.firebaseUid === 'string' && rec.firebaseUid && !existing.firebaseUid) {
+            existing.firebaseUid = rec.firebaseUid;
+          }
+          // Enforce single designated Admin (MC2627110001: SARMINA KHATUN) and Manager (MC2627110002: MAMUN REJA)
+          if (upperId === 'MC2627110001') {
+            existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
+            existing.role = 'ADMIN';
+            existing.isMasterAdmin = true;
+            existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
+            existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+            existing.address = SINGLE_DESIGNATED_ADDRESS;
+            existing.status = 'ACTIVE';
+          } else if (upperId === 'MC2627110002') {
+            existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
+            existing.role = 'MANAGER';
+            existing.isMasterAdmin = false;
+            existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
+            existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+            existing.address = SINGLE_DESIGNATED_ADDRESS;
+            existing.status = 'ACTIVE';
+          }
+        } else if (
+          typeof rec.passwordHash === 'string' &&
+          rec.passwordHash &&
+          typeof rec.role === 'string' &&
+          typeof rec.fullName === 'string'
+        ) {
+          const normalizedMobile =
+            typeof rec.mobile === 'string'
+              ? rec.mobile.trim()
+              : typeof rec.mobile === 'number'
+                ? String(rec.mobile).trim()
+                : '';
+          const isCoreAdmin = upperId === 'MC2627110001';
+          const isCoreManager = upperId === 'MC2627110002';
+          const rawEmail = typeof rec.email === 'string' ? rec.email.trim() : '';
+          target.users.push({
+            id: Number(rec.id || target.users.length + 1),
+            userId: isCoreAdmin ? 'MC2627110001' : isCoreManager ? 'MC2627110002' : rec.userId,
+            isMasterAdmin: isCoreAdmin ? true : false,
+            fullName: isCoreAdmin
+              ? SINGLE_DESIGNATED_ADMIN_NAME
+              : isCoreManager
+                ? SINGLE_DESIGNATED_MANAGER_NAME
+                : rec.fullName,
+            role: isCoreAdmin ? 'ADMIN' : isCoreManager ? 'MANAGER' : rec.role === 'ADMIN' ? 'STAFF' : rec.role,
+            mobile: isCoreAdmin
+              ? SINGLE_DESIGNATED_ADMIN_MOBILE
+              : isCoreManager
+                ? SINGLE_DESIGNATED_MANAGER_MOBILE
+                : normalizedMobile,
+            email: isCoreAdmin
+              ? SINGLE_DESIGNATED_ADMIN_EMAIL
+              : isCoreManager
+                ? SINGLE_DESIGNATED_MANAGER_EMAIL
+                : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL
+                  ? 'staff@muncomputer.local'
+                  : rawEmail,
+            address:
+              isCoreAdmin || isCoreManager
+                ? SINGLE_DESIGNATED_ADDRESS
+                : typeof rec.address === 'string'
+                  ? rec.address
+                  : '',
+            designation: typeof rec.designation === 'string' ? rec.designation : '',
+            departmentCode:
+              typeof rec.departmentCode === 'string' && rec.departmentCode
+                ? rec.departmentCode
+                : 'DEPT-CSC',
+            joiningDate: typeof rec.joiningDate === 'string' ? rec.joiningDate : '',
+            branch: typeof rec.branch === 'string' && rec.branch ? rec.branch : 'Main Service Center',
+            status: rec.status || 'ACTIVE',
+            mobileVerified: Boolean(rec.mobileVerified),
+            emailVerified: Boolean(rec.emailVerified),
+            passwordHash: rec.passwordHash,
+            passwordAlgo: rec.passwordAlgo || 'bcrypt-12',
+            mustChangePassword: Boolean(rec.mustChangePassword),
+            passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
+            isFirstLogin:
+              typeof rec.isFirstLogin === 'boolean'
+                ? rec.isFirstLogin
+                : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
+            passwordChanged:
+              typeof rec.passwordChanged === 'boolean'
+                ? rec.passwordChanged
+                : !(rec.mustChangePassword || rec.passwordMigrationRequired),
+            failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
+            lockedUntil: rec.lockedUntil ?? null,
+            createdBy: rec.createdBy ?? null,
+            createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
+            updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+            passwordChangedAt:
+              typeof rec.passwordChangedAt === 'string'
+                ? rec.passwordChangedAt
+                : new Date().toISOString(),
+            customPermissions:
+              rec.customPermissions && typeof rec.customPermissions === 'object'
+                ? rec.customPermissions
+                : {},
+            customRoleCode:
+              typeof rec.customRoleCode === 'string' ? rec.customRoleCode || undefined : undefined,
+            firebaseUid: typeof rec.firebaseUid === 'string' ? rec.firebaseUid || undefined : undefined,
+            totpEnabled: Boolean(rec.totpEnabled),
+            totpSecretEncrypted:
+              typeof rec.totpSecretEncrypted === 'string' ? rec.totpSecretEncrypted || undefined : undefined,
+            totpEnrolledAt:
+              typeof rec.totpEnrolledAt === 'string' ? rec.totpEnrolledAt || undefined : undefined,
+            lastTotpStepUsed: rec.lastTotpStepUsed ?? undefined,
+            recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes)
+              ? rec.recoveryCodeHashes
+              : undefined,
+          });
+        }
+      }
+
+      const now = Date.now();
+      for (const sess of Object.values(rawSessions)) {
+        if (sess?.tokenHash && sess.status === 'ACTIVE' && Number(sess.expiresAt) > now) {
+          target.sessions.set(sess.tokenHash, sess);
+        }
+      }
+
+      for (const ch of Object.values(rawChallenges)) {
+        if (ch?.id && Number(ch.expiresAt) > now) {
+          target.authChallenges.set(ch.id, ch);
+        }
+      }
+    } catch (err) {
+      hydrationPromise = null;
+      const formatted = formatAdminFirestoreError('auth hydration', err);
+      console.error('[Firestore Auth Hydration Error]', formatted.message);
+    }
+  })();
+
+  return hydrationPromise;
+}
+
+function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {
+  const verStatus = String(data.verificationStatus ?? '').trim();
+  const hasOtp =
+    typeof data.mobileOtpVerifiedAt === 'string' && data.mobileOtpVerifiedAt.trim().length > 0;
+  const hasLockedConsent =
+    Array.isArray(data.consents) &&
+    data.consents.some((c: unknown) => Boolean((c as { locked?: boolean })?.locked));
+  const hasPhoto = Boolean(data.photoNicVerified === true || data.photoDownloadURL || data.photoUrl);
+  if (
+    hasOtp ||
+    hasLockedConsent ||
+    hasPhoto ||
+    verStatus === 'Fully Verified' ||
+    verStatus === 'OTP Verified'
+  ) {
+    return false;
+  }
+
+  const joined = [
+    docId,
+    data.customerId,
+    data.fullName,
+    data.name,
+    data.customerName,
+    data.mobile,
+    data.phone,
+    data.village,
+    data.district,
+    data.country,
+    data.address,
+    data.presentAddress,
+    data.notes,
+    data.summary,
+  ]
+    .map((v) => String(v ?? '').trim())
+    .join(' ')
+    .toLowerCase();
+
+  if (joined.includes('+880') || joined.includes('dhaka') || joined.includes('bangladesh')) return true;
+  if (
+    joined.includes('rabiul sk') ||
+    joined.includes('sultana khatun') ||
+    joined.includes('9830100991') ||
+    joined.includes('9830100992')
+  ) {
+    return true;
+  }
+  return /\b(demo|sample|dummy|fixture|test_seed|qa sandbox)\b/i.test(joined);
+}
+
+export async function purgeDemoDataFromFirebaseAdmin(options?: {
+  demoOnly?: boolean;
+}): Promise<{
+  executed: boolean;
+  deletedDocs: number;
+  reason?: string;
+}> {
+  if (isTestRuntimeWithoutEmulator()) {
+    return { executed: true, deletedDocs: 0 };
+  }
+  const demoOnly = options?.demoOnly === true;
+  const firestore = await requireAdminFirestore('purge demo data');
+  let deletedDocs = 0;
+
+  const collectionsToClear = [
+    'customers',
+    'erp_customers',
+    'applications',
+    'payments',
+    'expenses',
+    'refunds',
+    'dailyCashClosings',
+    'cscOrders',
+    'pvcOrders',
+    'cscGrievances',
+    'cscDocuments',
+    'wholesaleShops',
+    'managerServiceAssignments',
+    'staffServiceRequests',
+    'staffServicePermissions',
+    'serviceApprovalLogs',
+    'securityLogs',
+    'auditLogs',
+    'notifications',
+    'appointments',
+    'auth_challenges',
+    'auth_audit_logs',
+  ];
+  for (const colName of collectionsToClear) {
+    const snap = await firestore.collection(colName).get();
+    if (!snap.empty) {
+      for (const d of snap.docs) {
+        if (demoOnly && !isAdminDemoDoc(d.id, d.data() as Record<string, unknown>)) {
+          continue;
+        }
+        await d.ref.delete();
+        deletedDocs += 1;
+      }
+    }
+  }
+  if (!demoOnly) {
+    const authUsersSnap = await firestore.collection('auth_users').get();
+    for (const d of authUsersSnap.docs) {
+      if (d.id !== 'MC2627110001' && d.id !== 'MC2627110002') {
+        await d.ref.delete();
+        deletedDocs += 1;
+      }
+    }
+  }
+
+  return { executed: true, deletedDocs };
+}
+
+function buildAdminCustomerRecord(c: ErpCustomer): Record<string, unknown> {
+  const cleanUrl =
+    typeof (c.photoDownloadURL || c.photoUrl) === 'string' &&
+    /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(
+      String(c.photoDownloadURL || c.photoUrl).trim()
+    )
+      ? String(c.photoDownloadURL || c.photoUrl).trim()
+      : '';
+  return {
+    id: c.id,
+    customerId: c.customerId,
+    referenceNo: c.referenceNo || `MCR-${c.customerId.replace(/^MCC-/, '')}`,
+    fullName: c.fullName,
+    name: c.fullName,
+    fatherOrHusbandName: c.fatherOrHusbandName || '',
+    dob: c.dob || '',
+    gender: c.gender || 'Male',
+    mobile: c.mobile,
+    whatsapp: c.whatsapp || c.mobile,
+    email: c.email || '',
+    aadhaarLast4: c.aadhaarLast4 || '',
+    aadhaarMasked: c.aadhaarLast4 ? `XXXX-XXXX-${c.aadhaarLast4}` : '',
+    panNumber: c.panNumber || '',
+    pan: c.panNumber || '',
+    voterId: c.voterId || '',
+    village: c.village || '',
+    postOffice: c.postOffice || '',
+    policeStation: c.policeStation || '',
+    district: c.district || 'Murshidabad',
+    country: c.country || 'India',
+    pinCode: c.pinCode || '',
+    presentAddress: c.presentAddress || '',
+    permanentAddress: c.permanentAddress || '',
+    sameAsPresent: c.sameAsPresent !== false,
+    photoStoragePath: c.photoStoragePath || '',
+    photoDownloadURL: cleanUrl,
+    photoUrl: cleanUrl,
+    photoNicVerified:
+      typeof c.photoNicVerified === 'boolean' ? c.photoNicVerified : Boolean(cleanUrl),
+    photoNicVerifiedAt: c.photoNicVerifiedAt ?? null,
+    photoNicVerifiedBy: c.photoNicVerifiedBy ?? null,
+    segment: c.segment || 'Regular',
+    crmTag: c.crmTag || 'New',
+    status: c.status || 'Active',
+    verificationStatus: c.verificationStatus || 'Unverified',
+    mobileOtpVerifiedAt: c.mobileOtpVerifiedAt ?? null,
+    consents: Array.isArray(c.consents) ? c.consents : [],
+    consentHistory: Array.isArray(c.consentHistory) ? c.consentHistory : [],
+    contactHistory: Array.isArray(c.contactHistory) ? c.contactHistory : [],
+    notesAndFollowUps: Array.isArray(c.notesAndFollowUps) ? c.notesAndFollowUps : [],
+    statusHistory: Array.isArray(c.statusHistory) ? c.statusHistory : [],
+    mergedFromCustomerIds: Array.isArray(c.mergedFromCustomerIds) ? c.mergedFromCustomerIds : [],
+    mergedIntoCustomerId: c.mergedIntoCustomerId || null,
+    mergedAt: c.mergedAt || null,
+    isArchived: Boolean(c.isArchived || c.deletedAt),
+    deletedAt: c.deletedAt ?? null,
+    deletedBy: c.deletedBy ?? null,
+    createdBy: c.createdBy || 'SYSTEM',
+    createdAt: c.createdAt || new Date().toISOString(),
+    updatedAt: c.updatedAt || new Date().toISOString(),
+  };
+}
+
+let erpCustHydrationPromise: Promise<void> | null = null;
+
+export async function syncErpCustomerToFirebase(customer: ErpCustomer): Promise<void> {
+  if (!customer?.customerId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('erp customer write');
+  const safeId = sanitizeKey(customer.customerId);
+  const payload = buildAdminCustomerRecord(customer);
+  try {
+    await firestore.collection('erp_customers').doc(safeId).set(payload, { merge: true });
+  } catch (err) {
+    throw formatAdminFirestoreError(`erp_customers/${safeId}`, err);
+  }
+}
+
+export async function deleteErpCustomerFromFirebaseAdmin(customerId: string): Promise<void> {
+  if (!customerId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('erp customer delete');
+  const safeId = sanitizeKey(customerId);
+  try {
+    await Promise.all([
+      firestore.collection('erp_customers').doc(safeId).delete(),
+      firestore.collection('customers').doc(safeId).delete(),
+      firestore.collection('erp_customer_tombstones').doc(safeId).set({
+        customerId,
+        deletedAt: new Date().toISOString(),
+      }),
+    ]);
+  } catch (err) {
+    throw formatAdminFirestoreError(`delete customer ${safeId}`, err);
+  }
+}
+
+export async function hydrateErpCustomersFromFirebase(target: {
+  customers: ErpCustomer[];
+  deletedCustomerIds: Set<string>;
+  seedSequence?: (customerId: string) => void;
+}): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  if (erpCustHydrationPromise) return erpCustHydrationPromise;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+
+  erpCustHydrationPromise = (async () => {
+    try {
+      const tombIds = new Set<string>();
+      const rawCustomers: Array<Record<string, unknown>> = [];
+
+      const [cSnap, pubSnap, tSnap] = await Promise.all([
+        firestore.collection('erp_customers').get(),
+        firestore.collection('customers').get(),
+        firestore.collection('erp_customer_tombstones').get(),
+      ]);
+      tSnap.forEach((d) => {
+        const data = d.data() as { customerId?: string };
+        tombIds.add(data?.customerId || d.id);
+      });
+      cSnap.forEach((d) => rawCustomers.push(d.data() as Record<string, unknown>));
+      pubSnap.forEach((d) => rawCustomers.push({ customerId: d.id, ...(d.data() as Record<string, unknown>) }));
+
+      for (const tid of tombIds) {
+        target.deletedCustomerIds.add(tid);
+      }
+
+      for (const rec of rawCustomers) {
+        const cid = String(rec.customerId || '').trim();
+        if (!cid || target.deletedCustomerIds.has(cid)) continue;
+        target.seedSequence?.(cid);
+        const existing = target.customers.find((c) => c.customerId === cid);
+        if (!existing) {
+          const fullName = String(rec.fullName || rec.name || '').trim();
+          const mobile = String(rec.mobile || '').trim();
+          if (!fullName || !mobile) continue;
+          const deletedAt = typeof rec.deletedAt === 'string' && rec.deletedAt ? rec.deletedAt : null;
+          const rawHydratedVerification =
+            String(rec.verificationStatus) === 'OTP Verified'
+              ? 'Fully Verified'
+              : String(rec.verificationStatus || '');
+          const baseHydratedCustomer: ErpCustomer = {
+            id: Number(rec.id || target.customers.length + 1),
+            customerId: cid,
+            referenceNo: String(rec.referenceNo || `MCR-${cid.replace(/^MCC-/, '')}`),
+            fullName,
+            fatherOrHusbandName: String(rec.fatherOrHusbandName || ''),
+            dob: String(rec.dob || ''),
+            gender: (['Male', 'Female', 'Other'].includes(String(rec.gender)) ? rec.gender : 'Male') as ErpCustomer['gender'],
+            mobile,
+            whatsapp: String(rec.whatsapp || mobile),
+            email: String(rec.email || ''),
+            aadhaarLast4: typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4 ? rec.aadhaarLast4 : undefined,
+            panNumber: typeof rec.panNumber === 'string' && rec.panNumber ? rec.panNumber : undefined,
+            voterId: typeof rec.voterId === 'string' && rec.voterId ? rec.voterId : undefined,
+            village: String(rec.village || 'Local Area'),
+            postOffice: String(rec.postOffice || ''),
+            policeStation: String(rec.policeStation || ''),
+            district: String(rec.district || 'Murshidabad'),
+            pinCode: String(rec.pinCode || ''),
+            presentAddress: String(rec.presentAddress || ''),
+            permanentAddress: String(rec.permanentAddress || ''),
+            sameAsPresent: rec.sameAsPresent !== false,
+            photoStoragePath: typeof rec.photoStoragePath === 'string' && rec.photoStoragePath ? rec.photoStoragePath : undefined,
+            photoDownloadURL: typeof rec.photoDownloadURL === 'string' && rec.photoDownloadURL ? rec.photoDownloadURL : undefined,
+            photoUrl: typeof rec.photoUrl === 'string' && rec.photoUrl ? rec.photoUrl : undefined,
+            segment: (['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government'].includes(String(rec.segment))
+              ? rec.segment
+              : 'Regular') as ErpCustomer['segment'],
+            crmTag: ([
+              'New',
+              'Regular',
+              'VIP',
+              'Active',
+              'Inactive',
+              'Follow-up Required',
+              'Pending Payment',
+              'Service Completed',
+            ].includes(String(rec.crmTag))
+              ? rec.crmTag
+              : 'New') as ErpCustomer['crmTag'],
+            status: (['Active', 'Inactive', 'Blocked'].includes(String(rec.status)) ? rec.status : 'Active') as ErpCustomer['status'],
+            verificationStatus: ([
+              'Unverified',
+              'Mobile Verified',
+              'Consent Verified',
+              'Fully Verified',
+              'Verification Expired',
+              'Re-verification Required',
+            ].includes(rawHydratedVerification)
+              ? rawHydratedVerification
+              : 'Unverified') as ErpCustomer['verificationStatus'],
+            mobileOtpVerifiedAt:
+              typeof rec.mobileOtpVerifiedAt === 'string' && rec.mobileOtpVerifiedAt.trim().length > 0
+                ? rec.mobileOtpVerifiedAt
+                : null,
+            consents: Array.isArray(rec.consents) ? (rec.consents as ErpCustomer['consents']) : [],
+            consentHistory: Array.isArray(rec.consentHistory) ? (rec.consentHistory as ErpCustomer['consentHistory']) : [],
+            contactHistory: Array.isArray(rec.contactHistory) ? (rec.contactHistory as ErpCustomer['contactHistory']) : [],
+            notesAndFollowUps: Array.isArray(rec.notesAndFollowUps) ? (rec.notesAndFollowUps as ErpCustomer['notesAndFollowUps']) : [],
+            statusHistory: Array.isArray(rec.statusHistory) ? (rec.statusHistory as ErpCustomer['statusHistory']) : [],
+            isArchived: Boolean(rec.isArchived || deletedAt),
+            deletedAt,
+            deletedBy: typeof rec.deletedBy === 'string' ? rec.deletedBy : null,
+            createdBy: String(rec.createdBy || 'SYSTEM'),
+            createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
+            updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+          };
+          target.customers.push(
+            isCustomerOtpConsentLocked(baseHydratedCustomer)
+              ? applyPermanentOtpConsentLockToCustomer(baseHydratedCustomer)
+              : baseHydratedCustomer
+          );
+        }
+      }
+    } catch (err) {
+      erpCustHydrationPromise = null;
+      console.error('[Firestore Customer Hydration Error]', formatAdminFirestoreError('customers hydrate', err).message);
+    }
+  })();
+
+  return erpCustHydrationPromise;
+}
+
+export async function syncFullRuntimeSnapshotToFirebase(state: unknown): Promise<boolean> {
+  if (!state || typeof state !== 'object') {
+    throw new FirestorePersistenceError('Invalid runtime state payload.', 400);
+  }
+  if (isTestRuntimeWithoutEmulator()) return true;
+  const firestore = await requireAdminFirestore('runtime snapshot write');
+  try {
+    const serialized = JSON.stringify(state);
+    if (Buffer.byteLength(serialized, 'utf8') > 900_000) {
+      const bucket = getFirebaseAdminBucket();
+      if (bucket) {
+        await bucket.file('system_runtime_state/erp_runtime_v1.json').save(serialized, {
+          contentType: 'application/json',
+          resumable: false,
+        });
+        await firestore.collection('system_runtime_state').doc('erp_runtime_v1').set({
+          storageObjectPath: 'system_runtime_state/erp_runtime_v1.json',
+          updatedAt: new Date().toISOString(),
+        });
+        return true;
+      }
+      throw new FirestorePersistenceError(
+        'Runtime snapshot exceeds Firestore 900KB limit and Firebase Storage bucket is unavailable.',
+        503
+      );
+    }
+    await firestore.collection('system_runtime_state').doc('erp_runtime_v1').set({
+      payloadJson: serialized,
+      updatedAt: new Date().toISOString(),
+    });
+    return true;
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw formatAdminFirestoreError('system_runtime_state/erp_runtime_v1', err);
+  }
+}
+
+export async function hydrateFullRuntimeSnapshotFromFirebase<T = Record<string, unknown>>(): Promise<T | null> {
+  if (isTestRuntimeWithoutEmulator()) return null;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return null;
+  try {
+    const snap = await firestore.collection('system_runtime_state').doc('erp_runtime_v1').get();
+    if (!snap.exists) return null;
+    const data = snap.data() as { payloadJson?: string; storageObjectPath?: string } | undefined;
+    if (data?.payloadJson && typeof data.payloadJson === 'string') {
+      return JSON.parse(data.payloadJson) as T;
+    }
+    if (data?.storageObjectPath) {
+      const bucket = getFirebaseAdminBucket();
+      if (bucket) {
+        const [buf] = await bucket.file(data.storageObjectPath).download();
+        return JSON.parse(buf.toString('utf8')) as T;
+      }
+    }
+    return null;
+  } catch (err) {
+    console.error('[Firestore Runtime Hydration Error]', formatAdminFirestoreError('runtime hydrate', err).message);
+    return null;
+  }
+}
+
+let appointmentHydrationPromise: Promise<void> | null = null;
+
+export async function syncAppointmentToFirebase(appointment: AppointmentRecord): Promise<void> {
+  if (!appointment?.appointmentId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('appointment write');
+  const safeId = sanitizeKey(appointment.appointmentId);
+  try {
+    const { trackingTokenHash: _omitHash, ...safePayload } = appointment;
+    await firestore.collection('appointments').doc(safeId).set(safePayload, { merge: true });
+  } catch (err) {
+    throw formatAdminFirestoreError(`appointments/${safeId}`, err);
+  }
+}
+
+export async function deleteAppointmentFromFirebaseAdmin(appointmentId: string): Promise<void> {
+  if (!appointmentId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('appointment delete');
+  const safeId = sanitizeKey(appointmentId);
+  try {
+    await firestore.collection('appointments').doc(safeId).delete();
+  } catch (err) {
+    throw formatAdminFirestoreError(`appointments delete ${safeId}`, err);
+  }
+}
+
+export async function hydrateAppointmentsFromFirebase(target: {
+  appointments: AppointmentRecord[];
+  seedTokenSequence?: (appointmentDate: string, seq: number) => void;
+}): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  if (appointmentHydrationPromise) return appointmentHydrationPromise;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+
+  appointmentHydrationPromise = (async () => {
+    try {
+      const snap = await firestore.collection('appointments').get();
+      if (snap.empty) return;
+      const byId = new Map<string, AppointmentRecord>();
+      for (const existing of target.appointments) {
+        if (existing?.appointmentId) {
+          byId.set(existing.appointmentId, existing);
+        }
+      }
+      let mergedCount = 0;
+      snap.forEach((d) => {
+        const raw = d.data() as Partial<AppointmentRecord> | undefined;
+        const appointmentId = String(raw?.appointmentId || d.id || '').trim();
+        if (!appointmentId || !raw?.appointmentDate || !raw?.slotStartTime || !raw?.mobile) {
+          return;
+        }
+        const record: AppointmentRecord = {
+          ...(raw as AppointmentRecord),
+          appointmentId,
+          createdAt:
+            typeof raw.createdAt === 'string' && raw.createdAt
+              ? raw.createdAt
+              : new Date().toISOString(),
+          updatedAt:
+            typeof raw.updatedAt === 'string' && raw.updatedAt
+              ? raw.updatedAt
+              : typeof raw.createdAt === 'string' && raw.createdAt
+                ? raw.createdAt
+                : new Date().toISOString(),
+        };
+        const current = byId.get(appointmentId);
+        if (!current || String(record.updatedAt).localeCompare(String(current.updatedAt || '')) > 0) {
+          byId.set(appointmentId, record);
+          mergedCount += 1;
+        }
+        if (record.appointmentDate && Number(record.tokenSequence) > 0) {
+          target.seedTokenSequence?.(record.appointmentDate, Number(record.tokenSequence));
+        }
+      });
+      if (mergedCount > 0) {
+        const merged = Array.from(byId.values()).sort((a, b) =>
+          String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+        );
+        target.appointments.splice(0, target.appointments.length, ...merged);
+      }
+    } catch (err) {
+      appointmentHydrationPromise = null;
+      console.error('[Firestore Appointments Hydration Error]', formatAdminFirestoreError('appointments hydrate', err).message);
+    }
+  })();
+
+  return appointmentHydrationPromise;
+}
+
+export async function syncAppointmentSettingsToFirebase(settings: AppointmentSettings): Promise<void> {
+  if (!settings || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('appointment settings write');
+  try {
+    await firestore
+      .collection('system_runtime_state')
+      .doc('appointment_settings_v1')
+      .set(
+        {
+          ...settings,
+          updatedAt: settings.updatedAt || new Date().toISOString(),
+        },
+        { merge: true }
+      );
+  } catch (err) {
+    throw formatAdminFirestoreError('appointment_settings_v1', err);
+  }
+}
+
+export async function hydrateAppointmentSettingsFromFirebase(target: {
+  appointmentSettings: AppointmentSettings;
+}): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  try {
+    const snap = await firestore.collection('system_runtime_state').doc('appointment_settings_v1').get();
+    if (!snap.exists) return;
+    const raw = snap.data() as Partial<AppointmentSettings> | undefined;
+    if (!raw || typeof raw !== 'object') return;
+    target.appointmentSettings = {
+      ...target.appointmentSettings,
+      ...raw,
+      workingDays:
+        Array.isArray(raw.workingDays) && raw.workingDays.length > 0
+          ? raw.workingDays
+          : target.appointmentSettings.workingDays,
+      holidays: Array.isArray(raw.holidays) ? raw.holidays : target.appointmentSettings.holidays,
+      perServiceSettings:
+        raw.perServiceSettings && typeof raw.perServiceSettings === 'object'
+          ? raw.perServiceSettings
+          : target.appointmentSettings.perServiceSettings,
+    };
+  } catch (err) {
+    console.error('[Firestore Appointment Settings Hydration Error]', formatAdminFirestoreError('appointment settings hydrate', err).message);
+  }
+}
+
+export async function syncDeletedServiceToFirebase(serviceId: string, serviceCode: string): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('deleted_services write');
+  const safeId = sanitizeKey(serviceId || serviceCode);
+  try {
+    await firestore.collection('deleted_services').doc(safeId).set({
+      serviceId,
+      serviceCode,
+      deletedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    throw formatAdminFirestoreError(`deleted_services/${safeId}`, err);
+  }
+}
+
+export async function deleteDeletedServiceFromFirebase(serviceId: string, serviceCode: string): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('deleted_services delete');
+  const safeId = sanitizeKey(serviceId || serviceCode);
+  try {
+    await firestore.collection('deleted_services').doc(safeId).delete();
+  } catch (err) {
+    throw formatAdminFirestoreError(`deleted_services delete ${safeId}`, err);
+  }
+}
+
+export async function hydrateDeletedServicesFromFirebase(target: {
+  deletedServiceIds: Set<string>;
+  deletedServiceCodes: Set<string>;
+}): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  try {
+    const snap = await firestore.collection('deleted_services').get();
+    snap.forEach((d) => {
+      const data = d.data() as { serviceId?: string; serviceCode?: string };
+      if (data?.serviceId) target.deletedServiceIds.add(data.serviceId);
+      if (data?.serviceCode) target.deletedServiceCodes.add(data.serviceCode);
+      if (d.id) target.deletedServiceIds.add(d.id);
+    });
+  } catch (err) {
+    console.error('[Firestore Deleted Services Hydration Error]', formatAdminFirestoreError('deleted_services hydrate', err).message);
+  }
+}
+
+export async function syncReportArchiveBlobToFirebase(
+  storageFileName: string,
+  encryptedBlob: string,
+  meta: Record<string, unknown>
+): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('report archive write');
+  const safeId = sanitizeKey(storageFileName);
+  try {
+    if (Buffer.byteLength(encryptedBlob, 'utf8') > 900_000) {
+      const bucket = getFirebaseAdminBucket();
+      if (!bucket) {
+        throw new FirestorePersistenceError(
+          'Report archive exceeds Firestore document size limit and Firebase Storage bucket is unavailable.',
+          503
+        );
+      }
+      const objectPath = `reportArchiveBlobs/${safeId}`;
+      await bucket.file(objectPath).save(encryptedBlob, {
+        contentType: 'text/plain',
+        resumable: false,
+      });
+      await firestore.collection('reportArchiveBlobs').doc(safeId).set({
+        ...meta,
+        storageFileName,
+        storageObjectPath: objectPath,
+        updatedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    await firestore.collection('reportArchiveBlobs').doc(safeId).set({
+      ...meta,
+      storageFileName,
+      encryptedBlob,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw formatAdminFirestoreError(`reportArchiveBlobs/${safeId}`, err);
+  }
+}
+
+export async function readReportArchiveBlobFromFirebase(storageFileName: string): Promise<string | null> {
+  if (isTestRuntimeWithoutEmulator()) return null;
+  const firestore = await requireAdminFirestore('report archive read');
+  const safeId = sanitizeKey(storageFileName);
+  try {
+    const snap = await firestore.collection('reportArchiveBlobs').doc(safeId).get();
+    if (!snap.exists) return null;
+    const data = snap.data() as { encryptedBlob?: string; storageObjectPath?: string } | undefined;
+    if (typeof data?.encryptedBlob === 'string' && data.encryptedBlob) {
+      return data.encryptedBlob;
+    }
+    if (typeof data?.storageObjectPath === 'string' && data.storageObjectPath) {
+      const bucket = getFirebaseAdminBucket();
+      if (bucket) {
+        const [buf] = await bucket.file(data.storageObjectPath).download();
+        return buf.toString('utf8');
+      }
+    }
+    return null;
+  } catch (err) {
+    throw formatAdminFirestoreError(`reportArchiveBlobs read ${safeId}`, err);
+  }
+}
+
+export async function syncPhase08BackupBundleToFirebase(
+  backupCode: string,
+  serializedBundle: string,
+  record: Record<string, unknown>
+): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('phase08 backup write');
+  const safeId = sanitizeKey(backupCode);
+  try {
+    if (Buffer.byteLength(serializedBundle, 'utf8') > 900_000) {
+      const bucket = getFirebaseAdminBucket();
+      if (!bucket) {
+        throw new FirestorePersistenceError(
+          'Encrypted backup bundle exceeds Firestore document size limit and Firebase Storage bucket is unavailable.',
+          503
+        );
+      }
+      const objectPath = `phase08_backup_bundles/${safeId}.enc.json`;
+      await bucket.file(objectPath).save(serializedBundle, {
+        contentType: 'application/json',
+        resumable: false,
+      });
+      await firestore.collection('phase08_backup_bundles').doc(safeId).set({
+        backupCode,
+        storageObjectPath: objectPath,
+        record,
+        updatedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    await firestore.collection('phase08_backup_bundles').doc(safeId).set({
+      backupCode,
+      serializedBundle,
+      record,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw formatAdminFirestoreError(`phase08_backup_bundles/${safeId}`, err);
+  }
+}
+
+export async function readPhase08BackupBundleFromFirebase(backupCode: string): Promise<string | null> {
+  if (isTestRuntimeWithoutEmulator()) return null;
+  const firestore = await requireAdminFirestore('phase08 backup read');
+  const safeId = sanitizeKey(backupCode);
+  try {
+    const snap = await firestore.collection('phase08_backup_bundles').doc(safeId).get();
+    if (!snap.exists) return null;
+    const data = snap.data() as { serializedBundle?: string; storageObjectPath?: string } | undefined;
+    if (typeof data?.serializedBundle === 'string' && data.serializedBundle) {
+      return data.serializedBundle;
+    }
+    if (typeof data?.storageObjectPath === 'string' && data.storageObjectPath) {
+      const bucket = getFirebaseAdminBucket();
+      if (bucket) {
+        const [buf] = await bucket.file(data.storageObjectPath).download();
+        return buf.toString('utf8');
+      }
+    }
+    return null;
+  } catch (err) {
+    throw formatAdminFirestoreError(`phase08_backup_bundles read ${safeId}`, err);
+  }
+}
+
+export async function saveStoredMediaFileToFirebase(params: {
+  storagePath: string;
+  base64: string;
+  contentType: string;
+  originalName: string;
+  fileSizeBytes: number;
+  uploadedByUserId: string;
+  customMetadata: Record<string, string>;
+}): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('stored media file write');
+  const safeId = sanitizeKey(params.storagePath);
+  if (Buffer.byteLength(params.base64, 'utf8') > 900_000) {
+    throw new FirestorePersistenceError(
+      'Uploaded file exceeds Firestore single-document limit while Firebase Storage bucket is unavailable.',
+      503
+    );
+  }
+  try {
+    await firestore.collection('storedMediaFiles').doc(safeId).set({
+      storagePath: params.storagePath,
+      base64: params.base64,
+      contentType: params.contentType,
+      originalName: params.originalName,
+      fileSizeBytes: params.fileSizeBytes,
+      uploadedByUserId: params.uploadedByUserId,
+      customMetadata: params.customMetadata,
+      uploadedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    throw formatAdminFirestoreError(`storedMediaFiles/${safeId}`, err);
+  }
+}
+
+export async function readStoredMediaFileFromFirebase(storagePath: string): Promise<{
+  base64: string;
+  contentType: string;
+} | null> {
+  if (isTestRuntimeWithoutEmulator()) return null;
+  const firestore = await requireAdminFirestore('stored media file read');
+  const safeId = sanitizeKey(storagePath);
+  try {
+    const snap = await firestore.collection('storedMediaFiles').doc(safeId).get();
+    if (!snap.exists) return null;
+    const data = snap.data() as { base64?: string; contentType?: string } | undefined;
+    if (!data?.base64) return null;
+    return {
+      base64: data.base64,
+      contentType: data.contentType || 'application/octet-stream',
+    };
+  } catch (err) {
+    throw formatAdminFirestoreError(`storedMediaFiles read ${safeId}`, err);
+  }
+}

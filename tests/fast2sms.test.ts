@@ -1,0 +1,1087 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { AddressInfo } from 'node:net';
+import { createApp } from '../server/app.js';
+import { SecurityStore } from '../server/securityStore.js';
+import { issueTestCaptcha, performFourLayerLogin } from './testAuthHelper.js';
+import {
+  cleanFast2SmsApiKey,
+  sendFast2SmsOtp,
+  sendFast2SmsTemplateMessage,
+  verifyFast2SmsApiKey,
+} from '../server/fast2smsService.js';
+
+test('Fast2SMS defaults to DLT route and sends sender_id, message=templateId, variables_values=otp, flash=0', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  const calls: Array<{ url: string; body: any; headers: any }> = [];
+
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  process.env.FAST2SMS_API_KEY = 'test-fast2sms-key';
+  process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
+  process.env.FAST2SMS_TEMPLATE_ID = '178901';
+  delete process.env.FAST2SMS_ROUTE;
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({
+      url: String(url),
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+      headers: init?.headers,
+    });
+    return new Response(
+      JSON.stringify({ return: true, request_id: 'req-dlt-001' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await sendFast2SmsOtp({ mobile: '+91 9876543210', otp: '482910' });
+    assert.equal(res.sent, true);
+    assert.equal(res.sandboxMode, false);
+    assert.equal(res.routeUsed, 'dlt');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.route, 'dlt');
+    assert.equal(calls[0].body.sender_id, 'MUNCMP');
+    assert.equal(calls[0].body.message, '178901');
+    assert.equal(calls[0].body.variables_values, '482910');
+    assert.equal(calls[0].body.flash, 0);
+    assert.equal(calls[0].body.numbers, '9876543210');
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+
+test('Fast2SMS automatically falls back from otp route to dlt on website verification rejection when templateId is configured', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  const routesCalled: string[] = [];
+
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  process.env.FAST2SMS_API_KEY = 'test-fast2sms-key';
+  process.env.FAST2SMS_ROUTE = 'otp';
+  process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
+  process.env.FAST2SMS_TEMPLATE_ID = '178901';
+
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    routesCalled.push(payload.route);
+
+    if (payload.route === 'otp') {
+      return new Response(
+        JSON.stringify({
+          return: false,
+          message:
+            'Before using OTP Message API, complete website verification. Visit OTP Message menu or use DLT SMS API.',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(
+      JSON.stringify({ return: true, request_id: 'req-dlt-fallback-002' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await sendFast2SmsOtp({ mobile: '9876543210', otp: '654321' });
+    assert.equal(res.sent, true);
+    assert.equal(res.routeUsed, 'dlt');
+    assert.deepEqual(routesCalled, ['otp', 'dlt']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+
+test('Fast2SMS production returns actionable DLT guidance when FAST2SMS_TEMPLATE_ID is missing', async () => {
+  const originalEnv = { ...process.env };
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  process.env.FAST2SMS_API_KEY = 'test-fast2sms-key';
+  process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
+  delete process.env.FAST2SMS_ROUTE;
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+
+  try {
+    const res = await sendFast2SmsOtp({ mobile: '9876543210', otp: '112233' });
+    assert.equal(res.sent, false);
+    assert.match(res.detail, /FAST2SMS_TEMPLATE_ID/);
+  } finally {
+    process.env = originalEnv;
+  }
+});
+
+test('Phase03Store SMS gateway runtime config supplies encrypted secret, route, and DLT template ID', async () => {
+  const { Phase03Store } = await import('../server/phase03Store.js');
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  delete process.env.FAST2SMS_API_KEY;
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+
+  const p3 = new Phase03Store();
+  p3.saveIntegrationCredential('SMS', 'runtime-encrypted-key');
+  const sms = p3.apiIntegrations.find((i) => i.channel === 'SMS')!;
+  sms.senderOrFrom = 'MUNCMP';
+  sms.smsRoute = 'dlt';
+  sms.dltTemplateId = '199887';
+
+  let capturedBody: any = null;
+  let capturedAuth = '';
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
+    capturedAuth = (init?.headers as Record<string, string>)?.authorization || '';
+    return new Response(
+      JSON.stringify({ return: true, request_id: 'req-runtime-003' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '778899',
+      runtimeConfig: p3.getSmsGatewayConfig(),
+    });
+    assert.equal(res.sent, true);
+    assert.equal(res.routeUsed, 'dlt');
+    assert.equal(capturedAuth, 'runtime-encrypted-key');
+    assert.equal(capturedBody.route, 'dlt');
+    assert.equal(capturedBody.sender_id, 'MUNCMP');
+    assert.equal(capturedBody.message, '199887');
+    assert.equal(capturedBody.variables_values, '778899');
+    assert.equal(capturedBody.flash, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+
+test('Fast2SMS cleans Bearer/quotes from API key, normalizes homepage endpoint, and surfaces real errors in dev when key is configured', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  process.env.NODE_ENV = 'development';
+  delete process.env.ALLOW_SANDBOX_OTP;
+  delete process.env.FAST2SMS_API_KEY;
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+
+  assert.equal(cleanFast2SmsApiKey('  "Bearer abc123key"  '), 'abc123key');
+
+  let calledUrl = '';
+  let calledAuth = '';
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    calledUrl = String(url);
+    calledAuth = (init?.headers as Record<string, string>)?.authorization || '';
+    return new Response(
+      JSON.stringify({
+        return: false,
+        status_code: 412,
+        message: 'Invalid Authentication, Check Authorization Key',
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    // Missing template on default DLT route surfaces real error (not silent sandbox)
+    const missingTpl = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '112233',
+      runtimeConfig: { apiKey: 'Bearer my-dev-key', route: 'dlt' },
+    });
+    assert.equal(missingTpl.sent, false);
+    assert.equal(missingTpl.sandboxMode, false);
+    assert.match(missingTpl.detail, /Quick SMS \(q\)/);
+
+    // Quick SMS route calls normalized bulkV2 URL with cleaned key and surfaces real rejection
+    const rejected = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '112233',
+      runtimeConfig: {
+        apiKey: '"Bearer my-dev-key"',
+        route: 'q',
+        endpoint: 'https://www.fast2sms.com/',
+      },
+    });
+    assert.equal(calledUrl, 'https://www.fast2sms.com/dev/bulkV2');
+    assert.equal(calledAuth, 'my-dev-key');
+    assert.equal(rejected.sent, false);
+    assert.equal(rejected.sandboxMode, false);
+    assert.match(rejected.detail, /Invalid Authentication/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+
+test('verifyFast2SmsApiKey checks wallet balance and surfaces invalid key rejections', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      assert.equal(String(url), 'https://www.fast2sms.com/dev/wallet');
+      return new Response(
+        JSON.stringify({ return: true, wallet: '420.50', sms_count: 2102 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const okRes = await verifyFast2SmsApiKey('Bearer valid-wallet-key');
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.walletBalance, 420.5);
+    assert.equal(okRes.smsCount, 2102);
+    assert.match(okRes.detail, /420\.50/);
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ return: false, message: 'Invalid Authentication, Check Authorization Key' }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const failRes = await verifyFast2SmsApiKey('bad-key');
+    assert.equal(failRes.ok, false);
+    assert.match(failRes.detail, /Invalid Authentication/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Fast2SMS API key, Quick SMS route, and test status persist across server restarts and send real login OTP', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mun-f2s-persist-'));
+  const secPath = path.join(tmpDir, 'security-state.json');
+  const erpPath = path.join(tmpDir, 'erp-state.json');
+  const originalEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+
+  process.env.MUN_SECURITY_PERSISTENCE_PATH = secPath;
+  process.env.MUN_PERSISTENCE_PATH = erpPath;
+  delete process.env.FAST2SMS_API_KEY;
+  delete process.env.SMS_API_KEY;
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+  delete process.env.FAST2SMS_ROUTE;
+  delete process.env.ALLOW_SANDBOX_OTP;
+
+  const fast2smsCalls: Array<{ url: string; auth: string; body: any }> = [];
+  const realFetch = originalFetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith('https://www.fast2sms.com/')) {
+      const authHeader = (init?.headers as Record<string, string>)?.authorization || '';
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : null;
+      fast2smsCalls.push({ url, auth: authHeader, body: parsedBody });
+      if (url.endsWith('/dev/wallet')) {
+        return new Response(
+          JSON.stringify({ return: true, wallet: '150.00', sms_count: 30 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ return: true, request_id: 'req-live-q-001' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    // Boot #1: Admin logs in (sandbox mode before Fast2SMS is configured), saves Fast2SMS Quick SMS key, and tests connection
+    const store1 = new SecurityStore();
+    const app1 = createApp(store1, {
+      enableRateLimit: false,
+      enableReportScheduler: false,
+      enableBackupScheduler: false,
+    });
+    const server1 = http.createServer(app1);
+    await new Promise<void>((r) => server1.listen(0, '127.0.0.1', r));
+    const base1 = `http://127.0.0.1:${(server1.address() as AddressInfo).port}`;
+
+    try {
+      const admin = await performFourLayerLogin(
+        base1,
+        store1,
+        'MC2627110001',
+        originalEnv.ADMIN_DEFAULT_PASSWORD || '8101352105'
+      );
+
+      const cookieHeader = Object.entries(admin.cookies)
+        .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+        .join('; ');
+
+      const putRes = await realFetch(`${base1}/api/integrations/SMS`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookieHeader,
+          'X-CSRF-Token': admin.cookies.mun_csrf,
+        },
+        body: JSON.stringify({
+          providerName: 'Fast2SMS API Gateway',
+          endpointOrHost: 'https://www.fast2sms.com/dev/bulkV2',
+          senderOrFrom: 'MUNCMP',
+          smsRoute: 'q',
+          dltTemplateId: '',
+          apiSecret: '  Bearer live-fast2sms-secret-999  ',
+        }),
+      });
+      assert.equal(putRes.status, 200);
+
+      const testRes = await realFetch(`${base1}/api/integrations/SMS/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookieHeader,
+          'X-CSRF-Token': admin.cookies.mun_csrf,
+        },
+        body: JSON.stringify({ testMobile: '+91 8101352105' }),
+      });
+      assert.equal(testRes.status, 200);
+      const testJson = (await testRes.json()) as any;
+      assert.equal(testJson.data.lastTestStatus, 'Connected');
+      assert.equal(fast2smsCalls.length, 2);
+      assert.equal(fast2smsCalls[0].url, 'https://www.fast2sms.com/dev/wallet');
+      assert.equal(fast2smsCalls[0].auth, 'live-fast2sms-secret-999');
+      assert.equal(fast2smsCalls[1].url, 'https://www.fast2sms.com/dev/bulkV2');
+      assert.equal(fast2smsCalls[1].body.route, 'q');
+      assert.equal(fast2smsCalls[1].body.numbers, '8101352105');
+    } finally {
+      await new Promise<void>((r) => server1.close(() => r()));
+    }
+
+    // Boot #2: Fresh server & stores hydrate persisted Fast2SMS API key and dispatch live OTP on Step 1 login
+    const store2 = new SecurityStore();
+    const app2 = createApp(store2, {
+      enableRateLimit: false,
+      enableReportScheduler: false,
+      enableBackupScheduler: false,
+    });
+    const server2 = http.createServer(app2);
+    await new Promise<void>((r) => server2.listen(0, '127.0.0.1', r));
+    const base2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
+
+    try {
+      const credRes = await realFetch(`${base2}/api/auth/login-credentials`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: 'MC2627110001',
+          password: `${originalEnv.ADMIN_DEFAULT_PASSWORD || '8101352105'}_Rotated#26`,
+        }),
+      });
+      assert.equal(credRes.status, 200);
+      const credJson = (await credRes.json()) as any;
+
+      const cap = issueTestCaptcha(store2);
+      const step1Res = await realFetch(`${base2}/api/auth/verify-captcha`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: credJson.data.challengeId,
+          captchaId: cap.id,
+          captchaAnswer: cap.answer,
+        }),
+      });
+      assert.equal(step1Res.status, 200);
+      const step1Json = (await step1Res.json()) as any;
+      assert.equal(step1Json.data.providerConfigured, true);
+      assert.equal(step1Json.data.deliveryStatus, 'DELIVERED');
+      assert.equal(step1Json.data.sandboxOtpPreview, undefined);
+      assert.equal(fast2smsCalls.length, 3);
+      assert.equal(fast2smsCalls[2].auth, 'live-fast2sms-secret-999');
+      assert.equal(fast2smsCalls[2].body.route, 'q');
+    } finally {
+      await new Promise<void>((r) => server2.close(() => r()));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Unconfigured Fast2SMS in production allows bootstrap OTP preview unless ALLOW_SANDBOX_OTP=false, and Test Connection auto-saves validated credentials', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mun-f2s-prod-'));
+  const secPath = path.join(tmpDir, 'security-state.json');
+  const erpPath = path.join(tmpDir, 'erp-state.json');
+  const originalEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+
+  process.env.NODE_ENV = 'production';
+  process.env.MUN_SECURITY_PERSISTENCE_PATH = secPath;
+  process.env.MUN_PERSISTENCE_PATH = erpPath;
+  delete process.env.FAST2SMS_API_KEY;
+  delete process.env.SMS_API_KEY;
+  delete process.env.ALLOW_SANDBOX_OTP;
+
+  try {
+    // 1. In production without any API key and without ALLOW_SANDBOX_OTP=false, bootstrap OTP works so Admin is never locked out
+    const bootstrapRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '135790' });
+    assert.equal(bootstrapRes.sent, true);
+    assert.equal(bootstrapRes.providerConfigured, false);
+    assert.equal(bootstrapRes.sandboxMode, true);
+    assert.equal(bootstrapRes.sandboxOtpPreview, '135790');
+
+    // 2. When ALLOW_SANDBOX_OTP=false is explicitly enforced, unconfigured key fails strictly
+    process.env.ALLOW_SANDBOX_OTP = 'false';
+    const strictRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '135790' });
+    assert.equal(strictRes.sent, false);
+    assert.match(strictRes.detail, /FAST2SMS_API_KEY/);
+
+    // 3. Test Connection with a valid unsaved key auto-saves & persists it across restart
+    delete process.env.ALLOW_SANDBOX_OTP;
+    const realFetch = originalFetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('https://www.fast2sms.com/')) {
+        if (url.endsWith('/dev/wallet')) {
+          return new Response(
+            JSON.stringify({ return: true, wallet: '250.00', sms_count: 50 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ return: true, request_id: 'req-prod-autosave-001' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    const store1 = new SecurityStore();
+    const app1 = createApp(store1, {
+      enableRateLimit: false,
+      enableReportScheduler: false,
+      enableBackupScheduler: false,
+    });
+    const server1 = http.createServer(app1);
+    await new Promise<void>((r) => server1.listen(0, '127.0.0.1', r));
+    const base1 = `http://127.0.0.1:${(server1.address() as AddressInfo).port}`;
+
+    try {
+      const admin = await performFourLayerLogin(
+        base1,
+        store1,
+        'MC2627110001',
+        originalEnv.ADMIN_DEFAULT_PASSWORD || '8101352105'
+      );
+      const cookieHeader = Object.entries(admin.cookies)
+        .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+        .join('; ');
+
+      const testOnlyRes = await realFetch(`${base1}/api/integrations/SMS/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookieHeader,
+          'X-CSRF-Token': admin.cookies.mun_csrf,
+        },
+        body: JSON.stringify({
+          endpointOrHost: 'https://www.fast2sms.com/dev/bulkV2',
+          senderOrFrom: 'MUNCMP',
+          smsRoute: 'q',
+          apiSecret: 'tested-only-secret-key',
+          testMobile: '8101352105',
+        }),
+      });
+      assert.equal(testOnlyRes.status, 200);
+      const testOnlyJson = (await testOnlyRes.json()) as any;
+      assert.equal(testOnlyJson.data.hasSecret, true);
+      assert.equal(testOnlyJson.data.isConfigured, true);
+      assert.equal(testOnlyJson.data.smsRoute, 'q');
+    } finally {
+      await new Promise<void>((r) => server1.close(() => r()));
+    }
+
+    // Boot #2 verifies the key saved by Test Connection is active for live OTP
+    const store2 = new SecurityStore();
+    const app2 = createApp(store2, {
+      enableRateLimit: false,
+      enableReportScheduler: false,
+      enableBackupScheduler: false,
+    });
+    const server2 = http.createServer(app2);
+    await new Promise<void>((r) => server2.listen(0, '127.0.0.1', r));
+    const base2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
+    try {
+      const credRes = await realFetch(`${base2}/api/auth/login-credentials`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: 'MC2627110001',
+          password: `${originalEnv.ADMIN_DEFAULT_PASSWORD || '8101352105'}_Rotated#26`,
+        }),
+      });
+      assert.equal(credRes.status, 200);
+      const credJson = (await credRes.json()) as any;
+
+      const cap = issueTestCaptcha(store2);
+      const step1 = await realFetch(`${base2}/api/auth/verify-captcha`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: credJson.data.challengeId,
+          captchaId: cap.id,
+          captchaAnswer: cap.answer,
+        }),
+      });
+      assert.equal(step1.status, 200);
+      const step1Json = (await step1.json()) as any;
+      assert.equal(step1Json.data.providerConfigured, true);
+      assert.equal(step1Json.data.deliveryStatus, 'DELIVERED');
+      assert.equal(step1Json.data.sandboxOtpPreview, undefined);
+    } finally {
+      await new Promise<void>((r) => server2.close(() => r()));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Server resolves VITE_FAST2SMS_API_KEY and VITE_FAST2SMS_TEMPLATE_ID fallbacks for DLT SMS dispatch', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  const calls: Array<{ url: string; auth: string; body: any }> = [];
+
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  delete process.env.FAST2SMS_API_KEY;
+  delete process.env.SMS_API_KEY;
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+  delete process.env.FAST2SMS_ROUTE;
+  process.env.VITE_FAST2SMS_API_KEY = 'vite-fallback-key-123';
+  process.env.VITE_FAST2SMS_TEMPLATE_ID = '232252';
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({
+      url: String(url),
+      auth: (init?.headers as Record<string, string>)?.authorization || '',
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+    });
+    return new Response(
+      JSON.stringify({ return: true, request_id: 'req-vite-fallback-232252' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const { Phase03Store } = await import('../server/phase03Store.js');
+    const p3 = new Phase03Store();
+    const cfg = p3.getSmsGatewayConfig();
+    assert.equal(cfg.apiKey, 'vite-fallback-key-123');
+    assert.equal(cfg.dltTemplateId, '232252');
+    assert.equal(cfg.route, 'dlt');
+
+    const res = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '908172',
+      runtimeConfig: cfg,
+    });
+    assert.equal(res.sent, true);
+    assert.equal(res.providerConfigured, true);
+    assert.equal(res.sandboxMode, false);
+    assert.equal(res.routeUsed, 'dlt');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].auth, 'vite-fallback-key-123');
+    assert.equal(calls[0].body.message, '232252');
+    assert.equal(calls[0].body.variables_values, '908172');
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+
+test('Sealed server Fast2SMS DLT defaults decrypt cleanly for production while preserving test-runner isolation', async () => {
+  const { getDefaultFast2SmsGatewayConfig } = await import('../server/smsDefaults.js');
+  const originalFetch = globalThis.fetch;
+
+  // Test context stays isolated by default so unconfigured-sandbox tests remain deterministic
+  assert.equal(getDefaultFast2SmsGatewayConfig(), null);
+
+  // Deployed/non-test runtimes receive the pre-sealed Fast2SMS DLT credentials
+  const sealed = getDefaultFast2SmsGatewayConfig({ includeInTests: true });
+  assert.ok(sealed);
+  assert.equal(sealed.route, 'dlt');
+  assert.equal(sealed.senderId, 'MUNCMP');
+  assert.equal(sealed.templateId, '232252');
+  assert.ok(sealed.apiKey.length >= 20);
+
+  const calls: Array<{ auth: string; body: any }> = [];
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    calls.push({
+      auth: (init?.headers as Record<string, string>)?.authorization || '',
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+    });
+    return new Response(
+      JSON.stringify({ return: true, request_id: 'req-sealed-default-232252' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await sendFast2SmsOtp({
+      mobile: '8101352105',
+      otp: '246810',
+      runtimeConfig: {
+        apiKey: sealed.apiKey,
+        senderId: sealed.senderId,
+        route: sealed.route,
+        dltTemplateId: sealed.templateId,
+      },
+    });
+    assert.equal(res.sent, true);
+    assert.equal(res.providerConfigured, true);
+    assert.equal(res.sandboxMode, false);
+    assert.equal(res.routeUsed, 'dlt');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].auth, sealed.apiKey);
+    assert.equal(calls[0].body.route, 'dlt');
+    assert.equal(calls[0].body.sender_id, 'MUNCMP');
+    assert.equal(calls[0].body.message, '232252');
+    assert.equal(calls[0].body.variables_values, '246810');
+    assert.equal(calls[0].body.numbers, '8101352105');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('All 7 permanent Fast2SMS DLT template IDs decrypt from sealed config and route by event purpose', async () => {
+  const { getDefaultFast2SmsGatewayConfig } = await import('../server/smsDefaults.js');
+  const sealed = getDefaultFast2SmsGatewayConfig({ includeInTests: true });
+  assert.ok(sealed);
+  assert.equal(sealed.apiKey, 'sMsmEMgK9kF4AQnrWzrwPnB43Eol97TE8YpOxTKk85rZgBD1LRSer5zlnWj7');
+  assert.deepEqual(sealed.templates, {
+    SERVICE_REQUEST: '232328',
+    LOGIN_OTP: '232252',
+    ACCOUNT_REGISTRATION: '232326',
+    PASSWORD_CHANGED: '232298',
+    TASK_COMPLETED: '232254',
+    PAYMENT_RECEIVED: '232253',
+    PORTAL_LOGIN_OTP: '232252',
+  });
+
+  const originalFetch = globalThis.fetch;
+  const sentPayloads: any[] = [];
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sentPayloads.push(init?.body ? JSON.parse(String(init.body)) : null);
+    return new Response(
+      JSON.stringify({ return: true, request_id: `req-${sentPayloads.length}` }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const runtime = {
+      apiKey: sealed.apiKey,
+      senderId: sealed.senderId,
+      route: sealed.route,
+      dltTemplateId: sealed.templateId,
+      dltTemplates: sealed.templates,
+    };
+
+    const staffOtp = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '112233',
+      purpose: 'LOGIN_OTP',
+      runtimeConfig: runtime,
+    });
+    assert.equal(staffOtp.sent, true);
+    assert.equal(staffOtp.templateIdUsed, '232252');
+
+    const portalOtp = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '445566',
+      purpose: 'PORTAL_LOGIN_OTP',
+      runtimeConfig: runtime,
+    });
+    assert.equal(portalOtp.sent, true);
+    assert.equal(portalOtp.templateIdUsed, '232252');
+
+    const evtChecks: Array<{ purpose: Parameters<typeof sendFast2SmsTemplateMessage>[0]['purpose']; expectedId: string }> = [
+      { purpose: 'SERVICE_REQUEST', expectedId: '232328' },
+      { purpose: 'ACCOUNT_REGISTRATION', expectedId: '232326' },
+      { purpose: 'PASSWORD_CHANGED', expectedId: '232298' },
+      { purpose: 'TASK_COMPLETED', expectedId: '232254' },
+      { purpose: 'PAYMENT_RECEIVED', expectedId: '232253' },
+    ];
+
+    for (const evt of evtChecks) {
+      const res = await sendFast2SmsTemplateMessage({
+        mobile: '8101352105',
+        purpose: evt.purpose,
+        variables: ['MCA260001', 'MUN COMPUTER'],
+        fallbackText: 'Notification',
+        runtimeConfig: runtime,
+      });
+      assert.equal(res.sent, true);
+      assert.equal(res.templateIdUsed, evt.expectedId);
+    }
+
+    assert.deepEqual(
+      sentPayloads.map((p) => p.message),
+      ['232252', '232252', '232328', '232326', '232298', '232254', '232253']
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Env-only FAST2SMS_TEMPLATE_ID_LOGIN_OTP (232252) and FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED (232253) resolve without FAST2SMS_TEMPLATE_ID', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  const sentPayloads: any[] = [];
+
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  process.env.FAST2SMS_API_KEY = 'env-only-fast2sms-key';
+  process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP = '232252';
+  process.env.FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED = '232253';
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+  delete process.env.FAST2SMS_TEMPLATE_ID_PORTAL_LOGIN_OTP;
+  delete process.env.FAST2SMS_ROUTE;
+
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sentPayloads.push(init?.body ? JSON.parse(String(init.body)) : null);
+    return new Response(
+      JSON.stringify({ return: true, request_id: `req-env-${sentPayloads.length}` }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const { Phase03Store } = await import('../server/phase03Store.js');
+    const p3 = new Phase03Store();
+    const cfg = p3.getSmsGatewayConfig();
+    assert.equal(cfg.dltTemplateId, '232252');
+    assert.equal(cfg.dltTemplates.LOGIN_OTP, '232252');
+    assert.equal(cfg.dltTemplates.PORTAL_LOGIN_OTP, '232252');
+    assert.equal(cfg.dltTemplates.PAYMENT_RECEIVED, '232253');
+
+    const staffRes = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '123456',
+      purpose: 'LOGIN_OTP',
+      runtimeConfig: cfg,
+    });
+    assert.equal(staffRes.sent, true);
+    assert.equal(staffRes.templateIdUsed, '232252');
+
+    const portalRes = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '654321',
+      purpose: 'PORTAL_LOGIN_OTP',
+      runtimeConfig: cfg,
+    });
+    assert.equal(portalRes.sent, true);
+    assert.equal(portalRes.templateIdUsed, '232252');
+
+    const payRes = await sendFast2SmsTemplateMessage({
+      mobile: '9876543210',
+      purpose: 'PAYMENT_RECEIVED',
+      variables: ['500', 'MCR-01', 'MCA-01'],
+      fallbackText: 'Payment received',
+      runtimeConfig: cfg,
+    });
+    assert.equal(payRes.sent, true);
+    assert.equal(payRes.templateIdUsed, '232253');
+    assert.deepEqual(
+      sentPayloads.map((p) => p.message),
+      ['232252', '232252', '232253']
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+
+test('Phase03Store.hydrateIntegrationsSnapshot preserves sender ID, normalizes endpoint, and heals empty template IDs', async () => {
+  const originalEnv = { ...process.env };
+  process.env.FAST2SMS_API_KEY = 'hydrate-test-key';
+  process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP = '232252';
+  process.env.FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED = '232253';
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+
+  try {
+    const { Phase03Store } = await import('../server/phase03Store.js');
+    const p3 = new Phase03Store();
+    p3.hydrateIntegrationsSnapshot({
+      apiIntegrations: [
+        {
+          channel: 'SMS',
+          providerName: 'Fast2SMS API Gateway',
+          endpointOrHost: 'https://www.fast2sms.com/',
+          senderOrFrom: '   ',
+          smsRoute: 'dlt',
+          dltTemplateId: '',
+          dltTemplates: {},
+          isConfigured: false,
+          hasSecret: false,
+          lastTestedAt: null,
+          lastTestStatus: 'Not Tested',
+        },
+      ],
+      integrationSecrets: {},
+    });
+
+    const cfg = p3.getSmsGatewayConfig();
+    assert.equal(cfg.endpoint, 'https://www.fast2sms.com/dev/bulkV2');
+    assert.equal(cfg.senderId, 'MUNCMP');
+    assert.equal(cfg.route, 'dlt');
+    assert.equal(cfg.dltTemplateId, '232252');
+    assert.equal(cfg.dltTemplates.LOGIN_OTP, '232252');
+    assert.equal(cfg.dltTemplates.PAYMENT_RECEIVED, '232253');
+  } finally {
+    process.env = originalEnv;
+  }
+});
+
+test('UPI payment verification dispatch sends Fast2SMS PAYMENT_RECEIVED (232253) DLT notification', async () => {
+  const originalEnv = { ...process.env };
+  const originalFetch = globalThis.fetch;
+  const realFetch = originalFetch;
+  const f2sPayloads: any[] = [];
+
+  delete process.env.FAST2SMS_API_KEY;
+  delete process.env.SMS_API_KEY;
+  process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP = '232252';
+  process.env.FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED = '232253';
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith('https://www.fast2sms.com/')) {
+      f2sPayloads.push(init?.body ? JSON.parse(String(init.body)) : null);
+      return new Response(
+        JSON.stringify({ return: true, request_id: `req-upi-${f2sPayloads.length}` }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+
+  const store = new SecurityStore();
+  const app = createApp(store, {
+    enableRateLimit: false,
+    enableReportScheduler: false,
+    enableBackupScheduler: false,
+  });
+  const server = http.createServer(app);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const admin = await performFourLayerLogin(
+      base,
+      store,
+      'MC2627110001',
+      originalEnv.ADMIN_DEFAULT_PASSWORD || '8101352105'
+    );
+    process.env.FAST2SMS_API_KEY = 'upi-verify-sms-key';
+    const cookieHeader = Object.entries(admin.cookies)
+      .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+      .join('; ');
+    const headers = {
+      'Content-Type': 'application/json',
+      Cookie: cookieHeader,
+      'X-CSRF-Token': admin.cookies.mun_csrf,
+    };
+
+    const custRes = await realFetch(`${base}/api/erp/customers`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        fullName: 'Ramesh Mondal',
+        mobile: '9876543210',
+        village: 'Berhampore',
+        district: 'Murshidabad',
+        pinCode: '742101',
+        consents: [
+          { category: 'SERVICE_PROCESSING_CONSENT', granted: true },
+          { category: 'SMS_CONSENT', granted: true },
+          { category: 'PAYMENT_REMINDER_CONSENT', granted: true },
+        ],
+      }),
+    });
+    assert.equal(custRes.status, 201);
+    const custJson = (await custRes.json()) as any;
+    const customerId = custJson.data.customerId;
+
+    const [catsRes, subsRes] = await Promise.all([
+      realFetch(`${base}/api/erp/service-categories`, { headers }),
+      realFetch(`${base}/api/erp/service-subcategories`, { headers }),
+    ]);
+    const catsJson = (await catsRes.json()) as any;
+    const subsJson = (await subsRes.json()) as any;
+    const cat = catsJson.data[0];
+    const sub = subsJson.data.find((s: any) => s.categoryId === cat.id) ?? subsJson.data[0];
+
+    const svcCreateRes = await realFetch(`${base}/api/erp/services`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: 'Fast2SMS Receipt Test Service',
+        categoryId: cat.id,
+        subcategoryId: sub.id,
+        serviceCharge: 100,
+        govtFee: 0,
+        additionalCharges: 0,
+        serviceCost: 40,
+        estimatedDurationDays: 2,
+      }),
+    });
+    assert.equal(svcCreateRes.status, 201);
+    const svcJson = (await svcCreateRes.json()) as any;
+    const serviceId = svcJson.data.serviceId;
+
+    const actRes = await realFetch(`${base}/api/erp/services/${serviceId}/status`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'Active' }),
+    });
+    assert.equal(actRes.status, 200);
+
+    const appRes = await realFetch(`${base}/api/erp/applications`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        customerId,
+        serviceId,
+        submitMode: 'Draft',
+        formData: {},
+      }),
+    });
+    assert.equal(appRes.status, 201);
+    const appJson = (await appRes.json()) as any;
+    const applicationNo = appJson.data.applicationNo;
+
+    const payRes = await realFetch(`${base}/api/erp/payments`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        applicationNo,
+        paymentMethod: 'UPI',
+        upiReference: 'UTR1234567890',
+        amount: 50,
+      }),
+    });
+    assert.equal(payRes.status, 201);
+    const payJson = (await payRes.json()) as any;
+    const transactionId = payJson.data.transactionId;
+    const countBeforeVerify = f2sPayloads.length;
+
+    const verifyRes = await realFetch(`${base}/api/erp/payments/${transactionId}/verify`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ decision: 'Confirmed' }),
+    });
+    assert.equal(verifyRes.status, 200);
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(f2sPayloads.length, countBeforeVerify + 1);
+    const latestPayload = f2sPayloads[f2sPayloads.length - 1];
+    assert.equal(latestPayload.route, 'dlt');
+    assert.equal(latestPayload.sender_id, 'MUNCMP');
+    assert.equal(latestPayload.message, '232253');
+    assert.equal(latestPayload.numbers, '9876543210');
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+
+test('Fast2SMS validates DLT senderId/templateId/mobile, retries transient 5xx/timeout once, and does not retry 401', async () => {
+  const { isValidDltSenderId, isValidDltTemplateId } = await import('../server/fast2smsService.js');
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  process.env.FAST2SMS_API_KEY = 'test-retry-key';
+  process.env.FAST2SMS_ROUTE = 'dlt';
+  process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
+  process.env.FAST2SMS_TEMPLATE_ID = '232252';
+
+  try {
+    // 1. Validate DLT Sender ID, Template ID, and mobile formats before hitting network
+    assert.equal(isValidDltSenderId('MUNCMP'), true);
+    assert.equal(isValidDltSenderId('A1'), false);
+    assert.equal(isValidDltSenderId('BAD-ID!'), false);
+    assert.equal(isValidDltTemplateId('232252'), true);
+    assert.equal(isValidDltTemplateId('12'), false);
+    assert.equal(isValidDltTemplateId('bad template!'), false);
+
+    let networkCalls = 0;
+    globalThis.fetch = (async () => {
+      networkCalls += 1;
+      return new Response(JSON.stringify({ return: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const badMobile = await sendFast2SmsOtp({ mobile: '1234567890', otp: '123456' });
+    assert.equal(badMobile.sent, false);
+    assert.match(badMobile.detail, /10-digit Indian mobile/i);
+    assert.equal(networkCalls, 0);
+
+    const badSender = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '123456',
+      runtimeConfig: { senderId: 'X!' },
+    });
+    assert.equal(badSender.sent, false);
+    assert.match(badSender.detail, /Sender ID/i);
+    assert.equal(networkCalls, 0);
+
+    const badTpl = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '123456',
+      runtimeConfig: { dltTemplateId: 'bad tpl!' },
+    });
+    assert.equal(badTpl.sent, false);
+    assert.match(badTpl.detail, /FAST2SMS_TEMPLATE_ID/i);
+    assert.equal(networkCalls, 0);
+
+    // 2. Transient HTTP 502 triggers 1 automatic retry and succeeds
+    let retryAttempt = 0;
+    globalThis.fetch = (async () => {
+      retryAttempt += 1;
+      if (retryAttempt === 1) {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({ return: true, request_id: 'req-recovered-502' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const recovered = await sendFast2SmsOtp({ mobile: '9876543210', otp: '456789' });
+    assert.equal(recovered.sent, true);
+    assert.equal(retryAttempt, 2);
+    assert.match(recovered.detail, /req-recovered-502/);
+
+    // 3. Permanent HTTP 401 fails immediately without retrying
+    let authFailAttempts = 0;
+    globalThis.fetch = (async () => {
+      authFailAttempts += 1;
+      return new Response(
+        JSON.stringify({ return: false, message: 'Invalid Authentication, Check Authorization Key' }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const rejected = await sendFast2SmsOtp({ mobile: '9876543210', otp: '456789' });
+    assert.equal(rejected.sent, false);
+    assert.equal(authFailAttempts, 1);
+    assert.match(rejected.detail, /Invalid Authentication/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
