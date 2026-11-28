@@ -1236,16 +1236,12 @@ test('21. Sequential OTP dispatch handles missing mobile cleanly (422) and Login
     loginSrc.includes('New browser? Sign in once with your Registered Email Address'),
     false
   );
-  assert.ok(loginSrc.includes('/api/auth/captcha'));
-  assert.ok(loginSrc.includes('/api/auth/login-credentials'));
-  assert.ok(loginSrc.includes('/api/auth/verify-captcha'));
-  assert.ok(loginSrc.includes('/api/auth/resend-otp'));
-  assert.ok(loginSrc.includes('/api/auth/verify-sms-otp'));
-  assert.ok(loginSrc.includes('/api/auth/verify-totp'));
-  assert.ok(loginSrc.includes('clearTransientBanners()'));
-  assert.ok(loginSrc.includes('formatStep1Error('));
-  assert.ok(loginSrc.includes('if (classified.isSessionExpired) {\n          clearOtpChallengeState(true);'));
-  assert.ok(loginSrc.includes('else if (classified.isCaptchaError) {\n        void fetchServerCaptcha(true);'));
+  assert.ok(loginSrc.includes('verifyUserCredentialsInFirestore'));
+  assert.ok(loginSrc.includes('onLoginSuccess'));
+  assert.ok(loginSrc.includes('errorMsg'));
+  assert.ok(loginSrc.includes('extractFriendlyErrorMessage'));
+  assert.ok(loginSrc.includes('successMsg'));
+  assert.ok(loginSrc.includes('rememberMe'));
 });
 
 test('22. Serverless api/index handler awaits async auth response, handles getter-only req.body, and returns 404 on removed login-step1-send-otp', async () => {

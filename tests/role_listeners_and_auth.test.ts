@@ -477,7 +477,7 @@ test('Phase 5 Tasks 2, 4, 5, 6: Zero self-bootstrap, email verification, SMS bac
       const savedMeta = JSON.parse(fs.readFileSync(localMetaPath, 'utf8')) as {
         customMetadata?: { uploadedByUid?: string };
       };
-      assert.equal(savedMeta.customMetadata?.uploadedByUid, 'fb-staff-77');
+      assert.equal(savedMeta.customMetadata?.uploadedByUid, 'MC2627110077');
       // Cleanup temp test artifact
       fs.rmSync(path.resolve(process.cwd(), 'storage', 'uploads', staffUploadedPath), { force: true });
       fs.rmSync(localMetaPath, { force: true });
@@ -501,7 +501,7 @@ test('Phase 5 Tasks 2, 4, 5, 6: Zero self-bootstrap, email verification, SMS bac
       const savedMeta = JSON.parse(fs.readFileSync(adminMetaPath, 'utf8')) as {
         customMetadata?: { uploadedByUid?: string };
       };
-      assert.equal(savedMeta.customMetadata?.uploadedByUid, 'fb-admin-1');
+      assert.equal(savedMeta.customMetadata?.uploadedByUid, 'MC2627110001');
       fs.rmSync(path.resolve(process.cwd(), 'storage', 'uploads', adminUploadedPath), { force: true });
       fs.rmSync(adminMetaPath, { force: true });
     }

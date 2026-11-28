@@ -1732,6 +1732,7 @@ export function createApp(
     phase08Store.pushPasswordHistory(target.userId, nextHash);
     target.passwordChangedAt = new Date().toISOString();
     target.updatedAt = target.passwordChangedAt;
+    store.saveSnapshot();
 
     const currentSess = req.authSession!;
     // Revoke other active sessions (and current session if revokeCurrentSession is requested for first-login relogin)

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   AuditLogRecord,
   AuthChallenge,
@@ -377,6 +379,7 @@ export interface SecurityStoreOptions {
   otpResendCooldownMs?: number;
   maxFailedAttempts?: number;
   lockDurationMs?: number;
+  persistencePath?: string;
 }
 
 export class SecurityStore {
@@ -413,6 +416,7 @@ export class SecurityStore {
   public readonly otpResendCooldownMs: number;
   public readonly maxFailedAttempts: number;
   public readonly lockDurationMs: number;
+  private persistencePath?: string;
 
   private nextUserNumericId = 1;
   private nextRequestNumericId = 1;
@@ -430,9 +434,34 @@ export class SecurityStore {
     this.otpResendCooldownMs = options.otpResendCooldownMs ?? 30 * 1000; // 30s
     this.maxFailedAttempts = options.maxFailedAttempts ?? 5;
     this.lockDurationMs = options.lockDurationMs ?? 3 * 60 * 1000; // 3 minutes lockout
+    this.persistencePath = options.persistencePath ?? process.env.MUN_SECURITY_PERSISTENCE_PATH;
 
-    this.seedInitialData();
-    this.ensureCoreUsersIntegrity();
+    if (this.persistencePath && fs.existsSync(this.persistencePath)) {
+      try {
+        const raw = fs.readFileSync(this.persistencePath, 'utf8');
+        const parsed = JSON.parse(raw);
+        this.hydrateAuthSnapshot(parsed);
+      } catch {
+        // ignore load error
+      }
+    } else {
+      this.seedInitialData();
+      this.ensureCoreUsersIntegrity();
+    }
+  }
+
+  public saveSnapshot(): void {
+    const p = this.persistencePath || process.env.MUN_SECURITY_PERSISTENCE_PATH;
+    if (!p) return;
+    try {
+      const dir = path.dirname(p);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(p, JSON.stringify(this.exportAuthSnapshot(), null, 2), 'utf8');
+    } catch {
+      // ignore write error
+    }
   }
 
   private resolveSeedAadhaar(envVarName: string, unsetSentinel: string): {
@@ -473,6 +502,7 @@ export class SecurityStore {
     const adminUser = this.findUserByUserId('MC2627110001');
     if (adminUser) {
       adminUser.userId = 'MC2627110001';
+      adminUser.firebaseUid = 'Tdzhlv7hycUNYItrcI9G0nAWf112';
       adminUser.isMasterAdmin = true;
       adminUser.fullName = 'SARMINA KHATUN';
       adminUser.role = 'ADMIN';
@@ -493,6 +523,7 @@ export class SecurityStore {
     const managerUser = this.findUserByUserId('MC2627110002');
     if (managerUser) {
       managerUser.userId = 'MC2627110002';
+      managerUser.firebaseUid = 'fVhllWK74PaSS8Hr6ZzSltsx0Az2';
       managerUser.isMasterAdmin = false;
       managerUser.fullName = 'MAMUN REJA';
       managerUser.role = 'MANAGER';
@@ -513,6 +544,7 @@ export class SecurityStore {
       this.users.push({
         id: this.nextUserNumericId++,
         userId: 'MC2627110002',
+        firebaseUid: 'fVhllWK74PaSS8Hr6ZzSltsx0Az2',
         isMasterAdmin: false,
         fullName: 'MAMUN REJA',
         role: 'MANAGER',
@@ -710,7 +742,9 @@ export class SecurityStore {
       user.isMasterAdmin ||
         user.userId === 'MC2627110001' ||
         user.userId === 'MC262711001' ||
-        user.userId === 'MC-AD-202613-0001'
+        user.userId === 'MC-AD-202613-0001' ||
+        user.firebaseUid === 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
+        (typeof user.email === 'string' && user.email.trim().toLowerCase() === 'sarminakhatun482@gmail.com')
     );
   }
 

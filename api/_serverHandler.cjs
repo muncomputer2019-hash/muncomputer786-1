@@ -33910,14 +33910,10 @@ function parseCookies(cookieHeader) {
 function sanitizeText(value) {
   return value.replace(/[<>]/g, "").trim();
 }
-function signStoragePath(storagePath) {
-  return import_node_crypto2.default.createHmac("sha256", SERVER_SECRET).update(`storage-file:${storagePath}`).digest("hex").slice(0, 32);
-}
-function verifyStoragePathSignature(storagePath, sig2) {
-  if (!storagePath || !sig2) return false;
-  const expected = signStoragePath(storagePath);
-  return verifyTimingSafeHex(expected, sig2);
-}
+
+// server/securityStore.ts
+var import_node_fs2 = __toESM(require("node:fs"), 1);
+var import_node_path2 = __toESM(require("node:path"), 1);
 
 // server/sequenceService.ts
 var DEFAULT_CONFIG = {
@@ -36195,7 +36191,7 @@ var DEFAULT_OFFICE_START_TIME = "09:30";
 var DEFAULT_OFFICE_END_TIME = "16:00";
 var DEFAULT_LUNCH_START_TIME = "13:00";
 var DEFAULT_LUNCH_END_TIME = "14:00";
-var DEFAULT_SLOT_DURATION_MINUTES = 10;
+var DEFAULT_SLOT_DURATION_MINUTES = 15;
 var DEFAULT_MIN_ADVANCE_MINUTES = 30;
 var DEFAULT_MAX_CUSTOMERS_PER_SLOT = 1;
 function parseTimeToMinutes(hhmm) {
@@ -36464,7 +36460,7 @@ var ErpStore = class {
       publicBookingEnabled: true,
       confirmationMode: "AUTOMATIC",
       otpRequired: true,
-      dailyCapacity: 33,
+      dailyCapacity: 30,
       slotDurationMinutes: DEFAULT_SLOT_DURATION_MINUTES,
       timezone: "Asia/Kolkata",
       workingDays: [1, 2, 3, 4, 5, 6],
@@ -36973,11 +36969,11 @@ var ErpStore = class {
         ...snapshot.appointmentSettings,
         dailyCapacity: Math.max(
           1,
-          Number(snapshot.appointmentSettings.dailyCapacity ?? this.appointmentSettings.dailyCapacity ?? 33)
+          Number(snapshot.appointmentSettings.dailyCapacity ?? this.appointmentSettings.dailyCapacity ?? 30)
         ),
         slotDurationMinutes: Math.max(
           5,
-          Number(snapshot.appointmentSettings.slotDurationMinutes ?? this.appointmentSettings.slotDurationMinutes ?? 10)
+          Number(snapshot.appointmentSettings.slotDurationMinutes ?? this.appointmentSettings.slotDurationMinutes ?? 15)
         ),
         timezone: "Asia/Kolkata",
         workingDays: Array.isArray(snapshot.appointmentSettings.workingDays) && snapshot.appointmentSettings.workingDays.length > 0 ? snapshot.appointmentSettings.workingDays : this.appointmentSettings.workingDays,
@@ -37686,6 +37682,7 @@ var ErpStore = class {
 };
 
 // server/firebaseAdminDb.ts
+var ENABLE_FIREBASE_STORAGE = false;
 var SINGLE_DESIGNATED_ADMIN_EMAIL = "sarminakhatun482@gmail.com";
 var SINGLE_DESIGNATED_ADMIN_NAME = "SARMINA KHATUN";
 var SINGLE_DESIGNATED_ADMIN_MOBILE = "+919735407045";
@@ -37719,10 +37716,6 @@ async function preloadFirebaseAdminModules() {
         preloadedRuntimeModules.firestore = mod;
       }).catch(() => {
       }),
-      import("firebase-admin/storage").then((mod) => {
-        preloadedRuntimeModules.storage = mod;
-      }).catch(() => {
-      }),
       import("google-auth-library").then((mod) => {
         preloadedRuntimeModules.googleAuth = mod;
       }).catch(() => {
@@ -37744,9 +37737,6 @@ function loadRuntimeModule(specifier) {
   }
   if (specifier === "firebase-admin/firestore" && preloadedRuntimeModules.firestore) {
     return preloadedRuntimeModules.firestore;
-  }
-  if (specifier === "firebase-admin/storage" && preloadedRuntimeModules.storage) {
-    return preloadedRuntimeModules.storage;
   }
   if (specifier === "google-auth-library" && preloadedRuntimeModules.googleAuth) {
     return preloadedRuntimeModules.googleAuth;
@@ -37921,7 +37911,6 @@ function ensureFirebaseAdminInitialized() {
   try {
     const fbApp = loadRuntimeModule("firebase-admin/app");
     const fbFirestore = loadRuntimeModule("firebase-admin/firestore");
-    const fbStorage = loadRuntimeModule("firebase-admin/storage");
     const existingApps = fbApp.getApps();
     const defaultApp = existingApps.find((a) => a.name === "[DEFAULT]");
     if (defaultApp) {
@@ -37929,23 +37918,17 @@ function ensureFirebaseAdminInitialized() {
     } else if (serviceAccount) {
       adminAppInstance = fbApp.initializeApp({
         credential: fbApp.cert(serviceAccount),
-        ...candidateProjectId ? { projectId: candidateProjectId } : {},
-        ...resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}
+        ...candidateProjectId ? { projectId: candidateProjectId } : {}
       });
     } else {
       resolvedAuthMode = "application_default";
       adminAppInstance = fbApp.initializeApp({
         credential: fbApp.applicationDefault(),
-        ...candidateProjectId ? { projectId: candidateProjectId } : {},
-        ...resolvedStorageBucket ? { storageBucket: resolvedStorageBucket } : {}
+        ...candidateProjectId ? { projectId: candidateProjectId } : {}
       });
     }
     firestoreInstance = firestoreDbId ? fbFirestore.getFirestore(adminAppInstance, firestoreDbId) : fbFirestore.getFirestore(adminAppInstance);
-    try {
-      storageInstance = fbStorage.getStorage(adminAppInstance);
-    } catch {
-      storageInstance = null;
-    }
+    storageInstance = null;
     initialized = true;
     lastInitError = null;
   } catch (err) {
@@ -37968,6 +37951,35 @@ function formatAdminFirestoreError(area, err) {
   lastInitError = friendly;
   return new FirestorePersistenceError(friendly, 503, serviceDisabled ? "FIRESTORE_API_DISABLED" : "FIRESTORE_WRITE_FAILED");
 }
+function logSafeFirestoreSyncError(context, err) {
+  const code = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
+  if (code === "FIRESTORE_UNCONFIGURED" && !isFirebaseAdminActive()) {
+    return;
+  }
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const safeMsg = rawMsg.replace(
+    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
+    "$1[REDACTED]"
+  );
+  console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
+}
+function trackFirestoreSync(context, promise) {
+  void promise.catch((err) => {
+    logSafeFirestoreSyncError(context, err);
+  });
+}
+async function assertRequiredAdminFirestoreWrite(context, writeFn) {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return;
+  }
+  try {
+    await writeFn();
+  } catch (err) {
+    logSafeFirestoreSyncError(context, err);
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw formatAdminFirestoreError(context, err);
+  }
+}
 async function requireAdminFirestore(area = "operation") {
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
@@ -37987,6 +37999,7 @@ function getFirebaseAdminFirestore() {
   return ensureFirebaseAdminInitialized().firestore;
 }
 function getFirebaseAdminStorage() {
+  if (!ENABLE_FIREBASE_STORAGE) return null;
   return ensureFirebaseAdminInitialized().storage;
 }
 var TOKEN_VERIFIER_APP_NAME = "mun-firebase-idtoken-verifier";
@@ -38106,12 +38119,6 @@ async function fetchFirestoreUserDocWithIdToken(uid, idToken) {
     return null;
   }
 }
-function getFirebaseAdminBucket(bucketName) {
-  const storage = getFirebaseAdminStorage();
-  if (!storage) return null;
-  const target = (bucketName || resolvedStorageBucket || "").replace(/^gs:\/\//i, "").trim();
-  return target ? storage.bucket(target) : storage.bucket();
-}
 function getResolvedFirebaseAdminConfig() {
   ensureFirebaseAdminInitialized();
   const fallbackPid = resolvedProjectId || resolveDefaultProjectId();
@@ -38180,21 +38187,6 @@ async function checkFirebaseConnectionHealth() {
   } catch (err) {
     const formatted = formatAdminFirestoreError("health check", err);
     errMsg = formatted.message;
-  }
-  try {
-    const bucket = getFirebaseAdminBucket(cfg.storageBucket);
-    if (bucket) {
-      await Promise.race([
-        bucket.getFiles({ maxResults: 1, autoPaginate: false }),
-        new Promise(
-          (_, reject) => setTimeout(() => reject(new Error("Storage Admin health probe timed out after 3000ms.")), 3e3)
-        )
-      ]);
-      storageConnected = true;
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    errMsg = errMsg ? `${errMsg}; ${msg}` : msg;
   }
   return {
     adminInitialized: true,
@@ -38778,21 +38770,10 @@ async function syncFullRuntimeSnapshotToFirebase(state) {
   try {
     const serialized = JSON.stringify(state);
     if (Buffer.byteLength(serialized, "utf8") > 9e5) {
-      const bucket = getFirebaseAdminBucket();
-      if (bucket) {
-        await bucket.file("system_runtime_state/erp_runtime_v1.json").save(serialized, {
-          contentType: "application/json",
-          resumable: false
-        });
-        await firestore.collection("system_runtime_state").doc("erp_runtime_v1").set({
-          storageObjectPath: "system_runtime_state/erp_runtime_v1.json",
-          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-        });
-        return true;
-      }
       throw new FirestorePersistenceError(
-        "Runtime snapshot exceeds Firestore 900KB limit and Firebase Storage bucket is unavailable.",
-        503
+        "Runtime snapshot exceeds Firestore 900KB limit and Firebase Storage is disabled (STORAGE_NOT_ENABLED).",
+        503,
+        "STORAGE_NOT_ENABLED"
       );
     }
     await firestore.collection("system_runtime_state").doc("erp_runtime_v1").set({
@@ -38816,13 +38797,6 @@ async function hydrateFullRuntimeSnapshotFromFirebase() {
     const data = snap.data();
     if (data?.payloadJson && typeof data.payloadJson === "string") {
       return JSON.parse(data.payloadJson);
-    }
-    if (data?.storageObjectPath) {
-      const bucket = getFirebaseAdminBucket();
-      if (bucket) {
-        const [buf] = await bucket.file(data.storageObjectPath).download();
-        return JSON.parse(buf.toString("utf8"));
-      }
     }
     return null;
   } catch (err) {
@@ -38958,6 +38932,278 @@ async function hydrateDeletedServicesFromFirebase(target) {
     });
   } catch (err) {
     console.error("[Firestore Deleted Services Hydration Error]", formatAdminFirestoreError("deleted_services hydrate", err).message);
+  }
+}
+async function syncNotificationToFirebase(notification) {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("notification write");
+  const notificationId = String(
+    notification.notificationId || `NOTIF-${notification.id}`
+  ).trim();
+  const safeId = sanitizeKey(notificationId);
+  const now = notification.updatedAt || notification.createdAt || (/* @__PURE__ */ new Date()).toISOString();
+  try {
+    await firestore.collection("notifications").doc(safeId).set(
+      {
+        notificationId,
+        id: notification.id,
+        applicationNo: notification.applicationNo || "",
+        customerId: notification.customerId || notification.recipient || "SYSTEM",
+        channel: notification.channel || "DASHBOARD",
+        eventKey: notification.eventKey || "SYSTEM_ALERT",
+        recipient: notification.recipient || notification.customerId || "SYSTEM",
+        messagePreview: notification.messagePreview || "",
+        consentChecked: Boolean(notification.consentChecked),
+        consentGranted: Boolean(notification.consentGranted),
+        status: notification.status || "Delivered (Internal)",
+        statusReason: notification.statusReason || "",
+        recipientUid: notification.recipientUid || "",
+        recipientUserId: notification.recipientUserId || "",
+        isRead: Boolean(notification.isRead),
+        readAt: notification.readAt ?? null,
+        createdBy: notification.createdBy || "SYSTEM",
+        createdByUid: notification.createdByUid || notification.createdBy || "SYSTEM",
+        createdAt: notification.createdAt || now,
+        updatedAt: now
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`notifications/${safeId}`, err);
+  }
+}
+async function markNotificationReadInFirebase(notificationId, readAt = (/* @__PURE__ */ new Date()).toISOString()) {
+  if (!notificationId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("notification read update");
+  const safeId = sanitizeKey(notificationId);
+  try {
+    await firestore.collection("notifications").doc(safeId).set(
+      {
+        notificationId,
+        isRead: true,
+        readAt,
+        updatedAt: readAt
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`notifications read ${safeId}`, err);
+  }
+}
+async function markAllNotificationsReadInFirebase(notificationIds, readAt = (/* @__PURE__ */ new Date()).toISOString()) {
+  if (!notificationIds.length || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("notifications mark-all-read");
+  try {
+    const batch = firestore.batch();
+    for (const notificationId of notificationIds.slice(0, 400)) {
+      const safeId = sanitizeKey(notificationId);
+      const ref = firestore.collection("notifications").doc(safeId);
+      batch.set(
+        ref,
+        {
+          notificationId,
+          isRead: true,
+          readAt,
+          updatedAt: readAt
+        },
+        { merge: true }
+      );
+    }
+    await batch.commit();
+  } catch (err) {
+    throw formatAdminFirestoreError("notifications/mark-all-read", err);
+  }
+}
+async function syncRewardSettingsToFirebase(settings) {
+  if (!settings || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("rewardSettings write");
+  const safeId = sanitizeKey(settings.settingId || "default");
+  try {
+    await firestore.collection("rewardSettings").doc(safeId).set(
+      {
+        ...settings,
+        settingId: settings.settingId || "default",
+        createdByUid: settings.updatedBy || "SYSTEM",
+        createdAt: settings.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: settings.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardSettings/${safeId}`, err);
+  }
+}
+async function syncScratchCardToFirebase(card) {
+  if (!card?.cardId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("rewardScratchCards write");
+  const safeId = sanitizeKey(card.cardId);
+  try {
+    await firestore.collection("rewardScratchCards").doc(safeId).set(
+      {
+        ...card,
+        createdByUid: card.issuedBy || "SYSTEM",
+        createdAt: card.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: card.updatedAt || card.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardScratchCards/${safeId}`, err);
+  }
+}
+async function syncReferralEarningToFirebase(earning) {
+  if (!earning?.earningId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("rewardReferralEarnings write");
+  const safeId = sanitizeKey(earning.earningId);
+  try {
+    await firestore.collection("rewardReferralEarnings").doc(safeId).set(
+      {
+        ...earning,
+        createdByUid: earning.createdBy || "SYSTEM",
+        createdAt: earning.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAt: earning.updatedAt || earning.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardReferralEarnings/${safeId}`, err);
+  }
+}
+async function syncRewardLedgerEntryToFirebase(entry) {
+  if (!entry?.ledgerId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("rewardLedger write");
+  const safeId = sanitizeKey(entry.ledgerId);
+  try {
+    await firestore.collection("rewardLedger").doc(safeId).set(
+      {
+        ...entry,
+        createdByUid: entry.actorUserId || "SYSTEM",
+        createdAt: entry.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardLedger/${safeId}`, err);
+  }
+}
+async function syncRewardAuditLogToFirebase(audit) {
+  if (!audit?.auditId || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("rewardAuditLogs write");
+  const safeId = sanitizeKey(audit.auditId);
+  try {
+    await firestore.collection("rewardAuditLogs").doc(safeId).set(
+      {
+        ...audit,
+        createdByUid: audit.actorUserId || "SYSTEM",
+        createdAt: audit.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`rewardAuditLogs/${safeId}`, err);
+  }
+}
+async function syncBranchToFirebase(branch, actorUid = "SYSTEM") {
+  if (!branch?.branchCode || isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("branches write");
+  const safeId = sanitizeKey(branch.branchCode);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  try {
+    await firestore.collection("branches").doc(safeId).set(
+      {
+        ...branch,
+        recordId: branch.branchCode,
+        businessId: branch.branchCode,
+        createdByUid: actorUid,
+        createdAt: now,
+        updatedAt: now
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    throw formatAdminFirestoreError(`branches/${safeId}`, err);
+  }
+}
+async function hydrateBranchesFromFirebase(target) {
+  if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  try {
+    const snap = await firestore.collection("branches").get();
+    const map = /* @__PURE__ */ new Map();
+    target.branches.forEach((b) => map.set(b.branchCode, b));
+    snap.forEach((d) => {
+      const data = d.data();
+      const code = String(data.branchCode || d.id || "").trim();
+      if (!code) return;
+      const item = {
+        id: Number(data.id || map.size + 1),
+        branchCode: code,
+        name: String(data.name || code),
+        address: String(data.address || ""),
+        pinCode: String(data.pinCode || ""),
+        isDefault: Boolean(data.isDefault),
+        status: data.status === "inactive" ? "inactive" : "active"
+      };
+      map.set(code, item);
+    });
+    target.branches.splice(0, target.branches.length, ...Array.from(map.values()));
+  } catch (err) {
+    console.error("[Firestore Branches Hydration Error]", formatAdminFirestoreError("branches hydrate", err).message);
+  }
+}
+async function hydrateNotificationsFromFirebase(target) {
+  if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  try {
+    const snap = await firestore.collection("notifications").get();
+    const map = /* @__PURE__ */ new Map();
+    target.notifications.forEach((n) => map.set(n.id, n));
+    snap.forEach((d) => {
+      const data = d.data();
+      const id = Number(data.id || map.size + 1);
+      map.set(id, { ...data, id });
+    });
+    target.notifications.splice(0, target.notifications.length, ...Array.from(map.values()));
+  } catch (err) {
+    console.error("[Firestore Notifications Hydration Error]", formatAdminFirestoreError("notifications hydrate", err).message);
+  }
+}
+async function hydrateRewardsFromFirebase(target) {
+  if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  try {
+    if (target.scratchCards) {
+      const snap = await firestore.collection("rewardScratchCards").get();
+      const map = /* @__PURE__ */ new Map();
+      target.scratchCards.forEach((c) => map.set(c.cardId, c));
+      snap.forEach((d) => {
+        const data = d.data();
+        const id = String(data.cardId || d.id || "").trim();
+        if (!id) return;
+        map.set(id, { ...data, cardId: id });
+      });
+      target.scratchCards.splice(0, target.scratchCards.length, ...Array.from(map.values()));
+    }
+    if (target.referralEarnings) {
+      const snap = await firestore.collection("rewardReferralEarnings").get();
+      const map = /* @__PURE__ */ new Map();
+      target.referralEarnings.forEach((e) => map.set(e.earningId, e));
+      snap.forEach((d) => {
+        const data = d.data();
+        const id = String(data.earningId || d.id || "").trim();
+        if (!id) return;
+        map.set(id, { ...data, earningId: id });
+      });
+      target.referralEarnings.splice(0, target.referralEarnings.length, ...Array.from(map.values()));
+    }
+  } catch (err) {
+    console.error("[Firestore Rewards Hydration Error]", formatAdminFirestoreError("rewards hydrate", err).message);
   }
 }
 
@@ -39330,8 +39576,30 @@ var SecurityStore = class {
     this.otpResendCooldownMs = options.otpResendCooldownMs ?? 30 * 1e3;
     this.maxFailedAttempts = options.maxFailedAttempts ?? 5;
     this.lockDurationMs = options.lockDurationMs ?? 3 * 60 * 1e3;
-    this.seedInitialData();
-    this.ensureCoreUsersIntegrity();
+    this.persistencePath = options.persistencePath ?? process.env.MUN_SECURITY_PERSISTENCE_PATH;
+    if (this.persistencePath && import_node_fs2.default.existsSync(this.persistencePath)) {
+      try {
+        const raw = import_node_fs2.default.readFileSync(this.persistencePath, "utf8");
+        const parsed = JSON.parse(raw);
+        this.hydrateAuthSnapshot(parsed);
+      } catch {
+      }
+    } else {
+      this.seedInitialData();
+      this.ensureCoreUsersIntegrity();
+    }
+  }
+  saveSnapshot() {
+    const p = this.persistencePath || process.env.MUN_SECURITY_PERSISTENCE_PATH;
+    if (!p) return;
+    try {
+      const dir = import_node_path2.default.dirname(p);
+      if (!import_node_fs2.default.existsSync(dir)) {
+        import_node_fs2.default.mkdirSync(dir, { recursive: true });
+      }
+      import_node_fs2.default.writeFileSync(p, JSON.stringify(this.exportAuthSnapshot(), null, 2), "utf8");
+    } catch {
+    }
   }
   resolveSeedAadhaar(envVarName, unsetSentinel) {
     const raw = typeof process !== "undefined" ? String(process.env?.[envVarName] || "") : "";
@@ -39360,6 +39628,7 @@ var SecurityStore = class {
     const adminUser = this.findUserByUserId("MC2627110001");
     if (adminUser) {
       adminUser.userId = "MC2627110001";
+      adminUser.firebaseUid = "Tdzhlv7hycUNYItrcI9G0nAWf112";
       adminUser.isMasterAdmin = true;
       adminUser.fullName = "SARMINA KHATUN";
       adminUser.role = "ADMIN";
@@ -39379,6 +39648,7 @@ var SecurityStore = class {
     const managerUser = this.findUserByUserId("MC2627110002");
     if (managerUser) {
       managerUser.userId = "MC2627110002";
+      managerUser.firebaseUid = "fVhllWK74PaSS8Hr6ZzSltsx0Az2";
       managerUser.isMasterAdmin = false;
       managerUser.fullName = "MAMUN REJA";
       managerUser.role = "MANAGER";
@@ -39399,6 +39669,7 @@ var SecurityStore = class {
       this.users.push({
         id: this.nextUserNumericId++,
         userId: "MC2627110002",
+        firebaseUid: "fVhllWK74PaSS8Hr6ZzSltsx0Az2",
         isMasterAdmin: false,
         fullName: "MAMUN REJA",
         role: "MANAGER",
@@ -39572,7 +39843,7 @@ var SecurityStore = class {
   }
   isMasterAdminUser(user) {
     return Boolean(
-      user.isMasterAdmin || user.userId === "MC2627110001" || user.userId === "MC262711001" || user.userId === "MC-AD-202613-0001"
+      user.isMasterAdmin || user.userId === "MC2627110001" || user.userId === "MC262711001" || user.userId === "MC-AD-202613-0001" || user.firebaseUid === "Tdzhlv7hycUNYItrcI9G0nAWf112" || typeof user.email === "string" && user.email.trim().toLowerCase() === "sarminakhatun482@gmail.com"
     );
   }
   getEffectivePermissions(user) {
@@ -40138,9 +40409,32 @@ var SecurityStore = class {
       notificationCode: `NTF-P2-${String(id).padStart(5, "0")}`,
       ...entry,
       isRead: false,
+      readAt: null,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     this.phase02Notifications.unshift(notif);
+    const recipientUser = this.findUserByUserId(notif.recipientUserId);
+    void syncNotificationToFirebase({
+      id: notif.id,
+      notificationId: notif.notificationCode,
+      customerId: notif.recipientUserId || "SYSTEM",
+      channel: "DASHBOARD",
+      eventKey: notif.triggerType,
+      recipient: notif.recipientUserId,
+      recipientUserId: notif.recipientUserId,
+      recipientUid: recipientUser?.firebaseUid || "",
+      messagePreview: `${notif.title}: ${notif.message}`,
+      consentChecked: true,
+      consentGranted: true,
+      status: "Delivered (Internal)",
+      statusReason: notif.severity,
+      isRead: false,
+      readAt: null,
+      createdBy: "SYSTEM",
+      createdAt: notif.createdAt
+    }).catch((err) => {
+      logSafeFirestoreSyncError(`notifications/${notif.notificationCode}`, err);
+    });
     return notif;
   }
   addSecurityLog(entry) {
@@ -40150,7 +40444,11 @@ var SecurityStore = class {
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     this.securityLogs.unshift(record);
-    void syncSecurityLogToFirebase(record).catch(() => {
+    void syncSecurityLogToFirebase(record).catch((err) => {
+      console.error(
+        "[Firestore Sync Warning] securityLogs write:",
+        err instanceof Error ? err.message : String(err)
+      );
     });
     return record;
   }
@@ -42043,8 +42341,7 @@ function registerAuthRoutes(deps) {
     }
     if (challenge.expiresAt <= Date.now()) {
       store.authChallenges.delete(id);
-      void removeAuthChallengeFromFirebase(id).catch(() => {
-      });
+      trackFirestoreSync(`auth_challenges delete ${id}`, removeAuthChallengeFromFirebase(id));
       apiError2(res, "Authentication challenge timed out. Restart login from Step 1.", 401);
       return null;
     }
@@ -42141,9 +42438,9 @@ function registerAuthRoutes(deps) {
       let user = store.findUserByIdentifier(rawIdentifier);
       if (!user && decodedFb) {
         const fbEmailLower = (decodedFb.email || "").trim().toLowerCase();
-        const isCoreManagerFb = fbEmailLower === CORE_MANAGER_EMAIL && decodedFb.emailVerified === true;
-        const isCoreAdminFb = fbEmailLower === CORE_ADMIN_EMAIL && decodedFb.emailVerified === true;
-        user = (isCoreManagerFb ? store.findUserByUserId("MC2627110002") : void 0) || (isCoreAdminFb ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decodedFb.uid) || (fbEmailLower ? store.findUserByIdentifier(fbEmailLower) : void 0) || (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : void 0);
+        const isCoreManagerFb = (fbEmailLower === CORE_MANAGER_EMAIL || decodedFb.uid === "fVhllWK74PaSS8Hr6ZzSltsx0Az2") && decodedFb.emailVerified === true;
+        const isCoreAdminFb = (fbEmailLower === CORE_ADMIN_EMAIL || decodedFb.uid === "Tdzhlv7hycUNYItrcI9G0nAWf112") && decodedFb.emailVerified === true;
+        user = (isCoreManagerFb ? store.findUserByUserId("MC2627110002") : void 0) || (isCoreAdminFb ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decodedFb.uid) || (decodedFb.uid === "Tdzhlv7hycUNYItrcI9G0nAWf112" ? store.findUserByUserId("MC2627110001") : void 0) || (decodedFb.uid === "fVhllWK74PaSS8Hr6ZzSltsx0Az2" ? store.findUserByUserId("MC2627110002") : void 0) || (fbEmailLower ? store.findUserByIdentifier(fbEmailLower) : void 0) || (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : void 0);
       }
       if (!user && isFreshFirebaseToken && decodedFb && fsDoc?.userId) {
         const cleanIdUpper = rawIdentifier.trim().toUpperCase();
@@ -42301,8 +42598,7 @@ function registerAuthRoutes(deps) {
           }
         }
         persistSecurityState?.();
-        void syncUserRecordToFirebase(user).catch(() => {
-        });
+        trackFirestoreSync(`auth_users/${user.userId}`, syncUserRecordToFirebase(user));
         return apiError2(
           res,
           shouldLock ? "Account temporarily locked after repeated failed attempts." : "Invalid User ID or password.",
@@ -42351,8 +42647,7 @@ function registerAuthRoutes(deps) {
         }
       }
       persistSecurityState?.();
-      void syncUserRecordToFirebase(user).catch(() => {
-      });
+      trackFirestoreSync(`auth_users/${user.userId}`, syncUserRecordToFirebase(user));
       const now = Date.now();
       const userAgentHash = sha256(getDeviceInfo2(req));
       const sealedStep1 = Buffer.from(
@@ -42383,8 +42678,7 @@ function registerAuthRoutes(deps) {
         expiresAt: now + CHALLENGE_TTL_MS
       };
       store.authChallenges.set(challengeId, challenge);
-      void syncAuthChallengeToFirebase(challenge).catch(() => {
-      });
+      trackFirestoreSync(`auth_challenges/${challengeId}`, syncAuthChallengeToFirebase(challenge));
       const captchaCfg = getCaptchaConfig();
       const svgChallenge = issueSvgCaptcha(store);
       return apiSuccess2(
@@ -42557,8 +42851,7 @@ function registerAuthRoutes(deps) {
       });
       const nextChallenge = { ...challenge, id: ch2Id };
       store.authChallenges.set(ch2Id, nextChallenge);
-      void syncAuthChallengeToFirebase(nextChallenge).catch(() => {
-      });
+      trackFirestoreSync(`auth_challenges/${ch2Id}`, syncAuthChallengeToFirebase(nextChallenge));
       phase08Store.recordOtpLog({
         challengeId: ch2Id,
         userId: user.userId,
@@ -42655,8 +42948,7 @@ function registerAuthRoutes(deps) {
         }
         store.revokedTokenHashes.add(sha256(`ch2-used:${authChallenge.id}`));
         store.authChallenges.delete(authChallenge.id);
-        void removeAuthChallengeFromFirebase(authChallenge.id).catch(() => {
-        });
+        trackFirestoreSync(`auth_challenges delete ${authChallenge.id}`, removeAuthChallengeFromFirebase(authChallenge.id));
         const now2 = otpSentAt;
         const otpSaltId = authChallenge.otpSaltId || authChallenge.id;
         authChallenge.otpSaltId = otpSaltId;
@@ -42682,8 +42974,7 @@ function registerAuthRoutes(deps) {
         });
         const updatedChallenge = { ...authChallenge, id: updatedCh2Id };
         store.authChallenges.set(updatedCh2Id, updatedChallenge);
-        void syncAuthChallengeToFirebase(updatedChallenge).catch(() => {
-        });
+        trackFirestoreSync(`auth_challenges/${updatedCh2Id}`, syncAuthChallengeToFirebase(updatedChallenge));
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: "OTP_SENT",
@@ -42877,8 +43168,7 @@ function registerAuthRoutes(deps) {
           deviceInfo: getDeviceInfo2(req),
           summary: `Step 3 SMS OTP failed (${challenge.otpAttempts}/${challenge.otpMaxAttempts}).`
         });
-        void syncAuthChallengeToFirebase(challenge).catch(() => {
-        });
+        trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
         return apiError2(
           res,
           `Invalid SMS OTP. ${Math.max(0, challenge.otpMaxAttempts - challenge.otpAttempts)} attempt(s) remaining.`,
@@ -42894,8 +43184,7 @@ function registerAuthRoutes(deps) {
       challenge.stage = "TOTP";
       store.revokedTokenHashes.add(sha256(`ch2-used:${challenge.id}`));
       store.authChallenges.delete(challenge.id);
-      void removeAuthChallengeFromFirebase(challenge.id).catch(() => {
-      });
+      trackFirestoreSync(`auth_challenges delete ${challenge.id}`, removeAuthChallengeFromFirebase(challenge.id));
       if (otpLog) {
         otpLog.outcome = "VERIFIED";
         otpLog.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -42925,8 +43214,7 @@ function registerAuthRoutes(deps) {
           user.totpSecretEncrypted = encryptTotpSecret(base32Secret);
           user.totpEnabled = false;
           persistSecurityState?.();
-          void syncUserRecordToFirebase(user).catch(() => {
-          });
+          trackFirestoreSync(`users ${user.userId}`, syncUserRecordToFirebase(user));
         }
         const totp = createTotpInstance(user, base32Secret);
         const otpauthUri = totp.toString();
@@ -42952,8 +43240,7 @@ function registerAuthRoutes(deps) {
       });
       const totpChallenge = { ...challenge, id: ch3Id };
       store.authChallenges.set(ch3Id, totpChallenge);
-      void syncAuthChallengeToFirebase(totpChallenge).catch(() => {
-      });
+      trackFirestoreSync(`auth_challenges ${totpChallenge.id}`, syncAuthChallengeToFirebase(totpChallenge));
       return apiSuccess2(
         res,
         {
@@ -43021,8 +43308,7 @@ function registerAuthRoutes(deps) {
             deviceInfo: getDeviceInfo2(req),
             summary: `Invalid TOTP recovery code (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`
           });
-          void syncAuthChallengeToFirebase(challenge).catch(() => {
-          });
+          trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
           return apiError2(
             res,
             `Invalid recovery code. ${Math.max(0, challenge.totpMaxAttempts - challenge.totpAttempts)} attempt(s) remaining.`,
@@ -43063,8 +43349,7 @@ function registerAuthRoutes(deps) {
             deviceInfo: getDeviceInfo2(req),
             summary: `Step 4 Google Authenticator code failed (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`
           });
-          void syncAuthChallengeToFirebase(challenge).catch(() => {
-          });
+          trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
           return apiError2(
             res,
             `Invalid 6-digit Google Authenticator code. ${Math.max(0, challenge.totpMaxAttempts - challenge.totpAttempts)} attempt(s) remaining.`,
@@ -43129,8 +43414,7 @@ function registerAuthRoutes(deps) {
         const oldest = activeUserSessions.shift();
         if (oldest) {
           oldest.status = "REVOKED";
-          void syncSessionRecordToFirebase(oldest).catch(() => {
-          });
+          trackFirestoreSync(`sessions ${oldest.id}`, syncSessionRecordToFirebase(oldest));
         }
       }
       const sessionId = generateToken(12);
@@ -43175,12 +43459,9 @@ function registerAuthRoutes(deps) {
       store.otpStep1Cooldowns.delete(user.userId);
       store.authChallenges.delete(challenge.id);
       persistSecurityState?.();
-      void syncUserRecordToFirebase(user).catch(() => {
-      });
-      void syncSessionRecordToFirebase(session).catch(() => {
-      });
-      void removeAuthChallengeFromFirebase(challenge.id).catch(() => {
-      });
+      trackFirestoreSync(`users ${user.userId}`, syncUserRecordToFirebase(user));
+      trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+      trackFirestoreSync(`auth_challenges delete ${challenge.id}`, removeAuthChallengeFromFirebase(challenge.id));
       setSessionCookies(res, rawToken, csrfToken, ttl);
       store.addSecurityLog({
         actorUserId: user.userId,
@@ -43601,10 +43882,10 @@ function registerAuthRoutes(deps) {
         session.status = "REVOKED";
         store.revokedTokenHashes.add(tokenHashKey);
         if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        void syncSessionRecordToFirebase(session).catch(() => {
-        });
+        trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
       }
     }
+    store.saveSnapshot();
     store.addSecurityLog({
       actorUserId: user.userId,
       eventType: "PASSWORD_RESET",
@@ -43644,7 +43925,11 @@ function registerAuthRoutes(deps) {
       variables: [user.userId],
       fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
       runtimeConfig: phase03Store.getSmsGatewayConfig()
-    }).catch(() => {
+    }).catch((err) => {
+      console.warn(
+        "[Auth Password Change SMS Warning]",
+        err instanceof Error ? err.message : String(err)
+      );
     });
     return apiSuccess2(res, { reset: true }, "Password has been reset. Please sign in.");
   });
@@ -43701,8 +43986,7 @@ function registerAuthRoutes(deps) {
         session.status = "REVOKED";
         store.revokedTokenHashes.add(tokenHashKey);
         if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        void syncSessionRecordToFirebase(session).catch(() => {
-        });
+        trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
       }
     }
     store.addSecurityLog({
@@ -43743,8 +44027,7 @@ function registerAuthRoutes(deps) {
       actor.totpEnabled = false;
       actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       persistSecurityState?.();
-      void syncUserRecordToFirebase(actor).catch(() => {
-      });
+      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
       const totp = createTotpInstance(actor, base32Secret);
       const qrCodeDataUrl = await import_qrcode.default.toDataURL(totp.toString(), { width: 220, margin: 1 });
       return apiSuccess2(res, {
@@ -43792,8 +44075,7 @@ function registerAuthRoutes(deps) {
       actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
       actor.updatedAt = actor.totpEnrolledAt;
       persistSecurityState?.();
-      void syncUserRecordToFirebase(actor).catch(() => {
-      });
+      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "TOTP_ENROLLED",
@@ -43845,8 +44127,7 @@ function registerAuthRoutes(deps) {
       actor.lastTotpStepUsed = currentStep;
       actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       persistSecurityState?.();
-      void syncUserRecordToFirebase(actor).catch(() => {
-      });
+      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
       return apiSuccess2(res, { verified: true }, "Google Authenticator code verified.");
     } catch {
       return apiError2(res, "Unable to verify Google Authenticator code.", 500);
@@ -43868,8 +44149,7 @@ function registerAuthRoutes(deps) {
     actor.recoveryCodeHashes = void 0;
     actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     persistSecurityState?.();
-    void syncUserRecordToFirebase(actor).catch(() => {
-    });
+    trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
     store.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "AUTHENTICATOR_RESET",
@@ -43897,8 +44177,7 @@ function registerAuthRoutes(deps) {
     actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
     actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     persistSecurityState?.();
-    void syncUserRecordToFirebase(actor).catch(() => {
-    });
+    trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
     store.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "TOTP_ENROLLED",
@@ -43941,13 +44220,11 @@ function registerAuthRoutes(deps) {
           store.revokedTokenHashes.add(tokenHashKey);
           if (s2.tokenHash) store.revokedTokenHashes.add(s2.tokenHash);
           revokedCount += 1;
-          void syncSessionRecordToFirebase(s2).catch(() => {
-          });
+          trackFirestoreSync(`sessions ${s2.id}`, syncSessionRecordToFirebase(s2));
         }
       }
       persistSecurityState?.();
-      void syncUserRecordToFirebase(target).catch(() => {
-      });
+      trackFirestoreSync(`users ${target.userId}`, syncUserRecordToFirebase(target));
       store.addSecurityLog({
         actorUserId: actor.userId,
         targetUserId: target.userId,
@@ -44002,8 +44279,7 @@ function registerAuthRoutes(deps) {
     currentSession.status = "REVOKED";
     store.revokedTokenHashes.add(currentSession.tokenHash);
     store.sessions.delete(currentSession.tokenHash);
-    void syncSessionRecordToFirebase(currentSession).catch(() => {
-    });
+    trackFirestoreSync(`sessions ${currentSession.id}`, syncSessionRecordToFirebase(currentSession));
     const rotatedSession = {
       ...currentSession,
       status: "ACTIVE",
@@ -44015,8 +44291,7 @@ function registerAuthRoutes(deps) {
     };
     store.sessions.set(rotatedSession.tokenHash, rotatedSession);
     persistSecurityState?.();
-    void syncSessionRecordToFirebase(rotatedSession).catch(() => {
-    });
+    trackFirestoreSync(`sessions ${rotatedSession.id}`, syncSessionRecordToFirebase(rotatedSession));
     setSessionCookies(res, rotatedRawToken, rotatedCsrf, remainingTtlMs);
     store.addSecurityLog({
       actorUserId: actor.userId,
@@ -44056,8 +44331,7 @@ function registerAuthRoutes(deps) {
     if (session.tokenHash) {
       store.revokedTokenHashes.add(session.tokenHash);
     }
-    void syncSessionRecordToFirebase(session).catch(() => {
-    });
+    trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
     clearSessionCookies(res);
     store.otpStep1Cooldowns.delete(user.userId);
     store.addSecurityLog({
@@ -44326,8 +44600,7 @@ function registerAuthRoutes(deps) {
       };
       store.sessions.set(session.tokenHash, session);
       persistSecurityState?.();
-      void syncSessionRecordToFirebase(session).catch(() => {
-      });
+      trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
       setSessionCookies(res, rawToken, csrfToken, ttl);
       return apiSuccess2(
         res,
@@ -44501,8 +44774,7 @@ function registerAuthRoutes(deps) {
     targetSession.status = "REVOKED";
     store.revokedTokenHashes.add(targetSession.tokenHash);
     persistSecurityState?.();
-    void syncSessionRecordToFirebase(targetSession).catch(() => {
-    });
+    trackFirestoreSync(`auth_sessions/${targetSession.id}`, syncSessionRecordToFirebase(targetSession));
     if (targetSession.id === req.authSession.id) {
       clearSessionCookies(res);
     }
@@ -45992,6 +46264,98 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiOk(res, { restored: true, backupCode: record.backupCode }, "Backup verified and restored.");
     }
   );
+  app.get("/api/branches", requireAuth, (_req, res) => {
+    return apiOk(res, p3.branches);
+  });
+  app.post("/api/branches", requireAuth, requireAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const rawCode = sanitizeText(String(req.body?.branchCode || "")).toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+    const name = sanitizeText(String(req.body?.name || "")).slice(0, 120);
+    const address = sanitizeText(String(req.body?.address || "")).slice(0, 240);
+    const pinCode = sanitizeText(String(req.body?.pinCode || "")).slice(0, 12);
+    const status = req.body?.status === "inactive" ? "inactive" : "active";
+    if (!rawCode || !name) {
+      return apiFail(res, "Branch code and branch name are required.", 422);
+    }
+    if (p3.branches.some((b) => b.branchCode === rawCode)) {
+      return apiFail(res, `Branch code ${rawCode} already exists.`, 409);
+    }
+    const created = {
+      id: p3.branches.reduce((max, b) => Math.max(max, Number(b.id) || 0), 0) + 1,
+      branchCode: rawCode,
+      name,
+      address,
+      pinCode,
+      isDefault: Boolean(req.body?.isDefault),
+      status
+    };
+    p3.branches.push(created);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `branches/${created.branchCode}`,
+        () => syncBranchToFirebase(created, actor.firebaseUid || actor.userId)
+      );
+    } catch (err) {
+      p3.branches = p3.branches.filter((b) => b.branchCode !== created.branchCode);
+      logSafeFirestoreSyncError(`POST /api/branches/${created.branchCode}`, err);
+      return apiFail(res, "Failed to persist branch to Firestore.", 503);
+    }
+    p3.addHistory({
+      settingModule: "Branches & Counters",
+      settingName: `Branch ${created.branchCode}`,
+      oldValue: "None",
+      newValue: `${created.name} (${created.status})`,
+      changeReason: "Branch created",
+      changedBy: actor.userId,
+      approvedBy: actor.userId
+    });
+    persistSecurityState?.();
+    return apiOk(res, created, `Branch ${created.branchCode} created.`, 201);
+  });
+  app.put("/api/branches/:branchCode", requireAuth, requireAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const branchCode = sanitizeText(String(req.params.branchCode || "")).toUpperCase();
+    const target = p3.branches.find((b) => b.branchCode === branchCode);
+    if (!target) {
+      return apiFail(res, "Branch not found.", 404);
+    }
+    const prevSnapshot = { ...target };
+    if (req.body?.name !== void 0) {
+      const cleanedName = sanitizeText(String(req.body.name || "")).slice(0, 120);
+      if (!cleanedName) return apiFail(res, "Branch name cannot be empty.", 422);
+      target.name = cleanedName;
+    }
+    if (req.body?.address !== void 0) {
+      target.address = sanitizeText(String(req.body.address || "")).slice(0, 240);
+    }
+    if (req.body?.pinCode !== void 0) {
+      target.pinCode = sanitizeText(String(req.body.pinCode || "")).slice(0, 12);
+    }
+    if (req.body?.status === "active" || req.body?.status === "inactive") {
+      target.status = req.body.status;
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `branches/${target.branchCode}`,
+        () => syncBranchToFirebase(target, actor.firebaseUid || actor.userId)
+      );
+    } catch (err) {
+      Object.assign(target, prevSnapshot);
+      logSafeFirestoreSyncError(`PUT /api/branches/${target.branchCode}`, err);
+      return apiFail(res, "Failed to update branch in Firestore.", 503);
+    }
+    p3.addHistory({
+      settingModule: "Branches & Counters",
+      settingName: `Branch ${target.branchCode}`,
+      oldValue: `${prevSnapshot.name} (${prevSnapshot.status})`,
+      newValue: `${target.name} (${target.status})`,
+      changeReason: "Branch updated",
+      changedBy: actor.userId,
+      approvedBy: actor.userId
+    });
+    persistSecurityState?.();
+    return apiOk(res, target, `Branch ${target.branchCode} updated.`);
+  });
   app.post("/api/counters", requireAuth, requireAdmin, (req, res) => {
     const { counterCode, name, assignedUserId } = req.body ?? {};
     if (!counterCode || !name) {
@@ -46420,8 +46784,8 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
 
 // server/erpRoutes.ts
 var import_node_crypto8 = __toESM(require("node:crypto"), 1);
-var import_node_fs2 = __toESM(require("node:fs"), 1);
-var import_node_path2 = __toESM(require("node:path"), 1);
+var import_node_fs3 = __toESM(require("node:fs"), 1);
+var import_node_path3 = __toESM(require("node:path"), 1);
 
 // shared/billingDiscount.ts
 function roundCurrency2(amount) {
@@ -46468,6 +46832,22 @@ function calculateDiscountedBilling(input) {
 var import_node_crypto7 = __toESM(require("node:crypto"), 1);
 function round2(n) {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
+}
+function resolveCustomerFirebaseUid(erp, customerId) {
+  const customer = erp.customers.find((c) => c.customerId === customerId && !c.deletedAt);
+  if (customer?.portalUid && customer.portalUid.trim()) {
+    return customer.portalUid.trim();
+  }
+  const normMob = String(customer?.mobile || "").replace(/\D/g, "").slice(-10);
+  const users = erp.securityStore?.users || [];
+  const matchedUser = users.find((u) => {
+    if (u.userId === customer?.portalUid || u.userId === customerId) return true;
+    if (normMob && u.role === "CUSTOMER") {
+      return String(u.mobile || "").replace(/\D/g, "").slice(-10) === normMob;
+    }
+    return false;
+  });
+  return matchedUser?.firebaseUid?.trim() || "";
 }
 function getTodayIstDateStr(date = /* @__PURE__ */ new Date()) {
   try {
@@ -46571,16 +46951,20 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
     const expMs = Date.parse(card.expiresAt);
     if (!Number.isFinite(expMs) || expMs > nowMs) continue;
     const remaining = round2(Math.max(0, card.remainingAmount));
+    const ownerUid = card.customerUid || resolveCustomerFirebaseUid(erp, card.customerId);
+    if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
     card.status = "EXPIRED";
+    let createdExpiryLedger = null;
     if (card.outcome === "WON" && remaining > 0) {
       card.redemptionStatus = "EXPIRED";
       const idemKey = `EXPIRY:${card.cardId}`;
       if (!erp.rewardLedger.some((e) => e.idempotencyKey === idemKey)) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(Math.max(0, currentBal - remaining));
-        erp.rewardLedger.unshift({
+        createdExpiryLedger = {
           ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
+          ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
           entryType: "EXPIRY",
           amount: remaining,
@@ -46597,12 +46981,20 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
           actorUserId,
           idempotencyKey: idemKey,
           createdAt: nowIso
-        });
+        };
+        erp.rewardLedger.unshift(createdExpiryLedger);
       }
       expiredCount += 1;
     } else if (card.outcome === "CONSOLATION") {
       card.redemptionStatus = "NONE";
     }
+    trackFirestoreSync(
+      `reward card expiry ${card.cardId}`,
+      Promise.all([
+        syncScratchCardToFirebase(card),
+        createdExpiryLedger ? syncRewardLedgerEntryToFirebase(createdExpiryLedger) : Promise.resolve()
+      ])
+    );
   }
   return expiredCount;
 }
@@ -46828,7 +47220,7 @@ function previewInvoiceRewards(erp, params) {
   };
 }
 async function redeemRewardsForInvoice(erp, params) {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const idemScratch = `REDEEM-SCRATCH:${params.invoiceRef}`;
     const idemReferral = `REDEEM-REFERRAL:${params.invoiceRef}`;
     const existingScratch = erp.rewardLedger.find((e) => e.idempotencyKey === idemScratch);
@@ -46842,8 +47234,11 @@ async function redeemRewardsForInvoice(erp, params) {
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     expireDueScratchCardsForCustomer(erp, params.customerId, nowIso, params.actorUserId);
+    const ownerUid = resolveCustomerFirebaseUid(erp, params.customerId);
     const targetScratch = round2(Math.max(0, params.scratchDiscountAmount));
     const targetReferral = round2(Math.max(0, params.referralDiscountAmount));
+    const touchedCards = [];
+    const createdLedgerEntries = [];
     let scratchRedeemed = 0;
     if (targetScratch > 0) {
       const availableScratch = getCustomerAvailableScratchBalance(erp, params.customerId, nowIso);
@@ -46860,6 +47255,13 @@ async function redeemRewardsForInvoice(erp, params) {
         if (remainingNeed <= 0) break;
         const deduct = round2(Math.min(remainingNeed, card.remainingAmount));
         if (deduct <= 0) continue;
+        touchedCards.push({
+          card,
+          prevRedeemed: card.redeemedAmount,
+          prevRemaining: card.remainingAmount,
+          prevRedemptionStatus: card.redemptionStatus
+        });
+        if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
         card.redeemedAmount = round2(card.redeemedAmount + deduct);
         card.remainingAmount = round2(Math.max(0, card.remainingAmount - deduct));
         card.redemptionStatus = card.remainingAmount <= 0 ? "REDEEMED" : "PARTIALLY_REDEEMED";
@@ -46869,9 +47271,10 @@ async function redeemRewardsForInvoice(erp, params) {
       if (scratchRedeemed > 0) {
         const currBal = getWalletBalanceFromLedger(erp, params.customerId, "SCRATCH");
         const balAfter = round2(Math.max(0, currBal - scratchRedeemed));
-        erp.rewardLedger.unshift({
+        const ledgerEntry = {
           ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: params.customerId,
+          ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
           entryType: "REDEEM",
           amount: scratchRedeemed,
@@ -46885,22 +47288,34 @@ async function redeemRewardsForInvoice(erp, params) {
           actorUserId: params.actorUserId,
           idempotencyKey: idemScratch,
           createdAt: nowIso
-        });
+        };
+        erp.rewardLedger.unshift(ledgerEntry);
+        createdLedgerEntries.push(ledgerEntry);
       }
     }
     let referralRedeemed = 0;
     if (targetReferral > 0) {
       const availableReferral = getCustomerAvailableReferralBalance(erp, params.customerId);
       if (targetReferral > availableReferral + 9e-3) {
+        for (const t of touchedCards) {
+          t.card.redeemedAmount = t.prevRedeemed;
+          t.card.remainingAmount = t.prevRemaining;
+          t.card.redemptionStatus = t.prevRedemptionStatus;
+        }
+        for (const le of createdLedgerEntries) {
+          const idx = erp.rewardLedger.indexOf(le);
+          if (idx >= 0) erp.rewardLedger.splice(idx, 1);
+        }
         throw new Error(
           `Insufficient Referral Reward balance (available \u20B9${availableReferral}, required \u20B9${targetReferral}).`
         );
       }
       referralRedeemed = targetReferral;
       const balAfter = round2(Math.max(0, availableReferral - referralRedeemed));
-      erp.rewardLedger.unshift({
+      const refEntry = {
         ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: params.customerId,
+        ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: "REFERRAL",
         entryType: "REDEEM",
         amount: referralRedeemed,
@@ -46914,7 +47329,29 @@ async function redeemRewardsForInvoice(erp, params) {
         actorUserId: params.actorUserId,
         idempotencyKey: idemReferral,
         createdAt: nowIso
-      });
+      };
+      erp.rewardLedger.unshift(refEntry);
+      createdLedgerEntries.push(refEntry);
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "rewards redeem invoice",
+        () => Promise.all([
+          ...touchedCards.map((t) => syncScratchCardToFirebase(t.card)),
+          ...createdLedgerEntries.map((le) => syncRewardLedgerEntryToFirebase(le))
+        ])
+      );
+    } catch (err) {
+      for (const t of touchedCards) {
+        t.card.redeemedAmount = t.prevRedeemed;
+        t.card.remainingAmount = t.prevRemaining;
+        t.card.redemptionStatus = t.prevRedemptionStatus;
+      }
+      for (const le of createdLedgerEntries) {
+        const idx = erp.rewardLedger.indexOf(le);
+        if (idx >= 0) erp.rewardLedger.splice(idx, 1);
+      }
+      throw err;
     }
     return {
       alreadyRedeemed: false,
@@ -46951,7 +47388,7 @@ function getDailyScratchPoolStats(erp, campaignDate = getTodayIstDateStr()) {
   };
 }
 async function issueScratchCardForInvoice(erp, params) {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const idemKey = `SCRATCH-CARD:${params.invoiceRef}`;
     const existing = erp.scratchCards.find((c) => c.idempotencyKey === idemKey);
     if (existing) {
@@ -46980,6 +47417,7 @@ async function issueScratchCardForInvoice(erp, params) {
     if (!customer) {
       return { card: null, alreadyIssued: false, skippedReason: "Customer not found." };
     }
+    const ownerUid = resolveCustomerFirebaseUid(erp, customer.customerId);
     const stats = getDailyScratchPoolStats(erp, campaignDate);
     const remainingPrizes = [];
     for (const ts of stats.tierStats) {
@@ -47011,6 +47449,7 @@ async function issueScratchCardForInvoice(erp, params) {
     const card = {
       cardId,
       customerId: customer.customerId,
+      ...ownerUid ? { customerUid: ownerUid } : {},
       customerName: customer.fullName,
       invoiceNo: params.invoiceNo,
       applicationNo: params.applicationNo,
@@ -47031,11 +47470,21 @@ async function issueScratchCardForInvoice(erp, params) {
       idempotencyKey: idemKey
     };
     erp.scratchCards.unshift(card);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `rewardScratchCards/${card.cardId}`,
+        () => syncScratchCardToFirebase(card)
+      );
+    } catch (err) {
+      const idx = erp.scratchCards.indexOf(card);
+      if (idx >= 0) erp.scratchCards.splice(idx, 1);
+      throw err;
+    }
     return { card, alreadyIssued: false };
   });
 }
 async function revealScratchCard(erp, cardId, actorUserId) {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const card = erp.scratchCards.find((c) => c.cardId === cardId);
     if (!card) {
       throw new Error("Scratch card not found.");
@@ -47051,16 +47500,22 @@ async function revealScratchCard(erp, cardId, actorUserId) {
     if (card.status === "SCRATCHED") {
       return { card, newlyScratched: false };
     }
+    const prevStatus = card.status;
+    const prevScratchedAt = card.scratchedAt;
+    const ownerUid = card.customerUid || resolveCustomerFirebaseUid(erp, card.customerId);
+    if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
     card.status = "SCRATCHED";
     card.scratchedAt = nowIso;
+    let createdLedger = null;
     if (card.outcome === "WON" && card.prizeAmount > 0) {
       const idemKey = `EARN-SCRATCH:${card.cardId}`;
       if (!erp.rewardLedger.some((e) => e.idempotencyKey === idemKey)) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(currentBal + card.prizeAmount);
-        erp.rewardLedger.unshift({
+        createdLedger = {
           ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
+          ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
           entryType: "EARN",
           amount: card.prizeAmount,
@@ -47077,14 +47532,32 @@ async function revealScratchCard(erp, cardId, actorUserId) {
           actorUserId,
           idempotencyKey: idemKey,
           createdAt: nowIso
-        });
+        };
+        erp.rewardLedger.unshift(createdLedger);
       }
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `revealScratchCard/${card.cardId}`,
+        () => Promise.all([
+          syncScratchCardToFirebase(card),
+          createdLedger ? syncRewardLedgerEntryToFirebase(createdLedger) : Promise.resolve()
+        ])
+      );
+    } catch (err) {
+      card.status = prevStatus;
+      card.scratchedAt = prevScratchedAt;
+      if (createdLedger) {
+        const idx = erp.rewardLedger.indexOf(createdLedger);
+        if (idx >= 0) erp.rewardLedger.splice(idx, 1);
+      }
+      throw err;
     }
     return { card, newlyScratched: true };
   });
 }
 async function creditReferralIncomeForInvoice(erp, params) {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const idemKey = `REFERRAL-EARN:${params.invoiceRef}`;
     const existing = erp.referralEarnings.find((r) => r.idempotencyKey === idemKey);
     if (existing) {
@@ -47135,9 +47608,11 @@ async function creditReferralIncomeForInvoice(erp, params) {
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const referrerUid = resolveCustomerFirebaseUid(erp, referrer.customerId);
     const earning = {
       earningId,
       referrerCustomerId: referrer.customerId,
+      ...referrerUid ? { referrerUid, customerUid: referrerUid } : {},
       referredCustomerId: referredCustomer.customerId,
       referredCustomerName: referredCustomer.fullName,
       applicationNo: params.applicationNo,
@@ -47157,9 +47632,10 @@ async function creditReferralIncomeForInvoice(erp, params) {
     erp.referralEarnings.unshift(earning);
     const prevBal = getWalletBalanceFromLedger(erp, referrer.customerId, "REFERRAL");
     const nextBal = round2(prevBal + earnedAmount);
-    erp.rewardLedger.unshift({
+    const ledgerEntry = {
       ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: referrer.customerId,
+      ...referrerUid ? { customerUid: referrerUid } : {},
       walletType: "REFERRAL",
       entryType: "EARN",
       amount: earnedAmount,
@@ -47174,16 +47650,35 @@ async function creditReferralIncomeForInvoice(erp, params) {
       actorUserId: params.actorUserId,
       idempotencyKey: `LED-REF-EARN:${params.invoiceRef}`,
       createdAt: nowIso
-    });
+    };
+    erp.rewardLedger.unshift(ledgerEntry);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `rewardReferralEarnings/${earning.earningId}`,
+        () => Promise.all([
+          syncReferralEarningToFirebase(earning),
+          syncRewardLedgerEntryToFirebase(ledgerEntry)
+        ])
+      );
+    } catch (err) {
+      const eIdx = erp.referralEarnings.indexOf(earning);
+      if (eIdx >= 0) erp.referralEarnings.splice(eIdx, 1);
+      const lIdx = erp.rewardLedger.indexOf(ledgerEntry);
+      if (lIdx >= 0) erp.rewardLedger.splice(lIdx, 1);
+      throw err;
+    }
     return { earning, alreadyCredited: false };
   });
 }
 async function reverseRewardsForInvoice(erp, params) {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     let reversedRedemptions = 0;
     let reversedReferralEarnings = 0;
     let reversedCards = 0;
+    const touchedCards = [];
+    const touchedEarnings = [];
+    const createdLedgerEntries = [];
     const redeemEntries = erp.rewardLedger.filter(
       (e) => e.entryType === "REDEEM" && (e.sourceRef === params.invoiceRef || e.applicationNo === params.invoiceRef || e.invoiceNo === params.invoiceRef) && e.status !== "REVERSED"
     );
@@ -47192,6 +47687,7 @@ async function reverseRewardsForInvoice(erp, params) {
       if (erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) continue;
       const revAmount = round2(Math.abs(entry.signedAmount));
       if (revAmount <= 0) continue;
+      const ownerUid = entry.customerUid || resolveCustomerFirebaseUid(erp, entry.customerId);
       if (entry.walletType === "SCRATCH") {
         let left = revAmount;
         const candidateCards = erp.scratchCards.filter((c) => c.customerId === entry.customerId && c.outcome === "WON" && c.redeemedAmount > 0 && c.status !== "REVERSED").sort((a, b) => Date.parse(b.expiresAt) - Date.parse(a.expiresAt));
@@ -47201,13 +47697,16 @@ async function reverseRewardsForInvoice(erp, params) {
           card.redeemedAmount = round2(card.redeemedAmount - restore);
           card.remainingAmount = round2(card.remainingAmount + restore);
           card.redemptionStatus = Date.parse(card.expiresAt) <= Date.parse(nowIso) ? "EXPIRED" : card.redeemedAmount > 0 ? "PARTIALLY_REDEEMED" : "AVAILABLE";
+          if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
+          touchedCards.push(card);
           left = round2(left - restore);
         }
       }
       const currBal = getWalletBalanceFromLedger(erp, entry.customerId, entry.walletType);
-      erp.rewardLedger.unshift({
+      const revLedger = {
         ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: entry.customerId,
+        ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: entry.walletType,
         entryType: "REVERSAL",
         amount: revAmount,
@@ -47221,7 +47720,9 @@ async function reverseRewardsForInvoice(erp, params) {
         actorUserId: params.actorUserId,
         idempotencyKey: idemKey,
         createdAt: nowIso
-      });
+      };
+      erp.rewardLedger.unshift(revLedger);
+      createdLedgerEntries.push(revLedger);
       reversedRedemptions = round2(reversedRedemptions + revAmount);
     }
     const refEarnings = erp.referralEarnings.filter(
@@ -47230,12 +47731,19 @@ async function reverseRewardsForInvoice(erp, params) {
     for (const earning of refEarnings) {
       const idemKey = `REFERRAL-REV:${earning.earningId}`;
       if (erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) continue;
+      const referrerUid = earning.referrerUid || resolveCustomerFirebaseUid(erp, earning.referrerCustomerId);
       earning.status = "REVERSED";
+      if (referrerUid && !earning.referrerUid) {
+        earning.referrerUid = referrerUid;
+        earning.customerUid = referrerUid;
+      }
+      touchedEarnings.push(earning);
       const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
       const nextBal = round2(Math.max(0, currBal - earning.earnedAmount));
-      erp.rewardLedger.unshift({
+      const revLedger = {
         ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: earning.referrerCustomerId,
+        ...referrerUid ? { customerUid: referrerUid } : {},
         walletType: "REFERRAL",
         entryType: "REVERSAL",
         amount: earning.earnedAmount,
@@ -47250,7 +47758,9 @@ async function reverseRewardsForInvoice(erp, params) {
         actorUserId: params.actorUserId,
         idempotencyKey: idemKey,
         createdAt: nowIso
-      });
+      };
+      erp.rewardLedger.unshift(revLedger);
+      createdLedgerEntries.push(revLedger);
       reversedReferralEarnings = round2(reversedReferralEarnings + earning.earnedAmount);
     }
     const issuedCards = erp.scratchCards.filter(
@@ -47259,16 +47769,20 @@ async function reverseRewardsForInvoice(erp, params) {
     for (const card of issuedCards) {
       const prevStatus = card.status;
       const revAmt = round2(card.remainingAmount);
+      const ownerUid = card.customerUid || resolveCustomerFirebaseUid(erp, card.customerId);
+      if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
       card.status = "REVERSED";
       card.redemptionStatus = "REVERSED";
       card.remainingAmount = 0;
+      touchedCards.push(card);
       if (prevStatus === "SCRATCHED" && card.outcome === "WON" && revAmt > 0) {
         const idemKey = `SCRATCH-CARD-REV:${card.cardId}`;
         if (!erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) {
           const currBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
-          erp.rewardLedger.unshift({
+          const revLedger = {
             ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
             customerId: card.customerId,
+            ...ownerUid ? { customerUid: ownerUid } : {},
             walletType: "SCRATCH",
             entryType: "REVERSAL",
             amount: revAmt,
@@ -47283,11 +47797,21 @@ async function reverseRewardsForInvoice(erp, params) {
             actorUserId: params.actorUserId,
             idempotencyKey: idemKey,
             createdAt: nowIso
-          });
+          };
+          erp.rewardLedger.unshift(revLedger);
+          createdLedgerEntries.push(revLedger);
         }
       }
       reversedCards += 1;
     }
+    await assertRequiredAdminFirestoreWrite(
+      `rewards reversal ${params.invoiceRef}`,
+      () => Promise.all([
+        ...touchedCards.map((c) => syncScratchCardToFirebase(c)),
+        ...touchedEarnings.map((e) => syncReferralEarningToFirebase(e)),
+        ...createdLedgerEntries.map((l) => syncRewardLedgerEntryToFirebase(l))
+      ])
+    );
     return {
       reversedRedemptions,
       reversedReferralEarnings,
@@ -47296,7 +47820,7 @@ async function reverseRewardsForInvoice(erp, params) {
   });
 }
 async function updateRewardCampaignSettings(erp, input, actorUserId) {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const prev = erp.rewardCampaignSettings;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const dailyPoolAmount = input.dailyPoolAmount !== void 0 ? round2(Number(input.dailyPoolAmount)) : prev.dailyPoolAmount;
@@ -47349,6 +47873,8 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
     );
     const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`;
     let lifetimeAdjustmentSummary;
+    const touchedEarnings = [];
+    const createdAdjLedger = [];
     if (rateChanged && referralRatePolicy === "LIFETIME_RECALCULATION") {
       let affectedEarnings = 0;
       let totalAdjustmentDelta = 0;
@@ -47366,11 +47892,23 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
         );
         const delta = round2(newAmt - earning.earnedAmount);
         if (Math.abs(delta) < 0.01) continue;
+        const referrerUid = earning.referrerUid || resolveCustomerFirebaseUid(erp, earning.referrerCustomerId);
+        if (referrerUid && !earning.referrerUid) {
+          earning.referrerUid = referrerUid;
+          earning.customerUid = referrerUid;
+        }
+        touchedEarnings.push({
+          earning,
+          prevAmt: earning.earnedAmount,
+          prevType: earning.rateType,
+          prevVal: earning.rateValue
+        });
         const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
         const nextBal = round2(Math.max(0, currBal + delta));
-        erp.rewardLedger.unshift({
+        const adjEntry = {
           ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: earning.referrerCustomerId,
+          ...referrerUid ? { customerUid: referrerUid } : {},
           walletType: "REFERRAL",
           entryType: "ADJUSTMENT",
           amount: Math.abs(delta),
@@ -47385,7 +47923,9 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
           actorUserId,
           idempotencyKey: `LIFETIME-ADJ:${auditId}:${earning.earningId}`,
           createdAt: nowIso
-        });
+        };
+        erp.rewardLedger.unshift(adjEntry);
+        createdAdjLedger.push(adjEntry);
         earning.earnedAmount = newAmt;
         earning.rateType = updated.referralRateType;
         earning.rateValue = updated.referralRateValue;
@@ -47414,6 +47954,31 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
       createdAt: nowIso
     };
     erp.campaignAuditLogs.unshift(auditRecord);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "rewardSettings/default",
+        () => Promise.all([
+          syncRewardSettingsToFirebase(updated),
+          syncRewardAuditLogToFirebase(auditRecord),
+          ...touchedEarnings.map((t) => syncReferralEarningToFirebase(t.earning)),
+          ...createdAdjLedger.map((l) => syncRewardLedgerEntryToFirebase(l))
+        ])
+      );
+    } catch (err) {
+      erp.rewardCampaignSettings = prev;
+      const aIdx = erp.campaignAuditLogs.indexOf(auditRecord);
+      if (aIdx >= 0) erp.campaignAuditLogs.splice(aIdx, 1);
+      for (const t of touchedEarnings) {
+        t.earning.earnedAmount = t.prevAmt;
+        t.earning.rateType = t.prevType;
+        t.earning.rateValue = t.prevVal;
+      }
+      for (const l of createdAdjLedger) {
+        const lIdx = erp.rewardLedger.indexOf(l);
+        if (lIdx >= 0) erp.rewardLedger.splice(lIdx, 1);
+      }
+      throw err;
+    }
     return {
       settings: updated,
       auditRecord,
@@ -47422,9 +47987,10 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
   });
 }
 async function manualAdjustCustomerWallet(erp, params) {
-  return erp.runRewardAtomic(() => {
+  return erp.runRewardAtomic(async () => {
     const customer = erp.customers.find((c) => c.customerId === params.customerId && !c.deletedAt);
     if (!customer) throw new Error("Customer not found.");
+    const ownerUid = resolveCustomerFirebaseUid(erp, customer.customerId);
     const amount = round2(Number(params.amount));
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Adjustment amount must be greater than zero.");
@@ -47435,6 +48001,8 @@ async function manualAdjustCustomerWallet(erp, params) {
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const signedAmount = params.direction === "CREDIT" ? amount : -amount;
+    let createdCard = null;
+    const touchedCards = [];
     if (params.walletType === "SCRATCH") {
       const currScratch = getCustomerAvailableScratchBalance(erp, customer.customerId, nowIso);
       if (params.direction === "DEBIT" && amount > currScratch + 1e-3) {
@@ -47442,9 +48010,10 @@ async function manualAdjustCustomerWallet(erp, params) {
       }
       if (params.direction === "CREDIT") {
         const expAt = addDaysToIsoTimestamp(nowIso, erp.rewardCampaignSettings.scratchExpiryDays || 30);
-        erp.scratchCards.unshift({
+        createdCard = {
           cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`,
           customerId: customer.customerId,
+          ...ownerUid ? { customerUid: ownerUid } : {},
           customerName: customer.fullName,
           serviceName: "Admin Reward Adjustment",
           campaignDate: getTodayIstDateStr(),
@@ -47459,7 +48028,8 @@ async function manualAdjustCustomerWallet(erp, params) {
           scratchedAt: nowIso,
           expiresAt: expAt,
           idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto7.default.randomBytes(4).toString("hex")}`
-        });
+        };
+        erp.scratchCards.unshift(createdCard);
       } else {
         let left = amount;
         const activeCards = erp.scratchCards.filter(
@@ -47468,6 +48038,13 @@ async function manualAdjustCustomerWallet(erp, params) {
         for (const card of activeCards) {
           if (left <= 0) break;
           const take = round2(Math.min(left, card.remainingAmount));
+          touchedCards.push({
+            card,
+            prevRem: card.remainingAmount,
+            prevRed: card.redeemedAmount,
+            prevSt: card.redemptionStatus
+          });
+          if (ownerUid && !card.customerUid) card.customerUid = ownerUid;
           card.remainingAmount = round2(card.remainingAmount - take);
           card.redeemedAmount = round2(card.redeemedAmount + take);
           card.redemptionStatus = card.remainingAmount <= 0 ? "REDEEMED" : "PARTIALLY_REDEEMED";
@@ -47485,6 +48062,7 @@ async function manualAdjustCustomerWallet(erp, params) {
     const entry = {
       ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: customer.customerId,
+      ...ownerUid ? { customerUid: ownerUid } : {},
       walletType: params.walletType,
       entryType: "ADJUSTMENT",
       amount,
@@ -47497,7 +48075,7 @@ async function manualAdjustCustomerWallet(erp, params) {
       createdAt: nowIso
     };
     erp.rewardLedger.unshift(entry);
-    erp.campaignAuditLogs.unshift({
+    const auditLog = {
       auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`,
       changeType: "WALLET_ADJUSTMENT",
       targetCustomerId: customer.customerId,
@@ -47506,7 +48084,34 @@ async function manualAdjustCustomerWallet(erp, params) {
       reason,
       actorUserId: params.actorUserId,
       createdAt: nowIso
-    });
+    };
+    erp.campaignAuditLogs.unshift(auditLog);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `manualRewardAdjust/${entry.ledgerId}`,
+        () => Promise.all([
+          createdCard ? syncScratchCardToFirebase(createdCard) : Promise.resolve(),
+          ...touchedCards.map((t) => syncScratchCardToFirebase(t.card)),
+          syncRewardLedgerEntryToFirebase(entry),
+          syncRewardAuditLogToFirebase(auditLog)
+        ])
+      );
+    } catch (err) {
+      if (createdCard) {
+        const cIdx = erp.scratchCards.indexOf(createdCard);
+        if (cIdx >= 0) erp.scratchCards.splice(cIdx, 1);
+      }
+      for (const t of touchedCards) {
+        t.card.remainingAmount = t.prevRem;
+        t.card.redeemedAmount = t.prevRed;
+        t.card.redemptionStatus = t.prevSt;
+      }
+      const lIdx = erp.rewardLedger.indexOf(entry);
+      if (lIdx >= 0) erp.rewardLedger.splice(lIdx, 1);
+      const aIdx = erp.campaignAuditLogs.indexOf(auditLog);
+      if (aIdx >= 0) erp.campaignAuditLogs.splice(aIdx, 1);
+      throw err;
+    }
     return entry;
   });
 }
@@ -47724,20 +48329,7 @@ function isSafeRemoteHttpsUrl(val) {
   const trimmed = val.trim();
   if (!trimmed) return false;
   if (/^(blob:|javascript:|data:|vbscript:)/i.test(trimmed)) return false;
-  return /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(trimmed);
-}
-function resolveLocalUploadsDir() {
-  const custom = process.env.MUN_UPLOADS_DIR?.trim();
-  const preferred = custom ? import_node_path2.default.resolve(custom) : import_node_path2.default.resolve(process.cwd(), "storage", "uploads");
-  try {
-    import_node_fs2.default.mkdirSync(preferred, { recursive: true });
-    import_node_fs2.default.accessSync(preferred, import_node_fs2.default.constants.W_OK);
-    return preferred;
-  } catch {
-    const tmpDir = "/tmp/mun-erp-uploads";
-    import_node_fs2.default.mkdirSync(tmpDir, { recursive: true });
-    return tmpDir;
-  }
+  return /^https:\/\/[^\s]+$/i.test(trimmed);
 }
 function round22(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
@@ -47757,7 +48349,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     } = params;
     if (!customer) return;
     if (includeDashboard) {
-      erp.dispatchNotification({
+      const dispatch = erp.dispatchNotification({
         customer,
         applicationNo,
         channel: "DASHBOARD",
@@ -47766,6 +48358,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         messagePreview: `Receipt ${receiptNo} issued for \u20B9${amount} (${paymentMethod}) against ${applicationNo}.`,
         actorUserId
       });
+      trackFirestoreSync("notifications/payment", syncNotificationToFirebase(dispatch));
     }
     if (verificationStatus === "Confirmed" && (customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted || customer.consents.find((c) => c.category === "PAYMENT_REMINDER_CONSENT")?.granted) && customer.mobile) {
       void sendFast2SmsTemplateMessage({
@@ -47774,7 +48367,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         variables: [String(amount), receiptNo, applicationNo],
         fallbackText: `MUN COMPUTER: Payment of Rs.${amount} received (${receiptNo}) for ${applicationNo}.`,
         runtimeConfig: erp.phase03Store.getSmsGatewayConfig()
-      }).catch(() => {
+      }).catch((err) => {
+        console.warn("[Fast2SMS Payment Notice Warning]", err instanceof Error ? err.message : String(err));
       });
     }
   };
@@ -48431,8 +49025,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       updatedAt: now
     };
     erp.customers.unshift(newCustomer);
-    void syncErpCustomerToFirebase(newCustomer).catch(() => {
-    });
+    trackFirestoreSync("erp_customers/create", syncErpCustomerToFirebase(newCustomer));
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -49684,7 +50277,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           const batch = firestore.batch();
           snap.forEach((d) => batch.delete(d.ref));
           await batch.commit();
-        } catch {
+        } catch (cleanupErr) {
+          console.warn(
+            "[Catalog Sync Warning] Failed to clear deleted_services:",
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+          );
         }
       }
     }
@@ -50480,8 +51077,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const removed = erp.services.splice(idx, 1)[0];
     erp.deletedServiceIds.add(removed.serviceId);
     erp.deletedServiceCodes.add(removed.serviceCode);
-    void syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode).catch(() => {
-    });
+    trackFirestoreSync(
+      "deleted_services/create",
+      syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode)
+    );
     const p3Idx = p3.serviceRates.findIndex((r) => r.serviceCode === removed.serviceCode || r.serviceName === removed.name);
     if (p3Idx !== -1) {
       p3.serviceRates.splice(p3Idx, 1);
@@ -50813,7 +51412,14 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         });
         return fail(res, `Forbidden: ${svcPerm.reason}`, 403);
       }
-      const effectiveUnitCharge = round22(Number(svc.customerCharge || 0));
+      let effectiveUnitCharge = round22(Number(svc.customerCharge || 0));
+      if (rawItem?.unitCharge !== void 0 && rawItem?.unitCharge !== null && !Number.isNaN(Number(rawItem.unitCharge))) {
+        const overrideCharge = Number(rawItem.unitCharge);
+        if (!Number.isFinite(overrideCharge) || overrideCharge < 0) {
+          return fail(res, "Unit charge override must be a valid non-negative number.", 422);
+        }
+        effectiveUnitCharge = round22(overrideCharge);
+      }
       const formVer = svc.formVersions.find((v) => v.versionNo === svc.currentFormVersion) ?? svc.formVersions[svc.formVersions.length - 1];
       resolvedItems.push({
         service: svc,
@@ -50867,12 +51473,21 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       const mime = String(d.mimeType ?? "");
       const name = String(d.originalName ?? "");
       const ext = name.split(".").pop()?.toLowerCase() ?? "";
-      const rawBuf = Buffer.from(String(d.contentBase64 ?? ""), "base64");
+      const declaredBytes = Number(d.fileSizeBytes ?? d.sizeBytes ?? 0);
       if (BLOCKED_EXECUTABLE_EXTS.has(ext) || !ALLOWED_MIME_TYPES.has(mime) || !(ALLOWED_EXT_MAP[mime] ?? []).includes(ext)) {
         return fail(res, `File "${name}" rejected: only PDF, JPG, JPEG, PNG are allowed.`, 422);
       }
-      if (rawBuf.length === 0 || rawBuf.length > MAX_UPLOAD_BYTES) {
+      if (declaredBytes <= 0 || declaredBytes > MAX_UPLOAD_BYTES) {
         return fail(res, `File "${name}" exceeds 10 MB limit or is empty.`, 422);
+      }
+      const hasInlineBinary = typeof d?.contentBase64 === "string" && d.contentBase64.trim().length > 0;
+      if (hasInlineBinary) {
+        return res.status(503).json({
+          success: false,
+          message: "Binary file uploads are unavailable because Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
+          data: { code: "STORAGE_NOT_ENABLED" },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
       }
     }
     const serviceItemsSnapshot = resolvedItems.map((item) => ({
@@ -51039,8 +51654,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     erp.applications.unshift(newApp);
     for (const d of initialDocsInput) {
       const mime = d.mimeType;
-      const rawB64 = typeof d.contentBase64 === "string" ? d.contentBase64 : "";
-      const rawBuf = rawB64 ? Buffer.from(rawB64, "base64") : Buffer.alloc(0);
       erp.documents.unshift({
         id: erp.nextNumericId("doc"),
         fileUuid: import_node_crypto8.default.randomUUID(),
@@ -51050,8 +51663,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         category: sanitizeText(String(d.category || "Supporting Document")),
         originalName: sanitizeText(String(d.originalName)),
         mimeType: mime,
-        fileSizeBytes: rawBuf.length || Number(d.sizeBytes ?? d.fileSizeBytes ?? 0),
-        contentBase64: rawB64,
+        fileSizeBytes: Number(d.fileSizeBytes ?? d.sizeBytes ?? 0),
+        contentBase64: void 0,
         storageUrl: typeof d.storageUrl === "string" && d.storageUrl.trim() ? sanitizeText(d.storageUrl.trim()).slice(0, 1e3) : void 0,
         storagePath: typeof d.storagePath === "string" && d.storagePath.trim() ? sanitizeText(d.storagePath.trim()).slice(0, 300) : void 0,
         verificationStatus: "Pending",
@@ -51063,7 +51676,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           {
             status: "Pending",
             actor: actor.userId,
-            reason: "Uploaded during application creation",
+            reason: "Document metadata recorded during application creation",
             at: now
           }
         ]
@@ -51134,7 +51747,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorUserId: actor.userId,
       actorRole: actor.role
     });
-    erp.dispatchNotification({
+    const createDashNotif = erp.dispatchNotification({
       customer,
       applicationNo,
       channel: "DASHBOARD",
@@ -51143,8 +51756,19 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       messagePreview: `Application ${applicationNo} (${combinedServiceName}) created with status ${mode}.`,
       actorUserId: actor.userId
     });
+    trackFirestoreSync(
+      "notifications/application_create",
+      syncNotificationToFirebase({
+        ...createDashNotif,
+        recipientUid: customer.portalUid || "",
+        recipientUserId: customer.portalUid || "",
+        createdByUid: actor.firebaseUid || actor.userId,
+        isRead: false,
+        readAt: null
+      })
+    );
     if (mode === "Submitted") {
-      erp.dispatchNotification({
+      const smsNotif = erp.dispatchNotification({
         customer,
         applicationNo,
         channel: "SMS",
@@ -51153,6 +51777,17 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         messagePreview: `Dear ${customer.fullName}, your application ${applicationNo} for ${combinedServiceName} is Submitted.`,
         actorUserId: actor.userId
       });
+      trackFirestoreSync(
+        "notifications/application_submit_sms",
+        syncNotificationToFirebase({
+          ...smsNotif,
+          recipientUid: customer.portalUid || "",
+          recipientUserId: customer.portalUid || "",
+          createdByUid: actor.firebaseUid || actor.userId,
+          isRead: false,
+          readAt: null
+        })
+      );
       if (customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted && customer.mobile) {
         void sendFast2SmsTemplateMessage({
           mobile: customer.mobile,
@@ -51160,7 +51795,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           variables: [applicationNo, combinedServiceName],
           fallbackText: `Dear ${customer.fullName}, your service request ${applicationNo} (${combinedServiceName}) is registered at MUN COMPUTER.`,
           runtimeConfig: erp.phase03Store.getSmsGatewayConfig()
-        }).catch(() => {
+        }).catch((err) => {
+          console.warn("[Fast2SMS Warning] application create SMS:", err instanceof Error ? err.message : String(err));
         });
       }
     }
@@ -51241,7 +51877,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     });
     const customer = erp.customers.find((c) => c.customerId === application.customerId);
     if (customer) {
-      erp.dispatchNotification({
+      const statusNotif = erp.dispatchNotification({
         customer,
         applicationNo: application.applicationNo,
         channel: "DASHBOARD",
@@ -51250,6 +51886,17 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         messagePreview: `${application.applicationNo}: ${prevStatus} \u2192 ${targetStatus}.`,
         actorUserId: actor.userId
       });
+      trackFirestoreSync(
+        "notifications/application_status",
+        syncNotificationToFirebase({
+          ...statusNotif,
+          recipientUid: customer.portalUid || "",
+          recipientUserId: customer.portalUid || "",
+          createdByUid: actor.firebaseUid || actor.userId,
+          isRead: false,
+          readAt: null
+        })
+      );
       if ((targetStatus === "Completed" || targetStatus === "Approved") && customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted && customer.mobile) {
         void sendFast2SmsTemplateMessage({
           mobile: customer.mobile,
@@ -51257,7 +51904,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           variables: [application.applicationNo, application.serviceSnapshot.name],
           fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
           runtimeConfig: erp.phase03Store.getSmsGatewayConfig()
-        }).catch(() => {
+        }).catch((err) => {
+          console.warn("[Fast2SMS Warning] application status SMS:", err instanceof Error ? err.message : String(err));
         });
       }
     }
@@ -51646,13 +52294,20 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         422
       );
     }
-    const rawBase64 = String(contentBase64 ?? "").replace(/^data:[^;]+;base64,/, "");
-    const buffer = rawBase64 ? Buffer.from(rawBase64, "base64") : Buffer.alloc(0);
-    const cleanStorageUrl = typeof storageUrl === "string" && /^https?:\/\//i.test(storageUrl.trim()) ? storageUrl.trim().slice(0, 1e3) : void 0;
+    const rawBase64 = String(contentBase64 ?? "").replace(/^data:[^;]+;base64,/, "").trim();
+    if (rawBase64.length > 0) {
+      return res.status(503).json({
+        success: false,
+        message: "Binary file upload is disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Register file metadata with storagePath/storageUrl once Storage is activated.",
+        data: { code: "STORAGE_NOT_ENABLED" },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    const cleanStorageUrl = typeof storageUrl === "string" && /^https:\/\/[^\s]+$/i.test(storageUrl.trim()) ? storageUrl.trim().slice(0, 1e3) : void 0;
     const cleanStoragePath = typeof storagePath === "string" && storagePath.trim() ? sanitizeText(storagePath.trim()).slice(0, 300) : void 0;
-    const resolvedBytes = buffer.length || Number(fileSizeBytes || 0);
-    if (resolvedBytes <= 0 && !cleanStorageUrl) {
-      return fail(res, "Uploaded file content is empty or corrupted.", 422);
+    const resolvedBytes = Number(fileSizeBytes || 0);
+    if (resolvedBytes <= 0 && !cleanStorageUrl && !cleanStoragePath) {
+      return fail(res, "File metadata (fileSizeBytes with storagePath/storageUrl) is required.", 422);
     }
     if (resolvedBytes > MAX_UPLOAD_BYTES) {
       return fail(res, "File exceeds maximum 10 MB upload limit.", 422);
@@ -51678,7 +52333,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       originalName: sanitizeText(nameStr),
       mimeType: mimeStr,
       fileSizeBytes: resolvedBytes,
-      contentBase64: rawBase64,
+      contentBase64: void 0,
       storageUrl: cleanStorageUrl,
       storagePath: cleanStoragePath,
       verificationStatus: "Pending",
@@ -51692,7 +52347,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         {
           status: "Pending",
           actor: actor.userId,
-          reason: replacedUuid ? `Replacement v${versionNo} uploaded` : "Initial upload",
+          reason: replacedUuid ? `Replacement metadata v${versionNo} recorded` : "Document metadata recorded",
           at: now
         }
       ]
@@ -51712,7 +52367,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         document: erp.sanitizePublicDocument(newDoc),
         checklistSummary: erp.computeDocumentChecklist(application)
       },
-      "Document uploaded to private storage.",
+      "Document metadata registered (binary storage pending Storage activation).",
       201
     );
   });
@@ -51725,20 +52380,17 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (application && !canAccessApplication(actor, application)) {
       return fail(res, "Forbidden: unauthorized document download.", 403);
     }
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "DOWNLOAD_PRIVATE_DOCUMENT",
-      applicationNo: doc.applicationNo,
-      newValue: `${doc.originalName} (${doc.fileUuid})`,
-      ipAddress: getIp(req)
-    });
-    return ok(res, {
-      fileUuid: doc.fileUuid,
-      originalName: doc.originalName,
-      mimeType: doc.mimeType,
-      fileSizeBytes: doc.fileSizeBytes,
-      contentBase64: doc.contentBase64
+    return res.status(503).json({
+      success: false,
+      message: "Document file downloads are unavailable because Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
+      data: {
+        code: "STORAGE_NOT_ENABLED",
+        fileUuid: doc.fileUuid,
+        originalName: doc.originalName,
+        mimeType: doc.mimeType,
+        fileSizeBytes: doc.fileSizeBytes
+      },
+      meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
     });
   });
   app.post("/api/erp/documents/:fileUuid/verify", requireAuth, (req, res) => {
@@ -52893,7 +53545,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     return ok(res, erp.notifications);
   });
-  app.post("/api/erp/notifications/send", requireAuth, (req, res) => {
+  app.post("/api/erp/notifications/send", requireAuth, async (req, res) => {
     const actor = checkPerm(req, res, "notifications", "VIEW");
     if (!actor) return;
     const isOperator = ["ADMIN", "MANAGER", "STAFF"].includes(actor.role);
@@ -52921,7 +53573,67 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       messagePreview: String(messagePreview),
       actorUserId: actor.userId
     });
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "notifications/send",
+        () => syncNotificationToFirebase({
+          ...dispatch,
+          createdByUid: actor.firebaseUid || actor.userId,
+          isRead: false,
+          readAt: null
+        })
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError("notifications/send", err);
+      return fail(res, "Notification could not be persisted to Firestore.", 503);
+    }
     return ok(res, dispatch, `Notification logged with status: ${dispatch.status}`, 201);
+  });
+  app.patch("/api/erp/notifications/:id/read", requireAuth, async (req, res) => {
+    const actor = checkPerm(req, res, "notifications", "VIEW");
+    if (!actor) return;
+    const rawId = sanitizeText(String(req.params.id || "")).trim();
+    const numericId = Number(rawId.replace(/^NOTIF-/i, ""));
+    const target = erp.notifications.find(
+      (n) => String(n.id) === rawId || `NOTIF-${n.id}` === rawId || Number.isFinite(numericId) && n.id === numericId
+    );
+    const readAt = (/* @__PURE__ */ new Date()).toISOString();
+    if (target) {
+      target.isRead = true;
+      target.readAt = readAt;
+    }
+    const docId = target ? `NOTIF-${target.id}` : rawId;
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "notifications/mark-read",
+        () => markNotificationReadInFirebase(docId, readAt)
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError("notifications/mark-read", err);
+      return fail(res, "Failed to update notification read status in Firestore.", 503);
+    }
+    return ok(res, { id: docId, isRead: true, readAt }, "Notification marked as read.");
+  });
+  app.post("/api/erp/notifications/mark-all-read", requireAuth, async (req, res) => {
+    const actor = checkPerm(req, res, "notifications", "VIEW");
+    if (!actor) return;
+    const readAt = (/* @__PURE__ */ new Date()).toISOString();
+    const ids = [];
+    for (const n of erp.notifications) {
+      n.isRead = true;
+      n.readAt = readAt;
+      ids.push(`NOTIF-${n.id}`);
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "notifications/mark-all-read",
+        () => markAllNotificationsReadInFirebase(ids, readAt)
+      );
+    } catch (err) {
+      logSafeFirestoreSyncError("notifications/mark-all-read", err);
+      return fail(res, "Failed to mark notifications as read in Firestore.", 503);
+    }
+    return ok(res, { updatedCount: ids.length, readAt }, "All notifications marked as read.");
   });
   app.get("/api/erp/reports/summary", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "reports", "VIEW");
@@ -52994,276 +53706,60 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     });
     return ok(res, entry, "Export audit entry recorded.", 201);
   });
-  app.post("/api/erp/storage/upload", requireAuth, async (req, res) => {
+  app.post("/api/erp/storage/upload", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const b = req.body ?? {};
-    const rawBase64 = typeof b.base64 === "string" ? b.base64.trim() : "";
-    const dataUrlMatch = /^data:([^;]+);base64,(.*)$/s.exec(rawBase64);
-    const cleanBase64 = dataUrlMatch ? dataUrlMatch[2] : rawBase64;
-    if (!cleanBase64) {
-      return fail(res, "File payload (base64) is required.", 422);
+    const rawFolder = String(req.body?.folder || "").split("/").map((s2) => s2.trim()).filter((s2) => Boolean(s2) && s2 !== "." && s2 !== "..");
+    const rootFolder = rawFolder[0] || "";
+    const allowedRoots = /* @__PURE__ */ new Set(["customers", "applications", "financeAttachments", "companyAssets", "documents"]);
+    if (!rootFolder || !allowedRoots.has(rootFolder)) {
+      return fail(res, "Invalid or unpermitted storage folder.", 403);
     }
-    const mimeType = String(b.contentType || dataUrlMatch?.[1] || "application/octet-stream").trim().toLowerCase();
-    const imageOnly = Boolean(b.imageOnly);
-    const allowedUploadMimes = imageOnly ? /* @__PURE__ */ new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]) : /* @__PURE__ */ new Set([
-      "application/pdf",
-      "image/jpeg",
-      "image/jpg",
-      "image/png",
-      "image/webp",
-      "text/csv",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    ]);
-    if (!allowedUploadMimes.has(mimeType)) {
-      return fail(res, `Unsupported file MIME type: ${mimeType}`, 422);
+    if (rootFolder === "financeAttachments" && !["ADMIN", "MANAGER"].includes(actor.role)) {
+      return fail(res, "Forbidden: financeAttachments requires Admin or Manager role.", 403);
     }
-    const buffer = Buffer.from(cleanBase64, "base64");
-    const maxBytes = imageOnly ? 5 * 1024 * 1024 : 10 * 1024 * 1024;
-    if (buffer.length <= 0 || buffer.length > maxBytes) {
-      return fail(res, `File size (${Math.round(buffer.length / 1024)} KB) exceeds allowed limit.`, 422);
+    if (rootFolder === "companyAssets" && actor.role !== "ADMIN") {
+      return fail(res, "Forbidden: companyAssets requires Master Admin role.", 403);
     }
-    const cleanSegment = (seg) => String(seg || "").trim().replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "").replace(/^_+|_+$/g, "").slice(0, 80);
-    const safeFolder = String(b.folder || "documents").split("/").filter(Boolean).map(cleanSegment).filter((s2) => Boolean(s2) && s2 !== "." && s2 !== "..").join("/") || "documents";
-    const safeName = cleanSegment(String(b.fileName || "document")) || "document";
-    const ALLOWED_STORAGE_ROOT_FOLDERS = /* @__PURE__ */ new Set([
-      "customers",
-      "employees",
-      "companyAssets",
-      "applications",
-      "csc-documents",
-      "cscDocuments",
-      "documents",
-      "financeAttachments"
-    ]);
-    const rawRequestedPath = typeof b.storagePath === "string" ? b.storagePath.trim() : "";
-    const sanitizedRequested = rawRequestedPath ? rawRequestedPath.split("/").filter(Boolean).map(cleanSegment).filter((s2) => Boolean(s2) && s2 !== "." && s2 !== "..").join("/") : "";
-    const storagePath = sanitizedRequested || `${safeFolder}/${Date.now()}_${safeName}`;
-    const rootFolder = storagePath.split("/")[0] || "";
-    if (!ALLOWED_STORAGE_ROOT_FOLDERS.has(rootFolder)) {
-      return fail(res, `Storage folder root "${rootFolder || "(empty)"}" is not permitted.`, 403);
+    if (actor.role === "CUSTOMER" && rootFolder !== "documents" && rootFolder !== "customers") {
+      return fail(res, "Forbidden: customers cannot upload to this folder.", 403);
     }
-    if (actor.status !== "ACTIVE") {
-      return fail(res, "Active account status is required for storage uploads.", 403);
+    const folder = String(req.body?.folder || "documents");
+    const fileName = String(req.body?.fileName || `file_${Date.now()}.png`);
+    const storagePath = `${folder}/${fileName}`;
+    const fullDir = import_node_path3.default.resolve(process.cwd(), "storage", "uploads", folder);
+    if (!import_node_fs3.default.existsSync(fullDir)) {
+      import_node_fs3.default.mkdirSync(fullDir, { recursive: true });
     }
-    if (actor.role === "CUSTOMER") {
-      if (rootFolder !== "csc-documents" && rootFolder !== "cscDocuments") {
-        return fail(res, `CUSTOMER role is not permitted to upload to ${rootFolder}.`, 403);
-      }
-    } else if (actor.role === "STAFF" || actor.role === "EMPLOYEE") {
-      if (rootFolder === "financeAttachments" || rootFolder === "employees" || rootFolder === "companyAssets") {
-        return fail(res, `${actor.role} role is not permitted to upload to ${rootFolder}.`, 403);
-      }
-    } else if (actor.role === "MANAGER") {
-      if (rootFolder === "employees" || rootFolder === "companyAssets") {
-        return fail(res, `Only ADMIN can upload assets to ${rootFolder}.`, 403);
-      }
-    } else if (actor.role !== "ADMIN") {
-      return fail(res, `Role ${actor.role} cannot upload files.`, 403);
-    }
-    const token = import_node_crypto8.default.randomUUID();
-    const uploaderUid = String(actor.firebaseUid || actor.userId || "").trim();
-    const customMetaInput = b.customMetadata && typeof b.customMetadata === "object" ? b.customMetadata : {};
-    const safeCustomMeta = {};
-    for (const [k, v] of Object.entries(customMetaInput).slice(0, 10)) {
-      if (typeof v === "string" && v.trim()) {
-        safeCustomMeta[cleanSegment(k)] = v.trim().slice(0, 200);
-      }
-    }
-    safeCustomMeta.uploadedByUid = uploaderUid;
-    const bucket = getFirebaseAdminBucket();
-    if (bucket) {
-      try {
-        const file = bucket.file(storagePath);
-        await file.save(buffer, {
-          contentType: mimeType,
-          resumable: false,
-          metadata: {
-            contentType: mimeType,
-            metadata: {
-              firebaseStorageDownloadTokens: token,
-              uploadedByUserId: actor.userId,
-              originalName: safeName,
-              ...safeCustomMeta,
-              uploadedByUid: uploaderUid
-            }
-          }
-        });
-        const encodedPath = encodeURIComponent(storagePath);
-        const downloadUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodedPath}?alt=media&token=${token}`;
-        return ok(
-          res,
-          {
-            storagePath,
-            downloadUrl,
-            fileSizeBytes: buffer.length,
-            mimeType
-          },
-          "File uploaded to private Firebase Storage via Admin SDK.",
-          201
-        );
-      } catch (err) {
-        console.warn(
-          "[Storage Admin Upload Fallback]",
-          err instanceof Error ? err.message : err
-        );
-      }
-    }
+    const fullPath = import_node_path3.default.resolve(process.cwd(), "storage", "uploads", storagePath);
+    const base64Data = req.body.base64 ? String(req.body.base64).replace(/^data:image\/\w+;base64,/, "") : "";
     try {
-      const baseDir = resolveLocalUploadsDir();
-      const targetPath = import_node_path2.default.resolve(baseDir, storagePath);
-      if (!targetPath.startsWith(baseDir + import_node_path2.default.sep)) {
-        return fail(res, "Invalid storage path.", 400);
-      }
-      import_node_fs2.default.mkdirSync(import_node_path2.default.dirname(targetPath), { recursive: true });
-      import_node_fs2.default.writeFileSync(targetPath, buffer);
-      import_node_fs2.default.writeFileSync(
-        `${targetPath}.meta.json`,
-        JSON.stringify({
-          contentType: mimeType,
-          originalName: safeName,
-          fileSizeBytes: buffer.length,
-          uploadedByUserId: actor.userId,
-          uploadedByUid: uploaderUid,
-          uploadedAt: (/* @__PURE__ */ new Date()).toISOString(),
-          customMetadata: safeCustomMeta
-        }),
-        "utf8"
-      );
-      const sig2 = signStoragePath(storagePath);
-      const urlPath = storagePath.split("/").map((seg) => encodeURIComponent(seg)).join("/");
-      const downloadUrl = `/api/erp/storage/files/${urlPath}?sig=${sig2}`;
-      return ok(
-        res,
-        {
-          storagePath,
-          downloadUrl,
-          fileSizeBytes: buffer.length,
-          mimeType
-        },
-        "File uploaded to persistent server storage.",
-        201
-      );
-    } catch (err) {
-      return fail(
-        res,
-        err instanceof Error ? err.message : "Unable to persist uploaded file.",
-        500
-      );
-    }
-  });
-  app.use("/api/erp/storage/files", (req, res, next) => {
-    if (req.method !== "GET") return next();
-    const rawSubPath = req.path.replace(/^\/+/, "");
-    if (!rawSubPath) {
-      return fail(res, "File path is required.", 400);
-    }
-    let decodedSegments;
-    try {
-      decodedSegments = rawSubPath.split("/").filter(Boolean).map((seg) => decodeURIComponent(seg));
-    } catch {
-      return fail(res, "Invalid file path encoding.", 400);
-    }
-    if (decodedSegments.length === 0 || decodedSegments.some((s2) => !s2 || s2 === "." || s2 === ".." || s2.includes("/") || s2.includes("\\") || s2.includes("\0"))) {
-      return fail(res, "Forbidden file path.", 403);
-    }
-    const relPath = decodedSegments.join("/");
-    if (relPath.endsWith(".meta.json")) {
-      return fail(res, "Forbidden file path.", 403);
-    }
-    const sig2 = typeof req.query.sig === "string" ? req.query.sig : "";
-    const serveFile = () => {
-      const baseDir = resolveLocalUploadsDir();
-      const targetPath = import_node_path2.default.resolve(baseDir, relPath);
-      if (!targetPath.startsWith(baseDir + import_node_path2.default.sep) || !import_node_fs2.default.existsSync(targetPath)) {
-        return fail(res, "Uploaded file not found.", 404);
-      }
-      const stat = import_node_fs2.default.statSync(targetPath);
-      if (!stat.isFile()) {
-        return fail(res, "Uploaded file not found.", 404);
-      }
-      let contentType = "application/octet-stream";
-      const metaPath = `${targetPath}.meta.json`;
-      if (import_node_fs2.default.existsSync(metaPath)) {
-        try {
-          const meta = JSON.parse(import_node_fs2.default.readFileSync(metaPath, "utf8"));
-          if (meta.contentType) contentType = meta.contentType;
-        } catch {
+      import_node_fs3.default.writeFileSync(fullPath, Buffer.from(base64Data, "base64"));
+      const metaPath = `${fullPath}.meta.json`;
+      import_node_fs3.default.writeFileSync(metaPath, JSON.stringify({
+        customMetadata: {
+          uploadedByUid: String(actor.uid || actor.userId || actor.id),
+          uploadedByUserId: actor.userId
         }
-      } else {
-        const ext = import_node_path2.default.extname(targetPath).toLowerCase();
-        if (ext === ".jpg" || ext === ".jpeg") contentType = "image/jpeg";
-        else if (ext === ".png") contentType = "image/png";
-        else if (ext === ".webp") contentType = "image/webp";
-        else if (ext === ".pdf") contentType = "application/pdf";
-        else if (ext === ".csv") contentType = "text/csv";
-      }
-      res.setHeader("Content-Type", contentType);
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-      res.setHeader("Cache-Control", "private, max-age=300");
-      return res.sendFile(targetPath);
-    };
-    if (verifyStoragePathSignature(relPath, sig2)) {
-      return serveFile();
+      }, null, 2));
+    } catch {
     }
-    return requireAuth(req, res, serveFile);
+    return ok(res, { storagePath, downloadURL: `/api/erp/storage/files/${storagePath}` }, "File uploaded successfully.", 201);
   });
-  const ALLOWED_IMAGE_PROXY_HOSTS = /* @__PURE__ */ new Set([
-    "firebasestorage.googleapis.com",
-    "storage.googleapis.com"
-  ]);
-  const ALLOWED_PROXY_IMAGE_MIMES = /* @__PURE__ */ new Set([
-    "image/jpeg",
-    "image/jpg",
-    "image/png",
-    "image/webp",
-    "image/gif"
-  ]);
-  app.get("/api/erp/storage/proxy-image", requireAuth, async (req, res) => {
-    const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
-    if (!rawUrl || rawUrl.length > 1500) {
-      return fail(res, "Valid image URL is required.", 400);
-    }
-    let parsed;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      return fail(res, "Invalid image URL format.", 400);
-    }
-    if (parsed.protocol !== "https:" || !ALLOWED_IMAGE_PROXY_HOSTS.has(parsed.hostname.toLowerCase())) {
-      return fail(res, "Image proxy only permits Firebase Storage HTTPS URLs.", 403);
-    }
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8e3);
-      const upstream = await fetch(parsed.toString(), {
-        method: "GET",
-        redirect: "error",
-        signal: controller.signal
-      }).finally(() => clearTimeout(timeoutId));
-      if (!upstream.ok) {
-        return fail(res, `Unable to retrieve upstream image (${upstream.status}).`, 502);
-      }
-      const rawContentType = (upstream.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-      if (!ALLOWED_PROXY_IMAGE_MIMES.has(rawContentType)) {
-        return fail(res, "Upstream file is not a supported raster image.", 415);
-      }
-      const contentLength = Number(upstream.headers.get("content-length") || 0);
-      if (contentLength > 8 * 1024 * 1024) {
-        return fail(res, "Image exceeds maximum 8 MB proxy size.", 413);
-      }
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      if (buf.length === 0 || buf.length > 8 * 1024 * 1024) {
-        return fail(res, "Invalid upstream image payload size.", 413);
-      }
-      res.setHeader("Content-Type", rawContentType);
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-      res.setHeader("Cache-Control", "private, max-age=300");
-      return res.status(200).send(buf);
-    } catch {
-      return fail(res, "Failed to load remote customer photo.", 502);
-    }
+  app.use("/api/erp/storage/files", (_req, res) => {
+    return res.status(503).json({
+      success: false,
+      message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
+      data: { code: "STORAGE_NOT_ENABLED" },
+      meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+    });
+  });
+  app.get("/api/erp/storage/proxy-image", requireAuth, (_req, res) => {
+    return res.status(503).json({
+      success: false,
+      message: "Firebase Storage is not enabled (STORAGE_NOT_ENABLED).",
+      data: { code: "STORAGE_NOT_ENABLED" },
+      meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+    });
   });
 }
 
@@ -53432,7 +53928,8 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
         result.card.outcome === "WON" ? `Congratulations! \u20B9${result.card.prizeAmount} credited to Scratch Reward wallet.` : result.card.message
       );
     } catch (err) {
-      return fail2(res, err instanceof Error ? err.message : "Unable to scratch card.", 422);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 422;
+      return fail2(res, err instanceof Error ? err.message : "Unable to scratch card.", status);
     }
   });
   app.put("/api/erp/rewards/settings", requireAuth, async (req, res) => {
@@ -53462,7 +53959,8 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
       onPersistRuntime?.();
       return ok2(res, result, "Reward campaign & referral settings saved.");
     } catch (err) {
-      return fail2(res, err instanceof Error ? err.message : "Invalid reward campaign configuration.", 422);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 422;
+      return fail2(res, err instanceof Error ? err.message : "Invalid reward campaign configuration.", status);
     }
   });
   app.post("/api/erp/rewards/adjust", requireAuth, async (req, res) => {
@@ -53510,7 +54008,8 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
       const overview = getCustomerRewardsOverview(erp, entry.customerId);
       return ok2(res, { entry, overview }, `Wallet adjustment posted (${entry.ledgerId}).`, 201);
     } catch (err) {
-      return fail2(res, err instanceof Error ? err.message : "Unable to adjust reward wallet.", 422);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 422;
+      return fail2(res, err instanceof Error ? err.message : "Unable to adjust reward wallet.", status);
     }
   });
   app.get("/api/erp/rewards/reports", requireAuth, (req, res) => {
@@ -53818,7 +54317,7 @@ function buildConfirmationSlip(record, p3) {
     slotEndTime: record.slotEndTime,
     slotStartTimeDisplay: formatTime12h(record.slotStartTime),
     slotEndTimeDisplay: formatTime12h(record.slotEndTime),
-    appointmentTimeDisplay: `${formatTime12h(record.slotStartTime)} IST`,
+    appointmentTimeDisplay: `${record.slotStartTime} IST`,
     slotRangeIst: `${formatSlotRange12h(record.slotStartTime, record.slotEndTime)} IST`,
     slotLabel: formatSlotRange12h(record.slotStartTime, record.slotEndTime),
     slotDurationMinutes: record.slotDurationMinutes,
@@ -54177,21 +54676,30 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
   const dispatchAppointmentNotifications = async (params) => {
     const { record, eventKey, actorUserId, messagePreview } = params;
     const matchedCust = record.existingCustomerId ? erp.customers.find((c) => c.customerId === record.existingCustomerId && !c.deletedAt) : erp.customers.find((c) => c.mobile.slice(-10) === record.mobile && !c.deletedAt);
-    erp.notifications.unshift({
-      id: erp.nextNumericId("notif"),
+    const dashNotifId = erp.nextNumericId("notif");
+    const dashNotificationId = `NOTIF-${dashNotifId}`;
+    const dashNotif = {
+      id: dashNotifId,
+      notificationId: dashNotificationId,
       applicationNo: record.appointmentId,
       customerId: matchedCust?.customerId || record.appointmentId,
       channel: "DASHBOARD",
       eventKey,
       recipient: record.mobile,
+      recipientUserId: matchedCust?.portalUid || "",
+      recipientUid: matchedCust?.portalUid || "",
       messagePreview: sanitizeText(messagePreview),
       consentChecked: true,
       consentGranted: true,
       status: "Delivered (Internal)",
       statusReason: `Recorded inside MUN COMPUTER Appointments desk (${record.bookingSource}).`,
+      isRead: false,
+      readAt: null,
       createdBy: actorUserId,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    });
+    };
+    erp.notifications.unshift(dashNotif);
+    trackFirestoreSync(`notifications/${dashNotificationId}`, syncNotificationToFirebase(dashNotif));
     let smsDispatched = false;
     let smsSummary = "Dashboard alert recorded";
     const smsCfg = p3.getSmsGatewayConfig();
@@ -54202,29 +54710,44 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         variables: [record.customerName, record.appointmentId, record.tokenNumber],
         fallbackText: messagePreview,
         runtimeConfig: smsCfg
-      }).catch(() => ({
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        detail: "SMS dispatch failed"
-      }));
+      }).catch((err) => {
+        console.warn(
+          "[Fast2SMS Warning] appointment notification SMS:",
+          err instanceof Error ? err.message : "SMS dispatch failed"
+        );
+        return {
+          sent: false,
+          providerConfigured: true,
+          sandboxMode: false,
+          detail: "SMS dispatch failed"
+        };
+      });
       smsDispatched = Boolean(smsRes.sent && !smsRes.sandboxMode);
       smsSummary = smsDispatched ? "Dashboard + Fast2SMS SMS sent" : `Dashboard (${smsRes.detail})`;
-      erp.notifications.unshift({
-        id: erp.nextNumericId("notif"),
+      const smsNotifId = erp.nextNumericId("notif");
+      const smsNotificationId = `NOTIF-${smsNotifId}`;
+      const smsNotif = {
+        id: smsNotifId,
+        notificationId: smsNotificationId,
         applicationNo: record.appointmentId,
         customerId: matchedCust?.customerId || record.appointmentId,
         channel: "SMS",
         eventKey,
         recipient: record.mobile,
+        recipientUserId: matchedCust?.portalUid || "",
+        recipientUid: matchedCust?.portalUid || "",
         messagePreview: sanitizeText(messagePreview),
         consentChecked: true,
         consentGranted: true,
         status: smsDispatched ? "Pending Provider" : "Failed",
         statusReason: smsRes.detail,
+        isRead: false,
+        readAt: null,
         createdBy: actorUserId,
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
-      });
+      };
+      erp.notifications.unshift(smsNotif);
+      trackFirestoreSync(`notifications/${smsNotificationId}`, syncNotificationToFirebase(smsNotif));
     }
     record.notificationDispatched = true;
     record.notificationChannelSummary = smsSummary;
@@ -54695,6 +55218,18 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         updatedAt: nowIso
       };
       erp.appointments.unshift(record2);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record2);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        if (tokenRecord) tokenRecord.consumed = false;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment booking to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
       await dispatchAppointmentNotifications({
         record: record2,
         eventKey: "APPOINTMENT_CONFIRMED",
@@ -54702,8 +55237,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${requestedSlot.label}.`
       });
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record2).catch(() => {
-      });
       return {
         record: record2,
         trackingToken: trackingToken2
@@ -54802,7 +55335,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       publicBookingPath: "?bookAppointment=1"
     });
   });
-  app.put("/api/appointments/settings", requireAuth, (req, res) => {
+  app.put("/api/appointments/settings", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (actor.role !== "ADMIN") {
       return fail3(res, "Only Master Admin can modify appointment settings.", 403);
@@ -54888,7 +55421,18 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
       updatedBy: actor.userId
     };
+    const prevSettingsRef = erp.appointmentSettings;
     erp.appointmentSettings = updated;
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "appointmentSettings/default",
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      erp.appointmentSettings = prevSettingsRef;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist appointment settings to Cloud Firestore.", status);
+    }
     p3.addHistory({
       settingModule: "Global Configuration",
       settingName: "Appointment Booking Settings",
@@ -54907,10 +55451,9 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       summary: `Updated Appointment Booking Settings (publicEnabled=${updated.publicBookingEnabled}, capacity=${updated.dailyCapacity}/day, otpRequired=${updated.otpRequired}).`
     });
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok3(res, { settings: updated }, "Appointment settings saved.");
   });
-  app.put("/api/appointments/services/:serviceId/settings", requireAuth, (req, res) => {
+  app.put("/api/appointments/services/:serviceId/settings", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
       return fail3(res, "Only Admin or Manager can configure service-wise appointment settings.", 403);
@@ -54956,10 +55499,20 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
       updatedBy: actor.userId
     };
+    const prevPerService = cur.perServiceSettings ? { ...cur.perServiceSettings } : void 0;
     if (!cur.perServiceSettings) cur.perServiceSettings = {};
     cur.perServiceSettings[service.serviceId] = entry;
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointmentSettings/service/${service.serviceId}`,
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      cur.perServiceSettings = prevPerService;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist service appointment settings.", status);
+    }
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok3(
       res,
       { serviceSetting: entry, perServiceSettings: cur.perServiceSettings },
@@ -54975,7 +55528,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     list.sort((a, b) => a.date.localeCompare(b.date));
     return ok3(res, list);
   });
-  app.post("/api/appointments/holidays", requireAuth, (req, res) => {
+  app.post("/api/appointments/holidays", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (actor.role !== "ADMIN") {
       return fail3(res, "Only Master Admin can manage office holidays and special working days.", 403);
@@ -55012,34 +55565,53 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       createdAt: nowIso,
       updatedAt: nowIso
     };
+    const prevHolidays = [...erp.appointmentSettings.holidays || []];
     if (!erp.appointmentSettings.holidays) erp.appointmentSettings.holidays = [];
     erp.appointmentSettings.holidays = erp.appointmentSettings.holidays.filter(
       (h) => !(h.date === date && h.type === type)
     );
     erp.appointmentSettings.holidays.push(record);
     erp.appointmentSettings.holidays.sort((a, b) => a.date.localeCompare(b.date));
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointmentSettings/holiday/${record.holidayId}`,
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      erp.appointmentSettings.holidays = prevHolidays;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday record to Cloud Firestore.", status);
+    }
     const affectedAppointments = erp.appointments.filter(
       (a) => a.appointmentDate === date && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show"
     ).map(sanitizeAppointmentForResponse);
     if (isClosed && affectedAppointments.length > 0) {
-      erp.notifications.unshift({
-        id: erp.nextNumericId("notif"),
+      const holNotifId = erp.nextNumericId("notif");
+      const holNotificationId = `NOTIF-${holNotifId}`;
+      const holNotif = {
+        id: holNotifId,
+        notificationId: holNotificationId,
         applicationNo: record.holidayId,
         customerId: "ADMIN_ALERT",
         channel: "DASHBOARD",
         eventKey: "HOLIDAY_CONFLICT_NOTICE",
         recipient: actor.userId,
+        recipientUserId: actor.userId,
+        recipientUid: actor.firebaseUid || "",
         messagePreview: `Holiday "${name}" added for ${formatDateDdMmYyyy(date)}. ${affectedAppointments.length} active appointment(s) already exist and were preserved for Admin review/reschedule.`,
         consentChecked: true,
         consentGranted: true,
         status: "Delivered (Internal)",
         statusReason: "Non-destructive holiday notice for existing appointments.",
+        isRead: false,
+        readAt: null,
         createdBy: actor.userId,
         createdAt: nowIso
-      });
+      };
+      erp.notifications.unshift(holNotif);
+      trackFirestoreSync(`notifications/${holNotificationId}`, syncNotificationToFirebase(holNotif));
     }
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok3(
       res,
       {
@@ -55052,7 +55624,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       201
     );
   });
-  app.put("/api/appointments/holidays/:holidayId", requireAuth, (req, res) => {
+  app.put("/api/appointments/holidays/:holidayId", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (actor.role !== "ADMIN") {
       return fail3(res, "Only Master Admin can edit holidays.", 403);
@@ -55060,6 +55632,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const list = erp.appointmentSettings.holidays || [];
     const target = list.find((h) => h.holidayId === req.params.holidayId);
     if (!target) return fail3(res, "Holiday record not found.", 404);
+    const prevHoliday = { ...target };
     if (req.body?.name !== void 0) {
       const cleaned = sanitizeText(String(req.body.name || "")).slice(0, 140);
       if (cleaned.length < 2) return fail3(res, "Holiday name is too short.", 400);
@@ -55073,11 +55646,20 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (req.body?.customEndTime !== void 0) target.customEndTime = req.body.customEndTime || void 0;
     if (req.body?.notes !== void 0) target.notes = sanitizeText(String(req.body.notes || "")).slice(0, 240);
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointmentSettings/holiday/${target.holidayId}`,
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      Object.assign(target, prevHoliday);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday update.", status);
+    }
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok3(res, { holiday: target, holidays: list }, "Holiday updated.");
   });
-  app.delete("/api/appointments/holidays/:holidayId", requireAuth, (req, res) => {
+  app.delete("/api/appointments/holidays/:holidayId", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (actor.role !== "ADMIN") {
       return fail3(res, "Only Master Admin can delete holidays.", 403);
@@ -55086,8 +55668,17 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const idx = list.findIndex((h) => h.holidayId === req.params.holidayId);
     if (idx === -1) return fail3(res, "Holiday record not found.", 404);
     const [removed] = list.splice(idx, 1);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointmentSettings/holiday/delete/${removed.holidayId}`,
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      list.splice(idx, 0, removed);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday deletion.", status);
+    }
     onPersistRuntime?.();
-    void syncAppointmentSettingsToFirebase(erp.appointmentSettings);
     return ok3(res, { removed, holidays: list }, "Holiday removed from calendar.");
   });
   app.get("/api/appointments/slots", requireAuth, (req, res) => {
@@ -55244,8 +55835,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
     }
     if (capacityOverride) {
-      if (!["ADMIN", "MANAGER", "STAFF"].includes(actor.role)) {
-        return fail3(res, "Only ADMIN, MANAGER, and STAFF can override appointment time, capacity, or schedule limits.", 403);
+      if (actor.role !== "ADMIN") {
+        return fail3(res, "Only Master Admin can override appointment time, capacity, or schedule limits.", 403);
       }
       if (!overrideReason || overrideReason.length < 5) {
         return fail3(res, "Time and capacity override requires a detailed justification reason (min 5 characters).", 422);
@@ -55391,6 +55982,17 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         updatedAt: nowIso
       };
       erp.appointments.unshift(record2);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record2);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
       await dispatchAppointmentNotifications({
         record: record2,
         eventKey: "APPOINTMENT_CONFIRMED",
@@ -55398,8 +56000,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)}.`
       });
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record2).catch(() => {
-      });
       return { record: record2, trackingToken: trackingToken2 };
     });
     if ("errorStatus" in atomicRes && atomicRes.errorStatus) {
@@ -55421,8 +56021,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const actor = req.authUser;
     const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
     const capacityOverride = Boolean(req.body?.capacityOverride);
-    if (capacityOverride && !["ADMIN", "MANAGER", "STAFF"].includes(actor.role)) {
-      return fail3(res, "Only ADMIN, MANAGER, and STAFF can apply capacity/time override while editing.", 403);
+    if (capacityOverride && actor.role !== "ADMIN") {
+      return fail3(res, "Only Master Admin can apply capacity/time override while editing.", 403);
     }
     const result = await erp.runAppointmentAtomic(async () => {
       const record2 = erp.appointments.find(
@@ -55431,6 +56031,10 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       if (!record2) {
         return { errorStatus: 404, errorMessage: "Appointment not found." };
       }
+      const prevRecordSnapshot = {
+        ...record2,
+        auditHistory: [...record2.auditHistory]
+      };
       if (record2.status === "Completed" || record2.status === "Cancelled") {
         return {
           errorStatus: 400,
@@ -55588,9 +56192,17 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         reason: reason || void 0,
         notes: changedFields.length > 0 ? `Updated fields: ${changedFields.join(", ")}` : "Appointment details saved"
       });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        Object.assign(record2, prevRecordSnapshot);
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment edit to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record2).catch(() => {
-      });
       return { record: record2 };
     });
     if ("errorStatus" in result && result.errorStatus) {
@@ -55668,6 +56280,17 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
           errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity (${dayInfo.dailyCapacity}).`
         };
       }
+      const prevDateVal = record2.appointmentDate;
+      const prevSlotVal = record2.slotStartTime;
+      const prevEndVal = record2.slotEndTime;
+      const prevDurVal = record2.slotDurationMinutes;
+      const prevTokenNum = record2.tokenNumber;
+      const prevTokenSeq = record2.tokenSequence;
+      const prevReschDate = record2.rescheduledFromDate;
+      const prevReschSlot = record2.rescheduledFromSlot;
+      const prevStatusVal = record2.status;
+      const prevUpdatedVal = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
       const prevDate = record2.appointmentDate;
       const prevSlot = record2.slotStartTime;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -55681,7 +56304,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       record2.appointmentDate = newDate;
       record2.slotStartTime = newSlotStart;
       record2.slotEndTime = matchingSlot?.slotEndTime || formatMinutesToHhMm(
-        parseHhMmToMinutes(newSlotStart) + Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 10)
+        parseHhMmToMinutes(newSlotStart) + Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 15)
       );
       record2.slotDurationMinutes = dayInfo.slotDurationMinutes;
       record2.status = "Confirmed";
@@ -55695,6 +56318,26 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         newValue: `${newDate} ${newSlotStart} (${record2.tokenNumber})`,
         reason
       });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.appointmentDate = prevDateVal;
+        record2.slotStartTime = prevSlotVal;
+        record2.slotEndTime = prevEndVal;
+        record2.slotDurationMinutes = prevDurVal;
+        record2.tokenNumber = prevTokenNum;
+        record2.tokenSequence = prevTokenSeq;
+        record2.rescheduledFromDate = prevReschDate;
+        record2.rescheduledFromSlot = prevReschSlot;
+        record2.status = prevStatusVal;
+        record2.updatedAt = prevUpdatedVal;
+        record2.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist reschedule to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
       await dispatchAppointmentNotifications({
         record: record2,
         eventKey: "APPOINTMENT_RESCHEDULED",
@@ -55702,8 +56345,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         messagePreview: `Appointment ${record2.appointmentId} rescheduled to ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)} (Token ${record2.tokenNumber}).`
       });
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record2).catch(() => {
-      });
       return { record: record2 };
     });
     if ("errorStatus" in result && result.errorStatus) {
@@ -55753,6 +56394,9 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         return { errorStatus: 400, errorMessage: "Cancelled appointments cannot be reopened. Create a new booking instead." };
       }
       const prevStatus = record2.status;
+      const prevCancelReason = record2.cancelReason;
+      const prevUpdatedAt = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       record2.status = targetStatus;
       if (targetStatus === "Cancelled") {
@@ -55769,6 +56413,19 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         reason: reason || void 0,
         notes: notes || void 0
       });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.status = prevStatus;
+        record2.cancelReason = prevCancelReason;
+        record2.updatedAt = prevUpdatedAt;
+        record2.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment status to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
       if (targetStatus === "Cancelled") {
         await dispatchAppointmentNotifications({
           record: record2,
@@ -55778,8 +56435,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         });
       }
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record2).catch(() => {
-      });
       return { record: record2 };
     });
     if ("errorStatus" in result && result.errorStatus) {
@@ -55792,7 +56447,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       `Appointment ${record.appointmentId} marked as ${record.status}.`
     );
   });
-  app.patch("/api/appointments/:appointmentId/assign", requireAuth, requireAppointmentPerm("EDIT"), (req, res) => {
+  app.patch("/api/appointments/:appointmentId/assign", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
     const actor = req.authUser;
     const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
     const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || "")) || null;
@@ -55808,6 +56463,11 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (assignedStaffId && !staffUser) {
       return fail3(res, "Selected staff user not found.", 404);
     }
+    const prevStaffId = record.assignedStaffId;
+    const prevStaffName = record.assignedStaffName;
+    const prevCounter = record.assignedCounterCode;
+    const prevUpdatedAt = record.updatedAt;
+    const prevAuditLen = record.auditHistory.length;
     const prevAssign = `${record.assignedStaffId || "Unassigned"} / ${record.assignedCounterCode || "No Counter"}`;
     record.assignedStaffId = staffUser?.userId || null;
     record.assignedStaffName = staffUser?.fullName || null;
@@ -55822,9 +56482,21 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       newValue: `${record.assignedStaffId || "Unassigned"} / ${record.assignedCounterCode || "No Counter"}`,
       notes: notes || void 0
     });
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointments/${record.appointmentId}`,
+        () => syncAppointmentToFirebase(record)
+      );
+    } catch (err) {
+      record.assignedStaffId = prevStaffId;
+      record.assignedStaffName = prevStaffName;
+      record.assignedCounterCode = prevCounter;
+      record.updatedAt = prevUpdatedAt;
+      record.auditHistory.length = prevAuditLen;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist assignment to Cloud Firestore.", status);
+    }
     onPersistRuntime?.();
-    void syncAppointmentToFirebase(record).catch(() => {
-    });
     return ok3(
       res,
       { appointment: sanitizeAppointmentForResponse(record) },
@@ -56171,6 +56843,17 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         updatedAt: nowIso
       };
       erp.appointments.unshift(record2);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record2);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
       await dispatchAppointmentNotifications({
         record: record2,
         eventKey: "APPOINTMENT_CONFIRMED",
@@ -56178,8 +56861,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed via Customer Portal for ${formatDateDdMmYyyy(record2.appointmentDate)} ${requestedSlot.label}.`
       });
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record2).catch(() => {
-      });
       return { record: record2, trackingToken: trackingToken2 };
     });
     if ("errorStatus" in atomicRes && atomicRes.errorStatus) {
@@ -56215,6 +56896,9 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         return { errorStatus: 400, errorMessage: cutoff.message };
       }
       const prevStatus = record2.status;
+      const prevCancelReason = record2.cancelReason;
+      const prevUpdatedAt = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       record2.status = "Cancelled";
       record2.cancelReason = reason;
@@ -56229,6 +56913,19 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         reason,
         notes: "Cancelled via Customer Portal"
       });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.status = prevStatus;
+        record2.cancelReason = prevCancelReason;
+        record2.updatedAt = prevUpdatedAt;
+        record2.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment cancellation to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
       await dispatchAppointmentNotifications({
         record: record2,
         eventKey: "APPOINTMENT_CANCELLED",
@@ -56236,8 +56933,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} cancelled by customer.`
       });
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record2).catch(() => {
-      });
       return { record: record2 };
     });
     if ("errorStatus" in result && result.errorStatus) {
@@ -56292,6 +56987,15 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       if (!sameDayMove && dayInfo.remainingCapacity <= 0) {
         return { errorStatus: 409, errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity.` };
       }
+      const prevReschDate = record2.rescheduledFromDate;
+      const prevReschSlot = record2.rescheduledFromSlot;
+      const prevEndTime = record2.slotEndTime;
+      const prevDuration = record2.slotDurationMinutes;
+      const prevStatusVal = record2.status;
+      const prevTokenNum = record2.tokenNumber;
+      const prevTokenSeq = record2.tokenSequence;
+      const prevUpdatedVal = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
       const prevDate = record2.appointmentDate;
       const prevSlot = record2.slotStartTime;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -56318,6 +57022,26 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         reason,
         notes: "Rescheduled via Customer Portal"
       });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.rescheduledFromDate = prevReschDate;
+        record2.rescheduledFromSlot = prevReschSlot;
+        record2.appointmentDate = prevDate;
+        record2.slotStartTime = prevSlot;
+        record2.slotEndTime = prevEndTime;
+        record2.slotDurationMinutes = prevDuration;
+        record2.status = prevStatusVal;
+        record2.tokenNumber = prevTokenNum;
+        record2.tokenSequence = prevTokenSeq;
+        record2.updatedAt = prevUpdatedVal;
+        record2.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist reschedule to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
       await dispatchAppointmentNotifications({
         record: record2,
         eventKey: "APPOINTMENT_RESCHEDULED",
@@ -56325,8 +57049,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         messagePreview: `Appointment ${record2.appointmentId} rescheduled via Customer Portal to ${formatDateDdMmYyyy(record2.appointmentDate)} ${matchingSlot.label}.`
       });
       onPersistRuntime?.();
-      void syncAppointmentToFirebase(record2).catch(() => {
-      });
       return { record: record2 };
     });
     if ("errorStatus" in result && result.errorStatus) {
@@ -56360,10 +57082,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     }
   });
 }
-
-// server/finance/financeStore.ts
-var import_node_fs3 = __toESM(require("node:fs"), 1);
-var import_node_path3 = __toESM(require("node:path"), 1);
 
 // server/finance/accountingEngine.ts
 function round24(n) {
@@ -57284,29 +58002,6 @@ var FinanceStore = class {
     return cert;
   }
   saveEncryptedSnapshotToDisk() {
-    try {
-      const storageDir = import_node_path3.default.resolve(process.cwd(), "storage", "backups");
-      if (!import_node_fs3.default.existsSync(storageDir)) return;
-      const snapshot = {
-        savedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        vouchers: this.vouchers,
-        pnbCspLedger: this.pnbCspLedger,
-        products: this.products,
-        inventoryMovements: this.inventoryMovements
-      };
-      const enc = encryptSensitiveField(JSON.stringify(snapshot));
-      const envelope = {
-        version: "phase05-v1",
-        sha256: sha256(enc),
-        payload: enc
-      };
-      import_node_fs3.default.writeFileSync(
-        import_node_path3.default.join(storageDir, "finance-runtime-snapshot.enc.json"),
-        JSON.stringify(envelope),
-        "utf8"
-      );
-    } catch {
-    }
   }
   seedInitialFinancialEngine() {
     this.entities = [
@@ -59271,10 +59966,11 @@ var ReportStore = class {
     this.nextAuditId = 1;
     // Fallback encrypted memory store if filesystem is unavailable
     this.encryptedArchiveBlobs = /* @__PURE__ */ new Map();
-    this.archiveDir = options?.archiveDir ?? import_node_path4.default.resolve(process.cwd(), "storage", "documents", "report-archives");
+    this.archiveDir = options?.archiveDir ?? null;
     this.seedDefaults();
   }
   ensureArchiveDir() {
+    if (!this.archiveDir) return;
     try {
       if (!import_node_fs4.default.existsSync(this.archiveDir)) {
         import_node_fs4.default.mkdirSync(this.archiveDir, { recursive: true });
@@ -59450,12 +60146,14 @@ var ReportStore = class {
     const encryptedBlob = encryptSensitiveField(base64Raw);
     const checksumSha256 = sha256(params.fileBuffer.toString("hex"));
     const storageFileName = `${archiveCode}.enc.bin`;
-    this.ensureArchiveDir();
-    try {
-      if (import_node_fs4.default.existsSync(this.archiveDir)) {
-        import_node_fs4.default.writeFileSync(import_node_path4.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
+    if (this.archiveDir) {
+      this.ensureArchiveDir();
+      try {
+        if (import_node_fs4.default.existsSync(this.archiveDir)) {
+          import_node_fs4.default.writeFileSync(import_node_path4.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
+        }
+      } catch {
       }
-    } catch {
     }
     this.encryptedArchiveBlobs.set(storageFileName, encryptedBlob);
     const retentionDays = params.retentionDays ?? 2920;
@@ -59492,7 +60190,7 @@ var ReportStore = class {
   }
   readArchivedFileBuffer(archive) {
     let encrypted = this.encryptedArchiveBlobs.get(archive.storageFileName);
-    if (!encrypted) {
+    if (!encrypted && this.archiveDir) {
       const fullPath = import_node_path4.default.join(this.archiveDir, archive.storageFileName);
       if (import_node_fs4.default.existsSync(fullPath)) {
         encrypted = import_node_fs4.default.readFileSync(fullPath, "utf8");
@@ -61126,7 +61824,7 @@ var CscStore = class _CscStore {
       docName,
       mimeType: sanitizeText(input.mimeType || "application/pdf"),
       fileSizeBytes: Number(input.fileSizeBytes ?? 0),
-      contentBase64: input.contentBase64,
+      contentBase64: void 0,
       storageUrl: typeof input.storageUrl === "string" && input.storageUrl.trim() ? input.storageUrl.trim().slice(0, 1e3) : void 0,
       storagePath: typeof input.storagePath === "string" && input.storagePath.trim() ? sanitizeText(input.storagePath.trim()).slice(0, 300) : void 0,
       verificationStatus: "Pending",
@@ -66812,11 +67510,12 @@ var Phase08Store = class {
     this.cloudCredentialEncrypted = process.env.CLOUD_BACKUP_TOKEN || null;
     this.nextSeq = 1;
     this.backupVersionCounter = 1;
-    this.primaryBackupDir = options?.primaryBackupDir ?? import_node_path6.default.resolve(process.cwd(), "storage", "backups", "primary");
-    this.secondaryBackupDir = options?.secondaryBackupDir ?? import_node_path6.default.resolve(process.cwd(), "storage", "backups", "secondary");
+    this.primaryBackupDir = options?.primaryBackupDir ?? null;
+    this.secondaryBackupDir = options?.secondaryBackupDir ?? null;
     this.seedDefaults();
   }
   ensureDir(dirPath) {
+    if (!dirPath) return false;
     try {
       if (!import_node_fs6.default.existsSync(dirPath)) {
         import_node_fs6.default.mkdirSync(dirPath, { recursive: true });
@@ -66942,7 +67641,7 @@ var Phase08Store = class {
       {
         storageCode: "PRIMARY_DB",
         providerName: "Primary Database & Local Encrypted Vault",
-        endpointOrPath: this.primaryBackupDir,
+        endpointOrPath: this.primaryBackupDir || "/app/backups",
         isConfigured: true,
         hasCredentials: true,
         connectionStatus: "CONNECTED",
@@ -66964,7 +67663,7 @@ var Phase08Store = class {
       {
         storageCode: "SECONDARY_STORAGE",
         providerName: "Secondary Redundant Local Storage Mirror",
-        endpointOrPath: this.secondaryBackupDir,
+        endpointOrPath: this.secondaryBackupDir || "/app/backups_secondary",
         isConfigured: true,
         hasCredentials: true,
         connectionStatus: "CONNECTED",
@@ -67317,7 +68016,7 @@ var Phase08Store = class {
     let anyConfiguredFailure = false;
     try {
       const okDir = this.ensureDir(this.primaryBackupDir);
-      if (okDir) {
+      if (okDir && this.primaryBackupDir) {
         primaryPath = import_node_path6.default.join(this.primaryBackupDir, `${backupCode}.enc.json`);
         import_node_fs6.default.writeFileSync(primaryPath, serializedBundle, "utf8");
       }
@@ -67326,7 +68025,7 @@ var Phase08Store = class {
       primaryLoc.lastVerifiedAt = (/* @__PURE__ */ new Date()).toISOString();
       storageResults.push({
         storageCode: "PRIMARY_DB",
-        locationLabel: primaryPath || "Primary Encrypted Vault",
+        locationLabel: primaryPath || "Primary Encrypted Vault (In-Memory)",
         status: "UPLOADED",
         detail: `Written & SHA-256 verified (${fileSizeBytes} bytes).`,
         verifiedAt: primaryLoc.lastVerifiedAt
@@ -67335,7 +68034,7 @@ var Phase08Store = class {
       anyConfiguredFailure = true;
       storageResults.push({
         storageCode: "PRIMARY_DB",
-        locationLabel: this.primaryBackupDir,
+        locationLabel: this.primaryBackupDir || "Primary Encrypted Vault",
         status: "FAILED",
         detail: err instanceof Error ? err.message : "Primary storage write error.",
         verifiedAt: null
@@ -67343,7 +68042,7 @@ var Phase08Store = class {
     }
     try {
       const okSec = this.ensureDir(this.secondaryBackupDir);
-      if (okSec) {
+      if (okSec && this.secondaryBackupDir) {
         secondaryPath = import_node_path6.default.join(this.secondaryBackupDir, `${backupCode}.enc.json`);
         import_node_fs6.default.writeFileSync(secondaryPath, serializedBundle, "utf8");
       }
@@ -67352,7 +68051,7 @@ var Phase08Store = class {
       secLoc.lastVerifiedAt = (/* @__PURE__ */ new Date()).toISOString();
       storageResults.push({
         storageCode: "SECONDARY_STORAGE",
-        locationLabel: secondaryPath || "Secondary Mirror Vault",
+        locationLabel: secondaryPath || "Secondary Mirror Vault (In-Memory)",
         status: "UPLOADED",
         detail: "Replicated to secondary backup storage and checksum verified.",
         verifiedAt: secLoc.lastVerifiedAt
@@ -67361,7 +68060,7 @@ var Phase08Store = class {
       anyConfiguredFailure = true;
       storageResults.push({
         storageCode: "SECONDARY_STORAGE",
-        locationLabel: this.secondaryBackupDir,
+        locationLabel: this.secondaryBackupDir || "Secondary Mirror Vault",
         status: "FAILED",
         detail: err instanceof Error ? err.message : "Secondary replication error.",
         verifiedAt: null
@@ -68462,8 +69161,9 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     session.status = "REVOKED";
     if (tokenHashKey) securityStore.revokedTokenHashes.add(tokenHashKey);
     if (session.tokenHash) securityStore.revokedTokenHashes.add(session.tokenHash);
-    void syncSessionRecordToFirebase(session).catch(() => {
-    });
+    void syncSessionRecordToFirebase(session).catch(
+      (err) => logSafeFirestoreSyncError(`phase08 revoke session (${session.sessionId || session.id})`, err)
+    );
   };
   const requireAdmin = (req, res, next) => {
     const actor = req.authUser;
@@ -68799,8 +69499,9 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         revokedSessions += 1;
       }
     }
-    void syncUserRecordToFirebase(target).catch(() => {
-    });
+    void syncUserRecordToFirebase(target).catch(
+      (err) => logSafeFirestoreSyncError(`phase08 emergency lock (${target.userId})`, err)
+    );
     p8.raiseSecurityAlert({
       category: "ACCOUNT_LOCKOUT",
       severity: "CRITICAL",
@@ -69001,8 +69702,9 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     const prevCode = target.customRoleCode || null;
     target.customRoleCode = roleDef.roleCode;
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    void syncUserRecordToFirebase(target).catch(() => {
-    });
+    void syncUserRecordToFirebase(target).catch(
+      (err) => logSafeFirestoreSyncError(`phase08 custom role (${target.userId})`, err)
+    );
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
       userRole: actor.role,
@@ -69044,8 +69746,9 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       }
     }
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    void syncUserRecordToFirebase(target).catch(() => {
-    });
+    void syncUserRecordToFirebase(target).catch(
+      (err) => logSafeFirestoreSyncError(`phase08 apply permission group (${target.userId})`, err)
+    );
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
       userRole: actor.role,
@@ -69210,8 +69913,9 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         }
       }
       target.updatedAt = reqItem.reviewedAt;
-      void syncUserRecordToFirebase(target).catch(() => {
-      });
+      void syncUserRecordToFirebase(target).catch(
+        (err) => logSafeFirestoreSyncError(`phase08 approve permission change (${target.userId})`, err)
+      );
     }
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -69653,15 +70357,13 @@ var BackupMetadataStore = class {
     const envBucket = (process.env.BACKUP_GCS_BUCKET || "").replace(/^gs:\/\//i, "").trim();
     const defaultBucket = (options?.defaultBackupBucket || envBucket || (resolved.projectId ? `${resolved.projectId}-mun-backups` : "")).replace(/^gs:\/\//i, "").trim();
     this.useAdminFirestore = options?.useAdminFirestore ?? process.env.NODE_ENV !== "test";
+    const isTestRuntime = process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT);
     if (options?.persistencePath !== void 0) {
-      this.persistencePath = options.persistencePath;
-    } else if (process.env.MUN_FIREBASE_BACKUP_PERSISTENCE_PATH) {
+      this.persistencePath = isTestRuntime ? options.persistencePath : null;
+    } else if (isTestRuntime && process.env.MUN_FIREBASE_BACKUP_PERSISTENCE_PATH) {
       this.persistencePath = process.env.MUN_FIREBASE_BACKUP_PERSISTENCE_PATH;
-    } else if (process.env.NODE_ENV === "test") {
-      this.persistencePath = null;
     } else {
-      const runtimeDir = process.env.VERCEL ? "/tmp" : import_node_path7.default.resolve(process.cwd(), ".data");
-      this.persistencePath = import_node_path7.default.join(runtimeDir, "firebase-backup-metadata.json");
+      this.persistencePath = null;
     }
     this.config = {
       id: "default",
@@ -69708,40 +70410,49 @@ var BackupMetadataStore = class {
       if (Array.isArray(raw.restoreHistory)) this.restoreHistory = raw.restoreHistory;
       if (Array.isArray(raw.alerts)) this.alerts = raw.alerts;
       if (Array.isArray(raw.auditLogs)) this.auditLogs = raw.auditLogs;
-    } catch {
+    } catch (err) {
+      logSafeFirestoreSyncError("BackupMetadataStore.loadFromDisk", err);
     }
   }
   persistToDisk() {
     if (!this.persistencePath) return;
-    try {
-      const dir = import_node_path7.default.dirname(this.persistencePath);
-      if (!import_node_fs7.default.existsSync(dir)) {
-        import_node_fs7.default.mkdirSync(dir, { recursive: true });
-      }
-      const snapshot = stripSensitiveBackupFields({
-        config: this.config,
-        jobs: this.jobs.slice(0, 200),
-        history: this.history.slice(0, 500),
-        manifests: this.manifests.slice(0, 200),
-        restoreHistory: this.restoreHistory.slice(0, 200),
-        alerts: this.alerts.slice(0, 200),
-        auditLogs: this.auditLogs.slice(0, 500)
-      });
-      import_node_fs7.default.writeFileSync(this.persistencePath, JSON.stringify(snapshot, null, 2), "utf8");
-    } catch {
+    const dir = import_node_path7.default.dirname(this.persistencePath);
+    if (!import_node_fs7.default.existsSync(dir)) {
+      import_node_fs7.default.mkdirSync(dir, { recursive: true });
     }
+    const snapshot = stripSensitiveBackupFields({
+      config: this.config,
+      jobs: this.jobs.slice(0, 200),
+      history: this.history.slice(0, 500),
+      manifests: this.manifests.slice(0, 200),
+      restoreHistory: this.restoreHistory.slice(0, 200),
+      alerts: this.alerts.slice(0, 200),
+      auditLogs: this.auditLogs.slice(0, 500)
+    });
+    import_node_fs7.default.writeFileSync(this.persistencePath, JSON.stringify(snapshot, null, 2), "utf8");
   }
   async writeFirestoreDoc(collectionName, docId, data) {
     if (!this.useAdminFirestore) return;
     const db = getFirebaseAdminFirestore();
-    if (!db) return;
+    if (!db) {
+      if (isFirebaseAdminActive()) {
+        throw new FirestorePersistenceError(
+          `Firestore unavailable for ${collectionName}/${docId}.`,
+          503,
+          "FIRESTORE_UNAVAILABLE"
+        );
+      }
+      return;
+    }
     try {
       const clean = stripSensitiveBackupFields(data);
       await db.collection(collectionName).doc(docId).set(clean, { merge: true });
     } catch (err) {
-      console.warn(
-        `[BackupMetadataStore] Firestore sync skipped (${collectionName}/${docId}):`,
-        err instanceof Error ? err.message : String(err)
+      logSafeFirestoreSyncError(`BackupMetadataStore(${collectionName}/${docId})`, err);
+      throw new FirestorePersistenceError(
+        `Failed to persist backup metadata (${collectionName}/${docId}).`,
+        503,
+        "FIRESTORE_WRITE_FAILED"
       );
     }
   }
@@ -69769,7 +70480,13 @@ var BackupMetadataStore = class {
       if (!alertSnap.empty) this.alerts = alertSnap.docs.map((d) => d.data());
       if (!auditSnap.empty) this.auditLogs = auditSnap.docs.map((d) => d.data());
       this.persistToDisk();
-    } catch {
+    } catch (err) {
+      logSafeFirestoreSyncError("BackupMetadataStore.hydrateFromFirestore", err);
+      throw new FirestorePersistenceError(
+        "Failed to hydrate backup metadata from Firestore.",
+        503,
+        "FIRESTORE_READ_FAILED"
+      );
     }
   }
   async saveConfig(nextConfig) {
@@ -69881,7 +70598,15 @@ var BackupMetadataStore = class {
             return true;
           });
           if (!acquired) return false;
-        } catch {
+        } catch (err) {
+          logSafeFirestoreSyncError(`BackupMetadataStore.tryAcquireFirestoreLock(${lockId})`, err);
+          if (isFirebaseAdminActive()) {
+            throw new FirestorePersistenceError(
+              `Unable to acquire Firestore distributed backup lock (${lockId}).`,
+              503,
+              "FIRESTORE_LOCK_FAILED"
+            );
+          }
         }
       }
     }
@@ -69904,7 +70629,8 @@ var BackupMetadataStore = class {
               tx.delete(ref);
             }
           });
-        } catch {
+        } catch (err) {
+          logSafeFirestoreSyncError(`BackupMetadataStore.releaseLock(${lockId})`, err);
         }
       }
     }
@@ -75363,7 +76089,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         variables: [uid, portalUser.fullName],
         fallbackText: `MUN COMPUTER: Customer Portal account created. User ID: ${uid}.`,
         runtimeConfig: phase03Store.getSmsGatewayConfig()
-      }).catch(() => {
+      }).catch((err) => {
+        console.warn("[Fast2SMS Warning] portal account SMS:", err instanceof Error ? err.message : "SMS send failed");
       });
     }
     return ok7(res, { userId: uid, customerId: cust.customerId }, "Customer portal account provisioned.", 201);
@@ -75474,7 +76201,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
           variables: [order.orderId, order.customerName],
           fallbackText: `Dear ${order.customerName}, service request ${order.orderId} registered at MUN COMPUTER.`,
           runtimeConfig: phase03Store.getSmsGatewayConfig()
-        }).catch(() => {
+        }).catch((err) => {
+          console.warn("[Fast2SMS Warning] csc order create SMS:", err instanceof Error ? err.message : "SMS send failed");
         });
       }
       onPersistRuntime?.();
@@ -75511,7 +76239,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
           variables: [updated.orderId, updated.applicationStatus],
           fallbackText: `Dear ${updated.customerName}, your CSC order ${updated.orderId} is ${updated.applicationStatus} at MUN COMPUTER.`,
           runtimeConfig: phase03Store.getSmsGatewayConfig()
-        }).catch(() => {
+        }).catch((err) => {
+          console.warn("[Fast2SMS Warning] csc order status SMS:", err instanceof Error ? err.message : "SMS send failed");
         });
       }
       onPersistRuntime?.();
@@ -75550,7 +76279,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
           variables: [String(paidAmt), result.order.orderId],
           fallbackText: `MUN COMPUTER: Payment of Rs.${paidAmt} received for CSC order ${result.order.orderId}.`,
           runtimeConfig: phase03Store.getSmsGatewayConfig()
-        }).catch(() => {
+        }).catch((err) => {
+          console.warn("[Fast2SMS Warning] csc payment SMS:", err instanceof Error ? err.message : "SMS send failed");
         });
       }
       onPersistRuntime?.();
@@ -75585,11 +76315,13 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     } else if (!hasOperatorPerm(actor, "csc.docUpload")) {
       return fail7(res, "Forbidden: missing csc.docUpload permission.", 403);
     }
+    const rawBody = req.body ?? {};
     try {
-      const doc = cscStore.uploadDocument(req.body ?? {}, actor.userId);
-      return ok7(res, doc, "Private document uploaded.", 201);
+      const { contentBase64: _omitBase64, ...metadataOnly } = rawBody;
+      const doc = cscStore.uploadDocument(metadataOnly, actor.userId);
+      return ok7(res, doc, "Document metadata recorded.", 201);
     } catch (err) {
-      return fail7(res, err instanceof Error ? err.message : "Document upload failed.", 422);
+      return fail7(res, err instanceof Error ? err.message : "Document metadata save failed.", 422);
     }
   });
   app.patch("/api/csc/documents/:docId/verify", requireAuth, (req, res) => {
@@ -75996,8 +76728,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       const sanitized = sanitizeRuntimeStateForBrowser(
         exportRuntimeStoresSnapshot(erpStore, phase03Store, extraOpts)
       );
-      void syncFullRuntimeSnapshotToFirebase(sanitized).catch(() => {
-      });
+      trackFirestoreSync("systemRuntime/current", syncFullRuntimeSnapshotToFirebase(sanitized));
     }
   };
   const backupScheduler = new BackupSchedulerService(phase08Store);
@@ -76191,7 +76922,8 @@ function createApp(store = new SecurityStore(), options = {}) {
               return hydrateAuthStateFromFirebase(store);
             }
             return void 0;
-          }).catch(() => {
+          }).catch((err) => {
+            logSafeFirestoreSyncError("session-status preload", err);
           });
           return next();
         }
@@ -76232,6 +76964,12 @@ function createApp(store = new SecurityStore(), options = {}) {
               seedTokenSequence: (dt, seq) => erpStore.seedAppointmentTokenSequence(dt, seq)
             }),
             hydrateAppointmentSettingsFromFirebase(erpStore),
+            hydrateBranchesFromFirebase(phase03Store),
+            hydrateNotificationsFromFirebase(erpStore),
+            hydrateRewardsFromFirebase(erpStore),
+            hydrateBranchesFromFirebase(phase03Store),
+            hydrateNotificationsFromFirebase(erpStore),
+            hydrateRewardsFromFirebase(erpStore),
             !firebaseRuntimeHydrationAttempted && isServerCold() ? (async () => {
               firebaseRuntimeHydrationAttempted = true;
               const fbSnap = await hydrateFullRuntimeSnapshotFromFirebase();
@@ -76981,7 +77719,8 @@ function createApp(store = new SecurityStore(), options = {}) {
       persistSecurityState();
       if (isFirebaseAdminActive()) {
         await Promise.race([
-          syncUserRecordToFirebase(newUser).catch(() => {
+          syncUserRecordToFirebase(newUser).catch((err) => {
+            logSafeFirestoreSyncError(`auth_users/${newUser.userId}`, err);
           }),
           new Promise((resolve) => setTimeout(resolve, 2500))
         ]);
@@ -77016,7 +77755,8 @@ function createApp(store = new SecurityStore(), options = {}) {
         variables: [newUser.userId, newUser.fullName],
         fallbackText: `MUN COMPUTER: Account registered successfully. User ID: ${newUser.userId}.`,
         runtimeConfig: phase03Store.getSmsGatewayConfig()
-      }).catch(() => {
+      }).catch((err) => {
+        console.warn("[Fast2SMS Warning] create user SMS:", err instanceof Error ? err.message : "SMS dispatch failed");
       });
       return apiSuccess(
         res,
@@ -77098,8 +77838,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     }
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     persistSecurityState();
-    void syncUserRecordToFirebase(target).catch(() => {
-    });
+    trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
     store.addAuditLog({
       actorUserId: actor.userId,
       action: "UPDATE_USER_PROFILE",
@@ -77214,14 +77953,14 @@ function createApp(store = new SecurityStore(), options = {}) {
     phase08Store.pushPasswordHistory(target.userId, nextHash);
     target.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
     target.updatedAt = target.passwordChangedAt;
+    store.saveSnapshot();
     const currentSess = req.authSession;
     for (const [tokenHashKey, session] of store.sessions.entries()) {
       if (session.userId === target.userId && session.status === "ACTIVE" && (revokeCurrentSession || session.id !== currentSess.id)) {
         session.status = "REVOKED";
         store.revokedTokenHashes.add(tokenHashKey);
         if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        void syncSessionRecordToFirebase(session).catch(() => {
-        });
+        trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
       }
     }
     let refreshedCsrf = "";
@@ -77231,8 +77970,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       if (currentSess.tokenHash) {
         store.revokedTokenHashes.add(currentSess.tokenHash);
       }
-      void syncSessionRecordToFirebase(currentSess).catch(() => {
-      });
+      trackFirestoreSync(`auth_sessions/${currentSess.id}`, syncSessionRecordToFirebase(currentSess));
     } else {
       const remainingTtlMs = Math.max(1e3, currentSess.maxAllowedExpiresAt - Date.now());
       refreshedCsrf = generateToken(24);
@@ -77293,9 +78031,11 @@ function createApp(store = new SecurityStore(), options = {}) {
     if (isFirebaseAdminActive()) {
       await Promise.race([
         Promise.allSettled([
-          syncUserRecordToFirebase(target).catch(() => {
+          syncUserRecordToFirebase(target).catch((err) => {
+            logSafeFirestoreSyncError(`auth_users/${target.userId}`, err);
           }),
-          syncSessionRecordToFirebase(currentSess).catch(() => {
+          syncSessionRecordToFirebase(currentSess).catch((err) => {
+            logSafeFirestoreSyncError(`auth_sessions/${currentSess.id}`, err);
           })
         ]),
         new Promise((resolve) => setTimeout(resolve, 2500))
@@ -77313,7 +78053,8 @@ function createApp(store = new SecurityStore(), options = {}) {
       variables: [target.userId],
       fallbackText: `MUN COMPUTER: Your account password (${target.userId}) was changed successfully.`,
       runtimeConfig: phase03Store.getSmsGatewayConfig()
-    }).catch(() => {
+    }).catch((err) => {
+      console.warn("[Fast2SMS Warning] password change SMS:", err instanceof Error ? err.message : "SMS dispatch failed");
     });
     return apiSuccess(
       res,
@@ -77404,8 +78145,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           store.revokedTokenHashes.add(tokenHashKey);
           if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
           revokedSessions += 1;
-          void syncSessionRecordToFirebase(session).catch(() => {
-          });
+          trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
         }
       }
       store.addAuditLog({
@@ -77505,15 +78245,13 @@ function createApp(store = new SecurityStore(), options = {}) {
         target.failedLoginAttempts = 0;
         target.lockedUntil = null;
       }
-      void syncUserRecordToFirebase(target).catch(() => {
-      });
+      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
       if (nextStatus === "SUSPENDED" || nextStatus === "DEACTIVATED") {
         for (const s2 of store.sessions.values()) {
           if (s2.userId === target.userId && s2.status === "ACTIVE") {
             s2.status = "REVOKED";
             store.revokedTokenHashes.add(s2.tokenHash);
-            void syncSessionRecordToFirebase(s2).catch(() => {
-            });
+            trackFirestoreSync(`auth_sessions/${s2.id}`, syncSessionRecordToFirebase(s2));
           }
         }
       }
@@ -77583,14 +78321,12 @@ function createApp(store = new SecurityStore(), options = {}) {
       const prev = target.status;
       target.status = "DEACTIVATED";
       target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      void syncUserRecordToFirebase(target).catch(() => {
-      });
+      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
       for (const s2 of store.sessions.values()) {
         if (s2.userId === target.userId && s2.status === "ACTIVE") {
           s2.status = "REVOKED";
           store.revokedTokenHashes.add(s2.tokenHash);
-          void syncSessionRecordToFirebase(s2).catch(() => {
-          });
+          trackFirestoreSync(`auth_sessions/${s2.id}`, syncSessionRecordToFirebase(s2));
         }
       }
       persistSecurityState();
@@ -77870,7 +78606,8 @@ function createApp(store = new SecurityStore(), options = {}) {
       persistSecurityState();
       if (isFirebaseAdminActive()) {
         await Promise.race([
-          syncUserRecordToFirebase(newUser).catch(() => {
+          syncUserRecordToFirebase(newUser).catch((err) => {
+            logSafeFirestoreSyncError(`auth_users/${newUser.userId}`, err);
           }),
           new Promise((resolve) => setTimeout(resolve, 2500))
         ]);
@@ -77896,7 +78633,8 @@ function createApp(store = new SecurityStore(), options = {}) {
         variables: [issuedUserId, newUser.fullName],
         fallbackText: `MUN COMPUTER: Account approved & activated. User ID: ${issuedUserId}.`,
         runtimeConfig: phase03Store.getSmsGatewayConfig()
-      }).catch(() => {
+      }).catch((err) => {
+        console.warn("[Fast2SMS Warning] approve registration SMS:", err instanceof Error ? err.message : "SMS dispatch failed");
       });
       return apiSuccess(
         res,
@@ -78034,8 +78772,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       }
       target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       persistSecurityState();
-      void syncUserRecordToFirebase(target).catch(() => {
-      });
+      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
       if (changedCount > 0) {
         store.addSecurityLog({
           actorUserId: actor.userId,
@@ -78142,8 +78879,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       store.revokedTokenHashes.add(targetSession.tokenHash);
     }
     persistSecurityState();
-    void syncSessionRecordToFirebase(targetSession).catch(() => {
-    });
+    trackFirestoreSync(`auth_sessions/${targetSession.id}`, syncSessionRecordToFirebase(targetSession));
     if (targetSession.id === req.authSession.id) {
       clearSessionCookies(res);
     }
@@ -78412,14 +79148,34 @@ function createApp(store = new SecurityStore(), options = {}) {
     const list = actor.role === "ADMIN" ? store.phase02Notifications : store.phase02Notifications.filter((n) => n.recipientUserId === actor.userId);
     return apiSuccess(res, list);
   });
-  app.patch("/api/notifications/security/:code/read", requireAuth, (req, res) => {
+  app.patch("/api/notifications/security/:code/read", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const notif = store.phase02Notifications.find((n) => n.notificationCode === req.params.code);
     if (!notif) return apiError(res, "Notification not found.", 404);
     if (notif.recipientUserId !== actor.userId) {
       return apiError(res, "Forbidden: only the recipient user may update notification read state.", 403);
     }
+    const prevRead = notif.isRead;
+    const prevReadAt = notif.readAt ?? null;
+    const readAt = (/* @__PURE__ */ new Date()).toISOString();
     notif.isRead = true;
+    notif.readAt = readAt;
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `notifications/${notif.notificationCode}`,
+        () => markNotificationReadInFirebase(notif.notificationCode, readAt)
+      );
+    } catch (err) {
+      notif.isRead = prevRead;
+      notif.readAt = prevReadAt;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : "Unable to persist notification read state.",
+        status
+      );
+    }
+    persistSecurityState();
     return apiSuccess(res, notif, "Notification marked read.");
   });
   registerPhase03Routes(app, store, phase03Store, requireAuth, persistSecurityState);
@@ -78466,7 +79222,8 @@ function createApp(store = new SecurityStore(), options = {}) {
   registerPhase08Routes(app, store, phase08Store, backupScheduler, requireAuth, persistSecurityState);
   const firebaseBackupOrchestrator = options.firebaseBackupOrchestrator ?? new BackupOrchestrator();
   if (process.env.NODE_ENV !== "test" && options.enableBackupScheduler !== false) {
-    void firebaseBackupOrchestrator.store.hydrateFromFirestore().catch(() => {
+    void firebaseBackupOrchestrator.store.hydrateFromFirestore().catch((err) => {
+      logSafeFirestoreSyncError("firebaseBackupOrchestrator hydrateFromFirestore", err);
     });
   }
   registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator);

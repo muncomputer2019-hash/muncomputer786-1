@@ -419,12 +419,14 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       let user = store.findUserByIdentifier(rawIdentifier);
       if (!user && decodedFb) {
         const fbEmailLower = (decodedFb.email || '').trim().toLowerCase();
-        const isCoreManagerFb = fbEmailLower === CORE_MANAGER_EMAIL && decodedFb.emailVerified === true;
-        const isCoreAdminFb = fbEmailLower === CORE_ADMIN_EMAIL && decodedFb.emailVerified === true;
+        const isCoreManagerFb = (fbEmailLower === CORE_MANAGER_EMAIL || decodedFb.uid === 'fVhllWK74PaSS8Hr6ZzSltsx0Az2') && decodedFb.emailVerified === true;
+        const isCoreAdminFb = (fbEmailLower === CORE_ADMIN_EMAIL || decodedFb.uid === 'Tdzhlv7hycUNYItrcI9G0nAWf112') && decodedFb.emailVerified === true;
         user =
           (isCoreManagerFb ? store.findUserByUserId('MC2627110002') : undefined) ||
           (isCoreAdminFb ? store.findUserByUserId('MC2627110001') : undefined) ||
           store.users.find((u) => u.firebaseUid && u.firebaseUid === decodedFb.uid) ||
+          (decodedFb.uid === 'Tdzhlv7hycUNYItrcI9G0nAWf112' ? store.findUserByUserId('MC2627110001') : undefined) ||
+          (decodedFb.uid === 'fVhllWK74PaSS8Hr6ZzSltsx0Az2' ? store.findUserByUserId('MC2627110002') : undefined) ||
           (fbEmailLower ? store.findUserByIdentifier(fbEmailLower) : undefined) ||
           (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : undefined);
       }
@@ -2078,6 +2080,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
       }
     }
+    store.saveSnapshot();
 
     store.addSecurityLog({
       actorUserId: user.userId,
