@@ -28,6 +28,7 @@ export interface ScratchPrizeTier {
 }
 
 export interface RewardCampaignSettings {
+  settingId?: string;
   feedbackEnabled: boolean;
   scratchEnabled: boolean;
   referralEnabled: boolean;
@@ -71,6 +72,9 @@ export interface ScratchCardRecord {
   redemptionStatus: 'AVAILABLE' | 'PARTIALLY_REDEEMED' | 'REDEEMED' | 'EXPIRED' | 'REVERSED' | 'NONE';
   message: string;
   issuedAt: string;
+  issuedBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
   scratchedAt?: string | null;
   expiresAt: string;
   idempotencyKey: string;
@@ -118,6 +122,8 @@ export interface ReferralEarningRecord {
   status: 'CREDITED' | 'PENDING' | 'REVERSED';
   idempotencyKey: string;
   createdAt: string;
+  createdBy?: string;
+  updatedAt?: string;
   referrerUid?: string;
   customerUid?: string;
 }

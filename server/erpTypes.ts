@@ -373,7 +373,7 @@ export interface ApplicationDocumentRecord {
   originalName: string;
   mimeType: 'application/pdf' | 'image/jpeg' | 'image/png';
   fileSizeBytes: number;
-  contentBase64: string; // Stored strictly in private server memory; stripped from list APIs
+  contentBase64?: string; // Stored strictly in private server memory; stripped from list APIs
   storageUrl?: string;
   storagePath?: string;
   verificationStatus: DocumentVerificationStatus;

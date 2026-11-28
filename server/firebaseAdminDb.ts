@@ -730,7 +730,7 @@ export async function checkFirebaseConnectionHealth(): Promise<{
     errMsg = formatted.message;
   }
 
-  const storageConnected = false;
+
 
   return {
     adminInitialized: true,
@@ -2094,4 +2094,94 @@ export async function syncBranchToFirebase(
     throw formatAdminFirestoreError(`branches/${safeId}`, err);
   }
 }
+
+export async function hydrateBranchesFromFirebase(target: { branches: BranchItem[] }): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  try {
+    const snap = await firestore.collection('branches').get();
+    const map = new Map<string, BranchItem>();
+    target.branches.forEach((b) => map.set(b.branchCode, b));
+    snap.forEach((d) => {
+      const data = d.data() as Partial<BranchItem>;
+      const code = String(data.branchCode || d.id || '').trim();
+      if (!code) return;
+      const item: BranchItem = {
+        id: Number(data.id || map.size + 1),
+        branchCode: code,
+        name: String(data.name || code),
+        address: String(data.address || ''),
+        pinCode: String(data.pinCode || ''),
+        isDefault: Boolean(data.isDefault),
+        status: data.status === 'inactive' ? 'inactive' : 'active',
+      };
+      map.set(code, item);
+    });
+    target.branches.splice(0, target.branches.length, ...Array.from(map.values()));
+  } catch (err) {
+    console.error('[Firestore Branches Hydration Error]', formatAdminFirestoreError('branches hydrate', err).message);
+  }
+}
+
+export async function hydrateNotificationsFromFirebase(target: { notifications: ErpNotificationDispatch[] }): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  try {
+    const snap = await firestore.collection('notifications').get();
+    const map = new Map<number, ErpNotificationDispatch>();
+    target.notifications.forEach((n) => map.set(n.id, n));
+    snap.forEach((d) => {
+      const data = d.data() as Partial<ErpNotificationDispatch>;
+      const id = Number(data.id || map.size + 1);
+      map.set(id, { ...(data as ErpNotificationDispatch), id });
+    });
+    target.notifications.splice(0, target.notifications.length, ...Array.from(map.values()));
+  } catch (err) {
+    console.error('[Firestore Notifications Hydration Error]', formatAdminFirestoreError('notifications hydrate', err).message);
+  }
+}
+
+export async function hydrateRewardsFromFirebase(target: {
+  scratchCards?: ScratchCardRecord[];
+  referralEarnings?: ReferralEarningRecord[];
+  rewardSettings?: RewardCampaignSettings;
+}): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  try {
+    if (target.scratchCards) {
+      const snap = await firestore.collection('rewardScratchCards').get();
+      const map = new Map<string, ScratchCardRecord>();
+      target.scratchCards.forEach((c) => map.set(c.cardId, c));
+      snap.forEach((d) => {
+        const data = d.data() as Partial<ScratchCardRecord>;
+        const id = String(data.cardId || d.id || '').trim();
+        if (!id) return;
+        map.set(id, { ...(data as ScratchCardRecord), cardId: id });
+      });
+      target.scratchCards.splice(0, target.scratchCards.length, ...Array.from(map.values()));
+    }
+    if (target.referralEarnings) {
+      const snap = await firestore.collection('rewardReferralEarnings').get();
+      const map = new Map<string, ReferralEarningRecord>();
+      target.referralEarnings.forEach((e) => map.set(e.earningId, e));
+      snap.forEach((d) => {
+        const data = d.data() as Partial<ReferralEarningRecord>;
+        const id = String(data.earningId || d.id || '').trim();
+        if (!id) return;
+        map.set(id, { ...(data as ReferralEarningRecord), earningId: id });
+      });
+      target.referralEarnings.splice(0, target.referralEarnings.length, ...Array.from(map.values()));
+    }
+  } catch (err) {
+    console.error('[Firestore Rewards Hydration Error]', formatAdminFirestoreError('rewards hydrate', err).message);
+  }
+}
+
 

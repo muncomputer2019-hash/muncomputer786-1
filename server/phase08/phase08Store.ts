@@ -289,7 +289,7 @@ export class Phase08Store {
       {
         storageCode: 'PRIMARY_DB',
         providerName: 'Primary Database & Local Encrypted Vault',
-        endpointOrPath: this.primaryBackupDir,
+        endpointOrPath: this.primaryBackupDir || '/app/backups',
         isConfigured: true,
         hasCredentials: true,
         connectionStatus: 'CONNECTED',
@@ -311,7 +311,7 @@ export class Phase08Store {
       {
         storageCode: 'SECONDARY_STORAGE',
         providerName: 'Secondary Redundant Local Storage Mirror',
-        endpointOrPath: this.secondaryBackupDir,
+        endpointOrPath: this.secondaryBackupDir || '/app/backups_secondary',
         isConfigured: true,
         hasCredentials: true,
         connectionStatus: 'CONNECTED',

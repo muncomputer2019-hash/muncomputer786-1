@@ -84,7 +84,7 @@ export function registerPhase08Routes(
     if (tokenHashKey) securityStore.revokedTokenHashes.add(tokenHashKey);
     if (session.tokenHash) securityStore.revokedTokenHashes.add(session.tokenHash);
     void syncSessionRecordToFirebase(session).catch((err) =>
-      logSafeFirestoreSyncError(`phase08 revoke session (${session.sessionId})`, err)
+      logSafeFirestoreSyncError(`phase08 revoke session (${session.sessionId || session.id})`, err)
     );
   };
 

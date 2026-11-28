@@ -802,6 +802,7 @@ export function registerPhase03Routes(
       name,
       address,
       pinCode,
+      isDefault: Boolean(req.body?.isDefault),
       status: status as 'active' | 'inactive',
     };
     p3.branches.push(created);

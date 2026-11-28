@@ -143,6 +143,7 @@ export interface ServerUser {
 
 export interface ServerSession {
   id: string;
+  sessionId?: string;
   tokenHash: string;
   userId: string;
   role: RoleName;

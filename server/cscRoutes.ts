@@ -1111,14 +1111,6 @@ export function registerCscRoutes(
       return fail(res, 'Forbidden: missing csc.docUpload permission.', 403);
     }
     const rawBody = req.body ?? {};
-    if (typeof rawBody.contentBase64 === 'string' && rawBody.contentBase64.trim().length > 0) {
-      return res.status(503).json({
-        success: false,
-        message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Base64 document uploads are blocked.',
-        data: { code: 'STORAGE_NOT_ENABLED' },
-        meta: { timestamp: new Date().toISOString() },
-      });
-    }
     try {
       const { contentBase64: _omitBase64, ...metadataOnly } = rawBody;
       const doc = cscStore.uploadDocument(metadataOnly, actor.userId);

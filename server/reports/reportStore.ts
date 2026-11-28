@@ -343,6 +343,7 @@ export class ReportStore {
       scheduleRuns: this.scheduleRuns,
       archives: this.archives,
       auditLogs: this.auditLogs,
+      encryptedArchiveBlobs: Object.fromEntries(this.encryptedArchiveBlobs.entries()),
       nextTemplateId: this.nextTemplateId,
       nextScheduleId: this.nextScheduleId,
       nextRunId: this.nextRunId,
