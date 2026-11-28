@@ -1470,7 +1470,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
 
         const currentStep = Math.floor(Date.now() / 30_000) + delta;
-        if (user.totpEnabled && user.lastTotpStepUsed === currentStep) {
+        if (
+          user.totpEnabled &&
+          typeof user.lastTotpStepUsed === 'number' &&
+          currentStep <= user.lastTotpStepUsed
+        ) {
           return apiError(
             res,
             'This Google Authenticator code has already been used. Wait for the next 30-second code.',
@@ -2008,7 +2012,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
       if (totpValid && totpDelta !== null) {
         const currentStep = Math.floor(Date.now() / 30_000) + totpDelta;
-        if (user.lastTotpStepUsed === currentStep) {
+        if (typeof user.lastTotpStepUsed === 'number' && currentStep <= user.lastTotpStepUsed) {
           return apiError(
             res,
             'This Google Authenticator code has already been used. Wait for the next 30-second code.',
@@ -2332,6 +2336,18 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       if (delta === null) {
         return apiError(res, 'Invalid 6-digit Google Authenticator code.', 401);
       }
+      const currentStep = Math.floor(Date.now() / 30_000) + delta;
+      if (typeof actor.lastTotpStepUsed === 'number' && currentStep <= actor.lastTotpStepUsed) {
+        return apiError(
+          res,
+          'This Google Authenticator code has already been used. Wait for the next 30-second code.',
+          401
+        );
+      }
+      actor.lastTotpStepUsed = currentStep;
+      actor.updatedAt = new Date().toISOString();
+      persistSecurityState?.();
+      void syncUserRecordToFirebase(actor).catch(() => {});
       return apiSuccess(res, { verified: true }, 'Google Authenticator code verified.');
     } catch {
       return apiError(res, 'Unable to verify Google Authenticator code.', 500);
@@ -2350,6 +2366,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     actor.totpSecretEncrypted = undefined;
     actor.totpEnabled = false;
     actor.totpEnrolledAt = undefined;
+    actor.lastTotpStepUsed = undefined;
     actor.recoveryCodeHashes = undefined;
     actor.updatedAt = new Date().toISOString();
     persistSecurityState?.();

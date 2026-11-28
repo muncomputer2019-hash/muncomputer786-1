@@ -3063,8 +3063,8 @@ export function createApp(
     const actor = req.authUser!;
     const notif = store.phase02Notifications.find((n) => n.notificationCode === req.params.code);
     if (!notif) return apiError(res, 'Notification not found.', 404);
-    if (actor.role !== 'ADMIN' && notif.recipientUserId !== actor.userId) {
-      return apiError(res, 'Forbidden.', 403);
+    if (notif.recipientUserId !== actor.userId) {
+      return apiError(res, 'Forbidden: only the recipient user may update notification read state.', 403);
     }
     notif.isRead = true;
     return apiSuccess(res, notif, 'Notification marked read.');

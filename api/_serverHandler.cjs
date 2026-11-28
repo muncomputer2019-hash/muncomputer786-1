@@ -43072,7 +43072,7 @@ function registerAuthRoutes(deps) {
           );
         }
         const currentStep = Math.floor(Date.now() / 3e4) + delta;
-        if (user.totpEnabled && user.lastTotpStepUsed === currentStep) {
+        if (user.totpEnabled && typeof user.lastTotpStepUsed === "number" && currentStep <= user.lastTotpStepUsed) {
           return apiError2(
             res,
             "This Google Authenticator code has already been used. Wait for the next 30-second code.",
@@ -43543,7 +43543,7 @@ function registerAuthRoutes(deps) {
       }
       if (totpValid && totpDelta !== null) {
         const currentStep = Math.floor(Date.now() / 3e4) + totpDelta;
-        if (user.lastTotpStepUsed === currentStep) {
+        if (typeof user.lastTotpStepUsed === "number" && currentStep <= user.lastTotpStepUsed) {
           return apiError2(
             res,
             "This Google Authenticator code has already been used. Wait for the next 30-second code.",
@@ -43834,6 +43834,19 @@ function registerAuthRoutes(deps) {
       if (delta === null) {
         return apiError2(res, "Invalid 6-digit Google Authenticator code.", 401);
       }
+      const currentStep = Math.floor(Date.now() / 3e4) + delta;
+      if (typeof actor.lastTotpStepUsed === "number" && currentStep <= actor.lastTotpStepUsed) {
+        return apiError2(
+          res,
+          "This Google Authenticator code has already been used. Wait for the next 30-second code.",
+          401
+        );
+      }
+      actor.lastTotpStepUsed = currentStep;
+      actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      persistSecurityState?.();
+      void syncUserRecordToFirebase(actor).catch(() => {
+      });
       return apiSuccess2(res, { verified: true }, "Google Authenticator code verified.");
     } catch {
       return apiError2(res, "Unable to verify Google Authenticator code.", 500);
@@ -43851,6 +43864,7 @@ function registerAuthRoutes(deps) {
     actor.totpSecretEncrypted = void 0;
     actor.totpEnabled = false;
     actor.totpEnrolledAt = void 0;
+    actor.lastTotpStepUsed = void 0;
     actor.recoveryCodeHashes = void 0;
     actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     persistSecurityState?.();
@@ -52866,11 +52880,34 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.get("/api/erp/notifications", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "notifications", "VIEW");
     if (!actor) return;
+    if (actor.role === "CUSTOMER" || actor.role === "EMPLOYEE") {
+      const ownedCustomerIds = new Set(
+        erp.customers.filter(
+          (c) => actor.mobile && c.mobile === actor.mobile || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase() || c.customerId === actor.userId
+        ).map((c) => c.customerId)
+      );
+      return ok(
+        res,
+        erp.notifications.filter((n) => ownedCustomerIds.has(n.customerId))
+      );
+    }
     return ok(res, erp.notifications);
   });
   app.post("/api/erp/notifications/send", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "notifications", "VIEW");
     if (!actor) return;
+    const isOperator = ["ADMIN", "MANAGER", "STAFF"].includes(actor.role);
+    if (!isOperator && !securityStore.hasPermission(actor, "notifications", "ADD")) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "UNAUTHORIZED_ACCESS",
+        result: "BLOCKED",
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
+        summary: `Blocked ${actor.role} ${actor.userId} from sending ERP customer notifications.`
+      });
+      return fail(res, "Forbidden: only active operators may dispatch customer notifications.", 403);
+    }
     const { customerId, applicationNo, channel, eventKey, consentCategory, messagePreview } = req.body ?? {};
     const customer = erp.customers.find((c) => c.customerId === customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
@@ -68387,6 +68424,14 @@ var BackupSchedulerService = class {
 
 // server/phase08/phase08Routes.ts
 var import_express = __toESM(require_express2(), 1);
+function isValidPermissionKey(key) {
+  if (REPORT_PERMISSION_KEYS.includes(key)) return true;
+  if (CSC_OPERATOR_PERMISSION_KEYS.includes(key)) return true;
+  const parts = key.split(".");
+  if (parts.length !== 2) return false;
+  const [mod, perm] = parts;
+  return ALL_MODULES.includes(mod) && ALL_PERMISSION_TYPES.includes(perm);
+}
 function getClientIp2(req) {
   const fwd = req.headers["x-forwarded-for"];
   if (typeof fwd === "string" && fwd.length > 0) {
@@ -68911,7 +68956,9 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     const cleanPerms = {};
     if (permissions && typeof permissions === "object") {
       for (const [k, v] of Object.entries(permissions)) {
-        cleanPerms[k] = Boolean(v);
+        if (isValidPermissionKey(k)) {
+          cleanPerms[k] = Boolean(v);
+        }
       }
     }
     const created = {
@@ -68945,7 +68992,12 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     if (!roleDef) return apiFail2(res, "Custom role not found.", 404);
     const target = securityStore.findUserByUserId(String(req.body?.userId || ""));
     if (!target) return apiFail2(res, "Target user not found.", 404);
-    if (target.role === "ADMIN") return apiFail2(res, "Cannot reassign ADMIN account to a custom sub-role.", 400);
+    if (target.userId === actor.userId) {
+      return apiFail2(res, "Users cannot assign a custom sub-role to themselves.", 403);
+    }
+    if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
+      return apiFail2(res, "Cannot reassign ADMIN account to a custom sub-role.", 403);
+    }
     const prevCode = target.customRoleCode || null;
     target.customRoleCode = roleDef.roleCode;
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -68979,10 +69031,15 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     if (!group) return apiFail2(res, "Permission group not found.", 404);
     const target = securityStore.findUserByUserId(String(req.body?.userId || ""));
     if (!target) return apiFail2(res, "Target user not found.", 404);
-    if (target.role === "ADMIN") return apiFail2(res, "Cannot overwrite Admin permissions.", 400);
+    if (target.userId === actor.userId) {
+      return apiFail2(res, "Users cannot apply permission groups to their own account.", 403);
+    }
+    if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
+      return apiFail2(res, "Cannot overwrite Admin permissions.", 403);
+    }
     const before = { ...target.customPermissions };
     for (const [k, v] of Object.entries(group.permissions)) {
-      if (v) {
+      if (v && isValidPermissionKey(k)) {
         target.customPermissions[k] = true;
       }
     }
@@ -69018,14 +69075,21 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     const { userId, permissionKey, reason, durationHours, expiresAt } = req.body ?? {};
     const target = securityStore.findUserByUserId(String(userId || ""));
     if (!target) return apiFail2(res, "Target user not found.", 404);
-    if (!permissionKey || typeof permissionKey !== "string") {
-      return apiFail2(res, "Permission key is required.", 422);
+    if (target.userId === actor.userId) {
+      return apiFail2(res, "Users cannot grant temporary permissions to themselves.", 403);
+    }
+    if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
+      return apiFail2(res, "Cannot grant temporary permissions to an ADMIN account.", 403);
+    }
+    const cleanPermKey = typeof permissionKey === "string" ? sanitizeText(permissionKey).trim() : "";
+    if (!cleanPermKey || !isValidPermissionKey(cleanPermKey)) {
+      return apiFail2(res, "A valid canonical permissionKey is required.", 422);
     }
     const expiryIso = typeof expiresAt === "string" && Number.isFinite(Date.parse(expiresAt)) ? new Date(expiresAt).toISOString() : new Date(Date.now() + Math.max(1, Number(durationHours || 24)) * 36e5).toISOString();
     const grant = {
       grantCode: p8.nextCode("TPRM"),
       userId: target.userId,
-      permissionKey: sanitizeText(permissionKey),
+      permissionKey: cleanPermKey,
       reason: sanitizeText(String(reason || "Time-bound operational delegation")),
       grantedBy: actor.userId,
       expiresAt: expiryIso,
@@ -69081,13 +69145,29 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     const { targetUserId, proposedPermissions, reason } = req.body ?? {};
     const target = securityStore.findUserByUserId(String(targetUserId || ""));
     if (!target) return apiFail2(res, "Target user not found.", 404);
-    if (!proposedPermissions || typeof proposedPermissions !== "object") {
+    if (target.userId === actor.userId) {
+      return apiFail2(res, "Users cannot propose permission changes for themselves.", 403);
+    }
+    if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
+      return apiFail2(res, "Cannot propose permission changes for ADMIN accounts.", 403);
+    }
+    if (!proposedPermissions || typeof proposedPermissions !== "object" || Array.isArray(proposedPermissions)) {
       return apiFail2(res, "proposedPermissions map is required.", 422);
+    }
+    const sanitizedProposed = {};
+    for (const [k, v] of Object.entries(proposedPermissions)) {
+      if (!isValidPermissionKey(k)) {
+        return apiFail2(res, `Invalid permission key in request: ${sanitizeText(k)}`, 422);
+      }
+      sanitizedProposed[k] = Boolean(v);
+    }
+    if (Object.keys(sanitizedProposed).length === 0) {
+      return apiFail2(res, "At least one valid permission key is required.", 422);
     }
     const request = {
       requestCode: p8.nextCode("PREQ"),
       targetUserId: target.userId,
-      proposedPermissions,
+      proposedPermissions: sanitizedProposed,
       reason: sanitizeText(String(reason || "Operational permission adjustment request")),
       proposedBy: actor.userId,
       status: "PENDING",
@@ -69110,6 +69190,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     const notes = sanitizeText(String(req.body?.notes || (approve ? "Approved" : "Rejected")));
     const target = securityStore.findUserByUserId(reqItem.targetUserId);
     if (!target) return apiFail2(res, "Target user missing.", 404);
+    if (approve) {
+      if (target.userId === actor.userId) {
+        return apiFail2(res, "Admins cannot approve permission changes targeting themselves.", 403);
+      }
+      if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
+        return apiFail2(res, "Cannot alter ADMIN or Master Admin permissions.", 403);
+      }
+    }
     const beforePerms = { ...target.customPermissions };
     reqItem.status = approve ? "APPROVED" : "REJECTED";
     reqItem.reviewedBy = actor.userId;
@@ -69117,7 +69205,9 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     reqItem.reviewedAt = (/* @__PURE__ */ new Date()).toISOString();
     if (approve) {
       for (const [k, v] of Object.entries(reqItem.proposedPermissions)) {
-        target.customPermissions[k] = Boolean(v);
+        if (isValidPermissionKey(k)) {
+          target.customPermissions[k] = Boolean(v);
+        }
       }
       target.updatedAt = reqItem.reviewedAt;
       void syncUserRecordToFirebase(target).catch(() => {
@@ -75716,6 +75806,7 @@ var BROWSER_BLOCKED_EXACT_KEYS = /* @__PURE__ */ new Set([
   "aadhaarEncrypted",
   "passwordHash",
   "totpSecretEncrypted",
+  "lastTotpStepUsed",
   "recoveryCodeHashes",
   "cloudCredentialSealed",
   "encryptedBackupPayloads",
@@ -78325,8 +78416,8 @@ function createApp(store = new SecurityStore(), options = {}) {
     const actor = req.authUser;
     const notif = store.phase02Notifications.find((n) => n.notificationCode === req.params.code);
     if (!notif) return apiError(res, "Notification not found.", 404);
-    if (actor.role !== "ADMIN" && notif.recipientUserId !== actor.userId) {
-      return apiError(res, "Forbidden.", 403);
+    if (notif.recipientUserId !== actor.userId) {
+      return apiError(res, "Forbidden: only the recipient user may update notification read state.", 403);
     }
     notif.isRead = true;
     return apiSuccess(res, notif, "Notification marked read.");

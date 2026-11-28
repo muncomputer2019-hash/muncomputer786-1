@@ -143,7 +143,10 @@ service cloud.firestore {
         !('serviceAccountJson' in data) &&
         !('accessToken' in data) &&
         !('password' in data) &&
-        !('plaintextPassword' in data);
+        !('plaintextPassword' in data) &&
+        !('totpSecretEncrypted' in data) &&
+        !('recoveryCodeHashes' in data) &&
+        !('lastTotpStepUsed' in data);
     }
 
     function isProtectedMasterAdmin(data) {
@@ -214,9 +217,17 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    // User private doc: `users/{uid}/private/info`
+    // Server-managed TOTP recovery hashes (`recoveryCodeHashes`), encrypted seeds (`totpSecretEncrypted`),
+    // and replay step state (`lastTotpStepUsed`) are strictly denied from client read/write and stored
+    // exclusively in server-only `auth_users/{userId}` via Firebase Admin SDK (`server/authRoutes.ts`).
     function isValidUserPrivate(data) {
       return data.keys().hasAll(['uid', 'email', 'mobile', 'address', 'createdAt', 'updatedAt']) &&
       data.keys().hasOnly(['uid', 'email', 'mobile', 'address', 'totpEnabled', 'totpSecret', 'createdAt', 'updatedAt']) &&
+      !('recoveryCodeHashes' in data) &&
+      !('lastTotpStepUsed' in data) &&
+      !('totpSecretEncrypted' in data) &&
+      hasNoSecretFields(data) &&
       isValidId(data.uid) &&
       isBoundedString(data.email, 0, 160) &&
       isBoundedString(data.mobile, 0, 32) &&
@@ -583,6 +594,9 @@ service cloud.firestore {
       data.createdAt is timestamp;
     }
 
+    // Notifications dispatch & recipient read-state schema
+    // Note: Client code currently routes live operational notifications through Express (`/api/erp/notifications`,
+    // `/api/notifications/security`), while Admin SDK & future direct Firestore dispatch use `notifications/{notificationId}`.
     function isValidNotificationDispatch(data) {
       return data.keys().hasAll([
         'notificationId', 'customerId', 'channel', 'eventKey',
@@ -590,19 +604,26 @@ service cloud.firestore {
       ]) &&
       data.keys().hasOnly([
         'id', 'notificationId', 'applicationNo', 'customerId', 'channel',
-        'eventKey', 'recipient', 'messagePreview', 'consentChecked',
-        'consentGranted', 'status', 'statusReason', 'createdBy',
-        'createdByUid', 'createdAt'
+        'eventKey', 'recipient', 'recipientUid', 'recipientUserId',
+        'messagePreview', 'consentChecked', 'consentGranted', 'status',
+        'statusReason', 'isRead', 'readAt', 'createdBy',
+        'createdByUid', 'createdAt', 'updatedAt'
       ]) &&
+      hasNoSecretFields(data) &&
       isValidId(data.notificationId) &&
       isBoundedString(data.customerId, 1, 64) &&
       data.channel in ['DASHBOARD', 'SMS', 'EMAIL_SMTP', 'WHATSAPP'] &&
       isBoundedString(data.eventKey, 1, 64) &&
       isBoundedString(data.recipient, 1, 160) &&
+      (!('recipientUid' in data) || data.recipientUid == null || isValidId(data.recipientUid)) &&
+      (!('recipientUserId' in data) || data.recipientUserId == null || isBoundedString(data.recipientUserId, 1, 64)) &&
       isBoundedString(data.messagePreview, 1, 500) &&
       isBoundedString(data.status, 1, 64) &&
+      (!('isRead' in data) || data.isRead is bool) &&
+      (!('readAt' in data) || data.readAt == null || isBoundedString(data.readAt, 8, 64)) &&
       isValidId(data.createdByUid) &&
-      data.createdAt is timestamp;
+      data.createdAt is timestamp &&
+      (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidDailyCashClosing(data) {
@@ -656,6 +677,12 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
     }
 
+    // User public profile (`users/{uid}`)
+    // Code paths: frontend/services/usersFirestore.ts (read, login lastLoginAt, session sync),
+    //   frontend/services/cloudSync.ts (ensureFirestoreUserProfile, markPasswordChangedInFirestore),
+    //   frontend/pages/UserManagementPages.tsx (Admin provisioning via API + Admin Firestore mirror).
+    // Privileged permission fields (`permissions`, `customPermissions`, `customRoleCode`, `role`,
+    // `isMasterAdmin`) are excluded from owner updates; all privilege grants route server-side via Admin SDK (`auth_users`).
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdminOrManager() || isAuditorOrAdmin());
       allow list: if isAdminOrManager() || isAuditorOrAdmin();
@@ -728,6 +755,10 @@ service cloud.firestore {
         !isProtectedCoreManager(existing()) &&
         !(existing().userId in ['MC2627110001', 'MC2627110002', 'MC262711001', 'MC-AD-202613-0001']);
 
+      // Private user profile (`users/{uid}/private/info`)
+      // Code paths: frontend/services/cloudSync.ts, frontend/services/clientAuth.ts
+      // Note: TOTP recovery hashes (`recoveryCodeHashes`) and replay step tracking (`lastTotpStepUsed`)
+      // are strictly blocked on client create/update; authoritative TOTP state lives in `auth_users` (Admin SDK only).
       match /private/{docId} {
         allow get: if isValidId(userId) && isValidId(docId) && ((isOwner(userId) && isActiveAccount()) || isAdmin());
         allow create: if isValidId(userId) && isValidId(docId) &&
@@ -1067,15 +1098,42 @@ service cloud.firestore {
         incoming().createdAt == request.time;
     }
 
+    // Notifications: role-scoped read, operator-only create, recipient-only read-state update, client delete denied.
+    // Code paths: server/erpRoutes.ts (`/api/erp/notifications*`), server/app.ts (`/api/notifications/security*`),
+    //             server/firebaseAdminDb.ts (purge cleanup on `notifications`).
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isActiveTeamMember();
-      allow list: if isActiveTeamMember();
+      allow get, list: if isValidId(notificationId) && (
+        isAdminOrManager() ||
+        isAuditorOrAdmin() ||
+        (isActiveStaff() && existing().createdByUid == request.auth.uid) ||
+        (
+          isActiveAccount() &&
+          (
+            ('recipientUid' in existing() && existing().recipientUid == request.auth.uid) ||
+            ('recipientUserId' in existing() && hasUserDoc() && 'userId' in userData() && existing().recipientUserId == userData().userId)
+          )
+        )
+      );
       allow create: if isValidId(notificationId) &&
         isActiveOperator() &&
         isValidNotificationDispatch(incoming()) &&
         incoming().notificationId == notificationId &&
         incoming().createdByUid == request.auth.uid &&
-        incoming().createdAt == request.time;
+        (!('isRead' in incoming()) || incoming().isRead == false) &&
+        incoming().createdAt == request.time &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
+      allow update: if isValidId(notificationId) &&
+        isActiveAccount() &&
+        (
+          ('recipientUid' in existing() && existing().recipientUid == request.auth.uid) ||
+          ('recipientUserId' in existing() && hasUserDoc() && 'userId' in userData() && existing().recipientUserId == userData().userId)
+        ) &&
+        isValidNotificationDispatch(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'readAt', 'updatedAt']) &&
+        incoming().isRead == true &&
+        incoming().updatedAt == request.time &&
+        (!('readAt' in incoming()) || isBoundedString(incoming().readAt, 8, 64));
+      allow delete: if false;
     }
 
     match /dailyCashClosings/{closingCode} {

@@ -6506,12 +6506,40 @@ export function registerErpRoutes(
   app.get('/api/erp/notifications', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'notifications', 'VIEW');
     if (!actor) return;
+    if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
+      const ownedCustomerIds = new Set(
+        erp.customers
+          .filter(
+            (c) =>
+              (actor.mobile && c.mobile === actor.mobile) ||
+              (actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase()) ||
+              c.customerId === actor.userId
+          )
+          .map((c) => c.customerId)
+      );
+      return ok(
+        res,
+        erp.notifications.filter((n) => ownedCustomerIds.has(n.customerId))
+      );
+    }
     return ok(res, erp.notifications);
   });
 
   app.post('/api/erp/notifications/send', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'notifications', 'VIEW');
     if (!actor) return;
+    const isOperator = ['ADMIN', 'MANAGER', 'STAFF'].includes(actor.role);
+    if (!isOperator && !securityStore.hasPermission(actor, 'notifications', 'ADD')) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'UNAUTHORIZED_ACCESS',
+        result: 'BLOCKED',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Unknown Client').slice(0, 140),
+        summary: `Blocked ${actor.role} ${actor.userId} from sending ERP customer notifications.`,
+      });
+      return fail(res, 'Forbidden: only active operators may dispatch customer notifications.', 403);
+    }
 
     const { customerId, applicationNo, channel, eventKey, consentCategory, messagePreview } = req.body ?? {};
     const customer = erp.customers.find((c) => c.customerId === customerId);

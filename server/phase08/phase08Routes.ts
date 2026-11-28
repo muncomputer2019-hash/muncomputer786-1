@@ -1,6 +1,12 @@
 import { Express, NextFunction, Request, Response, Router } from 'express';
-import { SecurityStore } from '../securityStore.js';
-import { ServerSession, ServerUser } from '../types.js';
+import {
+  ALL_MODULES,
+  ALL_PERMISSION_TYPES,
+  CSC_OPERATOR_PERMISSION_KEYS,
+  REPORT_PERMISSION_KEYS,
+  SecurityStore,
+} from '../securityStore.js';
+import { ModuleKey, PermissionType, ServerSession, ServerUser } from '../types.js';
 import { generateNumericOtp, generateToken, hmacOtp, sanitizeText } from '../crypto.js';
 import { sendFast2SmsOtp } from '../fast2smsService.js';
 import { Phase08Store } from './phase08Store.js';
@@ -17,6 +23,15 @@ import { syncSessionRecordToFirebase, syncUserRecordToFirebase } from '../fireba
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
   authSession?: ServerSession;
+}
+
+function isValidPermissionKey(key: string): boolean {
+  if ((REPORT_PERMISSION_KEYS as readonly string[]).includes(key)) return true;
+  if ((CSC_OPERATOR_PERMISSION_KEYS as readonly string[]).includes(key)) return true;
+  const parts = key.split('.');
+  if (parts.length !== 2) return false;
+  const [mod, perm] = parts as [ModuleKey, PermissionType];
+  return ALL_MODULES.includes(mod) && ALL_PERMISSION_TYPES.includes(perm);
 }
 
 function getClientIp(req: Request): string {
@@ -639,7 +654,9 @@ export function registerPhase08Routes(
     const cleanPerms: Record<string, boolean> = {};
     if (permissions && typeof permissions === 'object') {
       for (const [k, v] of Object.entries(permissions)) {
-        cleanPerms[k] = Boolean(v);
+        if (isValidPermissionKey(k)) {
+          cleanPerms[k] = Boolean(v);
+        }
       }
     }
     const created = {
@@ -674,7 +691,12 @@ export function registerPhase08Routes(
     if (!roleDef) return apiFail(res, 'Custom role not found.', 404);
     const target = securityStore.findUserByUserId(String(req.body?.userId || ''));
     if (!target) return apiFail(res, 'Target user not found.', 404);
-    if (target.role === 'ADMIN') return apiFail(res, 'Cannot reassign ADMIN account to a custom sub-role.', 400);
+    if (target.userId === actor.userId) {
+      return apiFail(res, 'Users cannot assign a custom sub-role to themselves.', 403);
+    }
+    if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
+      return apiFail(res, 'Cannot reassign ADMIN account to a custom sub-role.', 403);
+    }
 
     const prevCode = target.customRoleCode || null;
     target.customRoleCode = roleDef.roleCode;
@@ -712,11 +734,16 @@ export function registerPhase08Routes(
     if (!group) return apiFail(res, 'Permission group not found.', 404);
     const target = securityStore.findUserByUserId(String(req.body?.userId || ''));
     if (!target) return apiFail(res, 'Target user not found.', 404);
-    if (target.role === 'ADMIN') return apiFail(res, 'Cannot overwrite Admin permissions.', 400);
+    if (target.userId === actor.userId) {
+      return apiFail(res, 'Users cannot apply permission groups to their own account.', 403);
+    }
+    if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
+      return apiFail(res, 'Cannot overwrite Admin permissions.', 403);
+    }
 
     const before = { ...target.customPermissions };
     for (const [k, v] of Object.entries(group.permissions)) {
-      if (v) {
+      if (v && isValidPermissionKey(k)) {
         target.customPermissions[k] = true;
       }
     }
@@ -756,8 +783,15 @@ export function registerPhase08Routes(
     const { userId, permissionKey, reason, durationHours, expiresAt } = req.body ?? {};
     const target = securityStore.findUserByUserId(String(userId || ''));
     if (!target) return apiFail(res, 'Target user not found.', 404);
-    if (!permissionKey || typeof permissionKey !== 'string') {
-      return apiFail(res, 'Permission key is required.', 422);
+    if (target.userId === actor.userId) {
+      return apiFail(res, 'Users cannot grant temporary permissions to themselves.', 403);
+    }
+    if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
+      return apiFail(res, 'Cannot grant temporary permissions to an ADMIN account.', 403);
+    }
+    const cleanPermKey = typeof permissionKey === 'string' ? sanitizeText(permissionKey).trim() : '';
+    if (!cleanPermKey || !isValidPermissionKey(cleanPermKey)) {
+      return apiFail(res, 'A valid canonical permissionKey is required.', 422);
     }
 
     const expiryIso =
@@ -768,7 +802,7 @@ export function registerPhase08Routes(
     const grant = {
       grantCode: p8.nextCode('TPRM'),
       userId: target.userId,
-      permissionKey: sanitizeText(permissionKey),
+      permissionKey: cleanPermKey,
       reason: sanitizeText(String(reason || 'Time-bound operational delegation')),
       grantedBy: actor.userId,
       expiresAt: expiryIso,
@@ -831,14 +865,31 @@ export function registerPhase08Routes(
     const { targetUserId, proposedPermissions, reason } = req.body ?? {};
     const target = securityStore.findUserByUserId(String(targetUserId || ''));
     if (!target) return apiFail(res, 'Target user not found.', 404);
-    if (!proposedPermissions || typeof proposedPermissions !== 'object') {
+    if (target.userId === actor.userId) {
+      return apiFail(res, 'Users cannot propose permission changes for themselves.', 403);
+    }
+    if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
+      return apiFail(res, 'Cannot propose permission changes for ADMIN accounts.', 403);
+    }
+    if (!proposedPermissions || typeof proposedPermissions !== 'object' || Array.isArray(proposedPermissions)) {
       return apiFail(res, 'proposedPermissions map is required.', 422);
+    }
+
+    const sanitizedProposed: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(proposedPermissions as Record<string, unknown>)) {
+      if (!isValidPermissionKey(k)) {
+        return apiFail(res, `Invalid permission key in request: ${sanitizeText(k)}`, 422);
+      }
+      sanitizedProposed[k] = Boolean(v);
+    }
+    if (Object.keys(sanitizedProposed).length === 0) {
+      return apiFail(res, 'At least one valid permission key is required.', 422);
     }
 
     const request = {
       requestCode: p8.nextCode('PREQ'),
       targetUserId: target.userId,
-      proposedPermissions,
+      proposedPermissions: sanitizedProposed,
       reason: sanitizeText(String(reason || 'Operational permission adjustment request')),
       proposedBy: actor.userId,
       status: 'PENDING' as const,
@@ -863,6 +914,14 @@ export function registerPhase08Routes(
     const notes = sanitizeText(String(req.body?.notes || (approve ? 'Approved' : 'Rejected')));
     const target = securityStore.findUserByUserId(reqItem.targetUserId);
     if (!target) return apiFail(res, 'Target user missing.', 404);
+    if (approve) {
+      if (target.userId === actor.userId) {
+        return apiFail(res, 'Admins cannot approve permission changes targeting themselves.', 403);
+      }
+      if (target.role === 'ADMIN' || securityStore.isMasterAdminUser(target)) {
+        return apiFail(res, 'Cannot alter ADMIN or Master Admin permissions.', 403);
+      }
+    }
 
     const beforePerms = { ...target.customPermissions };
     reqItem.status = approve ? 'APPROVED' : 'REJECTED';
@@ -872,7 +931,9 @@ export function registerPhase08Routes(
 
     if (approve) {
       for (const [k, v] of Object.entries(reqItem.proposedPermissions)) {
-        target.customPermissions[k] = Boolean(v);
+        if (isValidPermissionKey(k)) {
+          target.customPermissions[k] = Boolean(v);
+        }
       }
       target.updatedAt = reqItem.reviewedAt;
       void syncUserRecordToFirebase(target).catch(() => {});
