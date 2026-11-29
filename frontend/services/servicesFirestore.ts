@@ -5,9 +5,8 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
   writeBatch,
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
@@ -17,13 +16,14 @@ import {
   ServiceSubcategoryItem,
 } from '../modules/types';
 import {
+  assertTransactionDocNotStale,
   auth,
   db,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
   optionalTimestampToIso,
-  timestampToIso,
+  recordCloudDocTimestamp,
   withStandardCloudFields,
 } from './firebase';
 import { runStrictCloudWriteWithRetry } from './cloudSync';
@@ -131,6 +131,7 @@ export function mapFirestoreCategoryDoc(
   docId: string,
   data: Record<string, unknown>
 ): ServiceCategoryItem {
+  recordCloudDocTimestamp(`${SERVICE_CATEGORIES_COLLECTION}/${docId}`, data.updatedAt);
   const code = String(data.code || docId);
   const numMatch = code.match(/(\d+)$/);
   const fallbackId = numMatch ? Number(numMatch[1]) : hashIdToPositiveInt(docId);
@@ -161,6 +162,7 @@ export function mapFirestoreSubcategoryDoc(
   docId: string,
   data: Record<string, unknown>
 ): ServiceSubcategoryItem {
+  recordCloudDocTimestamp(`${SERVICE_SUBCATEGORIES_COLLECTION}/${docId}`, data.updatedAt);
   const code = String(data.code || docId);
   const fallbackId = hashIdToPositiveInt(docId);
   const resolvedUpdatedAt =
@@ -191,6 +193,7 @@ export function mapFirestoreServiceDoc(
   docId: string,
   data: Record<string, unknown>
 ): ErpServiceItem {
+  recordCloudDocTimestamp(`${SERVICES_COLLECTION}/${docId}`, data.updatedAt);
   const serviceId = String(data.serviceId || docId);
   const serviceCharge = Number(data.serviceCharge ?? data.customerCharge ?? 0);
   const govtFee = Number(data.govtFee ?? 0);
@@ -479,27 +482,32 @@ export async function saveServiceCategoryToFirestore(
 ): Promise<ServiceCategoryItem> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const path = `${SERVICE_CATEGORIES_COLLECTION}/${cat.code}`;
-    const ref = doc(db, SERVICE_CATEGORIES_COLLECTION, cat.code);
+    const ref = doc(firestoreDb, SERVICE_CATEGORIES_COLLECTION, cat.code);
     try {
-      const existing = await getDocFromServer(ref);
-      if (existing.exists()) {
-        const payload = buildCategoryFirestorePayload(
-          cat,
-          authUser,
-          false,
-          existing.data() as Record<string, unknown>
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          cat.updatedAt
         );
-        await updateDoc(ref, payload);
-      } else {
-        const payload = buildCategoryFirestorePayload(cat, authUser, true);
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          const payload = buildCategoryFirestorePayload(cat, authUser, false, existingData);
+          tx.update(ref, payload);
+        } else {
+          const payload = buildCategoryFirestorePayload(cat, authUser, true);
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(`[unavailable] Service category (${cat.code}) could not be verified on Firestore server.`);
       }
-      return mapFirestoreCategoryDoc(verified.id, verified.data() as Record<string, unknown>);
+      const vData = verified.data() as Record<string, unknown>;
+      recordCloudDocTimestamp(path, vData.updatedAt);
+      return mapFirestoreCategoryDoc(verified.id, vData);
     } catch (err) {
       console.error(`[Firestore] Failed saving service category ${path}:`, err);
       handleFirestoreError(err, OperationType.WRITE, path);
@@ -513,7 +521,9 @@ export async function getCatalogSeedMetaFromFirestore(): Promise<CatalogSeedMeta
   try {
     const snap = await getDoc(doc(db, SETTINGS_COLLECTION, CATALOG_SEED_DOC_ID));
     if (!snap.exists()) return null;
-    return parseCatalogSeedMeta(snap.data());
+    const data = snap.data() as Record<string, unknown>;
+    recordCloudDocTimestamp(path, data.updatedAt);
+    return parseCatalogSeedMeta(data);
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
   }
@@ -523,8 +533,10 @@ export async function saveCatalogSeedMetaInFirestore(
   meta: CatalogSeedMeta
 ): Promise<boolean> {
   if (!db || !hasVerifiedFirebaseUser() || !auth?.currentUser) return false;
+  const firestoreDb = db;
+  const uid = auth.currentUser.uid;
   const path = `${SETTINGS_COLLECTION}/${CATALOG_SEED_DOC_ID}`;
-  const ref = doc(db, SETTINGS_COLLECTION, CATALOG_SEED_DOC_ID);
+  const ref = doc(firestoreDb, SETTINGS_COLLECTION, CATALOG_SEED_DOC_ID);
   const cleanMeta: CatalogSeedMeta = {
     seeded: Boolean(meta.seeded),
     deletedServiceIds: Array.from(new Set(meta.deletedServiceIds)).slice(0, 2000),
@@ -534,30 +546,32 @@ export async function saveCatalogSeedMetaInFirestore(
     updatedAtIso: new Date().toISOString(),
   };
   try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      const existingData = existing.data() as Record<string, unknown>;
-      const updatePayload: Record<string, unknown> = {
-        catalogSeedMeta: cleanMeta,
-        updatedByUid: auth.currentUser.uid,
-        updatedAt: serverTimestamp(),
-      };
-      if (typeof existingData.settingKey !== 'string') {
-        updatePayload.settingKey = CATALOG_SEED_DOC_ID;
+    await runTransaction(firestoreDb, async (tx) => {
+      const existing = await tx.get(ref);
+      if (existing.exists()) {
+        const existingData = existing.data() as Record<string, unknown>;
+        const updatePayload: Record<string, unknown> = {
+          catalogSeedMeta: cleanMeta,
+          updatedByUid: uid,
+          updatedAt: serverTimestamp(),
+        };
+        if (typeof existingData.settingKey !== 'string') {
+          updatePayload.settingKey = CATALOG_SEED_DOC_ID;
+        }
+        if (!existingData.createdAt) {
+          updatePayload.createdAt = serverTimestamp();
+        }
+        tx.update(ref, updatePayload);
+      } else {
+        tx.set(ref, {
+          settingKey: CATALOG_SEED_DOC_ID,
+          catalogSeedMeta: cleanMeta,
+          updatedByUid: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       }
-      if (!existingData.createdAt) {
-        updatePayload.createdAt = serverTimestamp();
-      }
-      await updateDoc(ref, updatePayload);
-    } else {
-      await setDoc(ref, {
-        settingKey: CATALOG_SEED_DOC_ID,
-        catalogSeedMeta: cleanMeta,
-        updatedByUid: auth.currentUser.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    });
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -616,27 +630,32 @@ export async function saveServiceSubcategoryToFirestore(
 ): Promise<ServiceSubcategoryItem> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const path = `${SERVICE_SUBCATEGORIES_COLLECTION}/${sub.code}`;
-    const ref = doc(db, SERVICE_SUBCATEGORIES_COLLECTION, sub.code);
+    const ref = doc(firestoreDb, SERVICE_SUBCATEGORIES_COLLECTION, sub.code);
     try {
-      const existing = await getDocFromServer(ref);
-      if (existing.exists()) {
-        const payload = buildSubcategoryFirestorePayload(
-          sub,
-          authUser,
-          false,
-          existing.data() as Record<string, unknown>
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          sub.updatedAt
         );
-        await updateDoc(ref, payload);
-      } else {
-        const payload = buildSubcategoryFirestorePayload(sub, authUser, true);
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          const payload = buildSubcategoryFirestorePayload(sub, authUser, false, existingData);
+          tx.update(ref, payload);
+        } else {
+          const payload = buildSubcategoryFirestorePayload(sub, authUser, true);
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(`[unavailable] Service subcategory (${sub.code}) could not be verified on Firestore server.`);
       }
-      return mapFirestoreSubcategoryDoc(verified.id, verified.data() as Record<string, unknown>);
+      const vData = verified.data() as Record<string, unknown>;
+      recordCloudDocTimestamp(path, vData.updatedAt);
+      return mapFirestoreSubcategoryDoc(verified.id, vData);
     } catch (err) {
       console.error(`[Firestore] Failed saving service subcategory ${path}:`, err);
       handleFirestoreError(err, OperationType.WRITE, path);
@@ -665,13 +684,15 @@ export async function saveServiceToFirestore(
   let sanitizedSvc = stripUndefinedDeep(svc);
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     let path = `${SERVICES_COLLECTION}/${sanitizedSvc.serviceId}`;
-    let ref = doc(db, SERVICES_COLLECTION, sanitizedSvc.serviceId);
+    let ref = doc(firestoreDb, SERVICES_COLLECTION, sanitizedSvc.serviceId);
     try {
-      const existing = await getDocFromServer(ref);
-      if (existing.exists()) {
-        const existingData = existing.data() as Record<string, unknown>;
-        const existingNorm = normalizeServiceName(existingData.name);
+      const preflight = await getDocFromServer(ref);
+      let isAllocatedCreate = false;
+      if (preflight.exists()) {
+        const preData = preflight.data() as Record<string, unknown>;
+        const existingNorm = normalizeServiceName(preData.name);
         const incomingNorm = normalizeServiceName(sanitizedSvc.name);
         if (opts?.isExplicitCreate && existingNorm && incomingNorm && existingNorm !== incomingNorm) {
           const {
@@ -701,27 +722,45 @@ export async function saveServiceToFirestore(
             serviceCode: allocCode.id,
           };
           path = `${SERVICES_COLLECTION}/${sanitizedSvc.serviceId}`;
-          ref = doc(db, SERVICES_COLLECTION, sanitizedSvc.serviceId);
-          const payload = buildServiceFirestorePayload(sanitizedSvc, authUser, true);
-          await setDoc(ref, payload);
-        } else {
-          const payload = buildServiceFirestorePayload(
-            sanitizedSvc,
-            authUser,
-            false,
-            existingData
-          );
-          await updateDoc(ref, payload);
+          ref = doc(firestoreDb, SERVICES_COLLECTION, sanitizedSvc.serviceId);
+          isAllocatedCreate = true;
         }
-      } else {
-        const payload = buildServiceFirestorePayload(sanitizedSvc, authUser, true);
-        await setDoc(ref, payload);
       }
+
+      await runTransaction(firestoreDb, async (tx) => {
+        if (isAllocatedCreate) {
+          const snap = await tx.get(ref);
+          if (snap.exists()) {
+            throw new Error(
+              `[already-exists] Allocated Service ID (${sanitizedSvc.serviceId}) collided during concurrent create.`
+            );
+          }
+          const payload = buildServiceFirestorePayload(sanitizedSvc, authUser, true);
+          tx.set(ref, payload);
+          return;
+        }
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          sanitizedSvc.updatedAt
+        );
+        if (exists) {
+          const payload = buildServiceFirestorePayload(sanitizedSvc, authUser, false, existingData);
+          tx.update(ref, payload);
+        } else {
+          const payload = buildServiceFirestorePayload(sanitizedSvc, authUser, true);
+          tx.set(ref, payload);
+        }
+      });
+
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(`[unavailable] Service (${sanitizedSvc.serviceId}) could not be verified on Firestore server.`);
       }
-      return mapFirestoreServiceDoc(verified.id, verified.data() as Record<string, unknown>);
+      const vData = verified.data() as Record<string, unknown>;
+      recordCloudDocTimestamp(path, vData.updatedAt);
+      return mapFirestoreServiceDoc(verified.id, vData);
     } catch (err) {
       console.error(`[Firestore] Failed saving service ${path}:`, err);
       handleFirestoreError(err, OperationType.WRITE, path);
@@ -1082,17 +1121,24 @@ export async function writeServiceAuditLogToFirestore(params: {
   result?: 'SUCCESS' | 'FAILURE' | 'BLOCKED';
 }): Promise<boolean> {
   if (!db || !hasVerifiedFirebaseUser() || !auth?.currentUser) return false;
+  const firestoreDb = db;
+  const uid = auth.currentUser.uid;
   const logId = `LOG_SRV_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const path = `${SECURITY_LOGS_COLLECTION}/${logId}`;
+  const ref = doc(firestoreDb, SECURITY_LOGS_COLLECTION, logId);
   try {
-    await setDoc(doc(db, SECURITY_LOGS_COLLECTION, logId), {
-      eventType: boundStr(params.eventType || 'SERVICE_UPDATED', 64),
-      actorUserId: boundStr(params.actorUserId || auth.currentUser.uid, 64) || 'SYSTEM',
-      result: params.result || 'SUCCESS',
-      deviceInfo: 'MUN COMPUTER Web Console',
-      summary: boundStr(params.summary || 'Service catalog updated', 400),
-      createdByUid: auth.currentUser.uid,
-      createdAt: serverTimestamp(),
+    await runTransaction(firestoreDb, async (tx) => {
+      const existing = await tx.get(ref);
+      if (existing.exists()) return;
+      tx.set(ref, {
+        eventType: boundStr(params.eventType || 'SERVICE_UPDATED', 64),
+        actorUserId: boundStr(params.actorUserId || uid, 64) || 'SYSTEM',
+        result: params.result || 'SUCCESS',
+        deviceInfo: 'MUN COMPUTER Web Console',
+        summary: boundStr(params.summary || 'Service catalog updated', 400),
+        createdByUid: uid,
+        createdAt: serverTimestamp(),
+      });
     });
     return true;
   } catch (err) {

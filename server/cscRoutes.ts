@@ -21,7 +21,7 @@ import {
   validateAndBindReferralForNewCustomer,
 } from './rewardsService.js';
 import { FirestorePersistenceError } from './firebaseAdminDb.js';
-import { commitRecordRevision, executeIdempotentMutation } from './firestoreRepo.js';
+import { commitRecordRevision, executeIdempotentMutation, withOperationLock } from './firestoreRepo.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -686,21 +686,48 @@ export function registerCscRoutes(
     return ok(res, cscStore.pvcOrders);
   });
 
-  app.post('/api/csc/pvc/orders', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/csc/pvc/orders', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!hasOperatorPerm(actor, 'csc.pvcOrderEntry')) {
       return fail(res, 'Forbidden: missing csc.pvcOrderEntry permission.', 403);
     }
+    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
     try {
-      const order = cscStore.createPvcOrder(
-        {
-          ...(req.body ?? {}),
-          maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
+      const { duplicate, result: order } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'csc:pvc:orders:create',
+        actorUserId: actor.userId,
+        lockKey: 'csc:pvc:orders:create',
+        run: async () => {
+          const created = cscStore.createPvcOrder(
+            {
+              ...(req.body ?? {}),
+              maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
+            },
+            actor
+          );
+          await commitRecordRevision({
+            req,
+            collection: 'pvcOrders',
+            docId: created.orderId || String(created.id),
+            record: created as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          return created;
         },
-        actor
-      );
+      });
+      if (duplicate) {
+        return ok(res, order, 'PVC order already created (idempotent replay).', 200);
+      }
+      onPersistRuntime?.();
       return ok(res, order, 'PVC order created.', 201);
     } catch (err) {
+      cscStore.hydrateSnapshot(prevCscSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
       return fail(res, err instanceof Error ? err.message : 'Unable to create PVC order.', 422);
     }
   });
@@ -724,15 +751,41 @@ export function registerCscRoutes(
     }
   });
 
-  app.post('/api/csc/pvc/orders/:id/payments', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/csc/pvc/orders/:id/payments', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!hasOperatorPerm(actor, 'csc.paymentEntry')) {
       return fail(res, 'Forbidden: missing csc.paymentEntry permission.', 403);
     }
+    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
     try {
-      const result = cscStore.collectPvcPayment(req.params.id, req.body ?? {}, actor);
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `csc:pvc:orders:payment:${req.params.id}`,
+        actorUserId: actor.userId,
+        lockKey: `csc:pvc:orders:payment:${req.params.id}`,
+        run: async () => {
+          const collected = cscStore.collectPvcPayment(req.params.id, req.body ?? {}, actor);
+          await commitRecordRevision({
+            req,
+            collection: 'pvcOrders',
+            docId: collected.order.orderId || String(collected.order.id),
+            record: collected.order as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          return collected;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, 'PVC payment already recorded (idempotent replay).', 200);
+      }
+      onPersistRuntime?.();
       return ok(res, result, 'PVC payment recorded.', 201);
     } catch (err) {
+      cscStore.hydrateSnapshot(prevCscSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
       return fail(res, err instanceof Error ? err.message : 'Payment error.', 422);
     }
   });
@@ -767,52 +820,82 @@ export function registerCscRoutes(
     return ok(res, cscStore.customers);
   });
 
-  app.post('/api/csc/customers', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/csc/customers', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!hasOperatorPerm(actor, 'csc.customerReg')) {
       return fail(res, 'Forbidden: missing csc.customerReg permission.', 403);
     }
+    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
     try {
       const b = req.body ?? {};
-      const existing = b.customerId
-        ? cscStore.customers.find((c) => c.customerId === b.customerId)
-        : undefined;
-      if (
-        existing &&
-        (existing.referralLocked || existing.referredByCustomerId) &&
-        (b.referredByCustomerId !== undefined || b.referredByCode !== undefined || b.referralLocked === false)
-      ) {
-        return fail(res, 'Referral attribution is permanently locked after registration and cannot be changed manually.', 403);
-      }
+      const { duplicate, result: cust } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'csc:customers:upsert',
+        actorUserId: actor.userId,
+        lockKey: `csc:customers:${String(b.customerId || b.mobile || 'create')}`,
+        run: async () => {
+          const existing = b.customerId
+            ? cscStore.customers.find((c) => c.customerId === b.customerId)
+            : undefined;
+          if (
+            existing &&
+            (existing.referralLocked || existing.referredByCustomerId) &&
+            (b.referredByCustomerId !== undefined || b.referredByCode !== undefined || b.referralLocked === false)
+          ) {
+            throw new FirestorePersistenceError(
+              'Referral attribution is permanently locked after registration and cannot be changed manually.',
+              403,
+              'REFERRAL_LOCKED'
+            );
+          }
 
-      let referredByCustomerId: string | undefined;
-      let referredByCode: string | undefined;
-      if (erpStore && !existing && (b.referredByCode || b.referralCodeUsed)) {
-        const refCheck = validateAndBindReferralForNewCustomer({
-          erp: erpStore,
-          referredByCode: String(b.referredByCode || b.referralCodeUsed),
-          mobile: String(b.mobile || ''),
-          email: b.email ? String(b.email) : undefined,
-        });
-        if (!refCheck.valid) {
-          return fail(res, refCheck.error || 'Invalid referral code.', 422);
-        }
-        referredByCustomerId = refCheck.referrer?.customerId;
-        referredByCode = refCheck.referralCodeUsed;
-      }
+          let referredByCustomerId: string | undefined;
+          let referredByCode: string | undefined;
+          if (erpStore && !existing && (b.referredByCode || b.referralCodeUsed)) {
+            const refCheck = validateAndBindReferralForNewCustomer({
+              erp: erpStore,
+              referredByCode: String(b.referredByCode || b.referralCodeUsed),
+              mobile: String(b.mobile || ''),
+              email: b.email ? String(b.email) : undefined,
+            });
+            if (!refCheck.valid) {
+              throw new Error(refCheck.error || 'Invalid referral code.');
+            }
+            referredByCustomerId = refCheck.referrer?.customerId;
+            referredByCode = refCheck.referralCodeUsed;
+          }
 
-      const cust = cscStore.upsertCustomer({
-        ...b,
-        referredByCustomerId,
-        referredByCode,
-        referralLocked: Boolean(referredByCustomerId),
+          const savedCust = cscStore.upsertCustomer({
+            ...b,
+            referredByCustomerId,
+            referredByCode,
+            referralLocked: Boolean(referredByCustomerId),
+          });
+          if (erpStore) {
+            findOrSyncErpCustomer(savedCust, actor.userId);
+          }
+          await commitRecordRevision({
+            req,
+            collection: 'erp_customers',
+            docId: `CSC-${String(savedCust.customerId)}`,
+            record: { ...(savedCust as unknown as Record<string, unknown>), _cscExtended: true },
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: Boolean(existing),
+          });
+          return savedCust;
+        },
       });
-      if (erpStore) {
-        findOrSyncErpCustomer(cust, actor.userId);
+      if (duplicate) {
+        return ok(res, cust, 'Customer profile already saved (idempotent replay).', 200);
       }
       onPersistRuntime?.();
       return ok(res, cust, 'Customer profile saved.', 201);
     } catch (err) {
+      cscStore.hydrateSnapshot(prevCscSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
       return fail(res, err instanceof Error ? err.message : 'Customer save error.', 422);
     }
   });
@@ -922,69 +1005,92 @@ export function registerCscRoutes(
         }
       }
     }
+    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
     try {
       const b = req.body ?? {};
-      let rewardPreview:
-        | {
-            scratchDiscountAmount: number;
-            referralDiscountAmount: number;
-            totalRewardDiscountAmount: number;
-            rewardsConsentGranted?: boolean;
-          }
-        | undefined;
+      const { duplicate, result: order } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'csc:orders:create',
+        actorUserId: actor.userId,
+        lockKey: `csc:orders:create:${String(b.customerId || b.mobile || 'walkin')}`,
+        run: async () => {
+          let rewardPreview:
+            | {
+                scratchDiscountAmount: number;
+                referralDiscountAmount: number;
+                totalRewardDiscountAmount: number;
+                rewardsConsentGranted?: boolean;
+              }
+            | undefined;
 
-      if (erpStore && Array.isArray(items) && items.length > 0) {
-        let totalSvc = 0;
-        let totalGov = 0;
-        const svcIds: string[] = [];
-        for (const line of items) {
-          const svc = cscStore.services.find((s) => s.id === line.serviceId || s.code === line.serviceId);
-          if (svc && svc.serviceCharge !== null && svc.govtFee !== null) {
-            const qty = Math.max(1, Math.floor(Number(line.quantity ?? 1)));
-            totalSvc += svc.serviceCharge * qty;
-            totalGov += svc.govtFee * qty;
-            svcIds.push(svc.id);
+          if (erpStore && Array.isArray(items) && items.length > 0) {
+            let totalSvc = 0;
+            let totalGov = 0;
+            const svcIds: string[] = [];
+            for (const line of items) {
+              const svc = cscStore.services.find((s) => s.id === line.serviceId || s.code === line.serviceId);
+              if (svc && svc.serviceCharge !== null && svc.govtFee !== null) {
+                const qty = Math.max(1, Math.floor(Number(line.quantity ?? 1)));
+                totalSvc += svc.serviceCharge * qty;
+                totalGov += svc.govtFee * qty;
+                svcIds.push(svc.id);
+              }
+            }
+            const cscCust = b.customerId
+              ? cscStore.customers.find((c) => c.customerId === b.customerId)
+              : b.mobile
+              ? cscStore.customers.find((c) => norm10(c.mobile) === norm10(String(b.mobile)))
+              : undefined;
+            const erpCust = cscCust ? findOrSyncErpCustomer(cscCust, actor.userId) : undefined;
+            if (erpCust && totalSvc + totalGov > 0) {
+              const prev = previewInvoiceRewards(erpStore, {
+                customerId: erpCust.customerId,
+                serviceChargeAmount: totalSvc,
+                govtFeeAmount: totalGov,
+                otherChargesAmount: 0,
+                manualDiscountValue: b.discountType === 'PERCENT'
+                  ? Math.round((((totalSvc + totalGov) * Math.min(100, Math.max(0, Number(b.discountValue || 0)))) / 100) * 100) / 100
+                  : Math.max(0, Number(b.discountAmount ?? b.discountValue ?? 0)),
+                manualDiscountType: b.discountType === 'PERCENT' ? 'PERCENT' : 'FLAT',
+                serviceIds: svcIds,
+                useScratchReward: b.applyScratchRewards !== undefined ? Boolean(b.applyScratchRewards) : undefined,
+                useReferralReward: b.applyReferralRewards !== undefined ? Boolean(b.applyReferralRewards) : undefined,
+              });
+              rewardPreview = {
+                scratchDiscountAmount: prev.scratchDiscountAmount,
+                referralDiscountAmount: prev.referralDiscountAmount,
+                totalRewardDiscountAmount: prev.totalRewardDiscountAmount,
+                rewardsConsentGranted: b.rewardsConsentGranted !== undefined ? Boolean(b.rewardsConsentGranted) : true,
+              };
+            }
           }
-        }
-        const cscCust = b.customerId
-          ? cscStore.customers.find((c) => c.customerId === b.customerId)
-          : b.mobile
-          ? cscStore.customers.find((c) => norm10(c.mobile) === norm10(String(b.mobile)))
-          : undefined;
-        const erpCust = cscCust ? findOrSyncErpCustomer(cscCust, actor.userId) : undefined;
-        if (erpCust && totalSvc + totalGov > 0) {
-          const prev = previewInvoiceRewards(erpStore, {
-            customerId: erpCust.customerId,
-            serviceChargeAmount: totalSvc,
-            govtFeeAmount: totalGov,
-            otherChargesAmount: 0,
-            manualDiscountValue: b.discountType === 'PERCENT'
-              ? Math.round((((totalSvc + totalGov) * Math.min(100, Math.max(0, Number(b.discountValue || 0)))) / 100) * 100) / 100
-              : Math.max(0, Number(b.discountAmount ?? b.discountValue ?? 0)),
-            manualDiscountType: b.discountType === 'PERCENT' ? 'PERCENT' : 'FLAT',
-            serviceIds: svcIds,
-            useScratchReward: b.applyScratchRewards !== undefined ? Boolean(b.applyScratchRewards) : undefined,
-            useReferralReward: b.applyReferralRewards !== undefined ? Boolean(b.applyReferralRewards) : undefined,
+
+          const createdOrder = cscStore.createCscOrder(
+            {
+              ...b,
+              maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
+              rewardPreview,
+            },
+            actor
+          );
+
+          await resolveCscOrderRewardsHooks(createdOrder, actor.userId, createdOrder.payments[0]?.receiptNumber);
+          await commitRecordRevision({
+            req,
+            collection: 'cscOrders',
+            docId: createdOrder.orderId,
+            record: createdOrder as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
           });
-          rewardPreview = {
-            scratchDiscountAmount: prev.scratchDiscountAmount,
-            referralDiscountAmount: prev.referralDiscountAmount,
-            totalRewardDiscountAmount: prev.totalRewardDiscountAmount,
-            rewardsConsentGranted: b.rewardsConsentGranted !== undefined ? Boolean(b.rewardsConsentGranted) : true,
-          };
-        }
-      }
-
-      const order = cscStore.createCscOrder(
-        {
-          ...b,
-          maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
-          rewardPreview,
+          return createdOrder;
         },
-        actor
-      );
+      });
 
-      await resolveCscOrderRewardsHooks(order, actor.userId, order.payments[0]?.receiptNumber);
+      if (duplicate) {
+        return ok(res, order, 'CSC Order already created (idempotent replay).', 200);
+      }
 
       securityStore.addAuditLog({
         actorUserId: actor.userId,
@@ -1008,6 +1114,10 @@ export function registerCscRoutes(
       onPersistRuntime?.();
       return ok(res, order, 'CSC Order created.', 201);
     } catch (err) {
+      cscStore.hydrateSnapshot(prevCscSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
       return fail(res, err instanceof Error ? err.message : 'Unable to create CSC order.', 422);
     }
   });
@@ -1017,44 +1127,58 @@ export function registerCscRoutes(
     if (!hasOperatorPerm(actor, 'csc.statusUpdate')) {
       return fail(res, 'Forbidden: missing csc.statusUpdate permission.', 403);
     }
-    try {
-      const updated = cscStore.updateOrderStatus(
-        req.params.orderId,
-        req.body?.status,
-        actor.userId,
-        req.body?.remarks,
-        req.body?.ekycStatus,
-        req.body?.externalAckNo
-      );
-      if (erpStore && (updated.applicationStatus === 'Cancelled' || updated.applicationStatus === 'Rejected')) {
-        await reverseRewardsForInvoice(erpStore, {
-          invoiceRef: updated.orderId,
-          reason: `CSC Order moved to ${updated.applicationStatus}`,
+    return withOperationLock(`csc:orders:status:${req.params.orderId}`, async () => {
+      const prevCscSnap = structuredClone(cscStore.exportSnapshot());
+      try {
+        const updated = cscStore.updateOrderStatus(
+          req.params.orderId,
+          req.body?.status,
+          actor.userId,
+          req.body?.remarks,
+          req.body?.ekycStatus,
+          req.body?.externalAckNo
+        );
+        if (erpStore && (updated.applicationStatus === 'Cancelled' || updated.applicationStatus === 'Rejected')) {
+          await reverseRewardsForInvoice(erpStore, {
+            invoiceRef: updated.orderId,
+            reason: `CSC Order moved to ${updated.applicationStatus}`,
+            actorUserId: actor.userId,
+          });
+        }
+        await commitRecordRevision({
+          req,
+          collection: 'cscOrders',
+          docId: updated.orderId,
+          record: updated as unknown as Record<string, unknown>,
           actorUserId: actor.userId,
         });
+        if (
+          phase03Store &&
+          updated.mobile &&
+          (updated.applicationStatus === 'Completed' ||
+            updated.applicationStatus === 'Delivered' ||
+            updated.applicationStatus === 'Approved')
+        ) {
+          void sendFast2SmsTemplateMessage({
+            mobile: updated.mobile,
+            purpose: 'TASK_COMPLETED',
+            variables: [updated.orderId, updated.applicationStatus],
+            fallbackText: `Dear ${updated.customerName}, your CSC order ${updated.orderId} is ${updated.applicationStatus} at MUN COMPUTER.`,
+            runtimeConfig: phase03Store.getSmsGatewayConfig(),
+          }).catch((err) => {
+            console.warn('[Fast2SMS Warning] csc order status SMS:', err instanceof Error ? err.message : 'SMS send failed');
+          });
+        }
+        onPersistRuntime?.();
+        return ok(res, updated, `Order moved to '${updated.applicationStatus}'.`);
+      } catch (err) {
+        cscStore.hydrateSnapshot(prevCscSnap);
+        if (err instanceof FirestorePersistenceError) {
+          return fail(res, err.message, err.statusCode);
+        }
+        return fail(res, err instanceof Error ? err.message : 'Unable to update status.', 422);
       }
-      if (
-        phase03Store &&
-        updated.mobile &&
-        (updated.applicationStatus === 'Completed' ||
-          updated.applicationStatus === 'Delivered' ||
-          updated.applicationStatus === 'Approved')
-      ) {
-        void sendFast2SmsTemplateMessage({
-          mobile: updated.mobile,
-          purpose: 'TASK_COMPLETED',
-          variables: [updated.orderId, updated.applicationStatus],
-          fallbackText: `Dear ${updated.customerName}, your CSC order ${updated.orderId} is ${updated.applicationStatus} at MUN COMPUTER.`,
-          runtimeConfig: phase03Store.getSmsGatewayConfig(),
-        }).catch((err) => {
-          console.warn('[Fast2SMS Warning] csc order status SMS:', err instanceof Error ? err.message : 'SMS send failed');
-        });
-      }
-      onPersistRuntime?.();
-      return ok(res, updated, `Order moved to '${updated.applicationStatus}'.`);
-    } catch (err) {
-      return fail(res, err instanceof Error ? err.message : 'Unable to update status.', 422);
-    }
+    });
   });
 
   app.post('/api/csc/orders/:orderId/payments', requireAuth, async (req: AuthedRequest, res) => {
@@ -1072,6 +1196,7 @@ export function registerCscRoutes(
         res,
         scope: `csc:orders:payment:${req.params.orderId}`,
         actorUserId: actor.userId,
+        lockKey: `csc:orders:payment:${req.params.orderId}`,
         run: async () => {
           const collected = cscStore.collectOrderPayment(req.params.orderId, req.body ?? {}, actor);
           await commitRecordRevision({

@@ -31,7 +31,9 @@ import {
   verifyPasswordResetCode,
 } from 'firebase/auth';
 import {
+  DocumentReference,
   Firestore,
+  Transaction,
   collection,
   deleteDoc,
   doc,
@@ -1299,6 +1301,71 @@ export function optionalTimestampToIso(value: unknown): string | null {
     return value;
   }
   return null;
+}
+
+const observedCloudDocUpdatedAtMs = new Map<string, number>();
+
+export function toCloudTimestampMillis(value: unknown): number | null {
+  if (!value) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null;
+  if (typeof value === 'object') {
+    const obj = value as {
+      toMillis?: () => number;
+      toDate?: () => Date;
+      seconds?: number;
+      nanoseconds?: number;
+    };
+    if (typeof obj.toMillis === 'function') {
+      const ms = obj.toMillis();
+      return Number.isFinite(ms) ? ms : null;
+    }
+    if (typeof obj.toDate === 'function') {
+      const ms = obj.toDate().getTime();
+      return Number.isFinite(ms) ? ms : null;
+    }
+    if (typeof obj.seconds === 'number') {
+      return obj.seconds * 1000 + Math.floor(Number(obj.nanoseconds || 0) / 1_000_000);
+    }
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function recordCloudDocTimestamp(path: string, updatedAt: unknown): void {
+  const ms = toCloudTimestampMillis(updatedAt);
+  if (ms !== null && path) {
+    observedCloudDocUpdatedAtMs.set(path, ms);
+  }
+}
+
+export async function assertTransactionDocNotStale(
+  tx: Transaction,
+  ref: DocumentReference,
+  path: string,
+  expectedUpdatedAt?: unknown
+): Promise<{ exists: boolean; data?: Record<string, unknown> }> {
+  const snap = await tx.get(ref);
+  if (!snap.exists()) {
+    return { exists: false };
+  }
+  const data = (snap.data() || {}) as Record<string, unknown>;
+  const serverMs = toCloudTimestampMillis(data.updatedAt);
+  const callerMs = toCloudTimestampMillis(expectedUpdatedAt);
+  const observedMs = observedCloudDocUpdatedAtMs.get(path) ?? null;
+  const baselineMs = callerMs ?? observedMs;
+  if (serverMs !== null && baselineMs !== null && serverMs - baselineMs > 1000) {
+    throw new Error(
+      `[failed-precondition] Concurrency conflict on ${path}: record was modified by another session. Refresh and retry.`
+    );
+  }
+  if (serverMs !== null) {
+    observedCloudDocUpdatedAtMs.set(path, serverMs);
+  }
+  return { exists: true, data };
 }
 
 const UI_PREFS_CACHE_KEY = 'mun_ui_prefs_v1';

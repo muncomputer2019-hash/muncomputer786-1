@@ -4,10 +4,12 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  getDocs,
   onSnapshot,
+  query,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
+  where,
   Unsubscribe,
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
@@ -25,11 +27,13 @@ import {
   ThemeMode,
 } from '../modules/types';
 import {
+  assertTransactionDocNotStale,
   db,
   extractFriendlyErrorMessage,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
   withStandardCloudFields,
 } from './firebase';
@@ -43,7 +47,10 @@ import {
 } from './cloudSync';
 import { saveCustomerToFirestore } from './customerFirestore';
 import { saveServiceToFirestore } from './servicesFirestore';
-import { saveInvoiceToFirestore, saveReceiptToFirestore } from './erpLedgerFirestore';
+import {
+  buildInvoiceFirestorePayload,
+  buildReceiptFirestorePayload,
+} from './erpLedgerFirestore';
 import { allocateNextSequentialIdInFirestore, getIndianFyDashed } from './sequenceFirestore';
 import {
   buildScopedCollectionQuery,
@@ -416,6 +423,8 @@ export function mapFirestoreApplicationDoc(
   data: Record<string, unknown>
 ): ErpApplicationItem {
   const applicationNo = String(data.applicationNo || docId);
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`applications/${applicationNo}`, data.updatedAt ?? updatedAtIso);
   return {
     id: typeof data.id === 'number' ? data.id : hashId(applicationNo),
     applicationNo,
@@ -549,17 +558,18 @@ export async function saveApplicationToFirestore(
 ): Promise<ErpApplicationItem> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     await ensureCustomerAndServiceForApp(app, opts?.customerFallback, opts?.serviceFallback);
     let targetApp = { ...app };
-    let ref = doc(db, 'applications', targetApp.applicationNo);
+    let ref = doc(firestoreDb, 'applications', targetApp.applicationNo);
+    const isSameApplication = (existingData: Record<string, unknown>): boolean =>
+      String(existingData.customerId || '') === targetApp.customerId &&
+      String(existingData.serviceId || '') === targetApp.serviceId;
     try {
-      const existing = await getDocFromServer(ref);
-      if (existing.exists()) {
-        const existingData = existing.data() as Record<string, unknown>;
-        const sameRecord =
-          String(existingData.customerId || '') === targetApp.customerId &&
-          String(existingData.serviceId || '') === targetApp.serviceId;
-        if (opts?.isExplicitCreate && !sameRecord) {
+      const preExisting = await getDocFromServer(ref);
+      if (preExisting.exists()) {
+        const preData = preExisting.data() as Record<string, unknown>;
+        if (opts?.isExplicitCreate && !isSameApplication(preData)) {
           const fy = getIndianFyDashed();
           const fyPrefix = `MCA-${fy}-`;
           const allocated = await allocateNextSequentialIdInFirestore({
@@ -570,14 +580,30 @@ export async function saveApplicationToFirestore(
           });
           const nextNo = allocated.id;
           targetApp = { ...targetApp, applicationNo: nextNo };
-          ref = doc(db, 'applications', nextNo);
-          await setDoc(ref, buildApplicationPayload(targetApp, authUser, true));
-        } else {
-          await updateDoc(ref, buildApplicationPayload(targetApp, authUser, false, existingData));
+          ref = doc(firestoreDb, 'applications', nextNo);
         }
-      } else {
-        await setDoc(ref, buildApplicationPayload(targetApp, authUser, true));
       }
+
+      const path = `applications/${targetApp.applicationNo}`;
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          targetApp.updatedAt
+        );
+        if (exists && existingData) {
+          if (opts?.isExplicitCreate && !isSameApplication(existingData)) {
+            throw new Error(
+              `[already-exists] Concurrent application creation collision on ${path}. Retry to allocate a fresh number.`
+            );
+          }
+          tx.update(ref, buildApplicationPayload(targetApp, authUser, false, existingData));
+        } else {
+          tx.set(ref, buildApplicationPayload(targetApp, authUser, true));
+        }
+      });
+
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(
@@ -661,6 +687,7 @@ export function mapFirestorePaymentDoc(
   data: Record<string, unknown>
 ): ErpPaymentItem {
   const transactionId = String(data.transactionId || docId);
+  recordCloudDocTimestamp(`payments/${transactionId}`, data.updatedAt);
   return {
     id: typeof data.id === 'number' ? data.id : hashId(transactionId),
     transactionId,
@@ -694,10 +721,11 @@ export async function savePaymentToFirestore(
   payment: ErpPaymentItem,
   appFallback?: ErpApplicationItem
 ): Promise<ErpPaymentItem> {
-  const savedPayment = await runStrictCloudWriteWithRetry(async (authUser) => {
+  return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     if (appFallback) {
-      const appRef = doc(db, 'applications', payment.applicationNo);
+      const appRef = doc(firestoreDb, 'applications', payment.applicationNo);
       const appSnap = await getDocFromServer(appRef);
       if (!appSnap.exists()) {
         await saveApplicationToFirestore(appFallback);
@@ -705,16 +733,13 @@ export async function savePaymentToFirestore(
     }
 
     let target = { ...payment };
-    let ref = doc(db, 'payments', target.transactionId);
+    let payRef = doc(firestoreDb, 'payments', target.transactionId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
+      const preExisting = await getDocFromServer(payRef);
+      const preData = preExisting.exists()
+        ? (preExisting.data() as Record<string, unknown>)
         : undefined;
-      if (
-        existingData &&
-        String(existingData.applicationNo || '') !== target.applicationNo
-      ) {
+      if (preData && String(preData.applicationNo || '') !== target.applicationNo) {
         const fy = getIndianFyDashed();
         const allocated = await allocateNextSequentialIdInFirestore({
           seqKey: `PAYMENT_${fy}`,
@@ -723,143 +748,240 @@ export async function savePaymentToFirestore(
           maxScanPrefix: `TXN-${fy}-`,
         });
         target = { ...target, transactionId: allocated.id };
-        ref = doc(db, 'payments', target.transactionId);
+        payRef = doc(firestoreDb, 'payments', target.transactionId);
       }
 
       const txnId = sanitizeValidId(target.transactionId, 'TXN');
-      const verificationStatus = VALID_PAYMENT_VERIFICATIONS.has(target.verificationStatus)
-        ? target.verificationStatus
-        : 'Confirmed';
-      const sanitizedEditHistory = Array.isArray(target.editHistory)
-        ? target.editHistory.slice(0, 50).map((entry) => ({
-            editedAt: boundStr(entry.editedAt, 40),
-            editedBy: boundStr(entry.editedBy, 64),
-            editedByRole: boundStr(entry.editedByRole, 32),
-            reason: boundStr(entry.reason, 200),
-            changes: Array.isArray(entry.changes)
-              ? entry.changes.slice(0, 20).map((c) => ({
-                  field: boundStr(c.field, 40),
-                  oldValue: boundStr(c.oldValue, 120),
-                  newValue: boundStr(c.newValue, 120),
-                }))
-              : [],
-          }))
-        : undefined;
-      const payload = withStandardCloudFields(
-        {
-          id: typeof target.id === 'number' ? target.id : hashId(txnId),
-          transactionId: txnId,
-          receiptNo: boundStr(target.receiptNo || txnId, 64),
-          invoiceNo: target.invoiceNo ? boundStr(target.invoiceNo, 64) : '',
-          applicationNo: sanitizeValidId(
-            existingData?.applicationNo || target.applicationNo,
-            'MCA'
-          ),
-          customerId: sanitizeValidId(target.customerId, 'MCC'),
-          customerName: boundStr(target.customerName, 120),
-          serviceId: sanitizeValidId(target.serviceId || 'SRV', 'SRV'),
-          serviceName: boundStr(target.serviceName, 160),
-          counterCode: boundStr(target.counterCode || 'CTR-01', 40),
-          collectedBy: boundStr(target.collectedBy || authUser.email || authUser.uid, 64),
-          paymentType: target.paymentType || 'Full',
-          paymentMethod: VALID_PAYMENT_METHODS.has(target.paymentMethod)
-            ? target.paymentMethod
-            : 'Cash',
-          upiReference: boundStr(target.upiReference, 80),
-          amount: Math.max(0.01, Number(target.amount || 0)),
-          verificationStatus,
-          verifiedBy: target.verifiedBy ?? null,
-          recordedAt: target.recordedAt || new Date().toISOString(),
-          notes: boundStr(target.notes, 400),
-          ...(target.editedAt ? { editedAt: boundStr(target.editedAt, 40) } : {}),
-          ...(target.editedBy ? { editedBy: boundStr(target.editedBy, 64) } : {}),
-          ...(sanitizedEditHistory ? { editHistory: sanitizedEditHistory } : {}),
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: txnId,
-          authUserUid: authUser.uid,
-          status: verificationStatus,
-          existingData,
+      const cleanUpi = boundStr(target.upiReference, 80);
+      if (cleanUpi && !preData) {
+        try {
+          const dupUpiSnap = await getDocs(
+            query(collection(firestoreDb, 'payments'), where('upiReference', '==', cleanUpi))
+          );
+          const conflictDoc = dupUpiSnap.docs.find(
+            (d) =>
+              d.id !== txnId &&
+              String((d.data() as Record<string, unknown>).verificationStatus || '') !== 'Rejected'
+          );
+          if (conflictDoc) {
+            throw new Error(
+              `[already-exists] Duplicate UPI reference (${cleanUpi}) already recorded on ${conflictDoc.id}.`
+            );
+          }
+        } catch (dupErr) {
+          if (dupErr instanceof Error && dupErr.message.startsWith('[already-exists]')) {
+            throw dupErr;
+          }
         }
-      );
-
-      if (existingData && !makeCollisionCheck(existingData, target.applicationNo)) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
       }
-      const verified = await getDocFromServer(ref);
+
+      const receiptNo = sanitizeValidId(target.receiptNo || `RCP-${txnId}`, 'RCPT');
+      const rcptRef = doc(firestoreDb, 'receipts', receiptNo);
+      const shouldWriteInvoice = Boolean(target.invoiceNo || appFallback?.financialSummary);
+      const invoiceNo = shouldWriteInvoice
+        ? sanitizeValidId(target.invoiceNo || `INV-${target.applicationNo}`, 'INV')
+        : '';
+      const invRef = shouldWriteInvoice ? doc(firestoreDb, 'invoices', invoiceNo) : null;
+
+      await runTransaction(firestoreDb, async (tx) => {
+        // Firestore transactions require all reads before any writes
+        const { exists: payExists, data: existingPayData } = await assertTransactionDocNotStale(
+          tx,
+          payRef,
+          `payments/${txnId}`,
+          target.editedAt
+        );
+        if (payExists && existingPayData && makeCollisionCheck(existingPayData, target.applicationNo)) {
+          throw new Error(
+            `[already-exists] Concurrent payment transaction ID collision on payments/${txnId}.`
+          );
+        }
+
+        const { exists: rcptExists, data: existingRcptData } = await assertTransactionDocNotStale(
+          tx,
+          rcptRef,
+          `receipts/${receiptNo}`
+        );
+
+        const invCheck = invRef
+          ? await assertTransactionDocNotStale(tx, invRef, `invoices/${invoiceNo}`)
+          : null;
+
+        const verificationStatus = VALID_PAYMENT_VERIFICATIONS.has(target.verificationStatus)
+          ? target.verificationStatus
+          : 'Confirmed';
+        const sanitizedEditHistory = Array.isArray(target.editHistory)
+          ? target.editHistory.slice(0, 50).map((entry) => ({
+              editedAt: boundStr(entry.editedAt, 40),
+              editedBy: boundStr(entry.editedBy, 64),
+              editedByRole: boundStr(entry.editedByRole, 32),
+              reason: boundStr(entry.reason, 200),
+              changes: Array.isArray(entry.changes)
+                ? entry.changes.slice(0, 20).map((c) => ({
+                    field: boundStr(c.field, 40),
+                    oldValue: boundStr(c.oldValue, 120),
+                    newValue: boundStr(c.newValue, 120),
+                  }))
+                : [],
+            }))
+          : undefined;
+        const payPayload = withStandardCloudFields(
+          {
+            id: typeof target.id === 'number' ? target.id : hashId(txnId),
+            transactionId: txnId,
+            receiptNo: boundStr(target.receiptNo || txnId, 64),
+            invoiceNo: target.invoiceNo ? boundStr(target.invoiceNo, 64) : '',
+            applicationNo: sanitizeValidId(
+              existingPayData?.applicationNo || target.applicationNo,
+              'MCA'
+            ),
+            customerId: sanitizeValidId(target.customerId, 'MCC'),
+            customerName: boundStr(target.customerName, 120),
+            serviceId: sanitizeValidId(target.serviceId || 'SRV', 'SRV'),
+            serviceName: boundStr(target.serviceName, 160),
+            counterCode: boundStr(target.counterCode || 'CTR-01', 40),
+            collectedBy: boundStr(target.collectedBy || authUser.email || authUser.uid, 64),
+            paymentType: target.paymentType || 'Full',
+            paymentMethod: VALID_PAYMENT_METHODS.has(target.paymentMethod)
+              ? target.paymentMethod
+              : 'Cash',
+            upiReference: cleanUpi,
+            amount: Math.max(0.01, Number(target.amount || 0)),
+            verificationStatus,
+            verifiedBy: target.verifiedBy ?? null,
+            recordedAt: target.recordedAt || new Date().toISOString(),
+            notes: boundStr(target.notes, 400),
+            ...(target.editedAt ? { editedAt: boundStr(target.editedAt, 40) } : {}),
+            ...(target.editedBy ? { editedBy: boundStr(target.editedBy, 64) } : {}),
+            ...(sanitizedEditHistory ? { editHistory: sanitizedEditHistory } : {}),
+            createdAt: existingPayData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: txnId,
+            authUserUid: authUser.uid,
+            status: verificationStatus,
+            existingData: existingPayData,
+          }
+        );
+
+        const rcptPayload = buildReceiptFirestorePayload(
+          {
+            receiptNo,
+            transactionId: txnId,
+            invoiceNo: target.invoiceNo,
+            applicationNo: sanitizeValidId(
+              existingPayData?.applicationNo || target.applicationNo,
+              'MCA'
+            ),
+            customerId: target.customerId,
+            customerName: target.customerName,
+            serviceName: target.serviceName,
+            paymentMethod: target.paymentMethod,
+            amount: Math.max(0.01, Number(target.amount || 0)),
+            collectedBy: boundStr(target.collectedBy || authUser.email || authUser.uid, 64),
+            issuedAt: target.recordedAt || new Date().toISOString(),
+            status: verificationStatus === 'Rejected' ? 'Voided' : 'Issued',
+            notes: target.notes,
+          },
+          authUser,
+          existingRcptData
+        );
+
+        let invPayload: Record<string, unknown> | null = null;
+        if (invRef && invCheck) {
+          const fin = appFallback?.financialSummary;
+          const subtotalAmt = Number(
+            fin?.subtotalAmount ??
+              appFallback?.subtotalAmount ??
+              fin?.serviceCharge ??
+              target.amount
+          );
+          const discountAmt = Math.min(
+            subtotalAmt,
+            Math.max(0, Number(fin?.discountAmount ?? appFallback?.discountAmount ?? 0))
+          );
+          const totalAmt = Number(fin?.netPayable ?? Math.max(0, subtotalAmt - discountAmt));
+          const paidAmt = Number(fin?.netCollected ?? target.amount);
+          const balDue = Math.max(0, Number(fin?.balanceDue ?? Math.max(0, totalAmt - paidAmt)));
+          const invStatus = balDue <= 0 ? 'Paid' : paidAmt > 0 ? 'Partial' : 'Unpaid';
+          invPayload = buildInvoiceFirestorePayload(
+            {
+              invoiceNo,
+              applicationNo: sanitizeValidId(
+                existingPayData?.applicationNo || target.applicationNo,
+                'MCA'
+              ),
+              customerId: target.customerId,
+              customerName: target.customerName,
+              serviceId: target.serviceId,
+              serviceName: target.serviceName,
+              subtotal: subtotalAmt,
+              discountType: (fin?.discountType ?? appFallback?.discountType ?? 'FLAT') as
+                | 'FLAT'
+                | 'PERCENT',
+              discountValue: Number(fin?.discountValue ?? appFallback?.discountValue ?? discountAmt),
+              discountAmount: discountAmt,
+              discountReason: fin?.discountReason ?? appFallback?.discountReason,
+              taxAmount: 0,
+              totalAmount: totalAmt,
+              paidAmount: paidAmt,
+              balanceDue: balDue,
+              issuedDate: (target.recordedAt || new Date().toISOString()).slice(0, 10),
+              status: invStatus,
+              notes: target.notes,
+            },
+            authUser.uid,
+            invCheck.data
+          );
+        }
+
+        if (payExists) {
+          tx.update(payRef, payPayload);
+        } else {
+          tx.set(payRef, payPayload);
+        }
+        if (rcptExists) {
+          tx.update(rcptRef, rcptPayload);
+        } else {
+          tx.set(rcptRef, rcptPayload);
+        }
+        if (invRef && invCheck && invPayload) {
+          if (invCheck.exists) {
+            tx.update(invRef, invPayload);
+          } else {
+            tx.set(invRef, invPayload);
+          }
+        }
+      });
+
+      const verified = await getDocFromServer(payRef);
       if (!verified.exists()) {
         throw new Error(
           `[unavailable] Payment (${txnId}) could not be verified on Firestore server.`
         );
+      }
+      const verifiedRcpt = await getDocFromServer(rcptRef).catch(() => null);
+      if (verifiedRcpt?.exists()) {
+        recordCloudDocTimestamp(
+          `receipts/${receiptNo}`,
+          (verifiedRcpt.data() as Record<string, unknown>).updatedAt
+        );
+      }
+      if (invRef) {
+        const verifiedInv = await getDocFromServer(invRef).catch(() => null);
+        if (verifiedInv?.exists()) {
+          recordCloudDocTimestamp(
+            `invoices/${invoiceNo}`,
+            (verifiedInv.data() as Record<string, unknown>).updatedAt
+          );
+        }
       }
       return mapFirestorePaymentDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `payments/${target.transactionId}`);
     }
   });
-
-  // Automatically persist linked receipt and invoice records in Firestore
-  const receiptNo = savedPayment.receiptNo || `RCP-${savedPayment.transactionId}`;
-  await saveReceiptToFirestore({
-    receiptNo,
-    transactionId: savedPayment.transactionId,
-    invoiceNo: savedPayment.invoiceNo,
-    applicationNo: savedPayment.applicationNo,
-    customerId: savedPayment.customerId,
-    customerName: savedPayment.customerName,
-    serviceName: savedPayment.serviceName,
-    paymentMethod: savedPayment.paymentMethod,
-    amount: savedPayment.amount,
-    collectedBy: savedPayment.collectedBy,
-    issuedAt: savedPayment.recordedAt || new Date().toISOString(),
-    status: savedPayment.verificationStatus === 'Rejected' ? 'Voided' : 'Issued',
-    notes: savedPayment.notes,
-  });
-
-  if (savedPayment.invoiceNo || appFallback?.financialSummary) {
-    const fin = appFallback?.financialSummary;
-    const subtotalAmt = Number(
-      fin?.subtotalAmount ??
-        appFallback?.subtotalAmount ??
-        fin?.serviceCharge ??
-        savedPayment.amount
-    );
-    const discountAmt = Math.min(
-      subtotalAmt,
-      Math.max(0, Number(fin?.discountAmount ?? appFallback?.discountAmount ?? 0))
-    );
-    const totalAmt = Number(fin?.netPayable ?? Math.max(0, subtotalAmt - discountAmt));
-    const paidAmt = Number(fin?.netCollected ?? savedPayment.amount);
-    const balDue = Math.max(0, Number(fin?.balanceDue ?? Math.max(0, totalAmt - paidAmt)));
-    const invStatus =
-      balDue <= 0 ? 'Paid' : paidAmt > 0 ? 'Partial' : 'Unpaid';
-    await saveInvoiceToFirestore({
-      invoiceNo: savedPayment.invoiceNo || `INV-${savedPayment.applicationNo}`,
-      applicationNo: savedPayment.applicationNo,
-      customerId: savedPayment.customerId,
-      customerName: savedPayment.customerName,
-      serviceId: savedPayment.serviceId,
-      serviceName: savedPayment.serviceName,
-      subtotal: subtotalAmt,
-      discountType: (fin?.discountType ?? appFallback?.discountType ?? 'FLAT') as 'FLAT' | 'PERCENT',
-      discountValue: Number(fin?.discountValue ?? appFallback?.discountValue ?? discountAmt),
-      discountAmount: discountAmt,
-      discountReason: fin?.discountReason ?? appFallback?.discountReason,
-      taxAmount: 0,
-      totalAmount: totalAmt,
-      paidAmount: paidAmt,
-      balanceDue: balDue,
-      issuedDate: (savedPayment.recordedAt || new Date().toISOString()).slice(0, 10),
-      status: invStatus,
-      notes: savedPayment.notes,
-    });
-  }
-
-  return savedPayment;
 }
 
 function makeCollisionCheck(existingData: Record<string, unknown>, appNo: string): boolean {
@@ -904,6 +1026,7 @@ export function mapFirestoreExpenseDoc(
   data: Record<string, unknown>
 ): ErpExpenseItem {
   const voucherNo = String(data.voucherNo || docId);
+  recordCloudDocTimestamp(`expenses/${voucherNo}`, data.updatedAt);
   return {
     id: typeof data.id === 'number' ? data.id : hashId(voucherNo),
     voucherNo,
@@ -921,17 +1044,17 @@ export function mapFirestoreExpenseDoc(
 export async function saveExpenseToFirestore(expense: ErpExpenseItem): Promise<ErpExpenseItem> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     let target = { ...expense };
-    let ref = doc(db, 'expenses', target.voucherNo);
+    let ref = doc(firestoreDb, 'expenses', target.voucherNo);
+    const isSameExpense = (existingData: Record<string, unknown>): boolean =>
+      String(existingData.description || '') === String(target.description || '');
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
+      const preExisting = await getDocFromServer(ref);
+      const preData = preExisting.exists()
+        ? (preExisting.data() as Record<string, unknown>)
         : undefined;
-      if (
-        existingData &&
-        String(existingData.description || '') !== String(target.description || '')
-      ) {
+      if (preData && !isSameExpense(preData)) {
         const fy = getIndianFyDashed();
         const allocated = await allocateNextSequentialIdInFirestore({
           seqKey: `EXPENSE_${fy}`,
@@ -940,37 +1063,46 @@ export async function saveExpenseToFirestore(expense: ErpExpenseItem): Promise<E
           maxScanPrefix: `EXP-${fy}-`,
         });
         target = { ...target, voucherNo: allocated.id };
-        ref = doc(db, 'expenses', target.voucherNo);
+        ref = doc(firestoreDb, 'expenses', target.voucherNo);
       }
       const cleanCategory = boundStr(target.category, 80);
       const voucherNo = sanitizeValidId(target.voucherNo, 'EXP');
+      const path = `expenses/${voucherNo}`;
       const status = target.status === 'Pending' ? 'Pending' : 'Approved';
-      const payload = withStandardCloudFields(
-        {
-          id: typeof target.id === 'number' ? target.id : hashId(voucherNo),
-          voucherNo,
-          category: cleanCategory.length >= 2 ? cleanCategory : `${cleanCategory} Expense`,
-          description: boundStr(target.description, 300),
-          counterCode: boundStr(target.counterCode || 'CTR-01', 40),
-          amount: Math.max(0.01, Number(target.amount || 0)),
-          expenseDate: boundStr(target.expenseDate || new Date().toISOString().slice(0, 10), 32),
-          recordedBy: boundStr(target.recordedBy || authUser.email || authUser.uid, 64),
-          status,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: voucherNo,
-          authUserUid: authUser.uid,
-          status,
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(tx, ref, path);
+        if (exists && existingData && !isSameExpense(existingData)) {
+          throw new Error(
+            `[already-exists] Concurrent expense voucher collision on ${path}. Retry to allocate a fresh voucher.`
+          );
         }
-      );
-      if (existing.exists() && ref.id === existing.id) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        const payload = withStandardCloudFields(
+          {
+            id: typeof target.id === 'number' ? target.id : hashId(voucherNo),
+            voucherNo,
+            category: cleanCategory.length >= 2 ? cleanCategory : `${cleanCategory} Expense`,
+            description: boundStr(target.description, 300),
+            counterCode: boundStr(target.counterCode || 'CTR-01', 40),
+            amount: Math.max(0.01, Number(target.amount || 0)),
+            expenseDate: boundStr(target.expenseDate || new Date().toISOString().slice(0, 10), 32),
+            recordedBy: boundStr(target.recordedBy || authUser.email || authUser.uid, 64),
+            status,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: voucherNo,
+            authUserUid: authUser.uid,
+            status,
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(`[unavailable] Expense (${voucherNo}) could not be verified on Firestore server.`);
@@ -1020,6 +1152,7 @@ export function mapFirestoreRefundDoc(
   data: Record<string, unknown>
 ): ErpRefundItem {
   const refundId = String(data.refundId || docId);
+  recordCloudDocTimestamp(`refunds/${refundId}`, data.updatedAt);
   return {
     id: typeof data.id === 'number' ? data.id : hashId(refundId),
     refundId,
@@ -1045,62 +1178,68 @@ export async function saveRefundToFirestore(
 ): Promise<ErpRefundItem> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     if (appFallback) {
-      const appRef = doc(db, 'applications', refund.applicationNo);
+      const appRef = doc(firestoreDb, 'applications', refund.applicationNo);
       const appSnap = await getDocFromServer(appRef);
       if (!appSnap.exists()) {
         await saveApplicationToFirestore(appFallback);
       }
     }
 
-    const ref = doc(db, 'refunds', refund.refundId);
+    const path = `refunds/${refund.refundId}`;
+    const ref = doc(firestoreDb, 'refunds', refund.refundId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
-        : undefined;
-      const refundId = sanitizeValidId(existingData?.refundId || refund.refundId, 'MCRF');
-      const status = ['Pending', 'Approved', 'Rejected', 'Processed'].includes(refund.status)
-        ? refund.status
-        : 'Pending';
-      const payload = withStandardCloudFields(
-        {
-          id: typeof refund.id === 'number' ? refund.id : hashId(refundId),
-          refundId,
-          applicationNo: sanitizeValidId(existingData?.applicationNo || refund.applicationNo, 'MCA'),
-          customerId: sanitizeValidId(refund.customerId || 'MCC', 'MCC'),
-          originalTransactionId: boundStr(refund.originalTransactionId, 64),
-          refundType: refund.refundType || 'Full',
-          refundAmount: Math.max(0, Number(refund.refundAmount || 0)),
-          refundMethod: refund.refundMethod || 'Cash',
-          refundReason: boundStr(refund.refundReason, 300),
-          status,
-          requestedBy: boundStr(refund.requestedBy || authUser.email || authUser.uid, 64),
-          approvedBy: refund.approvedBy ?? null,
-          processedBy: refund.processedBy ?? null,
-          processedAt: refund.processedAt ?? null,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: refundId,
-          authUserUid: authUser.uid,
-          status,
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(tx, ref, path);
+        const refundId = sanitizeValidId(existingData?.refundId || refund.refundId, 'MCRF');
+        const status = ['Pending', 'Approved', 'Rejected', 'Processed'].includes(refund.status)
+          ? refund.status
+          : 'Pending';
+        if (existingData?.status === 'Processed' && status === 'Processed' && refund.processedAt !== existingData.processedAt) {
+          throw new Error(
+            `[failed-precondition] Refund ${refundId} has already been processed.`
+          );
         }
-      );
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        const payload = withStandardCloudFields(
+          {
+            id: typeof refund.id === 'number' ? refund.id : hashId(refundId),
+            refundId,
+            applicationNo: sanitizeValidId(existingData?.applicationNo || refund.applicationNo, 'MCA'),
+            customerId: sanitizeValidId(refund.customerId || 'MCC', 'MCC'),
+            originalTransactionId: boundStr(refund.originalTransactionId, 64),
+            refundType: refund.refundType || 'Full',
+            refundAmount: Math.max(0, Number(refund.refundAmount || 0)),
+            refundMethod: refund.refundMethod || 'Cash',
+            refundReason: boundStr(refund.refundReason, 300),
+            status,
+            requestedBy: boundStr(refund.requestedBy || authUser.email || authUser.uid, 64),
+            approvedBy: refund.approvedBy ?? null,
+            processedBy: refund.processedBy ?? null,
+            processedAt: refund.processedAt ?? null,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: refundId,
+            authUserUid: authUser.uid,
+            status,
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
-        throw new Error(`[unavailable] Refund (${refundId}) could not be verified on Firestore server.`);
+        throw new Error(`[unavailable] Refund (${refund.refundId}) could not be verified on Firestore server.`);
       }
       return mapFirestoreRefundDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `refunds/${refund.refundId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -1143,6 +1282,7 @@ export function mapFirestoreDailyCashDoc(
   data: Record<string, unknown>
 ): DailyCashClosingRecord {
   const closingCode = String(data.closingCode || docId);
+  recordCloudDocTimestamp(`dailyCashClosings/${closingCode}`, data.updatedAt);
   return {
     id: typeof data.id === 'number' ? data.id : hashId(closingCode),
     closingCode,
@@ -1172,60 +1312,61 @@ export async function saveDailyCashToFirestore(
 ): Promise<DailyCashClosingRecord> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const ref = doc(db, 'dailyCashClosings', closing.closingCode);
+    const firestoreDb = db;
+    const path = `dailyCashClosings/${closing.closingCode}`;
+    const ref = doc(firestoreDb, 'dailyCashClosings', closing.closingCode);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
-        : undefined;
-      const closingCode = sanitizeValidId(existingData?.closingCode || closing.closingCode, 'DCC');
-      const approvalStatus = ['Approved', 'Pending Admin Approval', 'Rejected'].includes(
-        closing.approvalStatus
-      )
-        ? closing.approvalStatus
-        : 'Pending Admin Approval';
-      const payload = withStandardCloudFields(
-        {
-          id: typeof closing.id === 'number' ? closing.id : hashId(closingCode),
-          closingCode,
-          branchId: Number(closing.branchId ?? 1),
-          counterCode: boundStr(closing.counterCode || 'CTR-01', 40),
-          closingDate: boundStr(closing.closingDate || new Date().toISOString().slice(0, 10), 32),
-          openingCash: Number(closing.openingCash ?? 0),
-          cashReceived: Number(closing.cashReceived ?? 0),
-          cashExpenses: Number(closing.cashExpenses ?? 0),
-          expectedCash: Number(closing.expectedCash ?? 0),
-          actualCashCount: Number(closing.actualCashCount ?? 0),
-          cashDifference: Number(closing.cashDifference ?? 0),
-          differenceReason: boundStr(closing.differenceReason, 300),
-          submittedBy: boundStr(closing.submittedBy || authUser.email || authUser.uid, 64),
-          approvedBy: closing.approvedBy ?? null,
-          approvalStatus,
-          correctionAudit: sanitizeArrayOfMaps(closing.correctionAudit, 50),
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: closingCode,
-          authUserUid: authUser.uid,
-          status: approvalStatus,
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(tx, ref, path);
+        const closingCode = sanitizeValidId(existingData?.closingCode || closing.closingCode, 'DCC');
+        const approvalStatus = ['Approved', 'Pending Admin Approval', 'Rejected'].includes(
+          closing.approvalStatus
+        )
+          ? closing.approvalStatus
+          : 'Pending Admin Approval';
+        const payload = withStandardCloudFields(
+          {
+            id: typeof closing.id === 'number' ? closing.id : hashId(closingCode),
+            closingCode,
+            branchId: Number(closing.branchId ?? 1),
+            counterCode: boundStr(closing.counterCode || 'CTR-01', 40),
+            closingDate: boundStr(closing.closingDate || new Date().toISOString().slice(0, 10), 32),
+            openingCash: Number(closing.openingCash ?? 0),
+            cashReceived: Number(closing.cashReceived ?? 0),
+            cashExpenses: Number(closing.cashExpenses ?? 0),
+            expectedCash: Number(closing.expectedCash ?? 0),
+            actualCashCount: Number(closing.actualCashCount ?? 0),
+            cashDifference: Number(closing.cashDifference ?? 0),
+            differenceReason: boundStr(closing.differenceReason, 300),
+            submittedBy: boundStr(closing.submittedBy || authUser.email || authUser.uid, 64),
+            approvedBy: closing.approvedBy ?? null,
+            approvalStatus,
+            correctionAudit: sanitizeArrayOfMaps(closing.correctionAudit, 50),
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: closingCode,
+            authUserUid: authUser.uid,
+            status: approvalStatus,
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
         }
-      );
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(
-          `[unavailable] Daily cash closing (${closingCode}) could not be verified on Firestore server.`
+          `[unavailable] Daily cash closing (${closing.closingCode}) could not be verified on Firestore server.`
         );
       }
       return mapFirestoreDailyCashDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `dailyCashClosings/${closing.closingCode}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -1271,6 +1412,8 @@ export function mapFirestoreProductDoc(
   data: Record<string, unknown>
 ): ProductInventoryDoc {
   const sku = String(data.sku || data.productCode || docId);
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`products/${sku}`, data.updatedAt ?? updatedAtIso);
   return {
     sku,
     productCode: String(data.productCode || sku),
@@ -1287,7 +1430,7 @@ export function mapFirestoreProductDoc(
     status: String(data.status || data.stockStatus || 'in_stock'),
     movements: Array.isArray(data.movements) ? data.movements : [],
     createdAt: timestampToIso(data.createdAt),
-    updatedAt: timestampToIso(data.updatedAt),
+    updatedAt: updatedAtIso,
   };
 }
 
@@ -1296,45 +1439,51 @@ export async function saveProductToFirestore(
 ): Promise<ProductInventoryDoc> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const productCode = sanitizeValidId(product.sku || product.productCode, 'SKU');
-    const ref = doc(db, 'products', productCode);
+    const path = `products/${productCode}`;
+    const ref = doc(firestoreDb, 'products', productCode);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
-        : undefined;
-      const status = boundStr(product.stockStatus || product.status || 'in_stock', 40);
-      const payload = withStandardCloudFields(
-        stripUndefinedDeep({
-          productCode: String(existingData?.productCode || productCode),
-          sku: productCode,
-          name: boundStr(product.name || productCode, 160),
-          category: boundStr(product.category || 'Hardware', 80),
-          hsnSac: boundStr(product.hsnSac || '8471', 24),
-          gstRatePct: Number(product.gstRatePct ?? 18),
-          valuationMethod: boundStr(product.valuationMethod || 'FIFO', 16),
-          sellingPrice: Number(product.sellingPrice ?? 0),
-          qtyOnHand: Number(product.qtyOnHand ?? 0),
-          avgUnitCost: Number(product.avgUnitCost ?? 0),
-          stockValue: Number(product.stockValue ?? 0),
-          stockStatus: boundStr(product.stockStatus || 'in_stock', 40),
-          status,
-          movements: sanitizeArrayOfMaps(product.movements ?? existingData?.movements ?? [], 100),
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        {
-          recordId: productCode,
-          authUserUid: authUser.uid,
-          status,
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          product.updatedAt
+        );
+        const status = boundStr(product.stockStatus || product.status || 'in_stock', 40);
+        const payload = withStandardCloudFields(
+          stripUndefinedDeep({
+            productCode: String(existingData?.productCode || productCode),
+            sku: productCode,
+            name: boundStr(product.name || productCode, 160),
+            category: boundStr(product.category || 'Hardware', 80),
+            hsnSac: boundStr(product.hsnSac || '8471', 24),
+            gstRatePct: Number(product.gstRatePct ?? 18),
+            valuationMethod: boundStr(product.valuationMethod || 'FIFO', 16),
+            sellingPrice: Number(product.sellingPrice ?? 0),
+            qtyOnHand: Number(product.qtyOnHand ?? 0),
+            avgUnitCost: Number(product.avgUnitCost ?? 0),
+            stockValue: Number(product.stockValue ?? 0),
+            stockStatus: boundStr(product.stockStatus || 'in_stock', 40),
+            status,
+            movements: sanitizeArrayOfMaps(product.movements ?? existingData?.movements ?? [], 100),
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          {
+            recordId: productCode,
+            authUserUid: authUser.uid,
+            status,
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
         }
-      );
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(
@@ -1343,7 +1492,7 @@ export async function saveProductToFirestore(
       }
       return mapFirestoreProductDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `products/${productCode}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -1390,6 +1539,8 @@ export function mapFirestoreEmployeeDoc(
 ): EmployeePayrollDoc {
   const empId = String(data.empId || docId);
   const rawPhotoUrl = typeof data.photoUrl === 'string' ? data.photoUrl.trim() : '';
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`employees/${empId}`, data.updatedAt ?? updatedAtIso);
   return {
     id: typeof data.id === 'number' ? data.id : hashId(empId),
     empId,
@@ -1414,7 +1565,7 @@ export function mapFirestoreEmployeeDoc(
     status: (data.status as EmployeePayrollDoc['status']) || 'Active',
     createdBy: String(data.createdBy || ''),
     createdAt: timestampToIso(data.createdAt),
-    updatedAt: timestampToIso(data.updatedAt),
+    updatedAt: updatedAtIso,
   };
 }
 
@@ -1423,19 +1574,19 @@ export async function saveEmployeeToFirestore(
 ): Promise<EmployeePayrollDoc> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     let target = { ...emp };
     let empId = sanitizeValidId(target.empId, 'EMP');
-    let ref = doc(db, 'employees', empId);
+    let ref = doc(firestoreDb, 'employees', empId);
+    const isEmployeeCollision = (existingData: Record<string, unknown>): boolean =>
+      String(existingData.mobile || '') !== String(target.mobile || '') &&
+      String(existingData.fullName || '') !== String(target.fullName || '');
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
+      const preExisting = await getDocFromServer(ref);
+      const preData = preExisting.exists()
+        ? (preExisting.data() as Record<string, unknown>)
         : undefined;
-      if (
-        existingData &&
-        String(existingData.mobile || '') !== String(target.mobile || '') &&
-        String(existingData.fullName || '') !== String(target.fullName || '')
-      ) {
+      if (preData && isEmployeeCollision(preData)) {
         const allocated = await allocateNextSequentialIdInFirestore({
           seqKey: 'EMPLOYEE_GLOBAL',
           targetCollection: 'employees',
@@ -1444,63 +1595,77 @@ export async function saveEmployeeToFirestore(
         });
         empId = allocated.id;
         target = { ...target, empId };
-        ref = doc(db, 'employees', empId);
+        ref = doc(firestoreDb, 'employees', empId);
       }
 
-      const basic = Math.max(0, Number(target.basicSalary ?? 0));
-      const hra = Math.max(0, Number(target.hra ?? 0));
-      const allowances = Math.max(0, Number(target.allowances ?? 0));
-      const pf = Math.max(0, Number(target.pfDeduction ?? 0));
-      const tds = Math.max(0, Number(target.tdsDeduction ?? 0));
-      const net = Math.max(0, basic + hra + allowances - pf - tds);
-      const fullName = boundStr(target.fullName, 120);
-      const mobile = boundStr(target.mobile, 24);
-      const status = ['Active', 'Inactive', 'Terminated'].includes(target.status)
-        ? target.status
-        : 'Active';
-      const rawPhotoUrl = String(target.photoUrl || existingData?.photoUrl || '').trim();
-      const safePhotoUrl = /^(https:\/\/|\/api\/erp\/storage\/files\/)/i.test(rawPhotoUrl)
-        ? rawPhotoUrl.slice(0, 1000)
-        : '';
-      const safePhotoStoragePath = boundStr(
-        target.photoStoragePath || existingData?.photoStoragePath,
-        300
-      );
-
-      const payload = withStandardCloudFields(
-        {
-          id: typeof target.id === 'number' ? target.id : hashId(empId),
-          empId,
-          fullName: fullName.length >= 2 ? fullName : `${fullName} Staff`,
-          designation: boundStr(target.designation || 'Operator', 120),
-          department: boundStr(target.department || 'Operations', 80),
-          mobile: mobile.length >= 8 ? mobile : mobile.padEnd(10, '0'),
-          basicSalary: basic,
-          hra,
-          allowances,
-          pfDeduction: pf,
-          tdsDeduction: tds,
-          netSalary: net,
-          joiningDate: boundStr(target.joiningDate || new Date().toISOString().slice(0, 10), 32),
-          photoStoragePath: safePhotoStoragePath,
-          photoUrl: safePhotoUrl,
-          status,
-          createdBy: boundStr(target.createdBy || authUser.email || authUser.uid, 64),
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: empId,
-          authUserUid: authUser.uid,
-          status,
-          existingData,
+      const path = `employees/${empId}`;
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          target.updatedAt
+        );
+        if (exists && existingData && isEmployeeCollision(existingData)) {
+          throw new Error(
+            `[already-exists] Concurrent employee ID collision on ${path}. Retry to allocate a fresh ID.`
+          );
         }
-      );
-      if (existing.exists() && ref.id === existing.id) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        const basic = Math.max(0, Number(target.basicSalary ?? 0));
+        const hra = Math.max(0, Number(target.hra ?? 0));
+        const allowances = Math.max(0, Number(target.allowances ?? 0));
+        const pf = Math.max(0, Number(target.pfDeduction ?? 0));
+        const tds = Math.max(0, Number(target.tdsDeduction ?? 0));
+        const net = Math.max(0, basic + hra + allowances - pf - tds);
+        const fullName = boundStr(target.fullName, 120);
+        const mobile = boundStr(target.mobile, 24);
+        const status = ['Active', 'Inactive', 'Terminated'].includes(target.status)
+          ? target.status
+          : 'Active';
+        const rawPhotoUrl = String(target.photoUrl || existingData?.photoUrl || '').trim();
+        const safePhotoUrl = /^(https:\/\/|\/api\/erp\/storage\/files\/)/i.test(rawPhotoUrl)
+          ? rawPhotoUrl.slice(0, 1000)
+          : '';
+        const safePhotoStoragePath = boundStr(
+          target.photoStoragePath || existingData?.photoStoragePath,
+          300
+        );
+
+        const payload = withStandardCloudFields(
+          {
+            id: typeof target.id === 'number' ? target.id : hashId(empId),
+            empId,
+            fullName: fullName.length >= 2 ? fullName : `${fullName} Staff`,
+            designation: boundStr(target.designation || 'Operator', 120),
+            department: boundStr(target.department || 'Operations', 80),
+            mobile: mobile.length >= 8 ? mobile : mobile.padEnd(10, '0'),
+            basicSalary: basic,
+            hra,
+            allowances,
+            pfDeduction: pf,
+            tdsDeduction: tds,
+            netSalary: net,
+            joiningDate: boundStr(target.joiningDate || new Date().toISOString().slice(0, 10), 32),
+            photoStoragePath: safePhotoStoragePath,
+            photoUrl: safePhotoUrl,
+            status,
+            createdBy: boundStr(target.createdBy || authUser.email || authUser.uid, 64),
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: empId,
+            authUserUid: authUser.uid,
+            status,
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(`[unavailable] Employee (${empId}) could not be verified on Firestore server.`);
@@ -1550,6 +1715,7 @@ export function mapFirestorePayrollRunDoc(
   data: Record<string, unknown>
 ): PayrollRunDoc {
   const runId = String(data.runId || docId);
+  recordCloudDocTimestamp(`payrollRuns/${runId}`, data.updatedAt);
   const totalGross = Number(data.totalGross ?? data.grossTotal ?? 0);
   const totalPf = Number(data.totalPf ?? 0);
   const totalTds = Number(data.totalTds ?? 0);
@@ -1581,55 +1747,77 @@ export function mapFirestorePayrollRunDoc(
 export async function savePayrollRunToFirestore(run: PayrollRunDoc): Promise<PayrollRunDoc> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const runId = sanitizeValidId(run.runId, 'PAY');
-    const ref = doc(db, 'payrollRuns', runId);
+    const cleanMonth = boundStr(run.monthCode || new Date().toISOString().slice(0, 7), 16);
+    const path = `payrollRuns/${runId}`;
+    const ref = doc(firestoreDb, 'payrollRuns', runId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
-        : undefined;
-      const totalGross = Math.max(0, Number(run.totalGross ?? run.grossTotal ?? 0));
-      const totalNet = Math.max(0, Number(run.totalNet ?? run.netPayableTotal ?? 0));
-      const totalPf = Math.max(0, Number(run.totalPf ?? run.totalDeductions ?? 0));
-      const totalTds = Math.max(0, Number(run.totalTds ?? 0));
       const status = ['POSTED', 'DRAFT', 'REVERSED'].includes(run.status) ? run.status : 'POSTED';
-
-      const payload = withStandardCloudFields(
-        {
-          id: typeof run.id === 'number' ? run.id : hashId(runId),
-          runId,
-          monthCode: boundStr(run.monthCode || new Date().toISOString().slice(0, 7), 16),
-          voucherNo: boundStr(run.voucherNo, 64),
-          employeeCount: Math.max(0, Number(run.employeeCount ?? 0)),
-          totalGross,
-          totalPf,
-          totalTds,
-          totalNet,
-          slips: sanitizeArrayOfMaps(run.slips, 100),
-          status,
-          postedBy: boundStr(run.postedBy || authUser.email || authUser.uid, 64),
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: runId,
-          authUserUid: authUser.uid,
-          status,
-          existingData,
+      if (status !== 'REVERSED') {
+        try {
+          const dupSnap = await getDocs(
+            query(collection(firestoreDb, 'payrollRuns'), where('monthCode', '==', cleanMonth))
+          );
+          const dup = dupSnap.docs.find(
+            (d) => d.id !== runId && String((d.data() as Record<string, unknown>).status || '') !== 'REVERSED'
+          );
+          if (dup) {
+            throw new Error(
+              `[already-exists] Payroll run for month ${cleanMonth} already exists (${dup.id}).`
+            );
+          }
+        } catch (dupErr) {
+          if (dupErr instanceof Error && dupErr.message.startsWith('[already-exists]')) {
+            throw dupErr;
+          }
         }
-      );
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
       }
+
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(tx, ref, path);
+        const totalGross = Math.max(0, Number(run.totalGross ?? run.grossTotal ?? 0));
+        const totalNet = Math.max(0, Number(run.totalNet ?? run.netPayableTotal ?? 0));
+        const totalPf = Math.max(0, Number(run.totalPf ?? run.totalDeductions ?? 0));
+        const totalTds = Math.max(0, Number(run.totalTds ?? 0));
+
+        const payload = withStandardCloudFields(
+          {
+            id: typeof run.id === 'number' ? run.id : hashId(runId),
+            runId,
+            monthCode: cleanMonth,
+            voucherNo: boundStr(run.voucherNo, 64),
+            employeeCount: Math.max(0, Number(run.employeeCount ?? 0)),
+            totalGross,
+            totalPf,
+            totalTds,
+            totalNet,
+            slips: sanitizeArrayOfMaps(run.slips, 100),
+            status,
+            postedBy: boundStr(run.postedBy || authUser.email || authUser.uid, 64),
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: runId,
+            authUserUid: authUser.uid,
+            status,
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(`[unavailable] Payroll run (${runId}) could not be verified on Firestore server.`);
       }
       return mapFirestorePayrollRunDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `payrollRuns/${runId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -1710,64 +1898,72 @@ export function mapFirestoreFeedbackDoc(
 export async function saveFeedbackToFirestore(feedback: FeedbackRecord): Promise<FeedbackRecord> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const feedbackNo = sanitizeValidId(feedback.feedbackNo || feedback.id, 'FB');
-    const ref = doc(db, 'feedbacks', feedbackNo);
+    const path = `feedbacks/${feedbackNo}`;
+    const ref = doc(firestoreDb, 'feedbacks', feedbackNo);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
-        : undefined;
-      const mobile = boundStr(feedback.mobile, 24);
-      const resolvedStatus =
-        feedback.status || (feedback.reviewed ? 'Reviewed' : 'Submitted');
-      const payload = withStandardCloudFields(
-        {
-          id: feedbackNo,
-          feedbackNo,
-          ...(feedback.customerId ? { customerId: boundStr(feedback.customerId, 64) } : {}),
-          customerName: boundStr(feedback.customerName || 'Customer', 120),
-          mobile: mobile.length >= 8 ? mobile : mobile.padEnd(10, '0'),
-          whatsapp: boundStr(feedback.whatsapp || mobile, 24),
-          ...(feedback.serviceId ? { serviceId: boundStr(feedback.serviceId, 64) } : {}),
-          serviceName: boundStr(feedback.serviceName || 'General Service', 160),
-          invoiceNo: feedback.invoiceNo ? boundStr(feedback.invoiceNo, 64) : '',
-          ...(feedback.applicationNo ? { applicationNo: boundStr(feedback.applicationNo, 64) } : {}),
-          ...(feedback.cscOrderId ? { cscOrderId: boundStr(feedback.cscOrderId, 64) } : {}),
-          ...(feedback.serviceCompletionDate
-            ? { serviceCompletionDate: boundStr(feedback.serviceCompletionDate, 40) }
-            : {}),
-          rating: Math.min(10, Math.max(1, Number(feedback.rating || 10))),
-          comments: boundStr(feedback.comments || '', 1000),
-          testimonialConsent: Boolean(feedback.testimonialConsent),
-          reviewed: Boolean(feedback.reviewed),
-          status: resolvedStatus,
-          isPrivate: feedback.isPrivate !== false,
-          allowAdminEdit: Boolean(feedback.allowAdminEdit),
-          internalRemarks: feedback.internalRemarks ? boundStr(feedback.internalRemarks, 500) : '',
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: feedbackNo,
-          authUserUid: authUser.uid,
-          status: resolvedStatus,
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          feedback.updatedAt
+        );
+        const mobile = boundStr(feedback.mobile, 24);
+        const resolvedStatus =
+          feedback.status || (feedback.reviewed ? 'Reviewed' : 'Submitted');
+        const payload = withStandardCloudFields(
+          {
+            id: feedbackNo,
+            feedbackNo,
+            ...(feedback.customerId ? { customerId: boundStr(feedback.customerId, 64) } : {}),
+            customerName: boundStr(feedback.customerName || 'Customer', 120),
+            mobile: mobile.length >= 8 ? mobile : mobile.padEnd(10, '0'),
+            whatsapp: boundStr(feedback.whatsapp || mobile, 24),
+            ...(feedback.serviceId ? { serviceId: boundStr(feedback.serviceId, 64) } : {}),
+            serviceName: boundStr(feedback.serviceName || 'General Service', 160),
+            invoiceNo: feedback.invoiceNo ? boundStr(feedback.invoiceNo, 64) : '',
+            ...(feedback.applicationNo ? { applicationNo: boundStr(feedback.applicationNo, 64) } : {}),
+            ...(feedback.cscOrderId ? { cscOrderId: boundStr(feedback.cscOrderId, 64) } : {}),
+            ...(feedback.serviceCompletionDate
+              ? { serviceCompletionDate: boundStr(feedback.serviceCompletionDate, 40) }
+              : {}),
+            rating: Math.min(10, Math.max(1, Number(feedback.rating || 10))),
+            comments: boundStr(feedback.comments || '', 1000),
+            testimonialConsent: Boolean(feedback.testimonialConsent),
+            reviewed: Boolean(feedback.reviewed),
+            status: resolvedStatus,
+            isPrivate: feedback.isPrivate !== false,
+            allowAdminEdit: Boolean(feedback.allowAdminEdit),
+            internalRemarks: feedback.internalRemarks ? boundStr(feedback.internalRemarks, 500) : '',
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: feedbackNo,
+            authUserUid: authUser.uid,
+            status: resolvedStatus,
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
         }
-      );
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(
           `[unavailable] Feedback (${feedbackNo}) could not be verified on Firestore server.`
         );
       }
-      return mapFirestoreFeedbackDoc(verified.id, verified.data() as Record<string, unknown>);
+      const vData = verified.data() as Record<string, unknown>;
+      recordCloudDocTimestamp(path, vData.updatedAt);
+      return mapFirestoreFeedbackDoc(verified.id, vData);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `feedbacks/${feedbackNo}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -1813,50 +2009,52 @@ export async function saveMasterSettingsToFirestore(
 ): Promise<void> {
   await runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const docRef = doc(db, 'settings', 'masterConfig');
+    const firestoreDb = db;
+    const path = 'settings/masterConfig';
+    const docRef = doc(firestoreDb, 'settings', 'masterConfig');
     try {
-      const existing = await getDocFromServer(docRef);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
-        : undefined;
-      const payload = withStandardCloudFields(
-        stripUndefinedDeep({
-          settingKey: 'masterConfig',
-          companyProfile: overview.companyProfile ?? existingData?.companyProfile,
-          globalConfig: overview.globalConfig ?? existingData?.globalConfig,
-          userLanguage: overview.userLanguage ?? existingData?.userLanguage,
-          appearanceTheme: overview.appearanceTheme ?? existingData?.appearanceTheme,
-          securityPolicy: overview.securityPolicy ?? existingData?.securityPolicy,
-          printSettings: overview.printSettings ?? existingData?.printSettings,
-          paymentQrSettings: overview.paymentQrSettings ?? existingData?.paymentQrSettings,
-          customerPrivacy: overview.customerPrivacy ?? existingData?.customerPrivacy,
-          reportSettings: overview.reportSettings ?? existingData?.reportSettings,
-          maintenanceSettings: overview.maintenanceSettings ?? existingData?.maintenanceSettings,
-          documentTemplates: overview.documentTemplates ?? existingData?.documentTemplates,
-          notificationTemplates: overview.notificationTemplates ?? existingData?.notificationTemplates,
-          dashboardPreferences: overview.dashboardPreferences ?? existingData?.dashboardPreferences,
-          updatedByUid: authUser.uid,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        {
-          recordId: 'masterConfig',
-          authUserUid: authUser.uid,
-          status: 'Active',
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(tx, docRef, path);
+        const payload = withStandardCloudFields(
+          stripUndefinedDeep({
+            settingKey: 'masterConfig',
+            companyProfile: overview.companyProfile ?? existingData?.companyProfile,
+            globalConfig: overview.globalConfig ?? existingData?.globalConfig,
+            userLanguage: overview.userLanguage ?? existingData?.userLanguage,
+            appearanceTheme: overview.appearanceTheme ?? existingData?.appearanceTheme,
+            securityPolicy: overview.securityPolicy ?? existingData?.securityPolicy,
+            printSettings: overview.printSettings ?? existingData?.printSettings,
+            paymentQrSettings: overview.paymentQrSettings ?? existingData?.paymentQrSettings,
+            customerPrivacy: overview.customerPrivacy ?? existingData?.customerPrivacy,
+            reportSettings: overview.reportSettings ?? existingData?.reportSettings,
+            maintenanceSettings: overview.maintenanceSettings ?? existingData?.maintenanceSettings,
+            documentTemplates: overview.documentTemplates ?? existingData?.documentTemplates,
+            notificationTemplates: overview.notificationTemplates ?? existingData?.notificationTemplates,
+            dashboardPreferences: overview.dashboardPreferences ?? existingData?.dashboardPreferences,
+            updatedByUid: authUser.uid,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          {
+            recordId: 'masterConfig',
+            authUserUid: authUser.uid,
+            status: 'Active',
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(docRef, payload);
+        } else {
+          tx.set(docRef, payload);
         }
-      );
-      if (existing.exists()) {
-        await updateDoc(docRef, payload);
-      } else {
-        await setDoc(docRef, payload);
-      }
+      });
       const verified = await getDocFromServer(docRef);
       if (!verified.exists()) {
         throw new Error('[unavailable] Master settings could not be verified on Firestore server.');
       }
+      recordCloudDocTimestamp(path, (verified.data() as Record<string, unknown>).updatedAt);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'settings/masterConfig');
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -1867,30 +2065,34 @@ export async function saveUserUiPrefsToFirestore(prefs: {
 }): Promise<void> {
   await runCloudWrite(async (authUser) => {
     if (!db) throw new Error('Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const docId = `pref_${authUser.uid}`;
-    const docRef = doc(db, 'settings', docId);
+    const path = `settings/${docId}`;
+    const docRef = doc(firestoreDb, 'settings', docId);
     try {
-      const existing = await getDoc(docRef);
-      if (existing.exists()) {
-        const updateData: Record<string, unknown> = {
-          updatedByUid: authUser.uid,
-          updatedAt: serverTimestamp(),
-        };
-        if (prefs.userLanguage) updateData.userLanguage = prefs.userLanguage;
-        if (prefs.appearanceTheme) updateData.appearanceTheme = prefs.appearanceTheme;
-        await updateDoc(docRef, updateData);
-      } else {
-        await setDoc(docRef, {
-          settingKey: docId,
-          userLanguage: prefs.userLanguage || 'en',
-          appearanceTheme: prefs.appearanceTheme || 'light',
-          updatedByUid: authUser.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
+      await runTransaction(firestoreDb, async (tx) => {
+        const existing = await tx.get(docRef);
+        if (existing.exists()) {
+          const updateData: Record<string, unknown> = {
+            updatedByUid: authUser.uid,
+            updatedAt: serverTimestamp(),
+          };
+          if (prefs.userLanguage) updateData.userLanguage = prefs.userLanguage;
+          if (prefs.appearanceTheme) updateData.appearanceTheme = prefs.appearanceTheme;
+          tx.update(docRef, updateData);
+        } else {
+          tx.set(docRef, {
+            settingKey: docId,
+            userLanguage: prefs.userLanguage || 'en',
+            appearanceTheme: prefs.appearanceTheme || 'light',
+            updatedByUid: authUser.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `settings/${docId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   }, undefined);
 }
@@ -1916,8 +2118,10 @@ export function subscribeMasterSettingsFromFirestore(
         onData(null);
         return;
       }
+      const data = snap.data() as Record<string, unknown>;
+      recordCloudDocTimestamp('settings/masterConfig', data.updatedAt);
       reportModuleSyncState('settings', { phase: 'ready', count: 1 });
-      onData(snap.data() as Partial<MasterSettingsOverview>);
+      onData(data as Partial<MasterSettingsOverview>);
     },
     (error) => {
       recordCloudSyncError(extractFriendlyErrorMessage(error));
@@ -1979,37 +2183,50 @@ export async function saveNotificationToFirestore(
     .replace(/[^a-zA-Z0-9_-]/g, '_');
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const ref = doc(db, 'notifications', notifId);
+    const firestoreDb = db;
+    const path = `notifications/${notifId}`;
+    const ref = doc(firestoreDb, 'notifications', notifId);
     try {
-      const payload = stripUndefinedDeep({
-        id: item.id,
-        notificationId: notifId,
-        applicationNo: item.applicationNo || '',
-        customerId: item.customerId || item.recipient || 'SYSTEM',
-        channel: item.channel || 'DASHBOARD',
-        eventKey: item.eventKey || 'SYSTEM_ALERT',
-        recipient: item.recipient || item.customerId || 'SYSTEM',
-        ...(item.recipientUid ? { recipientUid: item.recipientUid } : {}),
-        ...(item.recipientUserId ? { recipientUserId: item.recipientUserId } : {}),
-        messagePreview: String(item.messagePreview || '').slice(0, 500),
-        consentChecked: Boolean(item.consentChecked),
-        consentGranted: Boolean(item.consentGranted),
-        status: item.status || 'Delivered (Internal)',
-        statusReason: item.statusReason || '',
-        isRead: false,
-        createdBy: item.createdBy || authUser.uid,
-        createdByUid: authUser.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      let existingRecord: Record<string, unknown> | null = null;
+      await runTransaction(firestoreDb, async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists()) {
+          existingRecord = snap.data() as Record<string, unknown>;
+          return;
+        }
+        const payload = stripUndefinedDeep({
+          id: item.id,
+          notificationId: notifId,
+          applicationNo: item.applicationNo || '',
+          customerId: item.customerId || item.recipient || 'SYSTEM',
+          channel: item.channel || 'DASHBOARD',
+          eventKey: item.eventKey || 'SYSTEM_ALERT',
+          recipient: item.recipient || item.customerId || 'SYSTEM',
+          ...(item.recipientUid ? { recipientUid: item.recipientUid } : {}),
+          ...(item.recipientUserId ? { recipientUserId: item.recipientUserId } : {}),
+          messagePreview: String(item.messagePreview || '').slice(0, 500),
+          consentChecked: Boolean(item.consentChecked),
+          consentGranted: Boolean(item.consentGranted),
+          status: item.status || 'Delivered (Internal)',
+          statusReason: item.statusReason || '',
+          isRead: false,
+          createdBy: item.createdBy || authUser.uid,
+          createdByUid: authUser.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(ref, payload);
       });
-      await setDoc(ref, payload);
+      if (existingRecord) {
+        return mapFirestoreNotificationDoc(notifId, existingRecord);
+      }
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(`[unavailable] Notification (${notifId}) could not be verified on Firestore server.`);
       }
       return mapFirestoreNotificationDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `notifications/${notifId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -2024,15 +2241,23 @@ export async function markNotificationReadInFirestore(
   if (!safeId) return;
   await runStrictCloudWriteWithRetry(async () => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const ref = doc(db, 'notifications', safeId);
+    const firestoreDb = db;
+    const path = `notifications/${safeId}`;
+    const ref = doc(firestoreDb, 'notifications', safeId);
     try {
-      await updateDoc(ref, {
-        isRead: true,
-        readAt: readAtIso,
-        updatedAt: serverTimestamp(),
+      await runTransaction(firestoreDb, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return;
+        const data = snap.data() as Record<string, unknown>;
+        if (data.isRead === true) return;
+        tx.update(ref, {
+          isRead: true,
+          readAt: readAtIso,
+          updatedAt: serverTimestamp(),
+        });
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notifications/${safeId}`);
+      handleFirestoreError(err, OperationType.UPDATE, path);
     }
   });
 }

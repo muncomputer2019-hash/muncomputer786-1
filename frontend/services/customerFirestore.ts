@@ -7,9 +7,8 @@ import {
   getDocsFromServer,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
   where,
   writeBatch,
   Unsubscribe,
@@ -23,6 +22,7 @@ import {
   resolveCustomerPhotoCandidate,
 } from '../utils/customerValidation';
 import {
+  assertTransactionDocNotStale,
   auth,
   db,
   extractFirebaseErrorCode,
@@ -30,6 +30,7 @@ import {
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
   withStandardCloudFields,
 } from './firebase';
@@ -298,6 +299,9 @@ export function mapFirestoreCustomerDoc(
       ? data.photoStoragePath.trim()
       : undefined;
 
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`${CUSTOMERS_COLLECTION}/${resolvedId}`, data.updatedAt ?? updatedAtIso);
+
   return normalizeCustomerRecord({
     id: typeof data.id === 'number' ? data.id : Math.abs(hashStringToPositiveInt(docId)),
     customerId: resolvedId,
@@ -521,6 +525,7 @@ export async function saveNewCustomerToFirestore(
     if (!db) {
       throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
     }
+    const firestoreDb = db;
     let targetCustomer = {
       ...customer,
       name: customer.fullName || customer.name || '',
@@ -529,17 +534,19 @@ export async function saveNewCustomerToFirestore(
       isArchived: Boolean(customer.isArchived || customer.deletedAt),
       totalBusiness: Number(customer.totalBusiness ?? customer.stats?.totalPaid ?? 0) || 0,
     };
-    let ref = doc(db, CUSTOMERS_COLLECTION, targetCustomer.customerId);
+
+    const isSameCustomerDoc = (existingData: Record<string, unknown>): boolean =>
+      normalizePhoneDigits(String(existingData.mobile || '')) ===
+        normalizePhoneDigits(String(customer.mobile || '')) &&
+      String(existingData.fullName || existingData.name || '').trim().toLowerCase() ===
+        String(customer.fullName || customer.name || '').trim().toLowerCase();
+
+    let ref = doc(firestoreDb, CUSTOMERS_COLLECTION, targetCustomer.customerId);
     try {
-      const existing = await getDocFromServer(ref);
-      if (existing.exists()) {
-        const existingData = existing.data() as Record<string, unknown>;
-        const samePerson =
-          normalizePhoneDigits(String(existingData.mobile || '')) ===
-            normalizePhoneDigits(String(customer.mobile || '')) &&
-          String(existingData.fullName || existingData.name || '').trim().toLowerCase() ===
-            String(customer.fullName || customer.name || '').trim().toLowerCase();
-        if (!samePerson) {
+      const preExisting = await getDocFromServer(ref);
+      if (preExisting.exists()) {
+        const preData = preExisting.data() as Record<string, unknown>;
+        if (!isSameCustomerDoc(preData)) {
           // Express memory restarted after cold-start and reissued an existing sequence ID.
           // Atomically allocate the next strictly sequential MCC-{FY}-NNNNNN ID via Firestore transaction.
           const fy = getCurrentFinancialYearString();
@@ -559,22 +566,35 @@ export async function saveNewCustomerToFirestore(
             customerId: newId,
             referenceNo: `MCR-${newId.replace(/^MCC-/, '')}`,
           };
-          ref = doc(db, CUSTOMERS_COLLECTION, newId);
-          const createPayload = buildCustomerFirestorePayload(targetCustomer, authUser, true);
-          await setDoc(ref, createPayload);
-        } else {
+          ref = doc(firestoreDb, CUSTOMERS_COLLECTION, newId);
+        }
+      }
+
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          `${CUSTOMERS_COLLECTION}/${targetCustomer.customerId}`,
+          targetCustomer.updatedAt
+        );
+        if (exists && existingData) {
+          if (!isSameCustomerDoc(existingData)) {
+            throw new Error(
+              `[already-exists] Concurrent customer creation collision on ${CUSTOMERS_COLLECTION}/${targetCustomer.customerId}. Retry to allocate a fresh ID.`
+            );
+          }
           const updatePayload = buildCustomerFirestorePayload(
             targetCustomer,
             authUser,
             false,
             existingData
           );
-          await updateDoc(ref, updatePayload);
+          tx.update(ref, updatePayload);
+        } else {
+          const createPayload = buildCustomerFirestorePayload(targetCustomer, authUser, true);
+          tx.set(ref, createPayload);
         }
-      } else {
-        const createPayload = buildCustomerFirestorePayload(targetCustomer, authUser, true);
-        await setDoc(ref, createPayload);
-      }
+      });
 
       // Strictly verify the saved document from the Firestore server (no local cache fallback)
       const verifiedSnap = await getDocFromServer(ref);
@@ -608,29 +628,39 @@ export async function saveCustomerToFirestore(customer: ErpCustomerItem): Promis
     if (!db) {
       throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
     }
-    const ref = doc(db, CUSTOMERS_COLLECTION, customer.customerId);
+    const firestoreDb = db;
+    const path = `${CUSTOMERS_COLLECTION}/${customer.customerId}`;
+    const ref = doc(firestoreDb, CUSTOMERS_COLLECTION, customer.customerId);
     try {
-      const existing = await getDocFromServer(ref);
-      if (existing.exists()) {
-        const updatePayload = buildCustomerFirestorePayload(
-          customer,
-          authUser,
-          false,
-          existing.data() as Record<string, unknown>
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          customer.updatedAt
         );
-        await updateDoc(ref, updatePayload);
-      } else {
-        const createPayload = buildCustomerFirestorePayload(customer, authUser, true);
-        await setDoc(ref, createPayload);
-      }
+        if (exists && existingData) {
+          const updatePayload = buildCustomerFirestorePayload(
+            customer,
+            authUser,
+            false,
+            existingData
+          );
+          tx.update(ref, updatePayload);
+        } else {
+          const createPayload = buildCustomerFirestorePayload(customer, authUser, true);
+          tx.set(ref, createPayload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
         throw new Error(
-          `[unavailable] Customer update (${CUSTOMERS_COLLECTION}/${customer.customerId}) could not be verified on Firestore server.`
+          `[unavailable] Customer update (${path}) could not be verified on Firestore server.`
         );
       }
+      recordCloudDocTimestamp(path, (verified.data() as Record<string, unknown>).updatedAt);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `${CUSTOMERS_COLLECTION}/${customer.customerId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
   return true;

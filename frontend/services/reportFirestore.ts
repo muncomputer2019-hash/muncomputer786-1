@@ -4,17 +4,18 @@ import {
   doc,
   getDocFromServer,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
   Unsubscribe,
 } from 'firebase/firestore';
 import {
+  assertTransactionDocNotStale,
   db,
   extractFriendlyErrorMessage,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
   withStandardCloudFields,
 } from './firebase';
@@ -66,39 +67,48 @@ async function saveReportDoc<T extends Record<string, unknown>>(
   statusFallback: string
 ): Promise<T> {
   const docId = sanitizeDocId(docIdRaw, 'RPT');
+  const path = `${collectionName}/${docId}`;
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const ref = doc(db, collectionName, docId);
+    const firestoreDb = db;
+    const ref = doc(firestoreDb, collectionName, docId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const status = String(data.status || statusFallback).slice(0, 64) || statusFallback;
-      const payload = withStandardCloudFields(
-        stripUndefinedDeep({
-          ...data,
-          docId,
-          status,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        {
-          recordId: docId,
-          authUserUid: authUser.uid,
-          status,
-          existingData,
-        }
-      );
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          data.updatedAt
+        );
+        const status = String(data.status || statusFallback).slice(0, 64) || statusFallback;
+        const payload = withStandardCloudFields(
+          stripUndefinedDeep({
+            ...data,
+            docId,
+            status,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          {
+            recordId: docId,
+            authUserUid: authUser.uid,
+            status,
+            existingData,
+          }
+        );
 
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
-        throw new Error(`[unavailable] ${collectionName}/${docId} could not be verified on Firestore server.`);
+        throw new Error(`[unavailable] ${path} could not be verified on Firestore server.`);
       }
       const vData = verified.data() as Record<string, unknown>;
+      recordCloudDocTimestamp(path, vData.updatedAt);
       return {
         ...data,
         ...vData,
@@ -107,7 +117,7 @@ async function saveReportDoc<T extends Record<string, unknown>>(
         updatedAt: timestampToIso(vData.updatedAt),
       } as T;
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `${collectionName}/${docId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }

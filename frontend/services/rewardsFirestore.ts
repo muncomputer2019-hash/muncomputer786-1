@@ -3,10 +3,9 @@ import {
   doc,
   getDocFromServer,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
-  setDoc,
   Unsubscribe,
-  updateDoc,
 } from 'firebase/firestore';
 import {
   CampaignRateAuditRecord,
@@ -16,11 +15,13 @@ import {
   ScratchCardRecord,
 } from '../../shared/rewardsTypes';
 import {
+  assertTransactionDocNotStale,
   db,
   extractFriendlyErrorMessage,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
 } from './firebase';
 import {
@@ -92,6 +93,7 @@ function mapRewardSettings(data: Record<string, unknown>): RewardCampaignSetting
 }
 
 function mapScratchCard(id: string, data: Record<string, unknown>): ScratchCardRecord {
+  recordCloudDocTimestamp(`${REWARD_SCRATCH_CARDS_COLLECTION}/${id}`, data.updatedAt);
   return {
     cardId: String(data.cardId || id),
     customerId: String(data.customerId || ''),
@@ -117,6 +119,7 @@ function mapScratchCard(id: string, data: Record<string, unknown>): ScratchCardR
 }
 
 function mapReferralEarning(id: string, data: Record<string, unknown>): ReferralEarningRecord {
+  recordCloudDocTimestamp(`${REWARD_REFERRAL_EARNINGS_COLLECTION}/${id}`, data.updatedAt);
   return {
     earningId: String(data.earningId || id),
     referrerCustomerId: String(data.referrerCustomerId || ''),
@@ -172,63 +175,73 @@ export async function saveRewardSettingsToFirestore(
   return runStrictCloudWriteWithRetry(
     async (authUser) => {
       if (!db) throw new Error('[failed-precondition] Firestore is not initialized.');
+      const firestoreDb = db;
       const cleanId = sanitizeId(settingId, 'REWCFG');
-      const ref = doc(db, REWARD_SETTINGS_COLLECTION, cleanId);
+      const path = `${REWARD_SETTINGS_COLLECTION}/${cleanId}`;
+      const ref = doc(firestoreDb, REWARD_SETTINGS_COLLECTION, cleanId);
       try {
-        const existing = await getDocFromServer(ref);
-        const existingData = existing.exists()
-          ? (existing.data() as Record<string, unknown>)
-          : undefined;
-        const payload = {
-          settingId: cleanId,
-          feedbackEnabled: Boolean(settings.feedbackEnabled),
-          scratchEnabled: Boolean(settings.scratchEnabled),
-          referralEnabled: Boolean(settings.referralEnabled),
-          paused: Boolean(settings.paused),
-          ...(settings.campaignStartDate !== undefined
-            ? { campaignStartDate: settings.campaignStartDate }
-            : {}),
-          ...(settings.campaignEndDate !== undefined
-            ? { campaignEndDate: settings.campaignEndDate }
-            : {}),
-          dailyPoolAmount: Math.max(0, Number(settings.dailyPoolAmount || 0)),
-          prizeTiers: Array.isArray(settings.prizeTiers) ? settings.prizeTiers : [],
-          consolationPoolSlots: Math.max(0, Number(settings.consolationPoolSlots || 0)),
-          consolationMessage: bound(settings.consolationMessage || '', 300),
-          scratchExpiryDays: Math.max(1, Number(settings.scratchExpiryDays || 30)),
-          allowPartialRedemption: Boolean(settings.allowPartialRedemption),
-          eligibleServiceIds: settings.eligibleServiceIds ?? 'ALL',
-          minInvoiceAmount: Math.max(0, Number(settings.minInvoiceAmount || 0)),
-          maxDiscountPerInvoice:
-            settings.maxDiscountPerInvoice === null || settings.maxDiscountPerInvoice === undefined
-              ? null
-              : Math.max(0, Number(settings.maxDiscountPerInvoice)),
-          allowStacking: Boolean(settings.allowStacking),
-          applyMode: settings.applyMode === 'CONSENT' ? 'CONSENT' : 'AUTO',
-          referralRateType: settings.referralRateType === 'PERCENT' ? 'PERCENT' : 'FIXED',
-          referralRateValue: Math.max(0, Number(settings.referralRateValue || 0)),
-          referralRateEffectiveDate: bound(settings.referralRateEffectiveDate || '', 32),
-          referralRatePolicy:
-            settings.referralRatePolicy === 'LIFETIME_RECALCULATION'
-              ? 'LIFETIME_RECALCULATION'
-              : 'FUTURE_ONLY',
-          updatedBy: bound(settings.updatedBy || authUser.email || authUser.uid, 64),
-          createdByUid:
-            typeof existingData?.createdByUid === 'string' && existingData.createdByUid
-              ? existingData.createdByUid
-              : authUser.uid,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (existing.exists()) {
-          await updateDoc(ref, payload);
-        } else {
-          await setDoc(ref, payload);
-        }
+        let writtenPayload: Record<string, unknown> = {};
+        await runTransaction(firestoreDb, async (tx) => {
+          const { exists, data: existingData } = await assertTransactionDocNotStale(
+            tx,
+            ref,
+            path,
+            settings.updatedAt
+          );
+          const payload = {
+            settingId: cleanId,
+            feedbackEnabled: Boolean(settings.feedbackEnabled),
+            scratchEnabled: Boolean(settings.scratchEnabled),
+            referralEnabled: Boolean(settings.referralEnabled),
+            paused: Boolean(settings.paused),
+            ...(settings.campaignStartDate !== undefined
+              ? { campaignStartDate: settings.campaignStartDate }
+              : {}),
+            ...(settings.campaignEndDate !== undefined
+              ? { campaignEndDate: settings.campaignEndDate }
+              : {}),
+            dailyPoolAmount: Math.max(0, Number(settings.dailyPoolAmount || 0)),
+            prizeTiers: Array.isArray(settings.prizeTiers) ? settings.prizeTiers : [],
+            consolationPoolSlots: Math.max(0, Number(settings.consolationPoolSlots || 0)),
+            consolationMessage: bound(settings.consolationMessage || '', 300),
+            scratchExpiryDays: Math.max(1, Number(settings.scratchExpiryDays || 30)),
+            allowPartialRedemption: Boolean(settings.allowPartialRedemption),
+            eligibleServiceIds: settings.eligibleServiceIds ?? 'ALL',
+            minInvoiceAmount: Math.max(0, Number(settings.minInvoiceAmount || 0)),
+            maxDiscountPerInvoice:
+              settings.maxDiscountPerInvoice === null || settings.maxDiscountPerInvoice === undefined
+                ? null
+                : Math.max(0, Number(settings.maxDiscountPerInvoice)),
+            allowStacking: Boolean(settings.allowStacking),
+            applyMode: settings.applyMode === 'CONSENT' ? 'CONSENT' : 'AUTO',
+            referralRateType: settings.referralRateType === 'PERCENT' ? 'PERCENT' : 'FIXED',
+            referralRateValue: Math.max(0, Number(settings.referralRateValue || 0)),
+            referralRateEffectiveDate: bound(settings.referralRateEffectiveDate || '', 32),
+            referralRatePolicy:
+              settings.referralRatePolicy === 'LIFETIME_RECALCULATION'
+                ? 'LIFETIME_RECALCULATION'
+                : 'FUTURE_ONLY',
+            updatedBy: bound(settings.updatedBy || authUser.email || authUser.uid, 64),
+            createdByUid:
+              typeof existingData?.createdByUid === 'string' && existingData.createdByUid
+                ? existingData.createdByUid
+                : authUser.uid,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          writtenPayload = payload;
+          if (exists) {
+            tx.update(ref, payload);
+          } else {
+            tx.set(ref, payload);
+          }
+        });
         const verified = await getDocFromServer(ref);
-        return mapRewardSettings((verified.data() || payload) as Record<string, unknown>);
+        const vData = (verified.data() || writtenPayload) as Record<string, unknown>;
+        recordCloudDocTimestamp(path, vData.updatedAt);
+        return mapRewardSettings(vData);
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `${REWARD_SETTINGS_COLLECTION}/${cleanId}`);
+        handleFirestoreError(err, OperationType.WRITE, path);
       }
     }
   );
@@ -240,50 +253,55 @@ export async function saveScratchCardToFirestore(
   return runStrictCloudWriteWithRetry(
     async (authUser) => {
       if (!db) throw new Error('[failed-precondition] Firestore is not initialized.');
+      const firestoreDb = db;
       const cleanId = sanitizeId(card.cardId, 'SCR');
-      const ref = doc(db, REWARD_SCRATCH_CARDS_COLLECTION, cleanId);
+      const path = `${REWARD_SCRATCH_CARDS_COLLECTION}/${cleanId}`;
+      const ref = doc(firestoreDb, REWARD_SCRATCH_CARDS_COLLECTION, cleanId);
       try {
-        const existing = await getDocFromServer(ref);
-        const existingData = existing.exists()
-          ? (existing.data() as Record<string, unknown>)
-          : undefined;
-        const payload = {
-          cardId: cleanId,
-          customerId: sanitizeId(card.customerId, 'CUST'),
-          customerName: bound(card.customerName || 'Customer', 120),
-          ...(card.invoiceNo ? { invoiceNo: bound(card.invoiceNo, 64) } : {}),
-          ...(card.applicationNo ? { applicationNo: bound(card.applicationNo, 64) } : {}),
-          ...(card.cscOrderId ? { cscOrderId: bound(card.cscOrderId, 64) } : {}),
-          ...(card.sourceTxnId ? { sourceTxnId: bound(card.sourceTxnId, 64) } : {}),
-          ...(card.serviceName ? { serviceName: bound(card.serviceName, 160) } : {}),
-          campaignDate: bound(card.campaignDate || new Date().toISOString().slice(0, 10), 10),
-          status: card.status,
-          outcome: card.outcome,
-          prizeAmount: Math.max(0, Number(card.prizeAmount || 0)),
-          remainingAmount: Math.max(0, Number(card.remainingAmount || 0)),
-          redeemedAmount: Math.max(0, Number(card.redeemedAmount || 0)),
-          redemptionStatus: card.redemptionStatus,
-          message: bound(card.message || '', 300),
-          issuedAt: bound(card.issuedAt || new Date().toISOString(), 64),
-          ...(card.scratchedAt !== undefined ? { scratchedAt: card.scratchedAt } : {}),
-          expiresAt: bound(card.expiresAt || '', 64),
-          idempotencyKey: bound(card.idempotencyKey || cleanId, 128),
-          createdByUid:
-            typeof existingData?.createdByUid === 'string' && existingData.createdByUid
-              ? existingData.createdByUid
-              : authUser.uid,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (existing.exists()) {
-          await updateDoc(ref, payload);
-        } else {
-          await setDoc(ref, payload);
-        }
+        let writtenPayload: Record<string, unknown> = {};
+        await runTransaction(firestoreDb, async (tx) => {
+          const { exists, data: existingData } = await assertTransactionDocNotStale(tx, ref, path);
+          const payload = {
+            cardId: cleanId,
+            customerId: sanitizeId(card.customerId, 'CUST'),
+            customerName: bound(card.customerName || 'Customer', 120),
+            ...(card.invoiceNo ? { invoiceNo: bound(card.invoiceNo, 64) } : {}),
+            ...(card.applicationNo ? { applicationNo: bound(card.applicationNo, 64) } : {}),
+            ...(card.cscOrderId ? { cscOrderId: bound(card.cscOrderId, 64) } : {}),
+            ...(card.sourceTxnId ? { sourceTxnId: bound(card.sourceTxnId, 64) } : {}),
+            ...(card.serviceName ? { serviceName: bound(card.serviceName, 160) } : {}),
+            campaignDate: bound(card.campaignDate || new Date().toISOString().slice(0, 10), 10),
+            status: card.status,
+            outcome: card.outcome,
+            prizeAmount: Math.max(0, Number(card.prizeAmount || 0)),
+            remainingAmount: Math.max(0, Number(card.remainingAmount || 0)),
+            redeemedAmount: Math.max(0, Number(card.redeemedAmount || 0)),
+            redemptionStatus: card.redemptionStatus,
+            message: bound(card.message || '', 300),
+            issuedAt: bound(card.issuedAt || new Date().toISOString(), 64),
+            ...(card.scratchedAt !== undefined ? { scratchedAt: card.scratchedAt } : {}),
+            expiresAt: bound(card.expiresAt || '', 64),
+            idempotencyKey: bound(card.idempotencyKey || cleanId, 128),
+            createdByUid:
+              typeof existingData?.createdByUid === 'string' && existingData.createdByUid
+                ? existingData.createdByUid
+                : authUser.uid,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          writtenPayload = payload;
+          if (exists) {
+            tx.update(ref, payload);
+          } else {
+            tx.set(ref, payload);
+          }
+        });
         const verified = await getDocFromServer(ref);
-        return mapScratchCard(cleanId, (verified.data() || payload) as Record<string, unknown>);
+        const vData = (verified.data() || writtenPayload) as Record<string, unknown>;
+        recordCloudDocTimestamp(path, vData.updatedAt);
+        return mapScratchCard(cleanId, vData);
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `${REWARD_SCRATCH_CARDS_COLLECTION}/${cleanId}`);
+        handleFirestoreError(err, OperationType.WRITE, path);
       }
     }
   );
@@ -295,52 +313,53 @@ export async function saveReferralEarningToFirestore(
   return runStrictCloudWriteWithRetry(
     async (authUser) => {
       if (!db) throw new Error('[failed-precondition] Firestore is not initialized.');
+      const firestoreDb = db;
       const cleanId = sanitizeId(earning.earningId, 'REF');
-      const ref = doc(db, REWARD_REFERRAL_EARNINGS_COLLECTION, cleanId);
+      const path = `${REWARD_REFERRAL_EARNINGS_COLLECTION}/${cleanId}`;
+      const ref = doc(firestoreDb, REWARD_REFERRAL_EARNINGS_COLLECTION, cleanId);
       try {
-        const existing = await getDocFromServer(ref);
-        const existingData = existing.exists()
-          ? (existing.data() as Record<string, unknown>)
-          : undefined;
-        const payload = {
-          earningId: cleanId,
-          referrerCustomerId: sanitizeId(earning.referrerCustomerId, 'CUST'),
-          referredCustomerId: sanitizeId(earning.referredCustomerId, 'CUST'),
-          ...(earning.referredCustomerName
-            ? { referredCustomerName: bound(earning.referredCustomerName, 120) }
-            : {}),
-          ...(earning.applicationNo ? { applicationNo: bound(earning.applicationNo, 64) } : {}),
-          ...(earning.cscOrderId ? { cscOrderId: bound(earning.cscOrderId, 64) } : {}),
-          ...(earning.invoiceNo ? { invoiceNo: bound(earning.invoiceNo, 64) } : {}),
-          paymentTxnId: bound(earning.paymentTxnId || cleanId, 128),
-          ...(earning.serviceId ? { serviceId: bound(earning.serviceId, 64) } : {}),
-          ...(earning.serviceName ? { serviceName: bound(earning.serviceName, 160) } : {}),
-          invoiceNetAmount: Math.max(0, Number(earning.invoiceNetAmount || 0)),
-          rateType: earning.rateType,
-          rateValue: Math.max(0, Number(earning.rateValue || 0)),
-          earnedAmount: Math.max(0, Number(earning.earnedAmount || 0)),
-          status: earning.status,
-          idempotencyKey: bound(earning.idempotencyKey || cleanId, 128),
-          createdByUid:
-            typeof existingData?.createdByUid === 'string' && existingData.createdByUid
-              ? existingData.createdByUid
-              : authUser.uid,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (existing.exists()) {
-          await updateDoc(ref, payload);
-        } else {
-          await setDoc(ref, payload);
-        }
+        let writtenPayload: Record<string, unknown> = {};
+        await runTransaction(firestoreDb, async (tx) => {
+          const { exists, data: existingData } = await assertTransactionDocNotStale(tx, ref, path);
+          const payload = {
+            earningId: cleanId,
+            referrerCustomerId: sanitizeId(earning.referrerCustomerId, 'CUST'),
+            referredCustomerId: sanitizeId(earning.referredCustomerId, 'CUST'),
+            ...(earning.referredCustomerName
+              ? { referredCustomerName: bound(earning.referredCustomerName, 120) }
+              : {}),
+            ...(earning.applicationNo ? { applicationNo: bound(earning.applicationNo, 64) } : {}),
+            ...(earning.cscOrderId ? { cscOrderId: bound(earning.cscOrderId, 64) } : {}),
+            ...(earning.invoiceNo ? { invoiceNo: bound(earning.invoiceNo, 64) } : {}),
+            paymentTxnId: bound(earning.paymentTxnId || cleanId, 128),
+            ...(earning.serviceId ? { serviceId: bound(earning.serviceId, 64) } : {}),
+            ...(earning.serviceName ? { serviceName: bound(earning.serviceName, 160) } : {}),
+            invoiceNetAmount: Math.max(0, Number(earning.invoiceNetAmount || 0)),
+            rateType: earning.rateType,
+            rateValue: Math.max(0, Number(earning.rateValue || 0)),
+            earnedAmount: Math.max(0, Number(earning.earnedAmount || 0)),
+            status: earning.status,
+            idempotencyKey: bound(earning.idempotencyKey || cleanId, 128),
+            createdByUid:
+              typeof existingData?.createdByUid === 'string' && existingData.createdByUid
+                ? existingData.createdByUid
+                : authUser.uid,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          writtenPayload = payload;
+          if (exists) {
+            tx.update(ref, payload);
+          } else {
+            tx.set(ref, payload);
+          }
+        });
         const verified = await getDocFromServer(ref);
-        return mapReferralEarning(cleanId, (verified.data() || payload) as Record<string, unknown>);
+        const vData = (verified.data() || writtenPayload) as Record<string, unknown>;
+        recordCloudDocTimestamp(path, vData.updatedAt);
+        return mapReferralEarning(cleanId, vData);
       } catch (err) {
-        handleFirestoreError(
-          err,
-          OperationType.WRITE,
-          `${REWARD_REFERRAL_EARNINGS_COLLECTION}/${cleanId}`
-        );
+        handleFirestoreError(err, OperationType.WRITE, path);
       }
     }
   );
@@ -352,44 +371,55 @@ export async function appendRewardLedgerToFirestore(
   return runStrictCloudWriteWithRetry(
     async (authUser) => {
       if (!db) throw new Error('[failed-precondition] Firestore is not initialized.');
+      const firestoreDb = db;
       const cleanId = sanitizeId(entry.ledgerId, 'RWL');
-      const ref = doc(db, REWARD_LEDGER_COLLECTION, cleanId);
+      const path = `${REWARD_LEDGER_COLLECTION}/${cleanId}`;
+      const ref = doc(firestoreDb, REWARD_LEDGER_COLLECTION, cleanId);
       try {
-        const existing = await getDocFromServer(ref);
-        if (existing.exists()) {
-          return mapRewardLedger(cleanId, existing.data() as Record<string, unknown>);
+        let alreadyExistsData: Record<string, unknown> | null = null;
+        let createdPayload: Record<string, unknown> = {};
+        await runTransaction(firestoreDb, async (tx) => {
+          const existing = await tx.get(ref);
+          if (existing.exists()) {
+            alreadyExistsData = existing.data() as Record<string, unknown>;
+            return;
+          }
+          const payload = {
+            ledgerId: cleanId,
+            customerId: sanitizeId(entry.customerId, 'CUST'),
+            walletType: entry.walletType,
+            entryType: entry.entryType,
+            amount: Math.max(0, Number(entry.amount || 0)),
+            signedAmount: Number(entry.signedAmount || 0),
+            balanceAfter: Math.max(0, Number(entry.balanceAfter || 0)),
+            ...(typeof entry.remainingAmount === 'number'
+              ? { remainingAmount: Math.max(0, entry.remainingAmount) }
+              : {}),
+            ...(entry.sourceRef ? { sourceRef: bound(entry.sourceRef, 128) } : {}),
+            ...(entry.invoiceNo ? { invoiceNo: bound(entry.invoiceNo, 64) } : {}),
+            ...(entry.applicationNo ? { applicationNo: bound(entry.applicationNo, 64) } : {}),
+            ...(entry.cardId ? { cardId: bound(entry.cardId, 64) } : {}),
+            ...(entry.relatedCustomerId
+              ? { relatedCustomerId: bound(entry.relatedCustomerId, 64) }
+              : {}),
+            status: entry.status,
+            ...(entry.expiresAt !== undefined ? { expiresAt: entry.expiresAt } : {}),
+            reason: bound(entry.reason || 'Reward transaction', 500),
+            actorUserId: bound(entry.actorUserId || authUser.uid, 64),
+            idempotencyKey: bound(entry.idempotencyKey || cleanId, 128),
+            createdByUid: authUser.uid,
+            createdAt: serverTimestamp(),
+          };
+          createdPayload = payload;
+          tx.set(ref, payload);
+        });
+        if (alreadyExistsData) {
+          return mapRewardLedger(cleanId, alreadyExistsData);
         }
-        const payload = {
-          ledgerId: cleanId,
-          customerId: sanitizeId(entry.customerId, 'CUST'),
-          walletType: entry.walletType,
-          entryType: entry.entryType,
-          amount: Math.max(0, Number(entry.amount || 0)),
-          signedAmount: Number(entry.signedAmount || 0),
-          balanceAfter: Math.max(0, Number(entry.balanceAfter || 0)),
-          ...(typeof entry.remainingAmount === 'number'
-            ? { remainingAmount: Math.max(0, entry.remainingAmount) }
-            : {}),
-          ...(entry.sourceRef ? { sourceRef: bound(entry.sourceRef, 128) } : {}),
-          ...(entry.invoiceNo ? { invoiceNo: bound(entry.invoiceNo, 64) } : {}),
-          ...(entry.applicationNo ? { applicationNo: bound(entry.applicationNo, 64) } : {}),
-          ...(entry.cardId ? { cardId: bound(entry.cardId, 64) } : {}),
-          ...(entry.relatedCustomerId
-            ? { relatedCustomerId: bound(entry.relatedCustomerId, 64) }
-            : {}),
-          status: entry.status,
-          ...(entry.expiresAt !== undefined ? { expiresAt: entry.expiresAt } : {}),
-          reason: bound(entry.reason || 'Reward transaction', 500),
-          actorUserId: bound(entry.actorUserId || authUser.uid, 64),
-          idempotencyKey: bound(entry.idempotencyKey || cleanId, 128),
-          createdByUid: authUser.uid,
-          createdAt: serverTimestamp(),
-        };
-        await setDoc(ref, payload);
         const verified = await getDocFromServer(ref);
-        return mapRewardLedger(cleanId, (verified.data() || payload) as Record<string, unknown>);
+        return mapRewardLedger(cleanId, (verified.data() || createdPayload) as Record<string, unknown>);
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `${REWARD_LEDGER_COLLECTION}/${cleanId}`);
+        handleFirestoreError(err, OperationType.CREATE, path);
       }
     }
   );
@@ -401,30 +431,33 @@ export async function appendRewardAuditToFirestore(
   await runStrictCloudWriteWithRetry(
     async (authUser) => {
       if (!db) throw new Error('[failed-precondition] Firestore is not initialized.');
+      const firestoreDb = db;
       const cleanId = sanitizeId(audit.auditId, 'RWA');
-      const ref = doc(db, REWARD_AUDIT_LOGS_COLLECTION, cleanId);
+      const ref = doc(firestoreDb, REWARD_AUDIT_LOGS_COLLECTION, cleanId);
       try {
-        const existing = await getDocFromServer(ref);
-        if (existing.exists()) return;
-        await setDoc(ref, {
-          auditId: cleanId,
-          changeType: audit.changeType,
-          ...(audit.previousRate ? { previousRate: bound(audit.previousRate, 64) } : {}),
-          ...(audit.newRate ? { newRate: bound(audit.newRate, 64) } : {}),
-          ...(audit.effectiveDate ? { effectiveDate: bound(audit.effectiveDate, 32) } : {}),
-          ...(audit.policy ? { policy: audit.policy } : {}),
-          ...(typeof audit.adjustmentTotal === 'number'
-            ? { adjustmentTotal: audit.adjustmentTotal }
-            : {}),
-          ...(typeof audit.affectedCustomersCount === 'number'
-            ? { affectedCustomersCount: audit.affectedCustomersCount }
-            : {}),
-          ...(audit.targetCustomerId ? { targetCustomerId: bound(audit.targetCustomerId, 64) } : {}),
-          ...(audit.walletType ? { walletType: audit.walletType } : {}),
-          reason: bound(audit.reason || 'Campaign update', 500),
-          actorUserId: bound(audit.actorUserId || authUser.uid, 64),
-          createdByUid: authUser.uid,
-          createdAt: serverTimestamp(),
+        await runTransaction(firestoreDb, async (tx) => {
+          const existing = await tx.get(ref);
+          if (existing.exists()) return;
+          tx.set(ref, {
+            auditId: cleanId,
+            changeType: audit.changeType,
+            ...(audit.previousRate ? { previousRate: bound(audit.previousRate, 64) } : {}),
+            ...(audit.newRate ? { newRate: bound(audit.newRate, 64) } : {}),
+            ...(audit.effectiveDate ? { effectiveDate: bound(audit.effectiveDate, 32) } : {}),
+            ...(audit.policy ? { policy: audit.policy } : {}),
+            ...(typeof audit.adjustmentTotal === 'number'
+              ? { adjustmentTotal: audit.adjustmentTotal }
+              : {}),
+            ...(typeof audit.affectedCustomersCount === 'number'
+              ? { affectedCustomersCount: audit.affectedCustomersCount }
+              : {}),
+            ...(audit.targetCustomerId ? { targetCustomerId: bound(audit.targetCustomerId, 64) } : {}),
+            ...(audit.walletType ? { walletType: audit.walletType } : {}),
+            reason: bound(audit.reason || 'Campaign update', 500),
+            actorUserId: bound(audit.actorUserId || authUser.uid, 64),
+            createdByUid: authUser.uid,
+            createdAt: serverTimestamp(),
+          });
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, `${REWARD_AUDIT_LOGS_COLLECTION}/${cleanId}`);
@@ -450,6 +483,10 @@ export function subscribeRewardSettingsFromFirestore(
     (snap) => {
       recordCloudSyncSuccess();
       const first = snap.docs[0];
+      if (first) {
+        const firstData = first.data() as Record<string, unknown>;
+        recordCloudDocTimestamp(`${REWARD_SETTINGS_COLLECTION}/${first.id}`, firstData.updatedAt);
+      }
       const mapped = first ? mapRewardSettings(first.data() as Record<string, unknown>) : null;
       reportModuleSyncState('rewardSettings', {
         phase: mapped ? 'ready' : 'empty',

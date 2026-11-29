@@ -47,7 +47,7 @@ import {
   syncErpCustomerToFirebase,
   syncNotificationToFirebase,
 } from './firebaseAdminDb.js';
-import { commitRecordRevision, executeIdempotentMutation } from './firestoreRepo.js';
+import { commitRecordRevision, executeIdempotentMutation, withOperationLock } from './firestoreRepo.js';
 import {
   filterFeedbacksForActor,
   generateCustomerReferralCode,
@@ -970,61 +970,12 @@ export function registerErpRoutes(
       return fail(res, 'Customer validation failed.', 422, errors);
     }
 
-    // Duplicate Mobile & Aadhaar Check (Rule 11/20)
     const normMob = normalizePhone(mobile);
-    const dupMob = erp.customers.find(
-      (c) => !c.deletedAt && normalizePhone(c.mobile) === normMob
-    );
-    const dupAadhaar = aadhaarLast4
-      ? erp.customers.find((c) => {
-          if (c.deletedAt || !c.aadhaarEncrypted) return false;
-          try {
-            return decryptSensitiveField(c.aadhaarEncrypted) === rawAadhaar;
-          } catch {
-            return false;
-          }
-        })
-      : undefined;
-
-    if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
-      return fail(
-        res,
-        `Potential duplicate customer detected (${dupMob ? dupMob.customerId + ' matches mobile' : dupAadhaar!.customerId + ' matches Aadhaar'}). Provide authorized override reason to create anyway.`,
-        409
-      );
-    }
-
-    if (
-      (dupMob || dupAadhaar) &&
-      b.overrideDuplicateReason &&
-      !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
-      !securityStore.isMasterAdminUser(actor)
-    ) {
-      return fail(
-        res,
-        'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.',
-        403
-      );
-    }
-
     const rawReferralCode = String(
       b.referredByCode ?? b.referralCodeUsed ?? b.referredBy ?? ''
     ).trim();
     const requestedReservedId =
       typeof b.reservedCustomerId === 'string' ? b.reservedCustomerId.trim() : '';
-    const referralCheck = validateAndBindReferralForNewCustomer({
-      erp,
-      referredByCode: rawReferralCode,
-      mobile,
-      email: sanitizeText(String(b.email ?? '')),
-      aadhaarLast4,
-      candidateCustomerId: requestedReservedId || undefined,
-    });
-    if (!referralCheck.valid) {
-      return fail(res, referralCheck.error || 'Invalid referral code.', 422, {
-        referredByCode: [referralCheck.error || 'Invalid referral code.'],
-      });
-    }
 
     const prevDocSeqState = structuredClone(p3.docSequence.exportState());
     const prevCustomersLen = erp.customers.length;
@@ -1037,7 +988,54 @@ export function registerErpRoutes(
         res,
         scope: 'erp:customers:create',
         actorUserId: actor.userId,
+        lockKey: 'erp:customers:create',
         run: async () => {
+          // Duplicate Mobile & Aadhaar Check inside serialized lock (prevents concurrent duplicate creation)
+          const dupMob = erp.customers.find(
+            (c) => !c.deletedAt && normalizePhone(c.mobile) === normMob
+          );
+          const dupAadhaar = aadhaarLast4
+            ? erp.customers.find((c) => {
+                if (c.deletedAt || !c.aadhaarEncrypted) return false;
+                try {
+                  return decryptSensitiveField(c.aadhaarEncrypted) === rawAadhaar;
+                } catch {
+                  return false;
+                }
+              })
+            : undefined;
+
+          if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
+            throw new HttpValidationError(
+              `Potential duplicate customer detected (${dupMob ? dupMob.customerId + ' matches mobile' : dupAadhaar!.customerId + ' matches Aadhaar'}). Provide authorized override reason to create anyway.`,
+              409
+            );
+          }
+
+          if (
+            (dupMob || dupAadhaar) &&
+            b.overrideDuplicateReason &&
+            !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+            !securityStore.isMasterAdminUser(actor)
+          ) {
+            throw new HttpValidationError(
+              'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.',
+              403
+            );
+          }
+
+          const referralCheck = validateAndBindReferralForNewCustomer({
+            erp,
+            referredByCode: rawReferralCode,
+            mobile,
+            email: sanitizeText(String(b.email ?? '')),
+            aadhaarLast4,
+            candidateCustomerId: requestedReservedId || undefined,
+          });
+          if (!referralCheck.valid) {
+            throw new HttpValidationError(referralCheck.error || 'Invalid referral code.', 422);
+          }
+
           const isWellFormedCustomerId = /^MCC-\d{4}-\d{2}-\d{6}$/.test(requestedReservedId);
           let customerId: string;
           if (
@@ -1205,7 +1203,7 @@ export function registerErpRoutes(
       if (allocatedReserved && requestedReservedId) {
         reservedCustomerIds.add(requestedReservedId);
       }
-      p3.docSequence.hydrateState(prevDocSeqState);
+      p3.docSequence.restoreState(prevDocSeqState);
       throw err;
     }
   }));
@@ -1272,148 +1270,150 @@ export function registerErpRoutes(
       return fail(res, 'Customer validation failed.', 422, errors);
     }
 
-    const prevCustomerSnap = structuredClone(customer);
+    return withOperationLock(`erp:customers:update:${customer.customerId}`, async () => {
+      const prevCustomerSnap = structuredClone(customer);
 
-    if (typeof b.mobile === 'string' && b.mobile.trim()) {
-      const nextMob = sanitizeText(b.mobile.trim());
-      if (nextMob !== customer.mobile) {
-        customer.contactHistory.unshift({
-          id: customer.contactHistory.length + 1,
-          field: 'mobile',
-          oldValue: customer.mobile,
-          newValue: nextMob,
-          verifiedByOtp: false,
-          adminOverrideReason: 'Updated via Edit Profile form by ' + actor.role,
-          changedBy: actor.userId,
-          changedAt: new Date().toISOString(),
-        });
-        customer.mobile = nextMob;
+      if (typeof b.mobile === 'string' && b.mobile.trim()) {
+        const nextMob = sanitizeText(b.mobile.trim());
+        if (nextMob !== customer.mobile) {
+          customer.contactHistory.unshift({
+            id: customer.contactHistory.length + 1,
+            field: 'mobile',
+            oldValue: customer.mobile,
+            newValue: nextMob,
+            verifiedByOtp: false,
+            adminOverrideReason: 'Updated via Edit Profile form by ' + actor.role,
+            changedBy: actor.userId,
+            changedAt: new Date().toISOString(),
+          });
+          customer.mobile = nextMob;
+        }
       }
-    }
-    if (typeof b.whatsapp === 'string') {
-      const nextWa = sanitizeText(b.whatsapp.trim());
-      if (nextWa && nextWa !== customer.whatsapp) {
-        customer.contactHistory.unshift({
-          id: customer.contactHistory.length + 1,
-          field: 'whatsapp',
-          oldValue: customer.whatsapp,
-          newValue: nextWa,
-          verifiedByOtp: false,
-          adminOverrideReason: 'Updated via Edit Profile form by ' + actor.role,
-          changedBy: actor.userId,
-          changedAt: new Date().toISOString(),
-        });
-        customer.whatsapp = nextWa;
+      if (typeof b.whatsapp === 'string') {
+        const nextWa = sanitizeText(b.whatsapp.trim());
+        if (nextWa && nextWa !== customer.whatsapp) {
+          customer.contactHistory.unshift({
+            id: customer.contactHistory.length + 1,
+            field: 'whatsapp',
+            oldValue: customer.whatsapp,
+            newValue: nextWa,
+            verifiedByOtp: false,
+            adminOverrideReason: 'Updated via Edit Profile form by ' + actor.role,
+            changedBy: actor.userId,
+            changedAt: new Date().toISOString(),
+          });
+          customer.whatsapp = nextWa;
+        }
       }
-    }
 
-    if (typeof b.fullName === 'string' && b.fullName.trim().length >= 2) {
-      customer.fullName = sanitizeText(b.fullName);
-    }
-    if (typeof b.fatherOrHusbandName === 'string') {
-      customer.fatherOrHusbandName = sanitizeText(b.fatherOrHusbandName);
-    }
-    if (typeof b.dob === 'string') customer.dob = sanitizeText(b.dob);
-    if (['Male', 'Female', 'Other'].includes(String(b.gender))) customer.gender = b.gender;
-    if (typeof b.email === 'string') customer.email = sanitizeText(b.email);
-    if (typeof b.village === 'string' && b.village.trim()) customer.village = sanitizeText(b.village);
-    if (typeof b.postOffice === 'string') customer.postOffice = sanitizeText(b.postOffice);
-    if (typeof b.policeStation === 'string') customer.policeStation = sanitizeText(b.policeStation);
-    if (typeof b.district === 'string') customer.district = sanitizeText(b.district);
-    if (typeof b.country === 'string') customer.country = sanitizeText(b.country) || 'India';
-    if (typeof b.pinCode === 'string') customer.pinCode = sanitizeText(b.pinCode.trim());
-    if (typeof b.presentAddress === 'string') customer.presentAddress = sanitizeText(b.presentAddress);
-    if (typeof b.sameAsPresent === 'boolean') customer.sameAsPresent = b.sameAsPresent;
-    if (typeof b.permanentAddress === 'string') {
-      customer.permanentAddress = customer.sameAsPresent
-        ? customer.presentAddress
-        : sanitizeText(b.permanentAddress);
-    }
-    if (typeof b.panNumber === 'string' || typeof b.pan === 'string') {
-      const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? '').toUpperCase());
-      customer.panNumber = nextPan || undefined;
-    }
-    if (typeof b.photoStoragePath === 'string') {
-      const nextPath = sanitizeText(b.photoStoragePath).slice(0, 300);
-      if (nextPath) {
-        customer.photoStoragePath = nextPath;
-      } else if (b.clearPhoto === true) {
-        customer.photoStoragePath = undefined;
+      if (typeof b.fullName === 'string' && b.fullName.trim().length >= 2) {
+        customer.fullName = sanitizeText(b.fullName);
       }
-    }
-    if (nextPhotoUrl !== undefined) {
-      if (nextPhotoUrl) {
-        customer.photoDownloadURL = nextPhotoUrl;
-        customer.photoUrl = nextPhotoUrl;
+      if (typeof b.fatherOrHusbandName === 'string') {
+        customer.fatherOrHusbandName = sanitizeText(b.fatherOrHusbandName);
+      }
+      if (typeof b.dob === 'string') customer.dob = sanitizeText(b.dob);
+      if (['Male', 'Female', 'Other'].includes(String(b.gender))) customer.gender = b.gender;
+      if (typeof b.email === 'string') customer.email = sanitizeText(b.email);
+      if (typeof b.village === 'string' && b.village.trim()) customer.village = sanitizeText(b.village);
+      if (typeof b.postOffice === 'string') customer.postOffice = sanitizeText(b.postOffice);
+      if (typeof b.policeStation === 'string') customer.policeStation = sanitizeText(b.policeStation);
+      if (typeof b.district === 'string') customer.district = sanitizeText(b.district);
+      if (typeof b.country === 'string') customer.country = sanitizeText(b.country) || 'India';
+      if (typeof b.pinCode === 'string') customer.pinCode = sanitizeText(b.pinCode.trim());
+      if (typeof b.presentAddress === 'string') customer.presentAddress = sanitizeText(b.presentAddress);
+      if (typeof b.sameAsPresent === 'boolean') customer.sameAsPresent = b.sameAsPresent;
+      if (typeof b.permanentAddress === 'string') {
+        customer.permanentAddress = customer.sameAsPresent
+          ? customer.presentAddress
+          : sanitizeText(b.permanentAddress);
+      }
+      if (typeof b.panNumber === 'string' || typeof b.pan === 'string') {
+        const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? '').toUpperCase());
+        customer.panNumber = nextPan || undefined;
+      }
+      if (typeof b.photoStoragePath === 'string') {
+        const nextPath = sanitizeText(b.photoStoragePath).slice(0, 300);
+        if (nextPath) {
+          customer.photoStoragePath = nextPath;
+        } else if (b.clearPhoto === true) {
+          customer.photoStoragePath = undefined;
+        }
+      }
+      if (nextPhotoUrl !== undefined) {
+        if (nextPhotoUrl) {
+          customer.photoDownloadURL = nextPhotoUrl;
+          customer.photoUrl = nextPhotoUrl;
+          customer.photoNicVerified = true;
+          customer.photoNicVerifiedAt =
+            typeof b.photoNicVerifiedAt === 'string' && b.photoNicVerifiedAt.trim()
+              ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64)
+              : new Date().toISOString();
+          customer.photoNicVerifiedBy =
+            typeof b.photoNicVerifiedBy === 'string' && b.photoNicVerifiedBy.trim()
+              ? sanitizeText(String(b.photoNicVerifiedBy)).slice(0, 64)
+              : actor.userId;
+        } else if (b.clearPhoto === true) {
+          customer.photoDownloadURL = undefined;
+          customer.photoUrl = undefined;
+        }
+      }
+      if (b.photoNicVerified === true) {
         customer.photoNicVerified = true;
         customer.photoNicVerifiedAt =
-          typeof b.photoNicVerifiedAt === 'string' && b.photoNicVerifiedAt.trim()
+          customer.photoNicVerifiedAt ||
+          (typeof b.photoNicVerifiedAt === 'string' && b.photoNicVerifiedAt.trim()
             ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64)
-            : new Date().toISOString();
-        customer.photoNicVerifiedBy =
-          typeof b.photoNicVerifiedBy === 'string' && b.photoNicVerifiedBy.trim()
-            ? sanitizeText(String(b.photoNicVerifiedBy)).slice(0, 64)
-            : actor.userId;
-      } else if (b.clearPhoto === true) {
-        customer.photoDownloadURL = undefined;
-        customer.photoUrl = undefined;
+            : new Date().toISOString());
+        customer.photoNicVerifiedBy = customer.photoNicVerifiedBy || actor.userId;
+      } else if (b.photoNicVerified === false && b.clearPhoto === true && !customer.photoDownloadURL && !customer.photoUrl) {
+        customer.photoNicVerified = false;
+        customer.photoNicVerifiedAt = null;
+        customer.photoNicVerifiedBy = null;
       }
-    }
-    if (b.photoNicVerified === true) {
-      customer.photoNicVerified = true;
-      customer.photoNicVerifiedAt =
-        customer.photoNicVerifiedAt ||
-        (typeof b.photoNicVerifiedAt === 'string' && b.photoNicVerifiedAt.trim()
-          ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64)
-          : new Date().toISOString());
-      customer.photoNicVerifiedBy = customer.photoNicVerifiedBy || actor.userId;
-    } else if (b.photoNicVerified === false && b.clearPhoto === true && !customer.photoDownloadURL && !customer.photoUrl) {
-      customer.photoNicVerified = false;
-      customer.photoNicVerifiedAt = null;
-      customer.photoNicVerifiedBy = null;
-    }
-    if (['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government'].includes(String(b.segment))) {
-      customer.segment = b.segment;
-      if (b.segment === 'VIP') customer.crmTag = 'VIP';
-    }
-    if (typeof b.crmTag === 'string') customer.crmTag = b.crmTag;
+      if (['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government'].includes(String(b.segment))) {
+        customer.segment = b.segment;
+        if (b.segment === 'VIP') customer.crmTag = 'VIP';
+      }
+      if (typeof b.crmTag === 'string') customer.crmTag = b.crmTag;
 
-    if (['Active', 'Inactive', 'Blocked'].includes(String(b.status)) && b.status !== customer.status) {
-      customer.statusHistory.unshift({
-        previousStatus: customer.status,
-        newStatus: b.status,
-        changedBy: actor.userId,
-        reason: sanitizeText(String(b.statusReason ?? 'Status updated by operator')),
-        changedAt: new Date().toISOString(),
-      });
-      customer.status = b.status;
-    }
+      if (['Active', 'Inactive', 'Blocked'].includes(String(b.status)) && b.status !== customer.status) {
+        customer.statusHistory.unshift({
+          previousStatus: customer.status,
+          newStatus: b.status,
+          changedBy: actor.userId,
+          reason: sanitizeText(String(b.statusReason ?? 'Status updated by operator')),
+          changedAt: new Date().toISOString(),
+        });
+        customer.status = b.status;
+      }
 
-    customer.updatedAt = new Date().toISOString();
-    try {
-      await commitRecordRevision({
-        req,
-        collection: 'erp_customers',
-        docId: customer.customerId,
-        record: customer as unknown as Record<string, unknown>,
+      customer.updatedAt = new Date().toISOString();
+      try {
+        await commitRecordRevision({
+          req,
+          collection: 'erp_customers',
+          docId: customer.customerId,
+          record: customer as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+        await assertRequiredAdminFirestoreWrite('erp_customers/update', () =>
+          syncErpCustomerToFirebase(customer)
+        );
+      } catch (err) {
+        Object.assign(customer, prevCustomerSnap);
+        throw err;
+      }
+      erp.addActivity({
         actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: 'UPDATE_CUSTOMER',
+        newValue: customer.customerId,
+        ipAddress: getIp(req),
       });
-      await assertRequiredAdminFirestoreWrite('erp_customers/update', () =>
-        syncErpCustomerToFirebase(customer)
-      );
-    } catch (err) {
-      Object.assign(customer, prevCustomerSnap);
-      throw err;
-    }
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: 'UPDATE_CUSTOMER',
-      newValue: customer.customerId,
-      ipAddress: getIp(req),
-    });
 
-    return ok(res, erp.sanitizePublicCustomer(customer), 'Customer profile updated.');
+      return ok(res, erp.sanitizePublicCustomer(customer), 'Customer profile updated.');
+    });
   }));
 
   // Mobile / WhatsApp OTP Verification & Change
@@ -1537,7 +1537,9 @@ export function registerErpRoutes(
       customer.mobileOtpVerifiedAt = locked.mobileOtpVerifiedAt;
       customer.consents = locked.consents;
       customer.consentHistory = locked.consentHistory;
-      await syncErpCustomerToFirebase(customer).catch(() => {});
+      await assertRequiredAdminFirestoreWrite('erp_customers/consent_lock', () =>
+        syncErpCustomerToFirebase(customer)
+      );
       return fail(
         res,
         'Customer OTP verification & all 7 consents are permanently verified and locked. Locked consents cannot be revoked or modified.',
@@ -1850,12 +1852,15 @@ export function registerErpRoutes(
   });
 
   // Idempotent customer rehydration across serverless cold starts or multi-instance requests
-  app.post('/api/erp/customers/sync', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/erp/customers/sync', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'VIEW');
     if (!actor) return;
 
+    return withOperationLock('erp:customers:sync', async () => {
     const rawList = Array.isArray(req.body?.customers) ? req.body.customers.slice(0, 500) : [];
     const canEditExisting = securityStore.hasPermission(actor, 'customers', 'EDIT');
+    const prevCustomersSnap = structuredClone(erp.customers);
+    const prevDeletedIds = new Set(erp.deletedCustomerIds);
     const skippedTombstonedIds: string[] = [];
     const syncedRecords: ErpCustomer[] = [];
     const allowedSegments = new Set(['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government']);
@@ -2100,7 +2105,6 @@ export function registerErpRoutes(
         erp.customers.unshift(restoredCustomer);
         erp.seedCustomerSequenceFromId(customerId);
         syncedRecords.push(restoredCustomer);
-        void syncErpCustomerToFirebase(restoredCustomer);
       } else if (canEditExisting) {
         const incomingTime = Date.parse(String(raw.updatedAt || raw.createdAt || '')) || 0;
         const existingTime = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
@@ -2166,9 +2170,28 @@ export function registerErpRoutes(
 
         if (changed) {
           syncedRecords.push(existing);
-          void syncErpCustomerToFirebase(existing);
         }
       }
+    }
+
+    try {
+      for (const rec of syncedRecords) {
+        await commitRecordRevision({
+          req,
+          collection: 'erp_customers',
+          docId: rec.customerId,
+          record: rec as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+          requireExpectedIfExisting: false,
+        });
+        await assertRequiredAdminFirestoreWrite('erp_customers/sync', () =>
+          syncErpCustomerToFirebase(rec)
+        );
+      }
+    } catch (err) {
+      erp.customers = prevCustomersSnap;
+      erp.deletedCustomerIds = prevDeletedIds;
+      throw err;
     }
 
     if (syncedRecords.length > 0) {
@@ -2189,10 +2212,11 @@ export function registerErpRoutes(
       },
       `Synchronized ${syncedRecords.length} customer record(s).`
     );
-  });
+    });
+  }));
 
   // Non-destructive Verified Customer Recovery endpoint (untombstones verified IDs & restores missing customers from active applications)
-  app.post('/api/erp/customers/recover-verified', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/erp/customers/recover-verified', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'VIEW');
     if (!actor) return;
     if (
@@ -2202,11 +2226,16 @@ export function registerErpRoutes(
       return fail(res, 'Forbidden: Missing customers.EDIT permission to recover verified customer records.', 403);
     }
 
+    return withOperationLock('erp:customers:recover-verified', async () => {
     const requestedIds = Array.isArray(req.body?.customerIds)
       ? req.body.customerIds
           .map((id: unknown) => sanitizeText(String(id ?? '')).slice(0, 64))
           .filter((id: string) => /^[A-Za-z0-9_-]{4,64}$/.test(id))
       : [];
+
+    const prevCustomersSnap = structuredClone(erp.customers);
+    const prevDeletedIds = new Set(erp.deletedCustomerIds);
+    const touchedCustomers: ErpCustomer[] = [];
 
     let untombstonedCount = 0;
     for (const cid of requestedIds) {
@@ -2229,7 +2258,7 @@ export function registerErpRoutes(
         c.status = c.status === 'Blocked' ? 'Blocked' : 'Active';
         c.updatedAt = new Date().toISOString();
         unarchivedCount += 1;
-        void syncErpCustomerToFirebase(c);
+        touchedCustomers.push(c);
       }
     }
 
@@ -2290,7 +2319,27 @@ export function registerErpRoutes(
       erp.seedCustomerSequenceFromId(restored.customerId);
       knownIds.add(restored.customerId);
       reconstructedFromAppsCount += 1;
-      void syncErpCustomerToFirebase(restored);
+      touchedCustomers.push(restored);
+    }
+
+    try {
+      for (const rec of touchedCustomers) {
+        await commitRecordRevision({
+          req,
+          collection: 'erp_customers',
+          docId: rec.customerId,
+          record: rec as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+          requireExpectedIfExisting: false,
+        });
+        await assertRequiredAdminFirestoreWrite('erp_customers/recover_verified', () =>
+          syncErpCustomerToFirebase(rec)
+        );
+      }
+    } catch (err) {
+      erp.customers = prevCustomersSnap;
+      erp.deletedCustomerIds = prevDeletedIds;
+      throw err;
     }
 
     if (untombstonedCount > 0 || unarchivedCount > 0 || reconstructedFromAppsCount > 0) {
@@ -2317,10 +2366,11 @@ export function registerErpRoutes(
       },
       'Verified customer recovery completed.'
     );
-  });
+    });
+  }));
 
   // Admin Customer Merge (supports multi-record merge, surviving field resolution, and CSC + ERP relinking)
-  app.post('/api/erp/customers/merge', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/erp/customers/merge', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'EDIT');
     if (!actor) return;
     const {
@@ -2348,180 +2398,235 @@ export function registerErpRoutes(
       );
     }
 
-    const primary = erp.customers.find(
-      (c) => c.customerId === primaryCustomerId && !c.deletedAt && !c.isArchived
-    );
-    if (!primary) {
-      return fail(res, 'Primary registered customer must exist and not be archived.', 404);
-    }
-
-    const duplicates = uniqueDupIds
-      .map((id) => erp.customers.find((c) => c.customerId === id && !c.deletedAt && !c.isArchived))
-      .filter((c): c is ErpCustomer => Boolean(c));
-
-    if (duplicates.length !== uniqueDupIds.length) {
-      return fail(res, 'All selected duplicate customers must exist and not be archived.', 404);
-    }
-
-    const now = new Date().toISOString();
-    if (resolvedFields && typeof resolvedFields === 'object') {
-      const rf = resolvedFields as Record<string, unknown>;
-      if (typeof rf.fullName === 'string' && rf.fullName.trim().length >= 2) {
-        primary.fullName = sanitizeText(rf.fullName);
-      }
-      if (typeof rf.mobile === 'string' && rf.mobile.trim()) {
-        const mobCheck = validateCustomerMobileValue(rf.mobile.trim());
-        if (mobCheck.valid) primary.mobile = mobCheck.normalized;
-      }
-      if (typeof rf.whatsapp === 'string' && rf.whatsapp.trim()) {
-        const waCheck = validateCustomerMobileValue(rf.whatsapp.trim());
-        if (waCheck.valid) primary.whatsapp = waCheck.normalized;
-      }
-      if (typeof rf.village === 'string' && rf.village.trim()) {
-        primary.village = sanitizeText(rf.village);
-      }
-      if (typeof rf.presentAddress === 'string' && rf.presentAddress.trim()) {
-        primary.presentAddress = sanitizeText(rf.presentAddress);
-        if (primary.sameAsPresent) primary.permanentAddress = primary.presentAddress;
-      }
-      if (typeof rf.pinCode === 'string' && /^\d{6}$/.test(rf.pinCode.trim())) {
-        primary.pinCode = rf.pinCode.trim();
-      }
-      if (typeof rf.district === 'string' && rf.district.trim()) {
-        primary.district = sanitizeText(rf.district);
-      }
-      if (
-        ['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government'].includes(
-          String(rf.segment)
-        )
-      ) {
-        primary.segment = rf.segment as ErpCustomer['segment'];
-      }
-      if (typeof rf.photoDownloadURL === 'string' && isSafeRemoteHttpsUrl(rf.photoDownloadURL.trim())) {
-        primary.photoDownloadURL = rf.photoDownloadURL.trim();
-        primary.photoUrl = rf.photoDownloadURL.trim();
-      }
-      if (typeof rf.photoStoragePath === 'string' && rf.photoStoragePath.trim()) {
-        primary.photoStoragePath = sanitizeText(rf.photoStoragePath.trim()).slice(0, 300);
-      }
-    }
-
-    // Preserve verified photo & NIC verification across merged duplicates
-    for (const dup of duplicates) {
-      if (!primary.photoDownloadURL && dup.photoDownloadURL) {
-        primary.photoDownloadURL = dup.photoDownloadURL;
-        primary.photoUrl = dup.photoUrl || dup.photoDownloadURL;
-        primary.photoStoragePath = primary.photoStoragePath || dup.photoStoragePath;
-      }
-      if (dup.photoNicVerified && !primary.photoNicVerified) {
-        primary.photoNicVerified = true;
-        primary.photoNicVerifiedAt = dup.photoNicVerifiedAt || now;
-        primary.photoNicVerifiedBy = dup.photoNicVerifiedBy || actor.userId;
-      }
-    }
-
-    let movedApps = 0;
-    let movedPayments = 0;
-    let movedCscOrders = 0;
-    let movedPvcOrders = 0;
-    let movedGrievances = 0;
-
-    for (const duplicate of duplicates) {
-      for (const a of erp.applications) {
-        if (a.customerId === duplicate.customerId) {
-          a.customerId = primary.customerId;
-          a.customerSnapshot.customerId = primary.customerId;
-          a.customerSnapshot.fullName = primary.fullName;
-          a.customerSnapshot.mobile = primary.mobile;
-          movedApps += 1;
-        }
-      }
-      for (const p of erp.payments) {
-        if (p.customerId === duplicate.customerId) {
-          p.customerId = primary.customerId;
-          p.customerName = primary.fullName;
-          movedPayments += 1;
-        }
-      }
-      for (const d of erp.documents) {
-        if (d.customerId === duplicate.customerId) d.customerId = primary.customerId;
-      }
-      for (const r of erp.refunds) {
-        if (r.customerId === duplicate.customerId) r.customerId = primary.customerId;
-      }
-      for (const del of erp.deliveries) {
-        if (del.customerId === duplicate.customerId) del.customerId = primary.customerId;
-      }
-      if (cscStore) {
-        const cscCounts = cscStore.relinkCustomer(
-          duplicate.customerId,
-          primary.customerId,
-          primary.fullName
-        );
-        movedCscOrders += cscCounts.relinkedCscOrders;
-        movedPvcOrders += cscCounts.relinkedPvcOrders;
-        movedGrievances += cscCounts.relinkedGrievances;
-      }
-
-      if (duplicate.status !== 'Inactive') {
-        duplicate.statusHistory.unshift({
-          previousStatus: duplicate.status,
-          newStatus: 'Inactive',
-          changedBy: actor.userId,
-          reason: sanitizeText(String(reason ?? `Merged into ${primary.customerId}`)),
-          changedAt: now,
-        });
-      }
-      duplicate.mergedIntoCustomerId = primary.customerId;
-      duplicate.mergedAt = now;
-      duplicate.status = 'Inactive';
-      duplicate.isArchived = false;
-      duplicate.deletedAt = null;
-      duplicate.updatedAt = now;
-      void syncErpCustomerToFirebase(duplicate);
-    }
-
-    primary.mergedFromCustomerIds = Array.from(
-      new Set([...(primary.mergedFromCustomerIds ?? []), ...duplicates.map((d) => d.customerId)])
-    );
-    primary.updatedAt = now;
-    void syncErpCustomerToFirebase(primary);
-
-    const mergeReason = sanitizeText(
-      String(
-        reason ??
-          `Merged ${duplicates.map((d) => d.customerId).join(', ')} (${movedApps} app(s), ${movedPvcOrders} PVC order(s), ${movedCscOrders} order(s)) into ${primary.customerId}`
-      )
-    );
-    erp.addActivity({
+    const { duplicate: idempReplay, result: mergeResult } = await executeIdempotentMutation({
+      req,
+      res,
+      scope: `erp:customers:merge:${primaryCustomerId}`,
       actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: 'MERGE_CUSTOMERS',
-      previousValue: duplicates.map((d) => d.customerId).join(','),
-      newValue: primary.customerId,
-      reason: mergeReason,
-      ipAddress: getIp(req),
+      lockKey: `erp:customers:merge:${primaryCustomerId}`,
+      run: async () => {
+        const primary = erp.customers.find(
+          (c) => c.customerId === primaryCustomerId && !c.deletedAt && !c.isArchived
+        );
+        if (!primary) {
+          throw new HttpValidationError('Primary registered customer must exist and not be archived.', 404);
+        }
+
+        const duplicates = uniqueDupIds
+          .map((id) => erp.customers.find((c) => c.customerId === id && !c.deletedAt && !c.isArchived))
+          .filter((c): c is ErpCustomer => Boolean(c));
+
+        if (duplicates.length !== uniqueDupIds.length) {
+          throw new HttpValidationError('All selected duplicate customers must exist and not be archived.', 404);
+        }
+
+        const prevPrimary = structuredClone(primary);
+        const prevDups = duplicates.map((d) => structuredClone(d));
+        const prevApps = structuredClone(erp.applications);
+        const prevPayments = structuredClone(erp.payments);
+        const prevDocs = structuredClone(erp.documents);
+        const prevRefunds = structuredClone(erp.refunds);
+        const prevDeliveries = structuredClone(erp.deliveries);
+        const prevCscSnap = cscStore ? structuredClone(cscStore.exportSnapshot()) : null;
+
+        try {
+          const now = new Date().toISOString();
+          if (resolvedFields && typeof resolvedFields === 'object') {
+            const rf = resolvedFields as Record<string, unknown>;
+            if (typeof rf.fullName === 'string' && rf.fullName.trim().length >= 2) {
+              primary.fullName = sanitizeText(rf.fullName);
+            }
+            if (typeof rf.mobile === 'string' && rf.mobile.trim()) {
+              const mobCheck = validateCustomerMobileValue(rf.mobile.trim());
+              if (mobCheck.valid) primary.mobile = mobCheck.normalized;
+            }
+            if (typeof rf.whatsapp === 'string' && rf.whatsapp.trim()) {
+              const waCheck = validateCustomerMobileValue(rf.whatsapp.trim());
+              if (waCheck.valid) primary.whatsapp = waCheck.normalized;
+            }
+            if (typeof rf.village === 'string' && rf.village.trim()) {
+              primary.village = sanitizeText(rf.village);
+            }
+            if (typeof rf.presentAddress === 'string' && rf.presentAddress.trim()) {
+              primary.presentAddress = sanitizeText(rf.presentAddress);
+              if (primary.sameAsPresent) primary.permanentAddress = primary.presentAddress;
+            }
+            if (typeof rf.pinCode === 'string' && /^\d{6}$/.test(rf.pinCode.trim())) {
+              primary.pinCode = rf.pinCode.trim();
+            }
+            if (typeof rf.district === 'string' && rf.district.trim()) {
+              primary.district = sanitizeText(rf.district);
+            }
+            if (
+              ['Regular', 'General', 'VIP', 'Individual', 'Corporate', 'Government'].includes(
+                String(rf.segment)
+              )
+            ) {
+              primary.segment = rf.segment as ErpCustomer['segment'];
+            }
+            if (typeof rf.photoDownloadURL === 'string' && isSafeRemoteHttpsUrl(rf.photoDownloadURL.trim())) {
+              primary.photoDownloadURL = rf.photoDownloadURL.trim();
+              primary.photoUrl = rf.photoDownloadURL.trim();
+            }
+            if (typeof rf.photoStoragePath === 'string' && rf.photoStoragePath.trim()) {
+              primary.photoStoragePath = sanitizeText(rf.photoStoragePath.trim()).slice(0, 300);
+            }
+          }
+
+          for (const dup of duplicates) {
+            if (!primary.photoDownloadURL && dup.photoDownloadURL) {
+              primary.photoDownloadURL = dup.photoDownloadURL;
+              primary.photoUrl = dup.photoUrl || dup.photoDownloadURL;
+              primary.photoStoragePath = primary.photoStoragePath || dup.photoStoragePath;
+            }
+            if (dup.photoNicVerified && !primary.photoNicVerified) {
+              primary.photoNicVerified = true;
+              primary.photoNicVerifiedAt = dup.photoNicVerifiedAt || now;
+              primary.photoNicVerifiedBy = dup.photoNicVerifiedBy || actor.userId;
+            }
+          }
+
+          let movedApps = 0;
+          let movedPayments = 0;
+          let movedCscOrders = 0;
+          let movedPvcOrders = 0;
+          let movedGrievances = 0;
+
+          for (const duplicate of duplicates) {
+            for (const a of erp.applications) {
+              if (a.customerId === duplicate.customerId) {
+                a.customerId = primary.customerId;
+                a.customerSnapshot.customerId = primary.customerId;
+                a.customerSnapshot.fullName = primary.fullName;
+                a.customerSnapshot.mobile = primary.mobile;
+                movedApps += 1;
+              }
+            }
+            for (const p of erp.payments) {
+              if (p.customerId === duplicate.customerId) {
+                p.customerId = primary.customerId;
+                p.customerName = primary.fullName;
+                movedPayments += 1;
+              }
+            }
+            for (const d of erp.documents) {
+              if (d.customerId === duplicate.customerId) d.customerId = primary.customerId;
+            }
+            for (const r of erp.refunds) {
+              if (r.customerId === duplicate.customerId) r.customerId = primary.customerId;
+            }
+            for (const del of erp.deliveries) {
+              if (del.customerId === duplicate.customerId) del.customerId = primary.customerId;
+            }
+            if (cscStore) {
+              const cscCounts = cscStore.relinkCustomer(
+                duplicate.customerId,
+                primary.customerId,
+                primary.fullName
+              );
+              movedCscOrders += cscCounts.relinkedCscOrders;
+              movedPvcOrders += cscCounts.relinkedPvcOrders;
+              movedGrievances += cscCounts.relinkedGrievances;
+            }
+
+            if (duplicate.status !== 'Inactive') {
+              duplicate.statusHistory.unshift({
+                previousStatus: duplicate.status,
+                newStatus: 'Inactive',
+                changedBy: actor.userId,
+                reason: sanitizeText(String(reason ?? `Merged into ${primary.customerId}`)),
+                changedAt: now,
+              });
+            }
+            duplicate.mergedIntoCustomerId = primary.customerId;
+            duplicate.mergedAt = now;
+            duplicate.status = 'Inactive';
+            duplicate.isArchived = false;
+            duplicate.deletedAt = null;
+            duplicate.updatedAt = now;
+
+            await commitRecordRevision({
+              req,
+              collection: 'erp_customers',
+              docId: duplicate.customerId,
+              record: duplicate as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false,
+            });
+            await assertRequiredAdminFirestoreWrite('erp_customers/merge_duplicate', () =>
+              syncErpCustomerToFirebase(duplicate)
+            );
+          }
+
+          primary.mergedFromCustomerIds = Array.from(
+            new Set([...(primary.mergedFromCustomerIds ?? []), ...duplicates.map((d) => d.customerId)])
+          );
+          primary.updatedAt = now;
+
+          await commitRecordRevision({
+            req,
+            collection: 'erp_customers',
+            docId: primary.customerId,
+            record: primary as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          await assertRequiredAdminFirestoreWrite('erp_customers/merge_primary', () =>
+            syncErpCustomerToFirebase(primary)
+          );
+
+          const mergeReason = sanitizeText(
+            String(
+              reason ??
+                `Merged ${duplicates.map((d) => d.customerId).join(', ')} (${movedApps} app(s), ${movedPvcOrders} PVC order(s), ${movedCscOrders} order(s)) into ${primary.customerId}`
+            )
+          );
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: 'MERGE_CUSTOMERS',
+            previousValue: duplicates.map((d) => d.customerId).join(','),
+            newValue: primary.customerId,
+            reason: mergeReason,
+            ipAddress: getIp(req),
+          });
+
+          return {
+            primaryCustomer: erp.sanitizePublicCustomer(primary),
+            mergedDuplicates: duplicates.map((d) => erp.sanitizePublicCustomer(d)),
+            mergedDuplicateId: duplicates[0]?.customerId,
+            mergedDuplicateIds: duplicates.map((d) => d.customerId),
+            relinkedApplicationsCount: movedApps,
+            relinkedCounts: {
+              applications: movedApps,
+              payments: movedPayments,
+              pvcOrders: movedPvcOrders,
+              cscOrders: movedCscOrders,
+              grievances: movedGrievances,
+            },
+          };
+        } catch (err) {
+          Object.assign(primary, prevPrimary);
+          duplicates.forEach((d, idx) => Object.assign(d, prevDups[idx]));
+          erp.applications = prevApps;
+          erp.payments = prevPayments;
+          erp.documents = prevDocs;
+          erp.refunds = prevRefunds;
+          erp.deliveries = prevDeliveries;
+          if (cscStore && prevCscSnap) cscStore.hydrateSnapshot(prevCscSnap);
+          throw err;
+        }
+      },
     });
 
+    if (idempReplay) {
+      return ok(res, mergeResult, `Merge into ${primaryCustomerId} already completed (idempotent replay).`, 200);
+    }
     return ok(
       res,
-      {
-        primaryCustomer: erp.sanitizePublicCustomer(primary),
-        mergedDuplicates: duplicates.map((d) => erp.sanitizePublicCustomer(d)),
-        mergedDuplicateId: duplicates[0]?.customerId,
-        mergedDuplicateIds: duplicates.map((d) => d.customerId),
-        relinkedApplicationsCount: movedApps,
-        relinkedCounts: {
-          applications: movedApps,
-          payments: movedPayments,
-          pvcOrders: movedPvcOrders,
-          cscOrders: movedCscOrders,
-          grievances: movedGrievances,
-        },
-      },
-      `Merged ${duplicates.length} duplicate customer(s) into ${primary.customerId}.`
+      mergeResult,
+      `Merged ${mergeResult.mergedDuplicateIds.length} duplicate customer(s) into ${primaryCustomerId}.`
     );
-  });
+  }));
 
   // Bulk Customer CSV/Excel Import (Preview & Commit)
   app.post('/api/erp/customers/bulk-import', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
@@ -2533,106 +2638,146 @@ export function registerErpRoutes(
       return fail(res, 'Rows array is required for customer bulk import.', 422);
     }
 
-    const preview = [];
-    const createdIds: string[] = [];
+    const { duplicate, result } = await executeIdempotentMutation({
+      req,
+      res,
+      scope: 'erp:customers:bulk-import',
+      actorUserId: actor.userId,
+      lockKey: 'erp:customers:create',
+      run: async () => {
+        const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+        const prevCustomersLen = erp.customers.length;
+        const preview = [];
+        const createdIds: string[] = [];
+        const createdRecords: ErpCustomer[] = [];
 
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i] ?? {};
-      const fullName = sanitizeText(String(r.fullName ?? ''));
-      const mobile = sanitizeText(String(r.mobile ?? ''));
-      const village = sanitizeText(String(r.village ?? ''));
-      const norm = normalizePhone(mobile);
+        try {
+          for (let i = 0; i < rows.length; i++) {
+            const r = rows[i] ?? {};
+            const fullName = sanitizeText(String(r.fullName ?? ''));
+            const mobile = sanitizeText(String(r.mobile ?? ''));
+            const village = sanitizeText(String(r.village ?? ''));
+            const norm = normalizePhone(mobile);
 
-      const rowErrors: string[] = [];
-      if (fullName.length < 2) rowErrors.push('Full Name missing');
-      if (norm.length < 10) rowErrors.push('Invalid 10-digit Mobile');
-      if (village.length < 2) rowErrors.push('Village missing');
-      if (
-        norm.length >= 10 &&
-        erp.customers.some((c) => !c.deletedAt && normalizePhone(c.mobile) === norm)
-      ) {
-        rowErrors.push('Duplicate mobile already exists');
-      }
+            const rowErrors: string[] = [];
+            if (fullName.length < 2) rowErrors.push('Full Name missing');
+            if (norm.length < 10) rowErrors.push('Invalid 10-digit Mobile');
+            if (village.length < 2) rowErrors.push('Village missing');
+            if (
+              norm.length >= 10 &&
+              erp.customers.some((c) => !c.deletedAt && normalizePhone(c.mobile) === norm)
+            ) {
+              rowErrors.push('Duplicate mobile already exists');
+            }
 
-      preview.push({
-        rowNumber: i + 1,
-        fullName,
-        mobile,
-        village,
-        valid: rowErrors.length === 0,
-        errors: rowErrors,
-      });
+            preview.push({
+              rowNumber: i + 1,
+              fullName,
+              mobile,
+              village,
+              valid: rowErrors.length === 0,
+              errors: rowErrors,
+            });
 
-      if (commit === true && rowErrors.length === 0) {
-        const customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
-        const referenceNo = `MCR-${customerId.replace(/^MCC-/, '')}`;
-        const now = new Date().toISOString();
-        const bulkCustomer: ErpCustomer = {
-          id: erp.nextNumericId('customer'),
-          customerId,
-          referenceNo,
-          fullName,
-          fatherOrHusbandName: sanitizeText(String(r.fatherOrHusbandName ?? '')),
-          dob: sanitizeText(String(r.dob ?? '')),
-          gender: 'Male',
-          mobile,
-          whatsapp: sanitizeText(String(r.whatsapp ?? mobile)),
-          email: sanitizeText(String(r.email ?? '')),
-          village,
-          postOffice: sanitizeText(String(r.postOffice ?? '')),
-          policeStation: sanitizeText(String(r.policeStation ?? '')),
-          district: sanitizeText(String(r.district ?? 'Murshidabad')),
-          country: sanitizeText(String(r.country ?? 'India')) || 'India',
-          pinCode: sanitizeText(String(r.pinCode ?? '')),
-          presentAddress: `${village}, ${sanitizeText(String(r.district ?? 'Murshidabad'))}`,
-          permanentAddress: `${village}, ${sanitizeText(String(r.district ?? 'Murshidabad'))}`,
-          sameAsPresent: true,
-          segment: 'Individual',
-          crmTag: 'New',
-          status: 'Active',
-          verificationStatus: 'Unverified',
-          mobileOtpVerifiedAt: null,
-          consents: DEFAULT_CONSENT_DEFINITIONS.map((def) => ({
-            category: def.category,
-            label: def.label,
-            granted: false,
-            recordedAt: null,
-            recordedBy: actor.userId,
-            verificationMethod: 'Not Set',
-          })),
-          consentHistory: [],
-          contactHistory: [],
-          notesAndFollowUps: [],
-          statusHistory: [],
-          referralCode: generateCustomerReferralCode(customerId),
-          referredByCustomerId: null,
-          referralCodeUsed: null,
-          referredAt: null,
-          referralLocked: false,
-          isArchived: false,
-          deletedAt: null,
-          createdBy: actor.userId,
-          createdAt: now,
-          updatedAt: now,
-        };
-        erp.customers.unshift(bulkCustomer);
-        void syncErpCustomerToFirebase(bulkCustomer);
-        createdIds.push(customerId);
-      }
+            if (commit === true && rowErrors.length === 0) {
+              const customerId = await p3.docSequence.allocateNext('CUSTOMER', 'MCC');
+              const referenceNo = `MCR-${customerId.replace(/^MCC-/, '')}`;
+              const now = new Date().toISOString();
+              const bulkCustomer: ErpCustomer = {
+                id: erp.nextNumericId('customer'),
+                customerId,
+                referenceNo,
+                fullName,
+                fatherOrHusbandName: sanitizeText(String(r.fatherOrHusbandName ?? '')),
+                dob: sanitizeText(String(r.dob ?? '')),
+                gender: 'Male',
+                mobile,
+                whatsapp: sanitizeText(String(r.whatsapp ?? mobile)),
+                email: sanitizeText(String(r.email ?? '')),
+                village,
+                postOffice: sanitizeText(String(r.postOffice ?? '')),
+                policeStation: sanitizeText(String(r.policeStation ?? '')),
+                district: sanitizeText(String(r.district ?? 'Murshidabad')),
+                country: sanitizeText(String(r.country ?? 'India')) || 'India',
+                pinCode: sanitizeText(String(r.pinCode ?? '')),
+                presentAddress: `${village}, ${sanitizeText(String(r.district ?? 'Murshidabad'))}`,
+                permanentAddress: `${village}, ${sanitizeText(String(r.district ?? 'Murshidabad'))}`,
+                sameAsPresent: true,
+                segment: 'Individual',
+                crmTag: 'New',
+                status: 'Active',
+                verificationStatus: 'Unverified',
+                mobileOtpVerifiedAt: null,
+                consents: DEFAULT_CONSENT_DEFINITIONS.map((def) => ({
+                  category: def.category,
+                  label: def.label,
+                  granted: false,
+                  recordedAt: null,
+                  recordedBy: actor.userId,
+                  verificationMethod: 'Not Set',
+                })),
+                consentHistory: [],
+                contactHistory: [],
+                notesAndFollowUps: [],
+                statusHistory: [],
+                referralCode: generateCustomerReferralCode(customerId),
+                referredByCustomerId: null,
+                referralCodeUsed: null,
+                referredAt: null,
+                referralLocked: false,
+                isArchived: false,
+                deletedAt: null,
+                createdBy: actor.userId,
+                createdAt: now,
+                updatedAt: now,
+              };
+              erp.customers.unshift(bulkCustomer);
+              createdRecords.push(bulkCustomer);
+              createdIds.push(customerId);
+            }
+          }
+
+          for (const rec of createdRecords) {
+            await commitRecordRevision({
+              req,
+              collection: 'erp_customers',
+              docId: rec.customerId,
+              record: rec as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false,
+            });
+            await assertRequiredAdminFirestoreWrite('erp_customers/bulk_import', () =>
+              syncErpCustomerToFirebase(rec)
+            );
+          }
+
+          return {
+            mode: commit === true ? 'COMMITTED' : 'PREVIEW',
+            totalRows: rows.length,
+            validCount: preview.filter((p) => p.valid).length,
+            invalidCount: preview.filter((p) => !p.valid).length,
+            createdIds,
+            preview,
+          };
+        } catch (err) {
+          if (erp.customers.length > prevCustomersLen && createdIds.length > 0) {
+            const idSet = new Set(createdIds);
+            erp.customers = erp.customers.filter((c) => !idSet.has(c.customerId));
+          }
+          p3.docSequence.hydrateState(prevDocSeqState);
+          throw err;
+        }
+      },
+    });
+
+    if (duplicate) {
+      return ok(res, result, `Bulk import already processed (idempotent replay).`, 200);
     }
-
     return ok(
       res,
-      {
-        mode: commit === true ? 'COMMITTED' : 'PREVIEW',
-        totalRows: rows.length,
-        validCount: preview.filter((p) => p.valid).length,
-        invalidCount: preview.filter((p) => !p.valid).length,
-        createdIds,
-        preview,
-      },
+      result,
       commit === true
-        ? `Imported ${createdIds.length} valid customer(s).`
+        ? `Imported ${result.createdIds.length} valid customer(s).`
         : 'Bulk import validation preview ready.'
     );
   }));
@@ -4444,6 +4589,7 @@ export function registerErpRoutes(
         res,
         scope: 'erp:applications:create',
         actorUserId: actor.userId,
+        lockKey: `erp:applications:create:${customer.customerId}`,
         run: async () => {
           // Atomic Server-side Sequence Allocation (MCA-2026-27-NNNNNN)
           const applicationNo = await p3.docSequence.allocateNext('APPLICATION', p3.globalConfig.prefixes.APPLICATION);
@@ -4817,14 +4963,6 @@ export function registerErpRoutes(
 
     const { nextStatus, reason, remarks } = req.body ?? {};
     const targetStatus = nextStatus as ErpApplicationStatus;
-    const allowedNext = ALLOWED_STATUS_TRANSITIONS[application.status] ?? [];
-    if (!allowedNext.includes(targetStatus)) {
-      return fail(
-        res,
-        `Invalid workflow transition: "${application.status}" cannot transition directly to "${targetStatus}".`,
-        422
-      );
-    }
 
     if (
       REASONS_REQUIRED_STATUSES.includes(targetStatus) &&
@@ -4841,126 +4979,137 @@ export function registerErpRoutes(
       return fail(res, 'Forbidden: Reopening closed applications requires Manager or Admin approval.', 403);
     }
 
-    const prevApp = structuredClone(application);
-    const prevScratchCards = structuredClone(erp.scratchCards);
-    const prevRewardLedger = structuredClone(erp.rewardLedger);
-    const prevNotificationsLen = erp.notifications.length;
-
-    try {
-      if (application.status === 'Draft' && targetStatus === 'Submitted') {
-        application.submissionDate = new Date().toISOString();
-      }
-
-      const prevStatus = application.status;
-      const now = new Date().toISOString();
-      application.status = targetStatus;
-      if (targetStatus === 'Completed' || targetStatus === 'Approved') {
-        application.actualCompletionDate = application.actualCompletionDate ?? now;
-      }
-      application.updatedAt = now;
-
-      const trimmedReason = String(reason ?? '').trim();
-      const effectiveReason =
-        sanitizeText(trimmedReason) ||
-        (targetStatus === 'Completed' ? 'Marked as Completed' : 'Status workflow update');
-
-      if (targetStatus === 'Cancelled' || targetStatus === 'Rejected') {
-        await reverseRewardsForInvoice(erp, {
-          invoiceRef: application.applicationNo,
-          reason: effectiveReason || `Application ${targetStatus}`,
-          actorUserId: actor.userId,
-        });
-      }
-
-      application.statusHistory.unshift({
-        id: erp.nextNumericId('statusEvt'),
-        previousStatus: prevStatus,
-        newStatus: targetStatus,
-        changedBy: actor.userId,
-        changedByRole: actor.role,
-        remarks: sanitizeText(String(remarks ?? '')),
-        reason: effectiveReason,
-        changedAt: now,
-      });
-
-      await commitRecordRevision({
-        req,
-        collection: 'applications',
-        docId: application.applicationNo,
-        record: application as unknown as Record<string, unknown>,
-        actorUserId: actor.userId,
-      });
-
-      erp.runAutomationsForEvent({
-        trigger: targetStatus === 'Completed' ? 'APPLICATION_COMPLETED' : 'STATUS_CHANGED',
-        app: application,
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-      });
-
-      const customer = erp.customers.find((c) => c.customerId === application.customerId);
-      if (customer) {
-        const statusNotif = erp.dispatchNotification({
-          customer,
-          applicationNo: application.applicationNo,
-          channel: 'DASHBOARD',
-          eventKey: 'STATUS_CHANGED',
-          consentCategory: 'STATUS_UPDATE_CONSENT',
-          messagePreview: `${application.applicationNo}: ${prevStatus} → ${targetStatus}.`,
-          actorUserId: actor.userId,
-        });
-        await assertRequiredAdminFirestoreWrite('notifications/application_status', () =>
-          syncNotificationToFirebase({
-            ...statusNotif,
-            recipientUid: customer.portalUid || '',
-            recipientUserId: customer.portalUid || '',
-            createdByUid: actor.firebaseUid || actor.userId,
-            isRead: false,
-            readAt: null,
-          })
+    return withOperationLock(`erp:applications:${application.applicationNo}`, async () => {
+      const allowedNext = ALLOWED_STATUS_TRANSITIONS[application.status] ?? [];
+      if (!allowedNext.includes(targetStatus)) {
+        return fail(
+          res,
+          `Invalid workflow transition: "${application.status}" cannot transition directly to "${targetStatus}".`,
+          422
         );
-        if (
-          (targetStatus === 'Completed' || targetStatus === 'Approved') &&
-          customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted &&
-          customer.mobile
-        ) {
-          void sendFast2SmsTemplateMessage({
-            mobile: customer.mobile,
-            purpose: 'TASK_COMPLETED',
-            variables: [application.applicationNo, application.serviceSnapshot.name],
-            fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
-            runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
-          }).catch((err) => {
-            console.warn('[Fast2SMS Warning] application status SMS:', err instanceof Error ? err.message : String(err));
+      }
+
+      const prevApp = structuredClone(application);
+      const prevScratchCards = structuredClone(erp.scratchCards);
+      const prevRewardLedger = structuredClone(erp.rewardLedger);
+      const prevNotificationsLen = erp.notifications.length;
+
+      try {
+        if (application.status === 'Draft' && targetStatus === 'Submitted') {
+          application.submissionDate = new Date().toISOString();
+        }
+
+        const prevStatus = application.status;
+        const now = new Date().toISOString();
+        application.status = targetStatus;
+        if (targetStatus === 'Completed' || targetStatus === 'Approved') {
+          application.actualCompletionDate = application.actualCompletionDate ?? now;
+        }
+        application.updatedAt = now;
+
+        const trimmedReason = String(reason ?? '').trim();
+        const effectiveReason =
+          sanitizeText(trimmedReason) ||
+          (targetStatus === 'Completed' ? 'Marked as Completed' : 'Status workflow update');
+
+        if (targetStatus === 'Cancelled' || targetStatus === 'Rejected') {
+          await reverseRewardsForInvoice(erp, {
+            invoiceRef: application.applicationNo,
+            reason: effectiveReason || `Application ${targetStatus}`,
+            actorUserId: actor.userId,
           });
         }
-      }
 
-      erp.addActivity({
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-        action: 'STATUS_TRANSITION',
-        applicationNo: application.applicationNo,
-        previousValue: prevStatus,
-        newValue: targetStatus,
-        reason: effectiveReason || sanitizeText(String(remarks ?? '')),
-        ipAddress: getIp(req),
-      });
+        application.statusHistory.unshift({
+          id: erp.nextNumericId('statusEvt'),
+          previousStatus: prevStatus,
+          newStatus: targetStatus,
+          changedBy: actor.userId,
+          changedByRole: actor.role,
+          remarks: sanitizeText(String(remarks ?? '')),
+          reason: effectiveReason,
+          changedAt: now,
+        });
 
-      return ok(
-        res,
-        enrichApplication(application, true),
-        `Application ${application.applicationNo} moved from ${prevStatus} to ${targetStatus}.`
-      );
-    } catch (err) {
-      Object.assign(application, prevApp);
-      erp.scratchCards = prevScratchCards;
-      erp.rewardLedger = prevRewardLedger;
-      if (erp.notifications.length > prevNotificationsLen) {
-        erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+        await commitRecordRevision({
+          req,
+          collection: 'applications',
+          docId: application.applicationNo,
+          record: application as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+
+        erp.runAutomationsForEvent({
+          trigger: targetStatus === 'Completed' ? 'APPLICATION_COMPLETED' : 'STATUS_CHANGED',
+          app: application,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+        });
+
+        const customer = erp.customers.find((c) => c.customerId === application.customerId);
+        if (customer) {
+          const statusNotif = erp.dispatchNotification({
+            customer,
+            applicationNo: application.applicationNo,
+            channel: 'DASHBOARD',
+            eventKey: 'STATUS_CHANGED',
+            consentCategory: 'STATUS_UPDATE_CONSENT',
+            messagePreview: `${application.applicationNo}: ${prevStatus} → ${targetStatus}.`,
+            actorUserId: actor.userId,
+          });
+          await assertRequiredAdminFirestoreWrite('notifications/application_status', () =>
+            syncNotificationToFirebase({
+              ...statusNotif,
+              recipientUid: customer.portalUid || '',
+              recipientUserId: customer.portalUid || '',
+              createdByUid: actor.firebaseUid || actor.userId,
+              isRead: false,
+              readAt: null,
+            })
+          );
+          if (
+            (targetStatus === 'Completed' || targetStatus === 'Approved') &&
+            customer.consents.find((c) => c.category === 'SMS_CONSENT')?.granted &&
+            customer.mobile
+          ) {
+            void sendFast2SmsTemplateMessage({
+              mobile: customer.mobile,
+              purpose: 'TASK_COMPLETED',
+              variables: [application.applicationNo, application.serviceSnapshot.name],
+              fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
+              runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
+            }).catch((err) => {
+              console.warn('[Fast2SMS Warning] application status SMS:', err instanceof Error ? err.message : String(err));
+            });
+          }
+        }
+
+        erp.addActivity({
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: 'STATUS_TRANSITION',
+          applicationNo: application.applicationNo,
+          previousValue: prevStatus,
+          newValue: targetStatus,
+          reason: effectiveReason || sanitizeText(String(remarks ?? '')),
+          ipAddress: getIp(req),
+        });
+
+        return ok(
+          res,
+          enrichApplication(application, true),
+          `Application ${application.applicationNo} moved from ${prevStatus} to ${targetStatus}.`
+        );
+      } catch (err) {
+        Object.assign(application, prevApp);
+        erp.scratchCards = prevScratchCards;
+        erp.rewardLedger = prevRewardLedger;
+        if (erp.notifications.length > prevNotificationsLen) {
+          erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+        }
+        throw err;
       }
-      throw err;
-    }
+    });
   }));
 
   // Update Application Form Data (preserves version schema)
@@ -6143,47 +6292,12 @@ export function registerErpRoutes(
       return fail(res, 'Payment amount must be greater than zero.', 422);
     }
 
-    const alreadyPaid = round2(
-      erp.payments
-        .filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === 'Confirmed')
-        .reduce((s, p) => s + p.amount, 0)
-    );
-    const appSubtotal = round2(
-      application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
-    );
-    const appDiscount = round2(
-      Math.min(appSubtotal, Math.max(0, Number(application.discountAmount ?? 0) || 0))
-    );
-    const appNetPayable = round2(Math.max(0, appSubtotal - appDiscount));
-    const maxPayable = round2(appNetPayable - alreadyPaid);
-    if (amt > maxPayable) {
-      return fail(
-        res,
-        `Payment ₹${amt} exceeds remaining application balance ₹${Math.max(0, maxPayable)}.`,
-        422
-      );
-    }
-
     const method = (['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'].includes(String(paymentMethod))
       ? paymentMethod
       : 'Cash') as 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
     const cleanUpiRef = method === 'UPI' ? sanitizeText(String(upiReference ?? '')).trim() : '';
     if (method === 'UPI' && cleanUpiRef.length < 4) {
       return fail(res, 'UPI Transaction Reference ID is required for UPI settlements.', 422);
-    }
-    if (method === 'UPI' && cleanUpiRef) {
-      const dupUpi = erp.payments.find(
-        (p) =>
-          p.verificationStatus !== 'Rejected' &&
-          String(p.upiReference || '').trim().toLowerCase() === cleanUpiRef.toLowerCase()
-      );
-      if (dupUpi) {
-        return fail(
-          res,
-          `Duplicate UPI Reference (${cleanUpiRef}) already recorded on ${dupUpi.receiptNo}.`,
-          409
-        );
-      }
     }
 
     const prevDocSeqState = structuredClone(p3.docSequence.exportState());
@@ -6201,7 +6315,42 @@ export function registerErpRoutes(
         res,
         scope: 'erp:payments:create',
         actorUserId: actor.userId,
+        lockKey: `erp:payments:${application.applicationNo}`,
         run: async () => {
+          const alreadyPaid = round2(
+            erp.payments
+              .filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === 'Confirmed')
+              .reduce((s, p) => s + p.amount, 0)
+          );
+          const appSubtotal = round2(
+            application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
+          );
+          const appDiscount = round2(
+            Math.min(appSubtotal, Math.max(0, Number(application.discountAmount ?? 0) || 0))
+          );
+          const appNetPayable = round2(Math.max(0, appSubtotal - appDiscount));
+          const maxPayable = round2(appNetPayable - alreadyPaid);
+          if (amt > maxPayable) {
+            throw new HttpValidationError(
+              `Payment ₹${amt} exceeds remaining application balance ₹${Math.max(0, maxPayable)}.`,
+              422
+            );
+          }
+
+          if (method === 'UPI' && cleanUpiRef) {
+            const dupUpi = erp.payments.find(
+              (p) =>
+                p.verificationStatus !== 'Rejected' &&
+                String(p.upiReference || '').trim().toLowerCase() === cleanUpiRef.toLowerCase()
+            );
+            if (dupUpi) {
+              throw new HttpValidationError(
+                `Duplicate UPI Reference (${cleanUpiRef}) already recorded on ${dupUpi.receiptNo}.`,
+                409
+              );
+            }
+          }
+
           const now = new Date().toISOString();
           const receiptNo = await p3.docSequence.allocateNext('RECEIPT', p3.globalConfig.prefixes.RECEIPT);
           const becomesFull = round2(alreadyPaid + amt) >= appNetPayable;
@@ -6354,61 +6503,77 @@ export function registerErpRoutes(
     const prevNotificationsLen = erp.notifications.length;
 
     try {
-      const prevStatus = payment.verificationStatus;
-      payment.verificationStatus = decision;
-      payment.verifiedBy = actor.userId;
-      payment.verifiedAt = new Date().toISOString();
-      if (financeStore) {
-        financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
-      }
-      if (decision === 'Confirmed' && prevStatus !== 'Confirmed') {
-        const customer = erp.customers.find((c) => c.customerId === payment.customerId);
-        await dispatchPaymentReceivedNotifications({
-          customer,
-          applicationNo: payment.applicationNo,
-          receiptNo: payment.receiptNo,
-          amount: payment.amount,
-          paymentMethod: payment.paymentMethod,
-          verificationStatus: 'Confirmed',
-          actorUserId: actor.userId,
-          includeDashboard: true,
-        });
-        if (application) {
-          await resolveApplicationPaymentAndRewardsHooks({
-            erp,
-            application,
-            actorUserId: actor.userId,
-            paymentTxnId: payment.transactionId,
-            invoiceNo: payment.invoiceNo,
-          });
-        }
-      } else if (decision === 'Rejected' && prevStatus === 'Confirmed' && application) {
-        await reverseRewardsForInvoice(erp, {
-          invoiceRef: application.applicationNo,
-          reason: `Payment ${payment.transactionId} rejected`,
-          actorUserId: actor.userId,
-        });
-      }
-
-      await commitRecordRevision({
+      const { duplicate, result } = await executeIdempotentMutation({
         req,
-        collection: 'payments',
-        docId: payment.transactionId,
-        record: payment as unknown as Record<string, unknown>,
+        res,
+        scope: `erp:payments:verify:${payment.transactionId}`,
         actorUserId: actor.userId,
-      });
-      if (application) {
-        application.updatedAt = new Date().toISOString();
-        await commitRecordRevision({
-          req,
-          collection: 'applications',
-          docId: application.applicationNo,
-          record: application as unknown as Record<string, unknown>,
-          actorUserId: actor.userId,
-        });
-      }
+        lockKey: `erp:payments:verify:${payment.transactionId}`,
+        run: async () => {
+          const prevStatus = payment.verificationStatus;
+          if (prevStatus === decision) {
+            return payment;
+          }
+          payment.verificationStatus = decision;
+          payment.verifiedBy = actor.userId;
+          payment.verifiedAt = new Date().toISOString();
+          if (financeStore) {
+            financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
+          }
+          if (decision === 'Confirmed' && prevStatus !== 'Confirmed') {
+            const customer = erp.customers.find((c) => c.customerId === payment.customerId);
+            await dispatchPaymentReceivedNotifications({
+              customer,
+              applicationNo: payment.applicationNo,
+              receiptNo: payment.receiptNo,
+              amount: payment.amount,
+              paymentMethod: payment.paymentMethod,
+              verificationStatus: 'Confirmed',
+              actorUserId: actor.userId,
+              includeDashboard: true,
+            });
+            if (application) {
+              await resolveApplicationPaymentAndRewardsHooks({
+                erp,
+                application,
+                actorUserId: actor.userId,
+                paymentTxnId: payment.transactionId,
+                invoiceNo: payment.invoiceNo,
+              });
+            }
+          } else if (decision === 'Rejected' && prevStatus === 'Confirmed' && application) {
+            await reverseRewardsForInvoice(erp, {
+              invoiceRef: application.applicationNo,
+              reason: `Payment ${payment.transactionId} rejected`,
+              actorUserId: actor.userId,
+            });
+          }
 
-      return ok(res, payment, `Transaction ${payment.transactionId} marked ${decision}.`);
+          await commitRecordRevision({
+            req,
+            collection: 'payments',
+            docId: payment.transactionId,
+            record: payment as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          if (application) {
+            application.updatedAt = new Date().toISOString();
+            await commitRecordRevision({
+              req,
+              collection: 'applications',
+              docId: application.applicationNo,
+              record: application as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+            });
+          }
+          return payment;
+        },
+      });
+
+      if (duplicate) {
+        return ok(res, result, `Transaction ${result.transactionId} already verified (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Transaction ${result.transactionId} marked ${decision}.`);
     } catch (err) {
       Object.assign(payment, prevPayment);
       if (application && prevApp) {
@@ -6812,25 +6977,6 @@ export function registerErpRoutes(
       return fail(res, 'Refund amount cannot be negative.', 422);
     }
 
-    const priorRefunded = round2(
-      erp.refunds
-        .filter(
-          (r) =>
-            r.originalTransactionId === payment.transactionId &&
-            (r.status === 'Approved' || r.status === 'Processed' || r.status === 'Pending')
-        )
-        .reduce((s, r) => s + r.refundAmount, 0)
-    );
-
-    const remainingRefundable = round2(Math.max(0, payment.amount - priorRefunded));
-    if (amt > remainingRefundable) {
-      return fail(
-        res,
-        `Refund amount ₹${amt} exceeds refundable balance ₹${remainingRefundable} on ${payment.transactionId}.`,
-        422
-      );
-    }
-
     const prevDocSeqState = structuredClone(p3.docSequence.exportState());
     const prevPayment = structuredClone(payment);
     const prevRefundsLen = erp.refunds.length;
@@ -6845,7 +6991,26 @@ export function registerErpRoutes(
         res,
         scope: 'erp:refunds:create',
         actorUserId: actor.userId,
+        lockKey: `erp:refunds:${payment.transactionId}`,
         run: async () => {
+          const priorRefunded = round2(
+            erp.refunds
+              .filter(
+                (r) =>
+                  r.originalTransactionId === payment.transactionId &&
+                  (r.status === 'Approved' || r.status === 'Processed' || r.status === 'Pending')
+              )
+              .reduce((s, r) => s + r.refundAmount, 0)
+          );
+
+          const remainingRefundable = round2(Math.max(0, payment.amount - priorRefunded));
+          if (amt > remainingRefundable) {
+            throw new HttpValidationError(
+              `Refund amount ₹${amt} exceeds refundable balance ₹${remainingRefundable} on ${payment.transactionId}.`,
+              422
+            );
+          }
+
           const refundId = await p3.docSequence.allocateNext('REFUND', 'MCRF');
           createdRefundId = refundId;
           const now = new Date().toISOString();
@@ -6898,7 +7063,7 @@ export function registerErpRoutes(
             });
           }
 
-          (payment as Record<string, unknown>).updatedAt = now;
+          (payment as unknown as Record<string, unknown>).updatedAt = now;
           await commitRecordRevision({
             req,
             collection: 'payments',
@@ -6965,7 +7130,6 @@ export function registerErpRoutes(
     }
     const refund = erp.refunds.find((r) => r.refundId === req.params.refundId);
     if (!refund) return fail(res, 'Refund record not found.', 404);
-    if (refund.status === 'Processed') return fail(res, 'Refund has already been processed (duplicate prevented).', 400);
 
     const decision = req.body?.decision === 'Rejected' ? 'Rejected' : 'Processed';
     const prevRefund = structuredClone(refund);
@@ -6979,7 +7143,11 @@ export function registerErpRoutes(
         res,
         scope: `erp:refunds:process:${refund.refundId}`,
         actorUserId: actor.userId,
+        lockKey: `erp:refunds:process:${refund.refundId}`,
         run: async () => {
+          if (refund.status === 'Processed') {
+            throw new HttpValidationError('Refund has already been processed (duplicate prevented).', 409);
+          }
           const now = new Date().toISOString();
           refund.status = decision;
           refund.approvedBy = actor.userId;
@@ -7033,7 +7201,7 @@ export function registerErpRoutes(
     }
   }));
 
-  app.post('/api/erp/expenses', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/erp/expenses', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'expenses', 'ADD');
     if (!actor) return;
 
@@ -7042,31 +7210,70 @@ export function registerErpRoutes(
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, 'Category, description, and positive amount are required.', 422);
     }
-    const now = new Date().toISOString();
-    const expId = erp.nextNumericId('expense');
-    const exp = {
-      id: expId,
-      voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, '')}-${String(expId).padStart(3, '0')}`,
-      category: sanitizeText(String(category)),
-      description: sanitizeText(String(description)),
-      counterCode: sanitizeText(String(counterCode || 'CTR-01')),
-      amount: amt,
-      expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
-      recordedBy: actor.userId,
-      status: (securityStore.hasPermission(actor, 'expenses', 'APPROVE') ? 'Approved' : 'Pending') as 'Approved' | 'Pending',
-      createdAt: now,
-    };
-    erp.expenses.unshift(exp);
-    if (financeStore && exp.status === 'Approved') {
-      try {
-        financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
-      } catch (err) {
-        erp.expenses.shift();
-        return fail(res, err instanceof Error ? err.message : 'GL Period Lock blocked expense posting.', 422);
+
+    const prevExpensesLen = erp.expenses.length;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    let createdVoucherNo = '';
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'erp:expenses:create',
+        actorUserId: actor.userId,
+        lockKey: 'erp:expenses:create',
+        run: async () => {
+          const now = new Date().toISOString();
+          const expId = erp.nextNumericId('expense');
+          const exp = {
+            id: expId,
+            voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, '')}-${String(expId).padStart(3, '0')}`,
+            category: sanitizeText(String(category)),
+            description: sanitizeText(String(description)),
+            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
+            amount: amt,
+            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
+            recordedBy: actor.userId,
+            status: (securityStore.hasPermission(actor, 'expenses', 'APPROVE') ? 'Approved' : 'Pending') as 'Approved' | 'Pending',
+            createdAt: now,
+          };
+          createdVoucherNo = exp.voucherNo;
+          erp.expenses.unshift(exp);
+          if (financeStore && exp.status === 'Approved') {
+            try {
+              financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : 'GL Period Lock blocked expense posting.',
+                422
+              );
+            }
+          }
+          await commitRecordRevision({
+            req,
+            collection: 'expenses',
+            docId: exp.voucherNo,
+            record: exp as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          return exp;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, `Expense voucher ${result.voucherNo} already logged (idempotent replay).`, 200);
       }
+      return ok(res, result, `Expense voucher ${result.voucherNo} logged.`, 201);
+    } catch (err) {
+      if (erp.expenses.length > prevExpensesLen && createdVoucherNo) {
+        erp.expenses = erp.expenses.filter((e) => e.voucherNo !== createdVoucherNo);
+      }
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      throw err;
     }
-    return ok(res, exp, `Expense voucher ${exp.voucherNo} logged.`, 201);
-  });
+  }));
 
   app.get('/api/erp/income', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
@@ -7077,7 +7284,7 @@ export function registerErpRoutes(
     return ok(res, erp.incomeVouchers);
   });
 
-  app.post('/api/erp/income', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/erp/income', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'receipts', 'ADD');
     if (!actor) return;
 
@@ -7087,37 +7294,70 @@ export function registerErpRoutes(
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, 'Category, description, and positive amount are required.', 422);
     }
-    const now = new Date().toISOString();
-    const incId = erp.nextNumericId('income');
-    const incomeNo = `INC-${now.slice(0, 10).replace(/-/g, '')}-${String(incId).padStart(3, '0')}`;
-    const validMethods = ['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'];
-    const method = validMethods.includes(String(paymentMethod)) ? String(paymentMethod) : 'Cash';
-    const record = {
-      id: incId,
-      incomeNo,
-      category: sanitizeText(String(category)),
-      description: sanitizeText(String(description)),
-      ...(customerId ? { customerId: sanitizeText(String(customerId)) } : {}),
-      ...(applicationNo ? { applicationNo: sanitizeText(String(applicationNo)) } : {}),
-      counterCode: sanitizeText(String(counterCode || 'CTR-01')),
-      paymentMethod: method,
-      amount: amt,
-      incomeDate: sanitizeText(String(incomeDate || now.slice(0, 10))).slice(0, 10),
-      recordedBy: actor.userId,
-      status: 'Approved' as const,
-      createdAt: now,
-      updatedAt: now,
-    };
-    erp.incomeVouchers.unshift(record);
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: 'RECORD_DIRECT_INCOME',
-      newValue: `${incomeNo} · ₹${amt} (${method})`,
-      ipAddress: getIp(req),
-    });
-    return ok(res, record, `Direct income voucher ${incomeNo} saved.`, 201);
-  });
+
+    const prevIncomeLen = erp.incomeVouchers.length;
+    let createdIncomeNo = '';
+
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'erp:income:create',
+        actorUserId: actor.userId,
+        lockKey: 'erp:income:create',
+        run: async () => {
+          const now = new Date().toISOString();
+          const incId = erp.nextNumericId('income');
+          const incomeNo = `INC-${now.slice(0, 10).replace(/-/g, '')}-${String(incId).padStart(3, '0')}`;
+          createdIncomeNo = incomeNo;
+          const validMethods = ['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'];
+          const method = validMethods.includes(String(paymentMethod)) ? String(paymentMethod) : 'Cash';
+          const record = {
+            id: incId,
+            incomeNo,
+            category: sanitizeText(String(category)),
+            description: sanitizeText(String(description)),
+            ...(customerId ? { customerId: sanitizeText(String(customerId)) } : {}),
+            ...(applicationNo ? { applicationNo: sanitizeText(String(applicationNo)) } : {}),
+            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
+            paymentMethod: method,
+            amount: amt,
+            incomeDate: sanitizeText(String(incomeDate || now.slice(0, 10))).slice(0, 10),
+            recordedBy: actor.userId,
+            status: 'Approved' as const,
+            createdAt: now,
+            updatedAt: now,
+          };
+          erp.incomeVouchers.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: 'incomeVouchers',
+            docId: incomeNo,
+            record: record as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: 'RECORD_DIRECT_INCOME',
+            newValue: `${incomeNo} · ₹${amt} (${method})`,
+            ipAddress: getIp(req),
+          });
+          return record;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, `Direct income voucher ${result.incomeNo} already saved (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Direct income voucher ${result.incomeNo} saved.`, 201);
+    } catch (err) {
+      if (erp.incomeVouchers.length > prevIncomeLen && createdIncomeNo) {
+        erp.incomeVouchers = erp.incomeVouchers.filter((v) => v.incomeNo !== createdIncomeNo);
+      }
+      throw err;
+    }
+  }));
 
   // Customer Feedback & Testimonials (Upgraded: private by default, 1-10 stars, duplicate guard, Admin filters & analytics)
   app.get('/api/erp/feedback', requireAuth, (req: AuthedRequest, res) => {

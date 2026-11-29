@@ -286,7 +286,7 @@ export function registerFinanceRoutes(
     return ok(res, list);
   });
 
-  app.post('/api/finance/vouchers', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/finance/vouchers', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
 
@@ -318,32 +318,58 @@ export function registerFinanceRoutes(
       !securityStore.hasPermission(actor, 'finance_engine', 'APPROVE') &&
       grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
 
+    const finSnap = structuredClone(finance.exportSnapshot());
     try {
-      const voucher = finance.postSystemVoucher({
-        entityCode: String(entityCode || 'ENT-MAIN'),
-        costCenter: String(costCenter || 'GENERAL'),
-        voucherDate: String(voucherDate || new Date().toISOString().slice(0, 10)),
-        voucherType: (voucherType || 'Journal') as VoucherType,
-        narration: String(narration),
-        currencyCode: currency,
-        exchangeRate: rate,
-        status: requiresAdminApproval ? 'Pending_Approval' : 'Posted',
-        createdBy: actor.userId,
-        approvedBy: requiresAdminApproval ? null : actor.userId,
-        lines: normalizedLines,
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'finance:vouchers:create',
+        actorUserId: actor.userId,
+        lockKey: 'finance:vouchers:create',
+        run: async () => {
+          const voucher = finance.postSystemVoucher({
+            entityCode: String(entityCode || 'ENT-MAIN'),
+            costCenter: String(costCenter || 'GENERAL'),
+            voucherDate: String(voucherDate || new Date().toISOString().slice(0, 10)),
+            voucherType: (voucherType || 'Journal') as VoucherType,
+            narration: String(narration),
+            currencyCode: currency,
+            exchangeRate: rate,
+            status: requiresAdminApproval ? 'Pending_Approval' : 'Posted',
+            createdBy: actor.userId,
+            approvedBy: requiresAdminApproval ? null : actor.userId,
+            lines: normalizedLines,
+          });
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: 'financeVouchers',
+            docId: voucher.voucherNo,
+            record: voucher as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return voucher;
+        },
       });
-      finance.recomputeCounterBalances();
-      finance.saveEncryptedSnapshotToDisk();
 
+      if (duplicate) {
+        return ok(res, result, `Voucher ${result.voucherNo} already recorded (idempotent replay).`, 200);
+      }
       return ok(
         res,
-        voucher,
+        result,
         requiresAdminApproval
-          ? `Voucher ${voucher.voucherNo} queued for Admin Maker-Checker approval (threshold >= ₹${finance.whiteLabelSettings.makerCheckerThresholdInr}).`
-          : `Voucher ${voucher.voucherNo} posted to General Ledger.`,
+          ? `Voucher ${result.voucherNo} queued for Admin Maker-Checker approval (threshold >= ₹${finance.whiteLabelSettings.makerCheckerThresholdInr}).`
+          : `Voucher ${result.voucherNo} posted to General Ledger.`,
         201
       );
     } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
       return fail(res, err instanceof Error ? err.message : 'Voucher validation failed.', 422);
     }
   });
@@ -702,7 +728,7 @@ export function registerFinanceRoutes(
     return ok(res, sup, `Supplier ${sup.name} registered.`, 201);
   });
 
-  app.post('/api/finance/supplier-bills', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/finance/supplier-bills', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
     const { supplierId, billDate, dueDate, expenseAccountCode, subtotal, gstAmount, tdsRatePct } = req.body ?? {};
@@ -715,97 +741,175 @@ export function registerFinanceRoutes(
     const netPayable = round2(sub + gst - tds);
     if (netPayable <= 0) return fail(res, 'Bill net payable must be positive.', 422);
 
-    const expAcc = String(expenseAccountCode || '6030');
-    const lines: JournalLineInput[] = [
-      { accountCode: expAcc, partyType: 'SUPPLIER', partyId: sup.supplierId, debitAmount: sub, creditAmount: 0, description: `Purchase/Expense from ${sup.name}` },
-    ];
-    if (gst > 0) {
-      lines.push({ accountCode: '1150', debitAmount: gst, creditAmount: 0, description: 'Input GST Credit' });
-    }
-    lines.push({ accountCode: '2001', partyType: 'SUPPLIER', partyId: sup.supplierId, debitAmount: 0, creditAmount: netPayable, description: `Payable to ${sup.name}` });
-    if (tds > 0) {
-      lines.push({ accountCode: '2120', debitAmount: 0, creditAmount: tds, description: 'TDS Deducted at Source' });
-    }
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:supplier-bills:create:${sup.supplierId}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:supplier-bills:create:${sup.supplierId}`,
+        run: async () => {
+          const expAcc = String(expenseAccountCode || '6030');
+          const lines: JournalLineInput[] = [
+            { accountCode: expAcc, partyType: 'SUPPLIER', partyId: sup.supplierId, debitAmount: sub, creditAmount: 0, description: `Purchase/Expense from ${sup.name}` },
+          ];
+          if (gst > 0) {
+            lines.push({ accountCode: '1150', debitAmount: gst, creditAmount: 0, description: 'Input GST Credit' });
+          }
+          lines.push({ accountCode: '2001', partyType: 'SUPPLIER', partyId: sup.supplierId, debitAmount: 0, creditAmount: netPayable, description: `Payable to ${sup.name}` });
+          if (tds > 0) {
+            lines.push({ accountCode: '2120', debitAmount: 0, creditAmount: tds, description: 'TDS Deducted at Source' });
+          }
 
-    const v = finance.postSystemVoucher({
-      entityCode: 'ENT-MAIN',
-      costCenter: 'PROCUREMENT',
-      voucherDate: String(billDate || new Date().toISOString().slice(0, 10)),
-      voucherType: 'Purchase',
-      referenceType: 'SUPPLIER_BILL',
-      referenceId: sup.supplierId,
-      narration: `Vendor Bill from ${sup.name} (Sub ₹${sub}, GST ₹${gst}, TDS ₹${tds})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines,
-    });
+          const v = finance.postSystemVoucher({
+            entityCode: 'ENT-MAIN',
+            costCenter: 'PROCUREMENT',
+            voucherDate: String(billDate || new Date().toISOString().slice(0, 10)),
+            voucherType: 'Purchase',
+            referenceType: 'SUPPLIER_BILL',
+            referenceId: sup.supplierId,
+            narration: `Vendor Bill from ${sup.name} (Sub ₹${sub}, GST ₹${gst}, TDS ₹${tds})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines,
+          });
 
-    const bill = {
-      billNo: finance.nextCode('BILL'),
-      supplierId: sup.supplierId,
-      supplierName: sup.name,
-      billDate: String(billDate || new Date().toISOString().slice(0, 10)),
-      dueDate: String(dueDate || new Date().toISOString().slice(0, 10)),
-      expenseOrAssetAccountCode: expAcc,
-      subtotal: sub,
-      gstAmount: gst,
-      tdsSection: tds > 0 ? '194C/194J' : 'None',
-      tdsDeducted: tds,
-      netPayable,
-      paidAmount: 0,
-      voucherNo: v.voucherNo,
-      status: 'Approved' as const,
-    };
-    finance.supplierBills.unshift(bill);
-    if (gst > 0) {
-      finance.taxEntries.unshift({
-        taxEntryId: finance.nextCode('TAX'),
-        entryDate: bill.billDate,
-        returnType: 'GSTR-2B Input',
-        partyName: sup.name,
-        gstinOrPan: sup.gstin || sup.pan || 'UNREGISTERED',
-        hsnOrSection: '9987',
-        taxableValue: sub,
-        cgst: round2(gst / 2),
-        sgst: round2(gst / 2),
-        igst: 0,
-        tdsOrTcs: tds,
-        voucherNo: v.voucherNo,
-        filingStatus: 'Ready for Return',
+          const bill = {
+            billNo: finance.nextCode('BILL'),
+            supplierId: sup.supplierId,
+            supplierName: sup.name,
+            billDate: String(billDate || new Date().toISOString().slice(0, 10)),
+            dueDate: String(dueDate || new Date().toISOString().slice(0, 10)),
+            expenseOrAssetAccountCode: expAcc,
+            subtotal: sub,
+            gstAmount: gst,
+            tdsSection: tds > 0 ? '194C/194J' : 'None',
+            tdsDeducted: tds,
+            netPayable,
+            paidAmount: 0,
+            voucherNo: v.voucherNo,
+            status: 'Approved' as const,
+          };
+          finance.supplierBills.unshift(bill);
+          if (gst > 0) {
+            finance.taxEntries.unshift({
+              taxEntryId: finance.nextCode('TAX'),
+              entryDate: bill.billDate,
+              returnType: 'GSTR-2B Input',
+              partyName: sup.name,
+              gstinOrPan: sup.gstin || sup.pan || 'UNREGISTERED',
+              hsnOrSection: '9987',
+              taxableValue: sub,
+              cgst: round2(gst / 2),
+              sgst: round2(gst / 2),
+              igst: 0,
+              tdsOrTcs: tds,
+              voucherNo: v.voucherNo,
+              filingStatus: 'Ready for Return',
+            });
+          }
+          await commitRecordRevision({
+            req,
+            collection: 'financeVouchers',
+            docId: v.voucherNo,
+            record: v as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          await commitRecordRevision({
+            req,
+            collection: 'financeSupplierBills',
+            docId: bill.billNo,
+            record: bill as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          return { bill, voucherNo: v.voucherNo };
+        },
       });
+      if (duplicate) {
+        return ok(res, result.bill, `Supplier bill ${result.bill.billNo} already recorded (idempotent replay).`, 200);
+      }
+      return ok(res, result.bill, `Supplier bill ${result.bill.billNo} recorded & posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Supplier bill creation failed.', 422);
     }
-    return ok(res, bill, `Supplier bill ${bill.billNo} recorded & posted (${v.voucherNo}).`, 201);
   });
 
-  app.post('/api/finance/supplier-bills/:billNo/pay', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/finance/supplier-bills/:billNo/pay', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
     const bill = finance.supplierBills.find((b) => b.billNo === req.params.billNo);
     if (!bill) return fail(res, 'Supplier bill not found.', 404);
-    const remaining = round2(bill.netPayable - bill.paidAmount);
-    const amt = round2(Number(req.body?.amount ?? remaining));
-    if (amt <= 0 || amt > remaining) return fail(res, `Payment must be between ₹0.01 and ₹${remaining}.`, 422);
 
-    const sourceAcc = req.body?.paymentMode === 'Cash' ? '1001' : '1010';
-    const v = finance.postSystemVoucher({
-      entityCode: 'ENT-MAIN',
-      costCenter: 'PROCUREMENT',
-      voucherDate: new Date().toISOString().slice(0, 10),
-      voucherType: 'Payment',
-      referenceType: 'SUPPLIER_PAYMENT',
-      referenceId: bill.billNo,
-      narration: `Vendor Payment for ${bill.billNo} (${bill.supplierName})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: '2001', partyType: 'SUPPLIER', partyId: bill.supplierId, debitAmount: amt, creditAmount: 0 },
-        { accountCode: sourceAcc, debitAmount: 0, creditAmount: amt },
-      ],
-    });
-    bill.paidAmount = round2(bill.paidAmount + amt);
-    bill.status = bill.paidAmount >= bill.netPayable - 0.01 ? 'Paid' : 'Partially Paid';
-    finance.recomputeCounterBalances();
-    return ok(res, { bill, voucher: v }, `Paid ₹${amt} against ${bill.billNo}.`);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:supplier-bills:pay:${bill.billNo}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:supplier-bills:pay:${bill.billNo}`,
+        run: async () => {
+          const remaining = round2(bill.netPayable - bill.paidAmount);
+          const amt = round2(Number(req.body?.amount ?? remaining));
+          if (amt <= 0 || amt > remaining) {
+            throw new Error(`Payment must be between ₹0.01 and ₹${remaining}.`);
+          }
+
+          const sourceAcc = req.body?.paymentMode === 'Cash' ? '1001' : '1010';
+          const v = finance.postSystemVoucher({
+            entityCode: 'ENT-MAIN',
+            costCenter: 'PROCUREMENT',
+            voucherDate: new Date().toISOString().slice(0, 10),
+            voucherType: 'Payment',
+            referenceType: 'SUPPLIER_PAYMENT',
+            referenceId: bill.billNo,
+            narration: `Vendor Payment for ${bill.billNo} (${bill.supplierName})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: '2001', partyType: 'SUPPLIER', partyId: bill.supplierId, debitAmount: amt, creditAmount: 0 },
+              { accountCode: sourceAcc, debitAmount: 0, creditAmount: amt },
+            ],
+          });
+          bill.paidAmount = round2(bill.paidAmount + amt);
+          bill.status = bill.paidAmount >= bill.netPayable - 0.01 ? 'Paid' : 'Partially Paid';
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: 'financeVouchers',
+            docId: v.voucherNo,
+            record: v as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          await commitRecordRevision({
+            req,
+            collection: 'financeSupplierBills',
+            docId: bill.billNo,
+            record: bill as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          return { bill, voucher: v, paidAmt: amt };
+        },
+      });
+      if (duplicate) {
+        return ok(res, { bill: result.bill, voucher: result.voucher }, `Vendor payment for ${bill.billNo} already recorded (idempotent replay).`, 200);
+      }
+      return ok(res, { bill: result.bill, voucher: result.voucher }, `Paid ₹${result.paidAmt} against ${bill.billNo}.`);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Supplier payment failed.', 422);
+    }
   });
 
   // ==========================================================================
@@ -817,7 +921,7 @@ export function registerFinanceRoutes(
     return ok(res, { employees: finance.employees, payrollRuns: finance.payrollRuns });
   });
 
-  app.post('/api/v1/employees', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/v1/employees', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'employees', 'ADD');
     if (!actor) return;
     const {
@@ -841,29 +945,63 @@ export function registerFinanceRoutes(
       (/^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim()))
         ? photoUrl.trim().slice(0, 1000)
         : undefined;
-    const emp = {
-      empId: finance.nextCode('EMP'),
-      userId: null,
-      fullName: sanitizeText(String(fullName)),
-      designation: sanitizeText(String(designation)),
-      department: sanitizeText(String(department || 'Operations')),
-      mobile: sanitizeText(String(mobile || '')),
-      joinedDate: new Date().toISOString().slice(0, 10),
-      basicSalary: round2(Number(basicSalary)),
-      hra: round2(Number(hra || 0)),
-      allowances: round2(Number(allowances || 0)),
-      pfDeduction: round2(Number(pfDeduction || 0)),
-      tdsDeduction: round2(Number(tdsDeduction || 0)),
-      advanceBalance: 0,
-      photoUrl: cleanPhotoUrl,
-      photoStoragePath: typeof photoStoragePath === 'string' ? sanitizeText(photoStoragePath).slice(0, 300) : undefined,
-      status: 'Active' as const,
-    };
-    finance.employees.push(emp);
-    return ok(res, emp, `Employee ${emp.fullName} added to Payroll Master.`, 201);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'finance:employees:create',
+        actorUserId: actor.userId,
+        lockKey: 'finance:employees:create',
+        run: async () => {
+          const cleanMob = sanitizeText(String(mobile || ''));
+          if (cleanMob && finance.employees.some((e) => e.mobile === cleanMob && e.status === 'Active')) {
+            throw new FirestorePersistenceError(`Employee with mobile ${cleanMob} already exists.`, 409, 'DUPLICATE_EMPLOYEE');
+          }
+          const emp = {
+            empId: finance.nextCode('EMP'),
+            userId: null,
+            fullName: sanitizeText(String(fullName)),
+            designation: sanitizeText(String(designation)),
+            department: sanitizeText(String(department || 'Operations')),
+            mobile: cleanMob,
+            joinedDate: new Date().toISOString().slice(0, 10),
+            basicSalary: round2(Number(basicSalary)),
+            hra: round2(Number(hra || 0)),
+            allowances: round2(Number(allowances || 0)),
+            pfDeduction: round2(Number(pfDeduction || 0)),
+            tdsDeduction: round2(Number(tdsDeduction || 0)),
+            advanceBalance: 0,
+            photoUrl: cleanPhotoUrl,
+            photoStoragePath: typeof photoStoragePath === 'string' ? sanitizeText(photoStoragePath).slice(0, 300) : undefined,
+            status: 'Active' as const,
+          };
+          finance.employees.push(emp);
+          await commitRecordRevision({
+            req,
+            collection: 'employees',
+            docId: emp.empId,
+            record: emp as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          return emp;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, `Employee ${result.fullName} already added (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Employee ${result.fullName} added to Payroll Master.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Unable to add employee.', 422);
+    }
   });
 
-  app.patch('/api/v1/employees/:empId', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/v1/employees/:empId', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
       ['employees', 'EDIT'],
       ['users', 'EDIT'],
@@ -871,23 +1009,39 @@ export function registerFinanceRoutes(
     if (!actor) return;
     const emp = finance.employees.find((e) => e.empId === req.params.empId);
     if (!emp) return fail(res, 'Employee not found.', 404);
-    const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
-    if (typeof photoUrl === 'string' && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim())) {
-      emp.photoUrl = photoUrl.trim().slice(0, 1000);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
+      if (typeof photoUrl === 'string' && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim())) {
+        emp.photoUrl = photoUrl.trim().slice(0, 1000);
+      }
+      if (typeof photoStoragePath === 'string' && photoStoragePath.trim()) {
+        emp.photoStoragePath = sanitizeText(photoStoragePath).slice(0, 300);
+      }
+      if (status && ['Active', 'On Leave', 'Inactive'].includes(String(status))) {
+        emp.status = status;
+      }
+      if (typeof designation === 'string' && designation.trim()) {
+        emp.designation = sanitizeText(designation);
+      }
+      if (typeof department === 'string' && department.trim()) {
+        emp.department = sanitizeText(department);
+      }
+      await commitRecordRevision({
+        req,
+        collection: 'employees',
+        docId: emp.empId,
+        record: emp as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
+      return ok(res, emp, `Employee ${emp.empId} updated.`);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Employee update failed.', 422);
     }
-    if (typeof photoStoragePath === 'string' && photoStoragePath.trim()) {
-      emp.photoStoragePath = sanitizeText(photoStoragePath).slice(0, 300);
-    }
-    if (status && ['Active', 'On Leave', 'Inactive'].includes(String(status))) {
-      emp.status = status;
-    }
-    if (typeof designation === 'string' && designation.trim()) {
-      emp.designation = sanitizeText(designation);
-    }
-    if (typeof department === 'string' && department.trim()) {
-      emp.department = sanitizeText(department);
-    }
-    return ok(res, emp, `Employee ${emp.empId} updated.`);
   });
 
   app.get('/api/v1/attendance', requireAuth, (req: AuthedRequest, res) => {
@@ -903,7 +1057,7 @@ export function registerFinanceRoutes(
     return ok(res, sorted);
   });
 
-  app.post('/api/v1/attendance', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/v1/attendance', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
       ['employees', 'EDIT'],
       ['daily_cash', 'ADD'],
@@ -917,34 +1071,65 @@ export function registerFinanceRoutes(
     }
     const validStatuses = ['Present', 'Absent', 'Half-Day', 'Leave', 'Holiday'] as const;
     const status = validStatuses.includes(b.status) ? b.status : 'Present';
-    const emp = finance.employees.find((e) => e.empId === empId);
     const attendanceId = `${datePart}_${empId}`;
-    const now = new Date().toISOString();
-    const existingIdx = finance.attendanceRecords.findIndex((r) => r.attendanceId === attendanceId);
-    const existing = existingIdx >= 0 ? finance.attendanceRecords[existingIdx] : undefined;
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:attendance:${attendanceId}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:attendance:${attendanceId}`,
+        run: async () => {
+          const emp = finance.employees.find((e) => e.empId === empId);
+          const now = new Date().toISOString();
+          const existingIdx = finance.attendanceRecords.findIndex((r) => r.attendanceId === attendanceId);
+          const existing = existingIdx >= 0 ? finance.attendanceRecords[existingIdx] : undefined;
 
-    const record = {
-      attendanceId,
-      date: datePart,
-      empId,
-      employeeName: sanitizeText(String(emp?.fullName || b.employeeName || empId)),
-      department: sanitizeText(String(emp?.department || b.department || 'Operations')),
-      checkInTime: String(existing?.checkInTime || b.checkInTime || now),
-      checkOutTime: typeof b.checkOutTime === 'string' ? b.checkOutTime : existing?.checkOutTime,
-      status,
-      remarks: typeof b.remarks === 'string' ? sanitizeText(b.remarks) : existing?.remarks,
-      markedBy: actor.userId,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    };
+          const record = {
+            ...(existing ?? {}),
+            attendanceId,
+            date: datePart,
+            empId,
+            employeeName: sanitizeText(String(emp?.fullName || b.employeeName || empId)),
+            department: sanitizeText(String(emp?.department || b.department || 'Operations')),
+            checkInTime: String(existing?.checkInTime || b.checkInTime || now),
+            checkOutTime: typeof b.checkOutTime === 'string' ? b.checkOutTime : existing?.checkOutTime,
+            status,
+            remarks: typeof b.remarks === 'string' ? sanitizeText(b.remarks) : existing?.remarks,
+            markedBy: actor.userId,
+            createdAt: existing?.createdAt || now,
+            updatedAt: now,
+          };
 
-    if (existingIdx >= 0) {
-      finance.attendanceRecords[existingIdx] = record;
-    } else {
-      finance.attendanceRecords.unshift(record);
+          if (existingIdx >= 0) {
+            finance.attendanceRecords[existingIdx] = record;
+          } else {
+            finance.attendanceRecords.unshift(record);
+          }
+
+          await commitRecordRevision({
+            req,
+            collection: 'attendance',
+            docId: attendanceId,
+            record: record as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: Boolean(existing),
+          });
+          return { record, wasExisting: Boolean(existing) };
+        },
+      });
+      if (duplicate) {
+        return ok(res, result.record, `Attendance saved (${result.record.employeeName}: ${status}) (idempotent replay).`, 200);
+      }
+      return ok(res, result.record, `Attendance saved (${result.record.employeeName}: ${status}).`, result.wasExisting ? 200 : 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Attendance save failed.', 422);
     }
-
-    return ok(res, record, `Attendance saved (${record.employeeName}: ${status}).`, existing ? 200 : 201);
   });
 
   app.post('/api/finance/payroll/run', requireAuth, async (req: AuthedRequest, res) => {
@@ -954,12 +1139,6 @@ export function registerFinanceRoutes(
       return fail(res, 'Forbidden: finance_engine.FINANCIAL permission required.', 403);
     }
     const monthCode = String(req.body?.monthCode || new Date().toISOString().slice(0, 7));
-    if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
-      return fail(res, `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`, 400);
-    }
-
-    const activeEmps = finance.employees.filter((e) => e.status === 'Active');
-    if (activeEmps.length === 0) return fail(res, 'No active employees.', 400);
 
     const finSnap = structuredClone(finance.exportSnapshot());
     try {
@@ -968,7 +1147,19 @@ export function registerFinanceRoutes(
         res,
         scope: `finance:payroll:run:${monthCode}`,
         actorUserId: actor.userId,
+        lockKey: `finance:payroll:run:${monthCode}`,
         run: async () => {
+          if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
+            throw new FirestorePersistenceError(
+              `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`,
+              409,
+              'DUPLICATE_PAYROLL_RUN'
+            );
+          }
+          const activeEmps = finance.employees.filter((e) => e.status === 'Active');
+          if (activeEmps.length === 0) {
+            throw new Error('No active employees.');
+          }
           let grossTotal = 0;
           let totalDeductions = 0;
           let netPayableTotal = 0;
@@ -1018,6 +1209,14 @@ export function registerFinanceRoutes(
             slips,
           };
           finance.payrollRuns.unshift(run);
+          await commitRecordRevision({
+            req,
+            collection: 'financeVouchers',
+            docId: v.voucherNo,
+            record: v as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
           await commitRecordRevision({
             req,
             collection: 'payrollRuns',
@@ -1080,7 +1279,7 @@ export function registerFinanceRoutes(
     return ok(res, { inventory: items, movements: finance.inventoryMovements });
   });
 
-  app.post('/api/v1/products', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/v1/products', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'products', 'ADD');
     if (!actor) return;
 
@@ -1089,62 +1288,101 @@ export function registerFinanceRoutes(
     if (!cleanSku || !name || Number(sellingPrice || 0) <= 0) {
       return fail(res, 'SKU, product name, and positive selling price are required.', 422);
     }
-    if (finance.products.some((p) => p.sku === cleanSku)) {
-      return fail(res, `SKU ${cleanSku} already exists.`, 409);
-    }
 
-    const qty = Math.max(0, Math.floor(Number(initialQty || 0)));
-    const cost = round2(Math.max(0, Number(initialUnitCost || 0)));
-    const prod = {
-      sku: cleanSku,
-      name: sanitizeText(String(name)),
-      category: sanitizeText(String(category || 'Hardware & Accessories')),
-      hsnSac: sanitizeText(String(hsnSac || '8471')),
-      gstRatePct: Number(gstRatePct ?? 18),
-      valuationMethod: (valuationMethod === 'WAC' ? 'WAC' : 'FIFO') as 'FIFO' | 'WAC',
-      sellingPrice: round2(Number(sellingPrice)),
-      reorderLevel: 5,
-      warehouseLocation: 'Main Store',
-      batches: qty > 0 ? [{ batchId: finance.nextCode('BAT'), receivedDate: new Date().toISOString().slice(0, 10), qtyRemaining: qty, unitCost: cost }] : [],
-      status: 'active' as const,
-    };
-    finance.products.unshift(prod);
-
-    if (qty > 0 && cost > 0) {
-      const invTotal = round2(qty * cost);
-      const v = finance.postSystemVoucher({
-        entityCode: 'ENT-MAIN',
-        costCenter: 'POS_INVENTORY',
-        voucherDate: new Date().toISOString().slice(0, 10),
-        voucherType: 'Purchase',
-        referenceType: 'INVENTORY_PURCHASE',
-        referenceId: prod.sku,
-        narration: `Initial Stock Receipt: ${qty} x ${prod.name} @ ₹${cost}`,
-        createdBy: actor.userId,
-        approvedBy: actor.userId,
-        lines: [
-          { accountCode: '1200', debitAmount: invTotal, creditAmount: 0, description: `Stock added (${prod.sku})` },
-          { accountCode: '1010', debitAmount: 0, creditAmount: invTotal, description: `Paid for stock (${prod.sku})` },
-        ],
-      });
-      finance.inventoryMovements.unshift({
-        movementId: finance.nextCode('MOV'),
-        sku: prod.sku,
-        productName: prod.name,
-        movementType: 'PURCHASE_IN',
-        quantity: qty,
-        unitCost: cost,
-        cogsTotal: invTotal,
-        saleTotal: 0,
-        gstAmount: 0,
-        voucherNo: v.voucherNo,
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:products:create:${cleanSku}`,
         actorUserId: actor.userId,
-        recordedAt: new Date().toISOString(),
-        notes: 'Initial catalog stock layer',
-      });
-    }
+        lockKey: `finance:inventory:${cleanSku}`,
+        run: async () => {
+          if (finance.products.some((p) => p.sku === cleanSku)) {
+            throw new FirestorePersistenceError(`SKU ${cleanSku} already exists.`, 409, 'DUPLICATE_PRODUCT_SKU');
+          }
 
-    return ok(res, prod, `Product ${prod.sku} created.`, 201);
+          const qty = Math.max(0, Math.floor(Number(initialQty || 0)));
+          const cost = round2(Math.max(0, Number(initialUnitCost || 0)));
+          const prod = {
+            sku: cleanSku,
+            name: sanitizeText(String(name)),
+            category: sanitizeText(String(category || 'Hardware & Accessories')),
+            hsnSac: sanitizeText(String(hsnSac || '8471')),
+            gstRatePct: Number(gstRatePct ?? 18),
+            valuationMethod: (valuationMethod === 'WAC' ? 'WAC' : 'FIFO') as 'FIFO' | 'WAC',
+            sellingPrice: round2(Number(sellingPrice)),
+            reorderLevel: 5,
+            warehouseLocation: 'Main Store',
+            batches: qty > 0 ? [{ batchId: finance.nextCode('BAT'), receivedDate: new Date().toISOString().slice(0, 10), qtyRemaining: qty, unitCost: cost }] : [],
+            status: 'active' as const,
+          };
+          finance.products.unshift(prod);
+
+          if (qty > 0 && cost > 0) {
+            const invTotal = round2(qty * cost);
+            const v = finance.postSystemVoucher({
+              entityCode: 'ENT-MAIN',
+              costCenter: 'POS_INVENTORY',
+              voucherDate: new Date().toISOString().slice(0, 10),
+              voucherType: 'Purchase',
+              referenceType: 'INVENTORY_PURCHASE',
+              referenceId: prod.sku,
+              narration: `Initial Stock Receipt: ${qty} x ${prod.name} @ ₹${cost}`,
+              createdBy: actor.userId,
+              approvedBy: actor.userId,
+              lines: [
+                { accountCode: '1200', debitAmount: invTotal, creditAmount: 0, description: `Stock added (${prod.sku})` },
+                { accountCode: '1010', debitAmount: 0, creditAmount: invTotal, description: `Paid for stock (${prod.sku})` },
+              ],
+            });
+            finance.inventoryMovements.unshift({
+              movementId: finance.nextCode('MOV'),
+              sku: prod.sku,
+              productName: prod.name,
+              movementType: 'PURCHASE_IN',
+              quantity: qty,
+              unitCost: cost,
+              cogsTotal: invTotal,
+              saleTotal: 0,
+              gstAmount: 0,
+              voucherNo: v.voucherNo,
+              actorUserId: actor.userId,
+              recordedAt: new Date().toISOString(),
+              notes: 'Initial catalog stock layer',
+            });
+            await commitRecordRevision({
+              req,
+              collection: 'financeVouchers',
+              docId: v.voucherNo,
+              record: v as unknown as Record<string, unknown>,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false,
+            });
+          }
+
+          await commitRecordRevision({
+            req,
+            collection: 'products',
+            docId: prod.sku,
+            record: prod as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          return prod;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, `Product ${result.sku} already created (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Product ${result.sku} created.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Unable to create product.', 422);
+    }
   });
 
   app.post('/api/v1/inventory/purchase', requireAuth, async (req: AuthedRequest, res) => {
@@ -1164,6 +1402,7 @@ export function registerFinanceRoutes(
         res,
         scope: `finance:inventory:purchase:${prod.sku}`,
         actorUserId: actor.userId,
+        lockKey: `finance:inventory:${prod.sku}`,
         run: async () => {
           const totalCost = round2(qty * cost);
           const creditAcc = paymentAccount === '2001' ? '2001' : paymentAccount === '1001' ? '1001' : '1010';
@@ -1206,6 +1445,14 @@ export function registerFinanceRoutes(
           finance.inventoryMovements.unshift(mov);
           await commitRecordRevision({
             req,
+            collection: 'financeVouchers',
+            docId: v.voucherNo,
+            record: v as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          await commitRecordRevision({
+            req,
             collection: 'products',
             docId: prod.sku,
             record: prod as unknown as Record<string, unknown>,
@@ -1246,6 +1493,7 @@ export function registerFinanceRoutes(
         res,
         scope: `finance:inventory:pos-sale:${prod.sku}`,
         actorUserId: actor.userId,
+        lockKey: `finance:inventory:${prod.sku}`,
         run: async () => {
           const { cogsTotal, unitCogsAvg } = calculateInventorySaleCogs(prod, qty, true);
           const baseRevenue = round2(prod.sellingPrice * qty);
@@ -1310,6 +1558,14 @@ export function registerFinanceRoutes(
             });
           }
           finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: 'financeVouchers',
+            docId: v.voucherNo,
+            record: v as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
           await commitRecordRevision({
             req,
             collection: 'products',

@@ -4,17 +4,18 @@ import {
   doc,
   getDocFromServer,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
   Unsubscribe,
 } from 'firebase/firestore';
 import {
+  assertTransactionDocNotStale,
   db,
   extractFriendlyErrorMessage,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
   withStandardCloudFields,
 } from './firebase';
@@ -80,37 +81,47 @@ export async function saveFinanceRecordToFirestore<T extends Record<string, unkn
   const docId = sanitizeDocId(docIdRaw, 'FIN');
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const ref = doc(db, colName, docId);
+    const firestoreDb = db;
+    const path = `${colName}/${docId}`;
+    const ref = doc(firestoreDb, colName, docId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const status = String(data.status || statusFallback).slice(0, 64) || 'Active';
-      const payload = withStandardCloudFields(
-        stripUndefinedDeep({
-          ...data,
-          docId,
-          status,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        {
-          recordId: docId,
-          authUserUid: authUser.uid,
-          status,
-          existingData,
-        }
-      );
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          data.updatedAt
+        );
+        const status = String(data.status || statusFallback).slice(0, 64) || 'Active';
+        const payload = withStandardCloudFields(
+          stripUndefinedDeep({
+            ...data,
+            docId,
+            status,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          {
+            recordId: docId,
+            authUserUid: authUser.uid,
+            status,
+            existingData,
+          }
+        );
 
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
-        throw new Error(`[unavailable] ${colName}/${docId} write could not be verified on Firestore server.`);
+        throw new Error(`[unavailable] ${path} write could not be verified on Firestore server.`);
       }
       const vData = verified.data() as Record<string, unknown>;
+      const updatedAtIso = timestampToIso(vData.updatedAt);
+      recordCloudDocTimestamp(path, vData.updatedAt ?? updatedAtIso);
       return {
         ...data,
         ...vData,
@@ -118,10 +129,10 @@ export async function saveFinanceRecordToFirestore<T extends Record<string, unkn
         recordId: String(vData.recordId || verified.id),
         businessId: String(vData.businessId || 'MUN_COMPUTER_MAIN'),
         createdAt: timestampToIso(vData.createdAt),
-        updatedAt: timestampToIso(vData.updatedAt),
+        updatedAt: updatedAtIso,
       } as T & { docId: string; recordId: string; businessId: string };
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `${colName}/${docId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -162,11 +173,14 @@ export function subscribeFinanceCollectionFromFirestore<T extends Record<string,
       recordCloudSyncSuccess();
       const items = snap.docs.map((d) => {
         const data = d.data() as Record<string, unknown>;
+        const resolvedId = String(data.docId || d.id);
+        const updatedAtIso = timestampToIso(data.updatedAt);
+        recordCloudDocTimestamp(`${colName}/${resolvedId}`, data.updatedAt ?? updatedAtIso);
         return {
           ...data,
-          docId: String(data.docId || d.id),
+          docId: resolvedId,
           createdAt: timestampToIso(data.createdAt),
-          updatedAt: timestampToIso(data.updatedAt),
+          updatedAt: updatedAtIso,
         } as unknown as T;
       });
       reportModuleSyncState(`finance:${collectionKey}`, {

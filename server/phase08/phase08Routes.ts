@@ -417,7 +417,7 @@ export function registerPhase08Routes(
     let revokedCount = 0;
     for (const [tokenHashKey, s] of securityStore.sessions.entries()) {
       if (s.userId === device.userId && s.deviceId === device.deviceId && s.status === 'ACTIVE') {
-        revokeSessionEntry(tokenHashKey, s);
+        markSessionRevokedLocal(tokenHashKey, s);
         revokedCount += 1;
       }
     }
@@ -459,7 +459,7 @@ export function registerPhase08Routes(
     let revokedSessions = 0;
     for (const [tokenHashKey, s] of securityStore.sessions.entries()) {
       if (s.userId === device.userId && s.deviceId === device.deviceId && s.status === 'ACTIVE') {
-        revokeSessionEntry(tokenHashKey, s);
+        markSessionRevokedLocal(tokenHashKey, s);
         revokedSessions += 1;
       }
     }

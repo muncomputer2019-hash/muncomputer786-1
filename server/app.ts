@@ -450,6 +450,17 @@ export function createApp(
         flushed = true;
         const okResponse = res.statusCode < 400;
         if (!okResponse) {
+          const locals = res.locals as { onFirestoreRollback?: Array<() => Promise<void>> };
+          if (Array.isArray(locals.onFirestoreRollback) && locals.onFirestoreRollback.length > 0) {
+            void (async () => {
+              for (const hook of locals.onFirestoreRollback!) {
+                await hook().catch(() => {});
+              }
+              applyHeaders();
+              sendFn();
+            })();
+            return res;
+          }
           applyHeaders();
           return sendFn();
         }
@@ -472,7 +483,12 @@ export function createApp(
             onFirestoreRollback?: Array<() => Promise<void>>;
           };
           try {
-            await Promise.all(domains.map((dom) => commitDomainToFirestore(dom, storeBundle)));
+            const commitDomains = domains.filter(
+              (dom) => dom === 'security' || coldHydrationStatus === 'ready'
+            );
+            await Promise.all(
+              commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
+            );
             if (Array.isArray(locals.onFirestoreCommit)) {
               for (const hook of locals.onFirestoreCommit) {
                 await hook();
@@ -3605,7 +3621,14 @@ export function createApp(
         : 'Internal API server error.';
     console.error(`[API Error] ${req.method} ${req.originalUrl} (${status}): ${safeMsg}`);
     if (res.headersSent) return;
-    return apiError(res, status === 400 ? 'Invalid request payload.' : safeMsg, status);
+    const errCode =
+      err instanceof FirestorePersistenceError ? err.code : undefined;
+    return apiError(
+      res,
+      status === 400 ? 'Invalid request payload.' : safeMsg,
+      status,
+      errCode ? { code: [errCode] } : undefined
+    );
   });
 
   return app;

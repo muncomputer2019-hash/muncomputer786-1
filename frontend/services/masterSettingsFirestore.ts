@@ -4,9 +4,8 @@ import {
   doc,
   getDocFromServer,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
   Unsubscribe,
 } from 'firebase/firestore';
 import type {
@@ -18,11 +17,13 @@ import type {
   UploadedDocumentItem,
 } from '../modules/types';
 import {
+  assertTransactionDocNotStale,
   db,
   extractFriendlyErrorMessage,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
   withStandardCloudFields,
 } from './firebase';
@@ -90,38 +91,47 @@ async function saveMasterCollectionDoc<T extends Record<string, unknown>>(
   statusFallback: string
 ): Promise<T> {
   const docId = sanitizeId(docIdRaw, 'MST');
+  const path = `${collectionName}/${docId}`;
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const ref = doc(db, collectionName, docId);
+    const firestoreDb = db;
+    const ref = doc(firestoreDb, collectionName, docId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const status = String(data.status || statusFallback).slice(0, 64) || statusFallback;
-      const payload = withStandardCloudFields(
-        stripUndefinedDeep({
-          ...data,
-          status,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        {
-          recordId: docId,
-          authUserUid: authUser.uid,
-          status,
-          existingData,
-        }
-      );
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          data.updatedAt
+        );
+        const status = String(data.status || statusFallback).slice(0, 64) || statusFallback;
+        const payload = withStandardCloudFields(
+          stripUndefinedDeep({
+            ...data,
+            status,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          {
+            recordId: docId,
+            authUserUid: authUser.uid,
+            status,
+            existingData,
+          }
+        );
 
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
-        throw new Error(`[unavailable] ${collectionName}/${docId} could not be verified on Firestore server.`);
+        throw new Error(`[unavailable] ${path} could not be verified on Firestore server.`);
       }
       const vData = verified.data() as Record<string, unknown>;
+      recordCloudDocTimestamp(path, vData.updatedAt);
       return {
         ...data,
         ...vData,
@@ -129,7 +139,7 @@ async function saveMasterCollectionDoc<T extends Record<string, unknown>>(
         updatedAt: timestampToIso(vData.updatedAt),
       } as T;
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `${collectionName}/${docId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -358,40 +368,44 @@ export async function saveIntegrationsMetadataToFirestore(
   const safeConfig = sanitizeNonSecretIntegrationsConfig(stripUndefinedDeep(integrationsConfig));
   await runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const docRef = doc(db, 'settings', 'integrationsConfig');
+    const firestoreDb = db;
+    const path = 'settings/integrationsConfig';
+    const docRef = doc(firestoreDb, 'settings', 'integrationsConfig');
     try {
-      const existing = await getDocFromServer(docRef);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const prevConfig =
-        existingData?.integrationsConfig && typeof existingData.integrationsConfig === 'object'
-          ? (existingData.integrationsConfig as Record<string, unknown>)
-          : {};
-      const payload = withStandardCloudFields(
-        {
-          settingKey: 'integrationsConfig',
-          integrationsConfig: { ...prevConfig, ...safeConfig },
-          updatedByUid: authUser.uid,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: 'integrationsConfig',
-          authUserUid: authUser.uid,
-          status: 'Active',
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(tx, docRef, path);
+        const prevConfig =
+          existingData?.integrationsConfig && typeof existingData.integrationsConfig === 'object'
+            ? (existingData.integrationsConfig as Record<string, unknown>)
+            : {};
+        const payload = withStandardCloudFields(
+          {
+            settingKey: 'integrationsConfig',
+            integrationsConfig: { ...prevConfig, ...safeConfig },
+            updatedByUid: authUser.uid,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: 'integrationsConfig',
+            authUserUid: authUser.uid,
+            status: 'Active',
+            existingData,
+          }
+        );
+        if (exists) {
+          tx.update(docRef, payload);
+        } else {
+          tx.set(docRef, payload);
         }
-      );
-      if (existing.exists()) {
-        await updateDoc(docRef, payload);
-      } else {
-        await setDoc(docRef, payload);
-      }
+      });
       const verified = await getDocFromServer(docRef);
       if (!verified.exists()) {
         throw new Error('[unavailable] Integrations config could not be verified on Firestore server.');
       }
+      recordCloudDocTimestamp(path, (verified.data() as Record<string, unknown>).updatedAt);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'settings/integrationsConfig');
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -414,7 +428,11 @@ export function subscribeIntegrationsMetadataFromFirestore(
         onData(null);
         return;
       }
-      const raw = snap.data() as { integrationsConfig?: Record<string, Partial<ApiIntegrationItem>> };
+      const raw = snap.data() as {
+        integrationsConfig?: Record<string, Partial<ApiIntegrationItem>>;
+        updatedAt?: unknown;
+      };
+      recordCloudDocTimestamp('settings/integrationsConfig', raw.updatedAt);
       onData(raw.integrationsConfig ?? null);
     },
     (error) => {

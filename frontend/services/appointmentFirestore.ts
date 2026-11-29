@@ -2,16 +2,19 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocFromServer,
   onSnapshot,
-  setDoc,
+  runTransaction,
   Unsubscribe,
 } from 'firebase/firestore';
 import { AppointmentRecord } from '../modules/types';
 import {
+  assertTransactionDocNotStale,
   db,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
 } from './firebase';
 import {
@@ -50,6 +53,8 @@ function docToAppointmentRecord(docId: string, d: Record<string, unknown>): Appo
   const mobile = String(d.mobile || '').trim();
   if (!appointmentId || !appointmentDate || !slotStartTime || !mobile) return null;
   const nowIso = new Date().toISOString();
+  const updatedAtIso = timestampToIso(d.updatedAt, nowIso);
+  recordCloudDocTimestamp(`appointments/${appointmentId}`, d.updatedAt ?? updatedAtIso);
   return {
     ...(d as unknown as AppointmentRecord),
     appointmentId,
@@ -72,7 +77,7 @@ function docToAppointmentRecord(docId: string, d: Record<string, unknown>): Appo
     otpVerified: Boolean(d.otpVerified),
     createdBy: String(d.createdBy || 'SYSTEM'),
     createdAt: timestampToIso(d.createdAt, nowIso),
-    updatedAt: timestampToIso(d.updatedAt, nowIso),
+    updatedAt: updatedAtIso,
   };
 }
 
@@ -81,26 +86,50 @@ export async function saveAppointmentToFirestore(
 ): Promise<AppointmentRecord> {
   return runStrictCloudWriteWithRetry(
     async (user) => {
-      if (!db) throw new Error('Firestore not initialized');
+      if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
       if (!record?.appointmentId) {
-        throw new Error('appointmentId is required to save appointment to Firestore.');
+        throw new Error('[invalid-argument] appointmentId is required to save appointment to Firestore.');
       }
-      const docRef = doc(db, 'appointments', record.appointmentId);
+      const firestoreDb = db;
+      const path = `appointments/${record.appointmentId}`;
+      const docRef = doc(firestoreDb, 'appointments', record.appointmentId);
       const { trackingTokenHash: _omitHash, ...rawCopy } = record as AppointmentRecord & {
         trackingTokenHash?: unknown;
       };
-      const payload = stripUndefinedDeep({
-        ...rawCopy,
-        createdByUid: (record as AppointmentRecord & { createdByUid?: string }).createdByUid || user.uid,
-        createdAt: record.createdAt || new Date().toISOString(),
-        updatedAt: record.updatedAt || new Date().toISOString(),
-      });
+      const nowIso = new Date().toISOString();
       try {
-        await setDoc(docRef, payload, { merge: true });
+        await runTransaction(firestoreDb, async (tx) => {
+          const { exists, data: existingData } = await assertTransactionDocNotStale(
+            tx,
+            docRef,
+            path,
+            record.updatedAt
+          );
+          const payload = stripUndefinedDeep({
+            ...rawCopy,
+            createdByUid:
+              (typeof existingData?.createdByUid === 'string' && existingData.createdByUid) ||
+              (record as AppointmentRecord & { createdByUid?: string }).createdByUid ||
+              user.uid,
+            createdAt: existingData?.createdAt || record.createdAt || nowIso,
+            updatedAt: nowIso,
+          });
+          if (exists) {
+            tx.set(docRef, payload, { merge: true });
+          } else {
+            tx.set(docRef, payload);
+          }
+        });
+        const verified = await getDocFromServer(docRef);
+        if (!verified.exists()) {
+          throw new Error(
+            `[unavailable] Appointment (${record.appointmentId}) could not be verified on Firestore server.`
+          );
+        }
+        return docToAppointmentRecord(verified.id, verified.data() as Record<string, unknown>) || record;
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `appointments/${record.appointmentId}`);
+        handleFirestoreError(err, OperationType.WRITE, path);
       }
-      return record;
     }
   );
 }

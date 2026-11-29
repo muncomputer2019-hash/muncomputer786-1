@@ -235,6 +235,32 @@ function reconstructShardedBundle(
 // are transmitted to Firestore on domain commits, eliminating redundant writes and avoiding 900 KB snapshots.
 const committedDocHashes = new WeakMap<object, Map<string, string>>();
 const committedCollectionIds = new WeakMap<object, Map<string, Set<string>>>();
+const hydratedAnchors = new WeakSet<object>();
+const activeOperationLocks = new Map<string, Promise<unknown>>();
+
+export async function withOperationLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const cleanLock = sanitizeKey(lockKey || 'global');
+  const prev = activeOperationLocks.get(cleanLock) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate, () => gate);
+  activeOperationLocks.set(cleanLock, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (activeOperationLocks.get(cleanLock) === chained) {
+      activeOperationLocks.delete(cleanLock);
+    }
+  }
+}
+
+export function isStoreHydratedFromCloud(anchor: object): boolean {
+  return hydratedAnchors.has(anchor);
+}
 
 function getHashMap(anchor: object): Map<string, string> {
   let map = committedDocHashes.get(anchor);
@@ -318,10 +344,18 @@ export async function upsertEntityWithRevision<T extends Record<string, unknown>
   }) as Record<string, unknown>;
 
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    const existingRev = Number((cleanPayload._rev as number | undefined) || 0);
+    if (opts?.expectedRev !== undefined && existingRev > 0 && existingRev !== opts.expectedRev) {
+      throw new FirestorePersistenceError(
+        `Concurrency conflict on ${collection}/${cleanId}: expected revision ${opts.expectedRev}, current revision is ${existingRev}.`,
+        409,
+        'REVISION_CONFLICT'
+      );
+    }
     const nextRev =
       typeof opts?.expectedRev === 'number'
         ? opts.expectedRev + 1
-        : Math.max(1, Number((cleanPayload._rev as number | undefined) || 0) + 1);
+        : Math.max(1, existingRev + 1);
     return {
       ...(cleanPayload as T),
       _rev: nextRev,
@@ -378,6 +412,15 @@ export async function upsertEntityWithRevision<T extends Record<string, unknown>
   };
 }
 
+interface IdempotencyEntry<TResult = unknown> {
+  status: 'IN_PROGRESS' | 'COMMITTED';
+  result?: TResult;
+  updatedAtMs: number;
+}
+
+const IN_PROGRESS_STALE_MS = 120_000;
+const claimInMemCache = new Map<string, IdempotencyEntry>();
+
 export async function claimIdempotencyKey<TResult = Record<string, unknown>>(
   scope: string,
   idempotencyKey: string,
@@ -391,8 +434,35 @@ export async function claimIdempotencyKey<TResult = Record<string, unknown>>(
   }
 
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
-    const result = await produce();
-    return { duplicate: false, result };
+    const existing = claimInMemCache.get(cleanKey) as IdempotencyEntry<TResult> | undefined;
+    if (existing) {
+      if (existing.status === 'COMMITTED' && existing.result !== undefined) {
+        return { duplicate: true, result: structuredClone(existing.result) };
+      }
+      if (
+        existing.status === 'IN_PROGRESS' &&
+        Date.now() - existing.updatedAtMs < IN_PROGRESS_STALE_MS
+      ) {
+        throw new FirestorePersistenceError(
+          `Duplicate concurrent request detected for idempotency key (${scope}).`,
+          409,
+          'DUPLICATE_IDEMPOTENT_REQUEST'
+        );
+      }
+    }
+    claimInMemCache.set(cleanKey, { status: 'IN_PROGRESS', updatedAtMs: Date.now() });
+    try {
+      const result = await produce();
+      claimInMemCache.set(cleanKey, {
+        status: 'COMMITTED',
+        result: structuredClone(result),
+        updatedAtMs: Date.now(),
+      });
+      return { duplicate: false, result };
+    } catch (err) {
+      claimInMemCache.delete(cleanKey);
+      throw err;
+    }
   }
 
   const firestore = await requireAdminFirestore(`idempotencyKeys/${cleanKey}`);
@@ -403,12 +473,18 @@ export async function claimIdempotencyKey<TResult = Record<string, unknown>>(
     await firestore.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (snap.exists) {
-        const data = snap.data() as { status?: string; resultSnapshot?: TResult } | undefined;
+        const data = snap.data() as {
+          status?: string;
+          resultSnapshot?: TResult;
+          updatedAt?: string;
+        } | undefined;
         if (data?.status === 'COMMITTED' && data.resultSnapshot !== undefined) {
           existingResult = data.resultSnapshot;
           return;
         }
-        if (data?.status === 'IN_PROGRESS') {
+        const updatedMs = data?.updatedAt ? Date.parse(data.updatedAt) : NaN;
+        const isStale = Number.isFinite(updatedMs) && Date.now() - updatedMs >= IN_PROGRESS_STALE_MS;
+        if (data?.status === 'IN_PROGRESS' && !isStale) {
           throw new FirestorePersistenceError(
             `Duplicate concurrent request detected for idempotency key (${scope}).`,
             409,
@@ -1177,28 +1253,32 @@ export async function commitDomainToFirestore(
     }
   }
 
-  // Detect hard-deletes in exclusive uncapped collections for this domain
+  // Detect hard-deletes ONLY after full cloud hydration has completed on this StoreBundle
+  // so an incomplete or unhydrated instance never deletes existing cloud documents.
+  const isHydrated = hydratedAnchors.has(stores);
   const activeDomains: Array<Exclude<RepoDomain, 'all'>> =
     domain === 'all'
       ? (Object.keys(DOMAIN_SYNCED_COLLECTIONS) as Array<Exclude<RepoDomain, 'all'>>)
       : [domain];
   const deletedKeys: Array<{ col: string; id: string; key: string }> = [];
 
-  for (const dom of activeDomains) {
-    for (const col of DOMAIN_SYNCED_COLLECTIONS[dom] ?? []) {
-      const prevSet = colIdMap.get(col);
-      if (!prevSet) continue;
-      const curSet = currentIdsByCol.get(col) ?? new Set<string>();
-      for (const prevId of prevSet) {
-        if (!curSet.has(prevId)) {
-          changedOps.push({ collection: col, id: prevId, delete: true });
-          deletedKeys.push({ col, id: prevId, key: makeDocKey(col, prevId) });
+  if (isHydrated) {
+    for (const dom of activeDomains) {
+      for (const col of DOMAIN_SYNCED_COLLECTIONS[dom] ?? []) {
+        const prevSet = colIdMap.get(col);
+        if (!prevSet) continue;
+        const curSet = currentIdsByCol.get(col) ?? new Set<string>();
+        for (const prevId of prevSet) {
+          if (!curSet.has(prevId)) {
+            changedOps.push({ collection: col, id: prevId, delete: true });
+            deletedKeys.push({ col, id: prevId, key: makeDocKey(col, prevId) });
+          }
         }
       }
     }
   }
-  // Scoped cleanup for shared collections
-  if (domain === 'all' || domain === 'erp') {
+  // Scoped cleanup for shared collections (also gated on full hydration)
+  if (isHydrated && (domain === 'all' || domain === 'erp')) {
     const prevCusts = colIdMap.get('erp_customers');
     const curCusts = currentIdsByCol.get('erp_customers') ?? new Set<string>();
     if (prevCusts) {
@@ -1210,7 +1290,7 @@ export async function commitDomainToFirestore(
       }
     }
   }
-  if (domain === 'all' || domain === 'csc') {
+  if (isHydrated && (domain === 'all' || domain === 'csc')) {
     const prevSlabs = colIdMap.get('pvcSlabs');
     const curSlabs = currentIdsByCol.get('pvcSlabs') ?? new Set<string>();
     if (prevSlabs) {
@@ -1222,7 +1302,7 @@ export async function commitDomainToFirestore(
       }
     }
   }
-  if (domain === 'all' || domain === 'finance') {
+  if (isHydrated && (domain === 'all' || domain === 'finance')) {
     const prevAccts = colIdMap.get('financeAccounts');
     const curAccts = currentIdsByCol.get('financeAccounts') ?? new Set<string>();
     if (prevAccts) {
@@ -1312,6 +1392,8 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
 
   const hashMap = getHashMap(stores);
   const colIdMap = getCollectionIdMap(stores);
+  const stagedHashes = new Map<string, string>();
+  const stagedColIds = new Map<string, Set<string>>();
   let hydratedAny = false;
 
   const failedCols: Array<{ col: string; message: string }> = [];
@@ -1320,8 +1402,8 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
       const docs = await readCollectionDocs(firestore, col);
       for (const d of docs) {
         const cleanId = sanitizeKey(d.id);
-        hashMap.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
-        recordCommittedId(colIdMap, col, cleanId);
+        stagedHashes.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+        recordCommittedId(stagedColIds, col, cleanId);
       }
       if (docs.length > 0) hydratedAny = true;
       return docs;
@@ -1524,6 +1606,14 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
       'FIRESTORE_HYDRATION_FAILED'
     );
   }
+
+  for (const [k, h] of stagedHashes.entries()) {
+    hashMap.set(k, h);
+  }
+  for (const [col, ids] of stagedColIds.entries()) {
+    colIdMap.set(col, ids);
+  }
+  hydratedAnchors.add(stores);
 
   const masterMap = new Map(masterSettingsDocs.map((d) => [d.id, d.data]));
   const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
@@ -2033,7 +2123,7 @@ export function restoreDomainSnapshots(
     stores.phase03Store.hydrateIntegrationsSnapshot(snap.phase03Integrations);
   }
   if (snap.phase03DocSequence) {
-    stores.phase03Store.docSequence.hydrateState(snap.phase03DocSequence);
+    stores.phase03Store.docSequence.restoreState(snap.phase03DocSequence);
   }
   if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp);
   if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc);
@@ -2189,7 +2279,7 @@ export function resolveSseTopicsForDomains(domains: RepoDomain[]): string[] {
   return Array.from(topics);
 }
 
-const inMemIdempotencyCache = new WeakMap<object, Map<string, unknown>>();
+const inMemIdempotencyCache = new WeakMap<object, Map<string, IdempotencyEntry>>();
 
 export function extractIdempotencyKey(req: Request): string {
   const raw =
@@ -2222,17 +2312,26 @@ export async function commitRecordRevision<T extends Record<string, unknown>>(op
     typeof opts.record._rev === 'number' && Number.isFinite(opts.record._rev) && opts.record._rev > 0
       ? opts.record._rev
       : undefined;
+  if (explicitRev !== undefined && recordRev !== undefined && explicitRev !== recordRev) {
+    throw new FirestorePersistenceError(
+      `Concurrency conflict on ${opts.collection}/${opts.docId}: expected revision ${explicitRev}, current revision is ${recordRev}.`,
+      409,
+      'REVISION_CONFLICT'
+    );
+  }
   const expectedRev =
     explicitRev !== undefined
       ? explicitRev
       : opts.requireExpectedIfExisting !== false
         ? recordRev
         : undefined;
-  const saved = await upsertEntityWithRevision(opts.collection, opts.docId, opts.record, {
-    expectedRev,
-    actorUserId: opts.actorUserId,
-    strictRevision: expectedRev !== undefined,
-  });
+  const saved = await withOperationLock(`rev:${opts.collection}:${opts.docId}`, () =>
+    upsertEntityWithRevision(opts.collection, opts.docId, opts.record, {
+      expectedRev,
+      actorUserId: opts.actorUserId,
+      strictRevision: expectedRev !== undefined,
+    })
+  );
   Object.assign(opts.record, { _rev: saved._rev, updatedAt: saved.updatedAt });
   const bundle = opts.req.app?.locals?.storeBundle as StoreBundle | undefined;
   if (bundle) {
@@ -2246,44 +2345,35 @@ export async function executeIdempotentMutation<T>(opts: {
   res: Response;
   scope: string;
   actorUserId: string;
+  lockKey?: string;
+  fallbackIdempotencyKey?: string;
   run: () => T | Promise<T>;
 }): Promise<{ duplicate: boolean; result: T }> {
-  const rawKey = extractIdempotencyKey(opts.req);
-  if (!rawKey) {
-    const result = await opts.run();
-    return { duplicate: false, result };
-  }
+  const rawKey = extractIdempotencyKey(opts.req) || (opts.fallbackIdempotencyKey ? opts.fallbackIdempotencyKey.trim() : '');
 
-  const cleanKey = sanitizeKey(`${opts.scope}__${rawKey}`);
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
-    const anchor = (opts.req.app as object | undefined) ?? opts.req;
-    let map = inMemIdempotencyCache.get(anchor);
-    if (!map) {
-      map = new Map<string, unknown>();
-      inMemIdempotencyCache.set(anchor, map);
+  const executeUnlocked = async (): Promise<{ duplicate: boolean; result: T }> => {
+    if (!rawKey) {
+      const result = await opts.run();
+      return { duplicate: false, result };
     }
-    if (map.has(cleanKey)) {
-      return { duplicate: true, result: map.get(cleanKey) as T };
-    }
-    const result = await opts.run();
-    map.set(cleanKey, structuredClone(result));
-    return { duplicate: false, result };
-  }
 
-  const firestore = await requireAdminFirestore(`idempotencyKeys/${cleanKey}`);
-  const ref = firestore.collection('idempotencyKeys').doc(cleanKey);
-
-  let existingResult: T | null = null;
-  await assertRequiredAdminFirestoreWrite(`idempotencyKeys/check/${cleanKey}`, async () => {
-    await firestore.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
-      if (snap.exists) {
-        const data = snap.data() as { status?: string; resultSnapshot?: T } | undefined;
-        if (data?.status === 'COMMITTED' && data.resultSnapshot !== undefined) {
-          existingResult = data.resultSnapshot;
-          return;
+    const cleanKey = sanitizeKey(`${opts.scope}__${rawKey}`);
+    if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+      const anchor = (opts.req.app as object | undefined) ?? opts.req;
+      let map = inMemIdempotencyCache.get(anchor);
+      if (!map) {
+        map = new Map<string, IdempotencyEntry>();
+        inMemIdempotencyCache.set(anchor, map);
+      }
+      const existing = map.get(cleanKey) as IdempotencyEntry<T> | undefined;
+      if (existing) {
+        if (existing.status === 'COMMITTED' && existing.result !== undefined) {
+          return { duplicate: true, result: structuredClone(existing.result) };
         }
-        if (data?.status === 'IN_PROGRESS') {
+        if (
+          existing.status === 'IN_PROGRESS' &&
+          Date.now() - existing.updatedAtMs < IN_PROGRESS_STALE_MS
+        ) {
           throw new FirestorePersistenceError(
             `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
             409,
@@ -2291,58 +2381,107 @@ export async function executeIdempotentMutation<T>(opts: {
           );
         }
       }
-      tx.set(ref, {
-        key: cleanKey,
-        scope: opts.scope,
-        actorUserId: opts.actorUserId,
-        status: 'IN_PROGRESS',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
-    });
-  });
+      map.set(cleanKey, { status: 'IN_PROGRESS', updatedAtMs: Date.now() });
+      try {
+        const result = await opts.run();
+        map.set(cleanKey, {
+          status: 'COMMITTED',
+          result: structuredClone(result),
+          updatedAtMs: Date.now(),
+        });
+        return { duplicate: false, result };
+      } catch (err) {
+        map.delete(cleanKey);
+        throw err;
+      }
+    }
 
-  if (existingResult !== null) {
-    return { duplicate: true, result: existingResult };
-  }
+    const firestore = await requireAdminFirestore(`idempotencyKeys/${cleanKey}`);
+    const ref = firestore.collection('idempotencyKeys').doc(cleanKey);
 
-  let result: T;
-  try {
-    result = await opts.run();
-  } catch (err) {
-    await ref.delete().catch(() => {});
-    throw err;
-  }
-
-  const commitHook = async () => {
-    await assertRequiredAdminFirestoreWrite(`idempotencyKeys/commit/${cleanKey}`, () =>
-      ref.set(
-        stripUndefinedDeep({
+    let existingResult: T | null = null;
+    await assertRequiredAdminFirestoreWrite(`idempotencyKeys/check/${cleanKey}`, async () => {
+      await firestore.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists) {
+          const data = snap.data() as {
+            status?: string;
+            resultSnapshot?: T;
+            updatedAt?: string;
+          } | undefined;
+          if (data?.status === 'COMMITTED' && data.resultSnapshot !== undefined) {
+            existingResult = data.resultSnapshot;
+            return;
+          }
+          const updatedMs = data?.updatedAt ? Date.parse(data.updatedAt) : NaN;
+          const isStale = Number.isFinite(updatedMs) && Date.now() - updatedMs >= IN_PROGRESS_STALE_MS;
+          if (data?.status === 'IN_PROGRESS' && !isStale) {
+            throw new FirestorePersistenceError(
+              `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
+              409,
+              'DUPLICATE_IDEMPOTENT_REQUEST'
+            );
+          }
+        }
+        tx.set(ref, {
           key: cleanKey,
           scope: opts.scope,
           actorUserId: opts.actorUserId,
-          status: 'COMMITTED',
-          resultSnapshot: result,
+          status: 'IN_PROGRESS',
+          createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
-        }),
-        { merge: true }
-      )
-    );
-  };
-  const rollbackHook = async () => {
-    await ref.delete().catch(() => {});
+        });
+      });
+    });
+
+    if (existingResult !== null) {
+      return { duplicate: true, result: existingResult };
+    }
+
+    let result: T;
+    try {
+      result = await opts.run();
+    } catch (err) {
+      await ref.delete().catch(() => {});
+      throw err;
+    }
+
+    const commitHook = async () => {
+      await assertRequiredAdminFirestoreWrite(`idempotencyKeys/commit/${cleanKey}`, () =>
+        ref.set(
+          stripUndefinedDeep({
+            key: cleanKey,
+            scope: opts.scope,
+            actorUserId: opts.actorUserId,
+            status: 'COMMITTED',
+            resultSnapshot: result,
+            updatedAt: new Date().toISOString(),
+          }),
+          { merge: true }
+        )
+      );
+    };
+    const rollbackHook = async () => {
+      await ref.delete().catch(() => {});
+    };
+
+    const locals = opts.res.locals as {
+      onFirestoreCommit?: Array<() => Promise<void>>;
+      onFirestoreRollback?: Array<() => Promise<void>>;
+    };
+    locals.onFirestoreCommit = locals.onFirestoreCommit ?? [];
+    locals.onFirestoreCommit.push(commitHook);
+    locals.onFirestoreRollback = locals.onFirestoreRollback ?? [];
+    locals.onFirestoreRollback.push(rollbackHook);
+
+    return { duplicate: false, result };
   };
 
-  const locals = opts.res.locals as {
-    onFirestoreCommit?: Array<() => Promise<void>>;
-    onFirestoreRollback?: Array<() => Promise<void>>;
-  };
-  locals.onFirestoreCommit = locals.onFirestoreCommit ?? [];
-  locals.onFirestoreCommit.push(commitHook);
-  locals.onFirestoreRollback = locals.onFirestoreRollback ?? [];
-  locals.onFirestoreRollback.push(rollbackHook);
-
-  return { duplicate: false, result };
+  if (opts.lockKey) {
+    return withOperationLock(opts.lockKey, executeUnlocked);
+  }
+  return executeUnlocked();
 }
+
 
 

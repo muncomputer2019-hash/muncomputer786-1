@@ -3,17 +3,18 @@ import {
   doc,
   getDocFromServer,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
-  setDoc,
-  updateDoc,
   Unsubscribe,
 } from 'firebase/firestore';
 import {
+  assertTransactionDocNotStale,
   db,
   extractFriendlyErrorMessage,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
   withStandardCloudFields,
 } from './firebase';
@@ -133,6 +134,8 @@ function sanitizeId(val: unknown, prefix: string): string {
 
 export function mapFirestoreInvoiceDoc(docId: string, data: Record<string, unknown>): InvoiceDoc {
   const invoiceNo = String(data.invoiceNo || docId);
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`invoices/${invoiceNo}`, data.updatedAt ?? updatedAtIso);
   return {
     invoiceNo,
     applicationNo: String(data.applicationNo || ''),
@@ -162,60 +165,76 @@ export function mapFirestoreInvoiceDoc(docId: string, data: Record<string, unkno
     status: (data.status as InvoiceDoc['status']) || 'Unpaid',
     notes: typeof data.notes === 'string' ? data.notes : undefined,
     createdAt: timestampToIso(data.createdAt),
-    updatedAt: timestampToIso(data.updatedAt),
+    updatedAt: updatedAtIso,
   };
+}
+
+export function buildInvoiceFirestorePayload(
+  invoice: InvoiceDoc,
+  authUserUid: string,
+  existingData?: Record<string, unknown>
+): Record<string, unknown> {
+  const invoiceNo = sanitizeId(invoice.invoiceNo, 'INV');
+  const validStatus: InvoiceDoc['status'] = ['Paid', 'Partial', 'Unpaid', 'Cancelled'].includes(
+    invoice.status
+  )
+    ? invoice.status
+    : 'Unpaid';
+  return withStandardCloudFields(
+    {
+      invoiceNo,
+      applicationNo: sanitizeId(invoice.applicationNo, 'MCA'),
+      customerId: sanitizeId(invoice.customerId, 'MCC'),
+      customerName: boundStr(invoice.customerName || 'Customer', 120),
+      serviceId: sanitizeId(invoice.serviceId || 'SRV', 'SRV'),
+      serviceName: boundStr(invoice.serviceName || 'CSC Service', 160),
+      subtotal: Math.max(0, Number(invoice.subtotal ?? 0)),
+      discountType: invoice.discountType === 'PERCENT' ? 'PERCENT' : 'FLAT',
+      discountValue: Math.max(0, Number(invoice.discountValue ?? invoice.discountAmount ?? 0)),
+      discountAmount: Math.max(0, Number(invoice.discountAmount ?? 0)),
+      discountReason: boundStr(invoice.discountReason, 200),
+      taxAmount: Math.max(0, Number(invoice.taxAmount ?? 0)),
+      totalAmount: Math.max(0, Number(invoice.totalAmount ?? 0)),
+      paidAmount: Math.max(0, Number(invoice.paidAmount ?? 0)),
+      balanceDue: Math.max(0, Number(invoice.balanceDue ?? 0)),
+      issuedDate: boundStr(invoice.issuedDate || new Date().toISOString().slice(0, 10), 32),
+      dueDate: boundStr(invoice.dueDate, 32),
+      status: validStatus,
+      notes: boundStr(invoice.notes, 400),
+      createdAt: existingData?.createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    {
+      recordId: invoiceNo,
+      authUserUid,
+      status: validStatus,
+      existingData,
+    }
+  );
 }
 
 export async function saveInvoiceToFirestore(invoice: InvoiceDoc): Promise<InvoiceDoc> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const invoiceNo = sanitizeId(invoice.invoiceNo, 'INV');
-    const ref = doc(db, 'invoices', invoiceNo);
+    const path = `invoices/${invoiceNo}`;
+    const ref = doc(firestoreDb, 'invoices', invoiceNo);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const validStatus: InvoiceDoc['status'] = ['Paid', 'Partial', 'Unpaid', 'Cancelled'].includes(
-        invoice.status
-      )
-        ? invoice.status
-        : 'Unpaid';
-      const payload = withStandardCloudFields(
-        {
-          invoiceNo,
-          applicationNo: sanitizeId(invoice.applicationNo, 'MCA'),
-          customerId: sanitizeId(invoice.customerId, 'MCC'),
-          customerName: boundStr(invoice.customerName || 'Customer', 120),
-          serviceId: sanitizeId(invoice.serviceId || 'SRV', 'SRV'),
-          serviceName: boundStr(invoice.serviceName || 'CSC Service', 160),
-          subtotal: Math.max(0, Number(invoice.subtotal ?? 0)),
-          discountType: invoice.discountType === 'PERCENT' ? 'PERCENT' : 'FLAT',
-          discountValue: Math.max(0, Number(invoice.discountValue ?? invoice.discountAmount ?? 0)),
-          discountAmount: Math.max(0, Number(invoice.discountAmount ?? 0)),
-          discountReason: boundStr(invoice.discountReason, 200),
-          taxAmount: Math.max(0, Number(invoice.taxAmount ?? 0)),
-          totalAmount: Math.max(0, Number(invoice.totalAmount ?? 0)),
-          paidAmount: Math.max(0, Number(invoice.paidAmount ?? 0)),
-          balanceDue: Math.max(0, Number(invoice.balanceDue ?? 0)),
-          issuedDate: boundStr(invoice.issuedDate || new Date().toISOString().slice(0, 10), 32),
-          dueDate: boundStr(invoice.dueDate, 32),
-          status: validStatus,
-          notes: boundStr(invoice.notes, 400),
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: invoiceNo,
-          authUserUid: authUser.uid,
-          status: validStatus,
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          invoice.updatedAt
+        );
+        const payload = buildInvoiceFirestorePayload(invoice, authUser.uid, existingData);
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
         }
-      );
-
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+      });
 
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
@@ -223,7 +242,7 @@ export async function saveInvoiceToFirestore(invoice: InvoiceDoc): Promise<Invoi
       }
       return mapFirestoreInvoiceDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `invoices/${invoiceNo}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -263,6 +282,8 @@ export function subscribeInvoicesFromFirestore(
 
 export function mapFirestoreReceiptDoc(docId: string, data: Record<string, unknown>): ReceiptDoc {
   const receiptNo = String(data.receiptNo || docId);
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`receipts/${receiptNo}`, data.updatedAt ?? updatedAtIso);
   return {
     receiptNo,
     transactionId: String(data.transactionId || receiptNo),
@@ -278,50 +299,66 @@ export function mapFirestoreReceiptDoc(docId: string, data: Record<string, unkno
     status: data.status === 'Voided' ? 'Voided' : 'Issued',
     notes: typeof data.notes === 'string' ? data.notes : undefined,
     createdAt: timestampToIso(data.createdAt),
-    updatedAt: timestampToIso(data.updatedAt),
+    updatedAt: updatedAtIso,
   };
+}
+
+export function buildReceiptFirestorePayload(
+  receipt: ReceiptDoc,
+  authUser: { uid: string; email?: string | null },
+  existingData?: Record<string, unknown>
+): Record<string, unknown> {
+  const receiptNo = sanitizeId(receipt.receiptNo, 'RCPT');
+  const validStatus: ReceiptDoc['status'] = receipt.status === 'Voided' ? 'Voided' : 'Issued';
+  return withStandardCloudFields(
+    {
+      receiptNo,
+      transactionId: sanitizeId(receipt.transactionId || receiptNo, 'TXN'),
+      invoiceNo: boundStr(receipt.invoiceNo, 64),
+      applicationNo: sanitizeId(receipt.applicationNo, 'MCA'),
+      customerId: sanitizeId(receipt.customerId, 'MCC'),
+      customerName: boundStr(receipt.customerName || 'Customer', 120),
+      serviceName: boundStr(receipt.serviceName || 'CSC Service', 160),
+      paymentMethod: boundStr(receipt.paymentMethod || 'Cash', 40),
+      amount: Math.max(0.01, Number(receipt.amount ?? 0.01)),
+      collectedBy: boundStr(receipt.collectedBy || authUser.email || authUser.uid, 64),
+      issuedAt: boundStr(receipt.issuedAt || new Date().toISOString(), 64),
+      status: validStatus,
+      notes: boundStr(receipt.notes, 400),
+      createdAt: existingData?.createdAt ?? serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    },
+    {
+      recordId: receiptNo,
+      authUserUid: authUser.uid,
+      status: validStatus,
+      existingData,
+    }
+  );
 }
 
 export async function saveReceiptToFirestore(receipt: ReceiptDoc): Promise<ReceiptDoc> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const receiptNo = sanitizeId(receipt.receiptNo, 'RCPT');
-    const ref = doc(db, 'receipts', receiptNo);
+    const path = `receipts/${receiptNo}`;
+    const ref = doc(firestoreDb, 'receipts', receiptNo);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const validStatus: ReceiptDoc['status'] = receipt.status === 'Voided' ? 'Voided' : 'Issued';
-      const payload = withStandardCloudFields(
-        {
-          receiptNo,
-          transactionId: sanitizeId(receipt.transactionId || receiptNo, 'TXN'),
-          invoiceNo: boundStr(receipt.invoiceNo, 64),
-          applicationNo: sanitizeId(receipt.applicationNo, 'MCA'),
-          customerId: sanitizeId(receipt.customerId, 'MCC'),
-          customerName: boundStr(receipt.customerName || 'Customer', 120),
-          serviceName: boundStr(receipt.serviceName || 'CSC Service', 160),
-          paymentMethod: boundStr(receipt.paymentMethod || 'Cash', 40),
-          amount: Math.max(0.01, Number(receipt.amount ?? 0.01)),
-          collectedBy: boundStr(receipt.collectedBy || authUser.email || authUser.uid, 64),
-          issuedAt: boundStr(receipt.issuedAt || new Date().toISOString(), 64),
-          status: validStatus,
-          notes: boundStr(receipt.notes, 400),
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: receiptNo,
-          authUserUid: authUser.uid,
-          status: validStatus,
-          existingData,
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          receipt.updatedAt
+        );
+        const payload = buildReceiptFirestorePayload(receipt, authUser, existingData);
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
         }
-      );
-
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+      });
 
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
@@ -329,7 +366,7 @@ export async function saveReceiptToFirestore(receipt: ReceiptDoc): Promise<Recei
       }
       return mapFirestoreReceiptDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `receipts/${receiptNo}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -372,6 +409,8 @@ export function mapFirestoreDeliveryDoc(
   data: Record<string, unknown>
 ): DeliveryRecordDoc {
   const deliveryId = String(data.deliveryId || docId);
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`deliveryRecords/${deliveryId}`, data.updatedAt ?? updatedAtIso);
   return {
     deliveryId,
     applicationNo: String(data.applicationNo || ''),
@@ -385,7 +424,7 @@ export function mapFirestoreDeliveryDoc(
     remarks: typeof data.remarks === 'string' ? data.remarks : undefined,
     status: (data.status as DeliveryRecordDoc['status']) || 'Delivered',
     createdAt: timestampToIso(data.createdAt),
-    updatedAt: timestampToIso(data.updatedAt),
+    updatedAt: updatedAtIso,
   };
 }
 
@@ -394,45 +433,53 @@ export async function saveDeliveryRecordToFirestore(
 ): Promise<DeliveryRecordDoc> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const deliveryId = sanitizeId(record.deliveryId || `DEL_${record.applicationNo}`, 'DEL');
-    const ref = doc(db, 'deliveryRecords', deliveryId);
+    const path = `deliveryRecords/${deliveryId}`;
+    const ref = doc(firestoreDb, 'deliveryRecords', deliveryId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const validStatus: DeliveryRecordDoc['status'] = ['Delivered', 'Re-issued', 'Returned'].includes(
-        record.status
-      )
-        ? record.status
-        : 'Delivered';
-      const payload = withStandardCloudFields(
-        {
-          deliveryId,
-          applicationNo: sanitizeId(record.applicationNo, 'MCA'),
-          customerId: sanitizeId(record.customerId, 'MCC'),
-          customerName: boundStr(record.customerName || '', 120),
-          recipientName: boundStr(record.recipientName || 'Applicant', 120),
-          recipientRelation: boundStr(record.recipientRelation || 'Self', 80),
-          deliveryMode: boundStr(record.deliveryMode || 'In-Person Counter', 64),
-          deliveredBy: boundStr(record.deliveredBy || authUser.email || authUser.uid, 64),
-          deliveredAt: boundStr(record.deliveredAt || new Date().toISOString(), 64),
-          remarks: boundStr(record.remarks, 400),
-          status: validStatus,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: deliveryId,
-          authUserUid: authUser.uid,
-          status: validStatus,
-          existingData,
-        }
-      );
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          record.updatedAt
+        );
+        const validStatus: DeliveryRecordDoc['status'] = ['Delivered', 'Re-issued', 'Returned'].includes(
+          record.status
+        )
+          ? record.status
+          : 'Delivered';
+        const payload = withStandardCloudFields(
+          {
+            deliveryId,
+            applicationNo: sanitizeId(record.applicationNo, 'MCA'),
+            customerId: sanitizeId(record.customerId, 'MCC'),
+            customerName: boundStr(record.customerName || '', 120),
+            recipientName: boundStr(record.recipientName || 'Applicant', 120),
+            recipientRelation: boundStr(record.recipientRelation || 'Self', 80),
+            deliveryMode: boundStr(record.deliveryMode || 'In-Person Counter', 64),
+            deliveredBy: boundStr(record.deliveredBy || authUser.email || authUser.uid, 64),
+            deliveredAt: boundStr(record.deliveredAt || new Date().toISOString(), 64),
+            remarks: boundStr(record.remarks, 400),
+            status: validStatus,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: deliveryId,
+            authUserUid: authUser.uid,
+            status: validStatus,
+            existingData,
+          }
+        );
 
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
 
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
@@ -442,7 +489,7 @@ export async function saveDeliveryRecordToFirestore(
       }
       return mapFirestoreDeliveryDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `deliveryRecords/${deliveryId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -485,6 +532,8 @@ export function mapFirestoreIncomeDoc(
   data: Record<string, unknown>
 ): IncomeVoucherDoc {
   const incomeNo = String(data.incomeNo || docId);
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`income/${incomeNo}`, data.updatedAt ?? updatedAtIso);
   return {
     incomeNo,
     category: String(data.category || 'Service Income'),
@@ -499,49 +548,57 @@ export function mapFirestoreIncomeDoc(
     recordedBy: String(data.recordedBy || ''),
     status: data.status === 'Pending' ? 'Pending' : 'Approved',
     createdAt: timestampToIso(data.createdAt),
-    updatedAt: timestampToIso(data.updatedAt),
+    updatedAt: updatedAtIso,
   };
 }
 
 export async function saveIncomeToFirestore(income: IncomeVoucherDoc): Promise<IncomeVoucherDoc> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const incomeNo = sanitizeId(income.incomeNo, 'INC');
-    const ref = doc(db, 'income', incomeNo);
+    const path = `income/${incomeNo}`;
+    const ref = doc(firestoreDb, 'income', incomeNo);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const validStatus: IncomeVoucherDoc['status'] =
-        income.status === 'Pending' ? 'Pending' : 'Approved';
-      const payload = withStandardCloudFields(
-        {
-          incomeNo,
-          category: boundStr(income.category || 'Service Income', 80),
-          description: boundStr(income.description || 'Counter Income', 300),
-          customerId: boundStr(income.customerId, 64),
-          applicationNo: boundStr(income.applicationNo, 64),
-          counterCode: boundStr(income.counterCode || 'CTR-01', 40),
-          paymentMethod: boundStr(income.paymentMethod || 'Cash', 40),
-          amount: Math.max(0.01, Number(income.amount ?? 0.01)),
-          incomeDate: boundStr(income.incomeDate || new Date().toISOString().slice(0, 10), 32),
-          recordedBy: boundStr(income.recordedBy || authUser.email || authUser.uid, 64),
-          status: validStatus,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: incomeNo,
-          authUserUid: authUser.uid,
-          status: validStatus,
-          existingData,
-        }
-      );
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          income.updatedAt
+        );
+        const validStatus: IncomeVoucherDoc['status'] =
+          income.status === 'Pending' ? 'Pending' : 'Approved';
+        const payload = withStandardCloudFields(
+          {
+            incomeNo,
+            category: boundStr(income.category || 'Service Income', 80),
+            description: boundStr(income.description || 'Counter Income', 300),
+            customerId: boundStr(income.customerId, 64),
+            applicationNo: boundStr(income.applicationNo, 64),
+            counterCode: boundStr(income.counterCode || 'CTR-01', 40),
+            paymentMethod: boundStr(income.paymentMethod || 'Cash', 40),
+            amount: Math.max(0.01, Number(income.amount ?? 0.01)),
+            incomeDate: boundStr(income.incomeDate || new Date().toISOString().slice(0, 10), 32),
+            recordedBy: boundStr(income.recordedBy || authUser.email || authUser.uid, 64),
+            status: validStatus,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: incomeNo,
+            authUserUid: authUser.uid,
+            status: validStatus,
+            existingData,
+          }
+        );
 
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
 
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
@@ -551,7 +608,7 @@ export async function saveIncomeToFirestore(income: IncomeVoucherDoc): Promise<I
       }
       return mapFirestoreIncomeDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `income/${incomeNo}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -594,6 +651,8 @@ export function mapFirestoreAttendanceDoc(
   data: Record<string, unknown>
 ): AttendanceDoc {
   const attendanceId = String(data.attendanceId || docId);
+  const updatedAtIso = timestampToIso(data.updatedAt);
+  recordCloudDocTimestamp(`attendance/${attendanceId}`, data.updatedAt ?? updatedAtIso);
   return {
     attendanceId,
     date: String(data.date || ''),
@@ -606,57 +665,65 @@ export function mapFirestoreAttendanceDoc(
     remarks: typeof data.remarks === 'string' ? data.remarks : undefined,
     markedBy: String(data.markedBy || ''),
     createdAt: timestampToIso(data.createdAt),
-    updatedAt: timestampToIso(data.updatedAt),
+    updatedAt: updatedAtIso,
   };
 }
 
 export async function saveAttendanceToFirestore(record: AttendanceDoc): Promise<AttendanceDoc> {
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
+    const firestoreDb = db;
     const datePart = boundStr(record.date || new Date().toISOString().slice(0, 10), 16);
     const empId = sanitizeId(record.empId, 'EMP');
     const attendanceId = sanitizeId(record.attendanceId || `${datePart}_${empId}`, 'ATT');
-    const ref = doc(db, 'attendance', attendanceId);
+    const path = `attendance/${attendanceId}`;
+    const ref = doc(firestoreDb, 'attendance', attendanceId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists() ? (existing.data() as Record<string, unknown>) : undefined;
-      const validStatus: AttendanceDoc['status'] = [
-        'Present',
-        'Absent',
-        'Half-Day',
-        'Leave',
-        'Holiday',
-      ].includes(record.status)
-        ? record.status
-        : 'Present';
-      const payload = withStandardCloudFields(
-        {
-          attendanceId,
-          date: datePart,
-          empId,
-          employeeName: boundStr(record.employeeName || empId, 120),
-          department: boundStr(record.department || 'Operations', 80),
-          checkInTime: boundStr(record.checkInTime || new Date().toISOString(), 64),
-          checkOutTime: boundStr(record.checkOutTime, 64),
-          status: validStatus,
-          remarks: boundStr(record.remarks, 300),
-          markedBy: boundStr(record.markedBy || authUser.email || authUser.uid, 64),
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        {
-          recordId: attendanceId,
-          authUserUid: authUser.uid,
-          status: validStatus,
-          existingData,
-        }
-      );
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          record.updatedAt
+        );
+        const validStatus: AttendanceDoc['status'] = [
+          'Present',
+          'Absent',
+          'Half-Day',
+          'Leave',
+          'Holiday',
+        ].includes(record.status)
+          ? record.status
+          : 'Present';
+        const payload = withStandardCloudFields(
+          {
+            attendanceId,
+            date: datePart,
+            empId,
+            employeeName: boundStr(record.employeeName || empId, 120),
+            department: boundStr(record.department || 'Operations', 80),
+            checkInTime: boundStr(record.checkInTime || new Date().toISOString(), 64),
+            checkOutTime: boundStr(record.checkOutTime, 64),
+            status: validStatus,
+            remarks: boundStr(record.remarks, 300),
+            markedBy: boundStr(record.markedBy || authUser.email || authUser.uid, 64),
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          {
+            recordId: attendanceId,
+            authUserUid: authUser.uid,
+            status: validStatus,
+            existingData,
+          }
+        );
 
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
 
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
@@ -666,7 +733,7 @@ export async function saveAttendanceToFirestore(record: AttendanceDoc): Promise<
       }
       return mapFirestoreAttendanceDoc(verified.id, verified.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `attendance/${attendanceId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }

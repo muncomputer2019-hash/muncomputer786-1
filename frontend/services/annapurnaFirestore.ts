@@ -4,10 +4,9 @@ import {
   getDocFromServer,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
-  setDoc,
   Unsubscribe,
-  updateDoc,
   where,
 } from 'firebase/firestore';
 import type {
@@ -15,11 +14,13 @@ import type {
   AnnapurnaCaseStatus,
 } from '../../shared/annapurnaTypes';
 import {
+  assertTransactionDocNotStale,
   db,
   extractFriendlyErrorMessage,
   handleFirestoreError,
   hasVerifiedFirebaseUser,
   OperationType,
+  recordCloudDocTimestamp,
   timestampToIso,
   withStandardCloudFields,
 } from './firebase';
@@ -64,33 +65,39 @@ export async function saveAnnapurnaCaseToFirestore(
 
   return runStrictCloudWriteWithRetry(async (authUser) => {
     if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const ref = doc(db, ANNAPURNA_COLLECTION, safeId);
+    const firestoreDb = db;
+    const path = `${ANNAPURNA_COLLECTION}/${safeId}`;
+    const ref = doc(firestoreDb, ANNAPURNA_COLLECTION, safeId);
     try {
-      const existing = await getDocFromServer(ref);
-      const existingData = existing.exists()
-        ? (existing.data() as Record<string, unknown>)
-        : undefined;
-      const payload = withStandardCloudFields(
-        stripUndefinedDeep({
-          ...record,
-          caseId: safeId,
-          updatedByUid: authUser.uid,
-          createdAt: existingData?.createdAt ?? serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        {
-          recordId: safeId,
-          authUserUid: authUser.uid,
-          status: record.status,
-          existingData,
-        }
-      );
+      await runTransaction(firestoreDb, async (tx) => {
+        const { exists, data: existingData } = await assertTransactionDocNotStale(
+          tx,
+          ref,
+          path,
+          record.updatedAt
+        );
+        const payload = withStandardCloudFields(
+          stripUndefinedDeep({
+            ...record,
+            caseId: safeId,
+            updatedByUid: authUser.uid,
+            createdAt: existingData?.createdAt ?? serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          {
+            recordId: safeId,
+            authUserUid: authUser.uid,
+            status: record.status,
+            existingData,
+          }
+        );
 
-      if (existing.exists()) {
-        await updateDoc(ref, payload);
-      } else {
-        await setDoc(ref, payload);
-      }
+        if (exists) {
+          tx.update(ref, payload);
+        } else {
+          tx.set(ref, payload);
+        }
+      });
 
       const verified = await getDocFromServer(ref);
       if (!verified.exists()) {
@@ -99,14 +106,16 @@ export async function saveAnnapurnaCaseToFirestore(
         );
       }
       const vData = verified.data() as Record<string, unknown>;
+      const updatedAtIso = timestampToIso(vData.updatedAt);
+      recordCloudDocTimestamp(path, vData.updatedAt ?? updatedAtIso);
       return {
         ...record,
         ...vData,
         createdAt: timestampToIso(vData.createdAt),
-        updatedAt: timestampToIso(vData.updatedAt),
+        updatedAt: updatedAtIso,
       } as AnnapurnaCaseRecord;
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `${ANNAPURNA_COLLECTION}/${safeId}`);
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
   });
 }
@@ -136,11 +145,14 @@ export function subscribeAnnapurnaCasesFromFirestore(
       const items = snap.docs
         .map((d) => {
           const data = d.data() as Record<string, unknown>;
+          const cid = String(data.caseId || d.id);
+          const updatedAtIso = timestampToIso(data.updatedAt);
+          recordCloudDocTimestamp(`${ANNAPURNA_COLLECTION}/${cid}`, data.updatedAt ?? updatedAtIso);
           return {
             ...(data as unknown as AnnapurnaCaseRecord),
-            caseId: String(data.caseId || d.id),
+            caseId: cid,
             createdAt: timestampToIso(data.createdAt),
-            updatedAt: timestampToIso(data.updatedAt),
+            updatedAt: updatedAtIso,
           };
         })
         .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));

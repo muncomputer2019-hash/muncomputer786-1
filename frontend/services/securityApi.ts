@@ -122,6 +122,27 @@ export async function securityRequest<T>(
       ? Number(import.meta.env.VITE_AUTH_PROBE_TIMEOUT_MS || 8000)
       : Number(import.meta.env.VITE_API_TIMEOUT_MS || 15000));
 
+  const isMutatingMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+  const callerHasIdempotencyHeader = (() => {
+    const h = fetchOptions.headers;
+    if (!h) return false;
+    if (typeof Headers !== 'undefined' && h instanceof Headers) {
+      return h.has('Idempotency-Key') || h.has('idempotency-key');
+    }
+    if (Array.isArray(h)) {
+      return h.some(([k]) => String(k).toLowerCase() === 'idempotency-key');
+    }
+    return Object.keys(h as Record<string, unknown>).some(
+      (k) => k.toLowerCase() === 'idempotency-key'
+    );
+  })();
+  const generatedIdempotencyKey =
+    isMutatingMethod && !callerHasIdempotencyHeader
+      ? typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `ui-${crypto.randomUUID()}`
+        : `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+      : undefined;
+
   const buildRequestInit = (): RequestInit => {
     const csrf = getCsrfToken();
     const authToken = getAuthToken();
@@ -132,6 +153,7 @@ export async function securityRequest<T>(
         Accept: 'application/json',
         ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         ...(csrf && method !== 'GET' ? { 'X-CSRF-Token': csrf } : {}),
+        ...(generatedIdempotencyKey ? { 'Idempotency-Key': generatedIdempotencyKey } : {}),
         ...fetchOptions.headers,
       },
     };
