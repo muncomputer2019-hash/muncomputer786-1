@@ -16,9 +16,11 @@ import { assertNoForbiddenSensitiveFields, CscStore } from './cscStore.js';
 import { ErpStore } from './erpStore.js';
 import {
   assertRequiredAdminFirestoreWrite,
+  FirestorePersistenceError,
   logSafeFirestoreSyncError,
   syncAnnapurnaCaseToFirebase,
 } from './firebaseAdminDb.js';
+import { commitRecordRevision, executeIdempotentMutation } from './firestoreRepo.js';
 import { Phase08Store } from './phase08/phase08Store.js';
 import { SecurityStore } from './securityStore.js';
 import { ServerSession, ServerUser } from './types.js';
@@ -335,14 +337,37 @@ export function registerAnnapurnaRoutes(
       ],
     };
 
-    annapurnaStore.cases.unshift(record);
     try {
-      await assertRequiredAdminFirestoreWrite(`annapurnaCases/${record.caseId}`, () =>
-        syncAnnapurnaCaseToFirebase(record)
-      );
+      const { duplicate, result: persistedRecord } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'annapurna:cases:create',
+        actorUserId: actor.userId,
+        run: async () => {
+          annapurnaStore.cases.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: 'annapurnaCases',
+            docId: record.caseId,
+            record: record as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          await assertRequiredAdminFirestoreWrite(`annapurnaCases/${record.caseId}`, () =>
+            syncAnnapurnaCaseToFirebase(record)
+          );
+          return record;
+        },
+      });
+      if (duplicate) {
+        return ok(res, persistedRecord, `Annapurna Yojana case ${persistedRecord.caseId} already created (idempotent replay).`, 200);
+      }
     } catch (err) {
       annapurnaStore.cases = annapurnaStore.cases.filter((c) => c.caseId !== record.caseId);
       logSafeFirestoreSyncError(`POST /api/annapurna/cases/${record.caseId}`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode, err.code);
+      }
       return fail(res, 'Failed to persist Annapurna Yojana case to Firestore.', 503);
     }
 
@@ -435,12 +460,22 @@ export function registerAnnapurnaRoutes(
     });
 
     try {
+      await commitRecordRevision({
+        req,
+        collection: 'annapurnaCases',
+        docId: target.caseId,
+        record: target as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
       await assertRequiredAdminFirestoreWrite(`annapurnaCases/${target.caseId}`, () =>
         syncAnnapurnaCaseToFirebase(target)
       );
     } catch (err) {
       Object.assign(target, prevSnapshot);
       logSafeFirestoreSyncError(`POST /api/annapurna/cases/${target.caseId}/status`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode, err.code);
+      }
       return fail(res, 'Failed to persist Annapurna status transition to Firestore.', 503);
     }
 
@@ -503,50 +538,91 @@ export function registerAnnapurnaRoutes(
       return fail(res, 'Specify either positive disbursement amount or grain entitlement kg.', 422);
     }
 
-    const prevSnapshot = JSON.parse(JSON.stringify(target)) as AnnapurnaCaseRecord;
-    const now = new Date().toISOString();
-    const trancheNo = target.trancheHistory.length + 1;
-    const paymentModeRaw = String(req.body?.paymentMode || 'DBT');
-    const paymentMode: AnnapurnaTrancheRecord['paymentMode'] =
-      paymentModeRaw === 'Bank Transfer' ||
-      paymentModeRaw === 'Cash' ||
-      paymentModeRaw === 'Food Grain Voucher'
-        ? paymentModeRaw
-        : 'DBT';
-
-    const tranche: AnnapurnaTrancheRecord = {
-      trancheId: `${target.caseId}-TR${String(trancheNo).padStart(2, '0')}`,
-      trancheNo,
-      amount: Math.round(amount * 100) / 100,
-      entitlementKg,
-      installmentMonth,
-      paymentMode,
-      referenceNo: referenceNo || `REF-${Date.now()}`,
-      disbursedBy: actor.userId,
-      disbursedAt: now,
-      remarks: req.body?.remarks ? sanitizeText(String(req.body.remarks)).slice(0, 300) : undefined,
-    };
-
-    target.trancheHistory.push(tranche);
-    target.status = 'Disbursed';
-    target.updatedAt = now;
-    target.auditTrail.push({
-      timestamp: now,
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: 'TRANCHE_DISBURSED',
-      fromStatus: prevSnapshot.status,
-      toStatus: 'Disbursed',
-      note: `Tranche #${trancheNo} (${installmentMonth}): Rs.${tranche.amount} / ${entitlementKg}kg (${paymentMode})`,
-    });
-
-    try {
-      await assertRequiredAdminFirestoreWrite(`annapurnaCases/${target.caseId}`, () =>
-        syncAnnapurnaCaseToFirebase(target)
+    const explicitRef = req.body?.referenceNo ? sanitizeText(String(req.body.referenceNo)).trim() : '';
+    if (
+      explicitRef &&
+      target.trancheHistory.some(
+        (t) =>
+          t.installmentMonth === installmentMonth &&
+          String(t.referenceNo || '').trim().toUpperCase() === explicitRef.toUpperCase()
+      )
+    ) {
+      return fail(
+        res,
+        `Duplicate disbursement prevented: tranche with reference ${explicitRef} for ${installmentMonth} already exists.`,
+        409,
+        'DUPLICATE_DISBURSEMENT'
       );
+    }
+
+    const prevSnapshot = structuredClone(target);
+    let latestTranche: AnnapurnaTrancheRecord | null = null;
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `annapurna:disburse:${target.caseId}`,
+        actorUserId: actor.userId,
+        run: async () => {
+          const now = new Date().toISOString();
+          const trancheNo = target.trancheHistory.length + 1;
+          const paymentModeRaw = String(req.body?.paymentMode || 'DBT');
+          const paymentMode: AnnapurnaTrancheRecord['paymentMode'] =
+            paymentModeRaw === 'Bank Transfer' ||
+            paymentModeRaw === 'Cash' ||
+            paymentModeRaw === 'Food Grain Voucher'
+              ? paymentModeRaw
+              : 'DBT';
+
+          const tranche: AnnapurnaTrancheRecord = {
+            trancheId: `${target.caseId}-TR${String(trancheNo).padStart(2, '0')}`,
+            trancheNo,
+            amount: Math.round(amount * 100) / 100,
+            entitlementKg,
+            installmentMonth,
+            paymentMode,
+            referenceNo: referenceNo || `REF-${Date.now()}`,
+            disbursedBy: actor.userId,
+            disbursedAt: now,
+            remarks: req.body?.remarks ? sanitizeText(String(req.body.remarks)).slice(0, 300) : undefined,
+          };
+
+          target.trancheHistory.push(tranche);
+          target.status = 'Disbursed';
+          target.updatedAt = now;
+          target.auditTrail.push({
+            timestamp: now,
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: 'TRANCHE_DISBURSED',
+            fromStatus: prevSnapshot.status,
+            toStatus: 'Disbursed',
+            note: `Tranche #${trancheNo} (${installmentMonth}): Rs.${tranche.amount} / ${entitlementKg}kg (${paymentMode})`,
+          });
+
+          await commitRecordRevision({
+            req,
+            collection: 'annapurnaCases',
+            docId: target.caseId,
+            record: target as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          await assertRequiredAdminFirestoreWrite(`annapurnaCases/${target.caseId}`, () =>
+            syncAnnapurnaCaseToFirebase(target)
+          );
+          return { caseRecord: target, tranche };
+        },
+      });
+      if (duplicate) {
+        return ok(res, result.caseRecord, `Disbursement tranche ${result.tranche.trancheId} already recorded (idempotent replay).`, 200);
+      }
+      latestTranche = result.tranche;
     } catch (err) {
       Object.assign(target, prevSnapshot);
       logSafeFirestoreSyncError(`POST /api/annapurna/cases/${target.caseId}/disburse`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode, err.code);
+      }
       return fail(res, 'Failed to persist Annapurna tranche disbursement to Firestore.', 503);
     }
 
@@ -557,14 +633,14 @@ export function registerAnnapurnaRoutes(
       module: 'annapurna_yojana',
       recordId: target.caseId,
       beforeValues: { trancheCount: prevSnapshot.trancheHistory.length, status: prevSnapshot.status },
-      afterValues: { trancheCount: target.trancheHistory.length, latestTranche: tranche },
+      afterValues: { trancheCount: target.trancheHistory.length, latestTranche },
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Unknown Client').slice(0, 140),
       actionResult: 'SUCCESS',
     });
 
     onPersistRuntime?.();
-    return ok(res, target, `Disbursement tranche ${tranche.trancheId} recorded.`, 201);
+    return ok(res, target, `Disbursement tranche ${latestTranche!.trancheId} recorded.`, 201);
   });
 
   app.patch('/api/annapurna/cases/:caseId', requireAuth, async (req: AuthedRequest, res) => {
@@ -640,12 +716,22 @@ export function registerAnnapurnaRoutes(
     });
 
     try {
+      await commitRecordRevision({
+        req,
+        collection: 'annapurnaCases',
+        docId: target.caseId,
+        record: target as unknown as Record<string, unknown>,
+        actorUserId: actor.userId,
+      });
       await assertRequiredAdminFirestoreWrite(`annapurnaCases/${target.caseId}`, () =>
         syncAnnapurnaCaseToFirebase(target)
       );
     } catch (err) {
       Object.assign(target, prevSnapshot);
       logSafeFirestoreSyncError(`PATCH /api/annapurna/cases/${target.caseId}`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode, err.code);
+      }
       return fail(res, 'Failed to save Annapurna case updates to Firestore.', 503);
     }
 

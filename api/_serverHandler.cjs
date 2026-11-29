@@ -106,7 +106,7 @@ var require_main = __commonJS({
     var fs9 = require("fs");
     var path9 = require("path");
     var os2 = require("os");
-    var crypto15 = require("crypto");
+    var crypto16 = require("crypto");
     var packageJson = require_package();
     var version = packageJson.version;
     var TIPS = [
@@ -360,7 +360,7 @@ var require_main = __commonJS({
       const authTag = ciphertext.subarray(-16);
       ciphertext = ciphertext.subarray(12, -16);
       try {
-        const aesgcm = crypto15.createDecipheriv("aes-256-gcm", key, nonce);
+        const aesgcm = crypto16.createDecipheriv("aes-256-gcm", key, nonce);
         aesgcm.setAuthTag(authTag);
         return `${aesgcm.update(ciphertext)}${aesgcm.final()}`;
       } catch (error) {
@@ -20681,14 +20681,14 @@ var require_etag = __commonJS({
   "node_modules/etag/index.js"(exports2, module2) {
     "use strict";
     module2.exports = etag;
-    var crypto15 = require("crypto");
+    var crypto16 = require("crypto");
     var Stats = require("fs").Stats;
     var toString = Object.prototype.toString;
     function entitytag(entity) {
       if (entity.length === 0) {
         return '"0-2jmj7l5rSw0yVb/vlWAYkK/YBwk"';
       }
-      var hash2 = crypto15.createHash("sha1").update(entity, "utf8").digest("base64").substring(0, 27);
+      var hash2 = crypto16.createHash("sha1").update(entity, "utf8").digest("base64").substring(0, 27);
       var len = typeof entity === "string" ? Buffer.byteLength(entity, "utf8") : entity.length;
       return '"' + len.toString(16) + "-" + hash2 + '"';
     }
@@ -23596,11 +23596,11 @@ var require_request = __commonJS({
 // node_modules/cookie-signature/index.js
 var require_cookie_signature = __commonJS({
   "node_modules/cookie-signature/index.js"(exports2) {
-    var crypto15 = require("crypto");
+    var crypto16 = require("crypto");
     exports2.sign = function(val, secret) {
       if ("string" != typeof val) throw new TypeError("Cookie value must be provided as a string.");
       if ("string" != typeof secret) throw new TypeError("Secret string must be provided.");
-      return val + "." + crypto15.createHmac("sha256", secret).update(val).digest("base64").replace(/\=+$/, "");
+      return val + "." + crypto16.createHmac("sha256", secret).update(val).digest("base64").replace(/\=+$/, "");
     };
     exports2.unsign = function(val, secret) {
       if ("string" != typeof val) throw new TypeError("Signed cookie string must be provided.");
@@ -23609,7 +23609,7 @@ var require_cookie_signature = __commonJS({
       return sha1(mac) == sha1(val) ? str : false;
     };
     function sha1(str) {
-      return crypto15.createHash("sha1").update(str).digest("hex");
+      return crypto16.createHash("sha1").update(str).digest("hex");
     }
   }
 });
@@ -37698,7 +37698,11 @@ var FirestorePersistenceError = class extends Error {
     this.code = code;
   }
 };
+var testFirestoreAdapter = null;
 function isTestRuntimeWithoutEmulator() {
+  if (testFirestoreAdapter) {
+    return false;
+  }
   return (process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT)) && !process.env.FIRESTORE_EMULATOR_HOST;
 }
 var preloadedRuntimeModules = {};
@@ -37873,6 +37877,14 @@ function shouldUseApplicationDefaultCredentials() {
   );
 }
 function ensureFirebaseAdminInitialized() {
+  if (testFirestoreAdapter) {
+    return {
+      enabled: true,
+      app: adminAppInstance,
+      firestore: testFirestoreAdapter,
+      storage: null
+    };
+  }
   if (initAttempted) {
     return {
       enabled: initialized,
@@ -37944,12 +37956,20 @@ function ensureFirebaseAdminInitialized() {
   };
 }
 function formatAdminFirestoreError(area, err) {
+  if (err instanceof FirestorePersistenceError) {
+    return err;
+  }
   const msg = err instanceof Error ? err.message : String(err);
   const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(msg);
   const permDenied = /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) || err?.code === 7;
-  const friendly = serviceDisabled ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || "appmuncomputerorg"}.` : permDenied ? `Firebase Admin SDK lacks Cloud Datastore User (roles/datastore.user) permission on Firestore (${area}).` : `Cloud Firestore ${area} failed: ${msg}`;
+  const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(msg);
+  const friendly = serviceDisabled ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || "appmuncomputerorg"}.` : permDenied ? `Firebase Admin SDK lacks Cloud Datastore User (roles/datastore.user) permission on Firestore (${area}).` : revConflict ? `Concurrency conflict on ${area}: ${msg}` : `Cloud Firestore ${area} failed: ${msg}`;
   lastInitError = friendly;
-  return new FirestorePersistenceError(friendly, 503, serviceDisabled ? "FIRESTORE_API_DISABLED" : "FIRESTORE_WRITE_FAILED");
+  return new FirestorePersistenceError(
+    friendly,
+    revConflict ? 409 : 503,
+    serviceDisabled ? "FIRESTORE_API_DISABLED" : revConflict ? "REVISION_CONFLICT" : "FIRESTORE_WRITE_FAILED"
+  );
 }
 function logSafeFirestoreSyncError(context, err) {
   const code = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
@@ -38000,6 +38020,9 @@ async function assertRequiredAdminFirestoreWrite(context, writeFn) {
   }
 }
 async function requireAdminFirestore(area = "operation") {
+  if (testFirestoreAdapter) {
+    return testFirestoreAdapter;
+  }
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) {
@@ -38012,6 +38035,7 @@ async function requireAdminFirestore(area = "operation") {
   return firestore;
 }
 function isFirebaseAdminActive() {
+  if (testFirestoreAdapter) return true;
   return ensureFirebaseAdminInitialized().enabled;
 }
 function getFirebaseAdminFirestore() {
@@ -38647,7 +38671,6 @@ function buildAdminCustomerRecord(c) {
     updatedAt: c.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
   };
 }
-var erpCustHydrationPromise = null;
 async function syncErpCustomerToFirebase(customer) {
   if (!customer?.customerId || isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("erp customer write");
@@ -38676,155 +38699,6 @@ async function deleteErpCustomerFromFirebaseAdmin(customerId) {
     throw formatAdminFirestoreError(`delete customer ${safeId}`, err);
   }
 }
-async function hydrateErpCustomersFromFirebase(target) {
-  if (isTestRuntimeWithoutEmulator()) return;
-  if (erpCustHydrationPromise) return erpCustHydrationPromise;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  erpCustHydrationPromise = (async () => {
-    try {
-      const tombIds = /* @__PURE__ */ new Set();
-      const rawCustomers = [];
-      const [cSnap, pubSnap, tSnap] = await Promise.all([
-        firestore.collection("erp_customers").get(),
-        firestore.collection("customers").get(),
-        firestore.collection("erp_customer_tombstones").get()
-      ]);
-      tSnap.forEach((d) => {
-        const data = d.data();
-        tombIds.add(data?.customerId || d.id);
-      });
-      cSnap.forEach((d) => rawCustomers.push(d.data()));
-      pubSnap.forEach((d) => rawCustomers.push({ customerId: d.id, ...d.data() }));
-      for (const tid of tombIds) {
-        target.deletedCustomerIds.add(tid);
-      }
-      for (const rec of rawCustomers) {
-        const cid = String(rec.customerId || "").trim();
-        if (!cid || target.deletedCustomerIds.has(cid)) continue;
-        target.seedSequence?.(cid);
-        const existing = target.customers.find((c) => c.customerId === cid);
-        if (!existing) {
-          const fullName = String(rec.fullName || rec.name || "").trim();
-          const mobile = String(rec.mobile || "").trim();
-          if (!fullName || !mobile) continue;
-          const deletedAt = typeof rec.deletedAt === "string" && rec.deletedAt ? rec.deletedAt : null;
-          const rawHydratedVerification = String(rec.verificationStatus) === "OTP Verified" ? "Fully Verified" : String(rec.verificationStatus || "");
-          const baseHydratedCustomer = {
-            id: Number(rec.id || target.customers.length + 1),
-            customerId: cid,
-            referenceNo: String(rec.referenceNo || `MCR-${cid.replace(/^MCC-/, "")}`),
-            fullName,
-            fatherOrHusbandName: String(rec.fatherOrHusbandName || ""),
-            dob: String(rec.dob || ""),
-            gender: ["Male", "Female", "Other"].includes(String(rec.gender)) ? rec.gender : "Male",
-            mobile,
-            whatsapp: String(rec.whatsapp || mobile),
-            email: String(rec.email || ""),
-            aadhaarLast4: typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? rec.aadhaarLast4 : void 0,
-            panNumber: typeof rec.panNumber === "string" && rec.panNumber ? rec.panNumber : void 0,
-            voterId: typeof rec.voterId === "string" && rec.voterId ? rec.voterId : void 0,
-            village: String(rec.village || "Local Area"),
-            postOffice: String(rec.postOffice || ""),
-            policeStation: String(rec.policeStation || ""),
-            district: String(rec.district || "Murshidabad"),
-            pinCode: String(rec.pinCode || ""),
-            presentAddress: String(rec.presentAddress || ""),
-            permanentAddress: String(rec.permanentAddress || ""),
-            sameAsPresent: rec.sameAsPresent !== false,
-            photoStoragePath: typeof rec.photoStoragePath === "string" && rec.photoStoragePath ? rec.photoStoragePath : void 0,
-            photoDownloadURL: typeof rec.photoDownloadURL === "string" && rec.photoDownloadURL ? rec.photoDownloadURL : void 0,
-            photoUrl: typeof rec.photoUrl === "string" && rec.photoUrl ? rec.photoUrl : void 0,
-            segment: ["Regular", "General", "VIP", "Individual", "Corporate", "Government"].includes(String(rec.segment)) ? rec.segment : "Regular",
-            crmTag: [
-              "New",
-              "Regular",
-              "VIP",
-              "Active",
-              "Inactive",
-              "Follow-up Required",
-              "Pending Payment",
-              "Service Completed"
-            ].includes(String(rec.crmTag)) ? rec.crmTag : "New",
-            status: ["Active", "Inactive", "Blocked"].includes(String(rec.status)) ? rec.status : "Active",
-            verificationStatus: [
-              "Unverified",
-              "Mobile Verified",
-              "Consent Verified",
-              "Fully Verified",
-              "Verification Expired",
-              "Re-verification Required"
-            ].includes(rawHydratedVerification) ? rawHydratedVerification : "Unverified",
-            mobileOtpVerifiedAt: typeof rec.mobileOtpVerifiedAt === "string" && rec.mobileOtpVerifiedAt.trim().length > 0 ? rec.mobileOtpVerifiedAt : null,
-            consents: Array.isArray(rec.consents) ? rec.consents : [],
-            consentHistory: Array.isArray(rec.consentHistory) ? rec.consentHistory : [],
-            contactHistory: Array.isArray(rec.contactHistory) ? rec.contactHistory : [],
-            notesAndFollowUps: Array.isArray(rec.notesAndFollowUps) ? rec.notesAndFollowUps : [],
-            statusHistory: Array.isArray(rec.statusHistory) ? rec.statusHistory : [],
-            isArchived: Boolean(rec.isArchived || deletedAt),
-            deletedAt,
-            deletedBy: typeof rec.deletedBy === "string" ? rec.deletedBy : null,
-            createdBy: String(rec.createdBy || "SYSTEM"),
-            createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
-            updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
-          };
-          target.customers.push(
-            isCustomerOtpConsentLocked(baseHydratedCustomer) ? applyPermanentOtpConsentLockToCustomer(baseHydratedCustomer) : baseHydratedCustomer
-          );
-        }
-      }
-    } catch (err) {
-      erpCustHydrationPromise = null;
-      console.error("[Firestore Customer Hydration Error]", formatAdminFirestoreError("customers hydrate", err).message);
-    }
-  })();
-  return erpCustHydrationPromise;
-}
-async function syncFullRuntimeSnapshotToFirebase(state) {
-  if (!state || typeof state !== "object") {
-    throw new FirestorePersistenceError("Invalid runtime state payload.", 400);
-  }
-  if (isTestRuntimeWithoutEmulator()) return true;
-  const firestore = await requireAdminFirestore("runtime snapshot write");
-  try {
-    const serialized = JSON.stringify(state);
-    if (Buffer.byteLength(serialized, "utf8") > 9e5) {
-      throw new FirestorePersistenceError(
-        "Runtime snapshot exceeds Firestore 900KB limit and Firebase Storage is disabled (STORAGE_NOT_ENABLED).",
-        503,
-        "STORAGE_NOT_ENABLED"
-      );
-    }
-    await firestore.collection("system_runtime_state").doc("erp_runtime_v1").set({
-      payloadJson: serialized,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-    });
-    return true;
-  } catch (err) {
-    if (err instanceof FirestorePersistenceError) throw err;
-    throw formatAdminFirestoreError("system_runtime_state/erp_runtime_v1", err);
-  }
-}
-async function hydrateFullRuntimeSnapshotFromFirebase() {
-  if (isTestRuntimeWithoutEmulator()) return null;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return null;
-  try {
-    const snap = await firestore.collection("system_runtime_state").doc("erp_runtime_v1").get();
-    if (!snap.exists) return null;
-    const data = snap.data();
-    if (data?.payloadJson && typeof data.payloadJson === "string") {
-      return JSON.parse(data.payloadJson);
-    }
-    return null;
-  } catch (err) {
-    console.error("[Firestore Runtime Hydration Error]", formatAdminFirestoreError("runtime hydrate", err).message);
-    return null;
-  }
-}
-var appointmentHydrationPromise = null;
 async function syncAppointmentToFirebase(appointment) {
   if (!appointment?.appointmentId || isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("appointment write");
@@ -38836,91 +38710,23 @@ async function syncAppointmentToFirebase(appointment) {
     throw formatAdminFirestoreError(`appointments/${safeId}`, err);
   }
 }
-async function hydrateAppointmentsFromFirebase(target) {
-  if (isTestRuntimeWithoutEmulator()) return;
-  if (appointmentHydrationPromise) return appointmentHydrationPromise;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  appointmentHydrationPromise = (async () => {
-    try {
-      const snap = await firestore.collection("appointments").get();
-      if (snap.empty) return;
-      const byId = /* @__PURE__ */ new Map();
-      for (const existing of target.appointments) {
-        if (existing?.appointmentId) {
-          byId.set(existing.appointmentId, existing);
-        }
-      }
-      let mergedCount = 0;
-      snap.forEach((d) => {
-        const raw = d.data();
-        const appointmentId = String(raw?.appointmentId || d.id || "").trim();
-        if (!appointmentId || !raw?.appointmentDate || !raw?.slotStartTime || !raw?.mobile) {
-          return;
-        }
-        const record = {
-          ...raw,
-          appointmentId,
-          createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
-          updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : (/* @__PURE__ */ new Date()).toISOString()
-        };
-        const current = byId.get(appointmentId);
-        if (!current || String(record.updatedAt).localeCompare(String(current.updatedAt || "")) > 0) {
-          byId.set(appointmentId, record);
-          mergedCount += 1;
-        }
-        if (record.appointmentDate && Number(record.tokenSequence) > 0) {
-          target.seedTokenSequence?.(record.appointmentDate, Number(record.tokenSequence));
-        }
-      });
-      if (mergedCount > 0) {
-        const merged = Array.from(byId.values()).sort(
-          (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
-        );
-        target.appointments.splice(0, target.appointments.length, ...merged);
-      }
-    } catch (err) {
-      appointmentHydrationPromise = null;
-      console.error("[Firestore Appointments Hydration Error]", formatAdminFirestoreError("appointments hydrate", err).message);
-    }
-  })();
-  return appointmentHydrationPromise;
-}
 async function syncAppointmentSettingsToFirebase(settings) {
   if (!settings || isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("appointment settings write");
+  const now = settings.updatedAt || (/* @__PURE__ */ new Date()).toISOString();
   try {
-    await firestore.collection("system_runtime_state").doc("appointment_settings_v1").set(
-      {
+    await firestore.collection("settings").doc("appointmentSettings").set(
+      stripUndefinedDeep({
         ...settings,
-        updatedAt: settings.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
-      },
+        settingKey: "appointmentSettings",
+        updatedByUid: "SYSTEM",
+        createdAt: now,
+        updatedAt: now
+      }),
       { merge: true }
     );
   } catch (err) {
-    throw formatAdminFirestoreError("appointment_settings_v1", err);
-  }
-}
-async function hydrateAppointmentSettingsFromFirebase(target) {
-  if (isTestRuntimeWithoutEmulator()) return;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  try {
-    const snap = await firestore.collection("system_runtime_state").doc("appointment_settings_v1").get();
-    if (!snap.exists) return;
-    const raw = snap.data();
-    if (!raw || typeof raw !== "object") return;
-    target.appointmentSettings = {
-      ...target.appointmentSettings,
-      ...raw,
-      workingDays: Array.isArray(raw.workingDays) && raw.workingDays.length > 0 ? raw.workingDays : target.appointmentSettings.workingDays,
-      holidays: Array.isArray(raw.holidays) ? raw.holidays : target.appointmentSettings.holidays,
-      perServiceSettings: raw.perServiceSettings && typeof raw.perServiceSettings === "object" ? raw.perServiceSettings : target.appointmentSettings.perServiceSettings
-    };
-  } catch (err) {
-    console.error("[Firestore Appointment Settings Hydration Error]", formatAdminFirestoreError("appointment settings hydrate", err).message);
+    throw formatAdminFirestoreError("settings/appointmentSettings", err);
   }
 }
 async function syncDeletedServiceToFirebase(serviceId, serviceCode) {
@@ -38935,23 +38741,6 @@ async function syncDeletedServiceToFirebase(serviceId, serviceCode) {
     });
   } catch (err) {
     throw formatAdminFirestoreError(`deleted_services/${safeId}`, err);
-  }
-}
-async function hydrateDeletedServicesFromFirebase(target) {
-  if (isTestRuntimeWithoutEmulator()) return;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  try {
-    const snap = await firestore.collection("deleted_services").get();
-    snap.forEach((d) => {
-      const data = d.data();
-      if (data?.serviceId) target.deletedServiceIds.add(data.serviceId);
-      if (data?.serviceCode) target.deletedServiceCodes.add(data.serviceCode);
-      if (d.id) target.deletedServiceIds.add(d.id);
-    });
-  } catch (err) {
-    console.error("[Firestore Deleted Services Hydration Error]", formatAdminFirestoreError("deleted_services hydrate", err).message);
   }
 }
 async function syncNotificationToFirebase(notification) {
@@ -39144,88 +38933,6 @@ async function syncBranchToFirebase(branch, actorUid = "SYSTEM") {
     throw formatAdminFirestoreError(`branches/${safeId}`, err);
   }
 }
-async function hydrateBranchesFromFirebase(target) {
-  if (isTestRuntimeWithoutEmulator()) return;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  try {
-    const snap = await firestore.collection("branches").get();
-    const map = /* @__PURE__ */ new Map();
-    target.branches.forEach((b) => map.set(b.branchCode, b));
-    snap.forEach((d) => {
-      const data = d.data();
-      const code = String(data.branchCode || d.id || "").trim();
-      if (!code) return;
-      const item = {
-        id: Number(data.id || map.size + 1),
-        branchCode: code,
-        name: String(data.name || code),
-        address: String(data.address || ""),
-        pinCode: String(data.pinCode || ""),
-        isDefault: Boolean(data.isDefault),
-        status: data.status === "inactive" ? "inactive" : "active"
-      };
-      map.set(code, item);
-    });
-    target.branches.splice(0, target.branches.length, ...Array.from(map.values()));
-  } catch (err) {
-    console.error("[Firestore Branches Hydration Error]", formatAdminFirestoreError("branches hydrate", err).message);
-  }
-}
-async function hydrateNotificationsFromFirebase(target) {
-  if (isTestRuntimeWithoutEmulator()) return;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  try {
-    const snap = await firestore.collection("notifications").get();
-    const map = /* @__PURE__ */ new Map();
-    target.notifications.forEach((n) => map.set(n.id, n));
-    snap.forEach((d) => {
-      const data = d.data();
-      const id = Number(data.id || map.size + 1);
-      map.set(id, { ...data, id });
-    });
-    target.notifications.splice(0, target.notifications.length, ...Array.from(map.values()));
-  } catch (err) {
-    console.error("[Firestore Notifications Hydration Error]", formatAdminFirestoreError("notifications hydrate", err).message);
-  }
-}
-async function hydrateRewardsFromFirebase(target) {
-  if (isTestRuntimeWithoutEmulator()) return;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  try {
-    if (target.scratchCards) {
-      const snap = await firestore.collection("rewardScratchCards").get();
-      const map = /* @__PURE__ */ new Map();
-      target.scratchCards.forEach((c) => map.set(c.cardId, c));
-      snap.forEach((d) => {
-        const data = d.data();
-        const id = String(data.cardId || d.id || "").trim();
-        if (!id) return;
-        map.set(id, { ...data, cardId: id });
-      });
-      target.scratchCards.splice(0, target.scratchCards.length, ...Array.from(map.values()));
-    }
-    if (target.referralEarnings) {
-      const snap = await firestore.collection("rewardReferralEarnings").get();
-      const map = /* @__PURE__ */ new Map();
-      target.referralEarnings.forEach((e) => map.set(e.earningId, e));
-      snap.forEach((d) => {
-        const data = d.data();
-        const id = String(data.earningId || d.id || "").trim();
-        if (!id) return;
-        map.set(id, { ...data, earningId: id });
-      });
-      target.referralEarnings.splice(0, target.referralEarnings.length, ...Array.from(map.values()));
-    }
-  } catch (err) {
-    console.error("[Firestore Rewards Hydration Error]", formatAdminFirestoreError("rewards hydrate", err).message);
-  }
-}
 function stripUndefinedDeep(value) {
   if (Array.isArray(value)) {
     return value.map((item) => stripUndefinedDeep(item));
@@ -39254,39 +38961,6 @@ async function syncAnnapurnaCaseToFirebase(record) {
     );
   } catch (err) {
     throw formatAdminFirestoreError(`annapurnaCases/${safeId}`, err);
-  }
-}
-async function hydrateAnnapurnaCasesFromFirebase(target) {
-  try {
-    const firestore = await getFirebaseAdminFirestore();
-    if (!firestore) return;
-    const snap = await firestore.collection("annapurnaCases").get();
-    if (snap.empty) return;
-    const map = /* @__PURE__ */ new Map();
-    let maxCounter = 0;
-    for (const c of target.cases) {
-      map.set(c.caseId, c);
-    }
-    for (const d of snap.docs) {
-      const data = d.data();
-      if (!data?.caseId) continue;
-      map.set(data.caseId, data);
-      const match = /-(\d+)$/.exec(data.caseId);
-      if (match) {
-        maxCounter = Math.max(maxCounter, Number(match[1]) || 0);
-      }
-    }
-    target.hydrateSnapshot({
-      cases: Array.from(map.values()).sort(
-        (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
-      ),
-      caseCounter: maxCounter
-    });
-  } catch (err) {
-    console.error(
-      "[Firestore Annapurna Hydration Error]",
-      formatAdminFirestoreError("annapurnaCases hydrate", err).message
-    );
   }
 }
 
@@ -39344,33 +39018,33 @@ var ALL_PERMISSION_TYPES = [
 ];
 var ROLE_PERMISSION_MATRIX = {
   ADMIN: {
-    dashboard: ["VIEW", "EXPORT", "PRINT", "MANAGE"],
-    customers: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "MANAGE"],
-    services: ["VIEW", "ADD", "EDIT", "DELETE", "APPROVE", "REJECT", "ASSIGN", "EXECUTE", "FINANCIAL", "MANAGE"],
-    applications: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "APPROVE", "REJECT", "ASSIGN", "EXECUTE", "MANAGE"],
-    appointments: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "APPROVE", "REJECT", "ASSIGN", "EXECUTE", "MANAGE"],
-    transactions: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "FINANCIAL", "MANAGE"],
-    receipts: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "FINANCIAL"],
-    invoices: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "FINANCIAL"],
-    expenses: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "APPROVE", "REJECT", "FINANCIAL"],
-    daily_cash: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "APPROVE", "REJECT", "FINANCIAL"],
-    finance_engine: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "APPROVE", "REJECT", "FINANCIAL", "MANAGE"],
-    employees: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "APPROVE", "REJECT", "FINANCIAL", "MANAGE"],
-    products: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "FINANCIAL"],
-    inventory: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "FINANCIAL"],
-    documents: ["VIEW", "ADD", "EDIT", "DELETE", "PRINT", "EXPORT", "APPROVE", "REJECT"],
-    notifications: ["VIEW", "ADD", "EDIT", "DELETE", "MANAGE"],
-    reports: ["VIEW", "PRINT", "EXPORT", "FINANCIAL", "MANAGE"],
-    users: ["VIEW", "ADD", "EDIT", "DELETE", "APPROVE", "REJECT", "MANAGE"],
-    roles: ["VIEW", "EDIT", "ASSIGN", "MANAGE"],
-    permissions: ["VIEW", "EDIT", "APPROVE", "REJECT", "ASSIGN", "MANAGE"],
-    approvals: ["VIEW", "APPROVE", "REJECT", "MANAGE"],
+    dashboard: ["VIEW", "EXPORT", "PRINT"],
+    customers: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT"],
+    services: ["VIEW", "ADD", "EDIT", "ASSIGN", "EXECUTE"],
+    applications: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT", "APPROVE", "REJECT", "ASSIGN", "EXECUTE"],
+    appointments: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT", "APPROVE", "REJECT", "ASSIGN", "EXECUTE"],
+    transactions: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT"],
+    receipts: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT"],
+    invoices: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT"],
+    expenses: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT", "APPROVE", "REJECT"],
+    daily_cash: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT", "APPROVE", "REJECT"],
+    finance_engine: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT"],
+    employees: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT"],
+    products: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT"],
+    inventory: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT"],
+    documents: ["VIEW", "ADD", "EDIT", "PRINT", "EXPORT", "APPROVE", "REJECT"],
+    notifications: ["VIEW", "ADD", "EDIT"],
+    reports: ["VIEW", "PRINT", "EXPORT"],
+    users: ["VIEW", "ADD", "EDIT"],
+    roles: ["VIEW"],
+    permissions: ["VIEW"],
+    approvals: ["VIEW", "APPROVE", "REJECT"],
     approval_history: ["VIEW", "EXPORT"],
-    security_logs: ["VIEW", "EXPORT", "MANAGE"],
-    settings: ["VIEW", "EDIT", "MANAGE"],
+    security_logs: ["VIEW", "EXPORT"],
+    settings: ["VIEW", "EDIT"],
     settings_proposal: ["VIEW", "ADD", "APPROVE", "REJECT"],
     service_rate_proposals: ["VIEW", "ADD", "APPROVE", "REJECT"],
-    csc_portal: ["VIEW", "MANAGE"]
+    csc_portal: ["VIEW"]
   },
   MANAGER: {
     dashboard: ["VIEW", "PRINT"],
@@ -39545,18 +39219,98 @@ var CSC_OPERATOR_PERMISSION_KEYS = [
   "csc.reportView",
   "csc.rateEdit"
 ];
+var DEFAULT_CSC_PERMISSION_MATRIX = {
+  ADMIN: {
+    "csc.customerReg": true,
+    "csc.orderCreate": true,
+    "csc.appEntry": true,
+    "csc.docUpload": true,
+    "csc.paymentEntry": true,
+    "csc.receiptPrint": true,
+    "csc.statusUpdate": true,
+    "csc.pvcOrderEntry": true,
+    "csc.customerSearch": true,
+    "csc.reportView": true,
+    "csc.rateEdit": false
+  },
+  MANAGER: {
+    "csc.customerReg": true,
+    "csc.orderCreate": true,
+    "csc.appEntry": true,
+    "csc.docUpload": true,
+    "csc.paymentEntry": true,
+    "csc.receiptPrint": true,
+    "csc.statusUpdate": true,
+    "csc.pvcOrderEntry": true,
+    "csc.customerSearch": true,
+    "csc.reportView": false,
+    "csc.rateEdit": false
+  },
+  STAFF: {
+    "csc.customerReg": true,
+    "csc.orderCreate": true,
+    "csc.appEntry": true,
+    "csc.docUpload": true,
+    "csc.paymentEntry": true,
+    "csc.receiptPrint": true,
+    "csc.statusUpdate": true,
+    "csc.pvcOrderEntry": true,
+    "csc.customerSearch": true,
+    "csc.reportView": false,
+    "csc.rateEdit": false
+  },
+  EMPLOYEE: {
+    "csc.customerReg": false,
+    "csc.orderCreate": false,
+    "csc.appEntry": false,
+    "csc.docUpload": false,
+    "csc.paymentEntry": false,
+    "csc.receiptPrint": false,
+    "csc.statusUpdate": false,
+    "csc.pvcOrderEntry": false,
+    "csc.customerSearch": false,
+    "csc.reportView": false,
+    "csc.rateEdit": false
+  },
+  AUDITOR: {
+    "csc.customerReg": false,
+    "csc.orderCreate": false,
+    "csc.appEntry": false,
+    "csc.docUpload": false,
+    "csc.paymentEntry": false,
+    "csc.receiptPrint": false,
+    "csc.statusUpdate": false,
+    "csc.pvcOrderEntry": false,
+    "csc.customerSearch": false,
+    "csc.reportView": true,
+    "csc.rateEdit": false
+  },
+  CUSTOMER: {
+    "csc.customerReg": false,
+    "csc.orderCreate": false,
+    "csc.appEntry": false,
+    "csc.docUpload": false,
+    "csc.paymentEntry": false,
+    "csc.receiptPrint": false,
+    "csc.statusUpdate": false,
+    "csc.pvcOrderEntry": false,
+    "csc.customerSearch": false,
+    "csc.reportView": false,
+    "csc.rateEdit": false
+  }
+};
 var DEFAULT_REPORT_PERMISSION_MATRIX = {
   ADMIN: {
     "report.view": true,
     "report.create": true,
     "report.update": true,
-    "report.delete": true,
+    "report.delete": false,
     "report.export.pdf": true,
     "report.export.excel": true,
     "report.print": true,
-    "report.schedule": true,
+    "report.schedule": false,
     "report.archive.view": true,
-    "report.audit.view": true
+    "report.audit.view": false
   },
   MANAGER: {
     "report.view": true,
@@ -39930,13 +39684,16 @@ var SecurityStore = class {
     );
   }
   getEffectivePermissions(user) {
+    const isMaster = this.isMasterAdminUser(user);
     const roleMatrix = ROLE_PERMISSION_MATRIX[user.role];
     const effective = {};
     for (const mod of ALL_MODULES) {
-      const allowed = roleMatrix[mod] ?? [];
+      const allowed = roleMatrix?.[mod] ?? [];
       for (const perm of ALL_PERMISSION_TYPES) {
         const key = `${mod}.${perm}`;
-        if (Object.prototype.hasOwnProperty.call(user.customPermissions, key)) {
+        if (isMaster) {
+          effective[key] = true;
+        } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, key)) {
           effective[key] = Boolean(user.customPermissions[key]);
         } else {
           effective[key] = allowed.includes(perm);
@@ -39945,24 +39702,25 @@ var SecurityStore = class {
     }
     const reportDefaults = DEFAULT_REPORT_PERMISSION_MATRIX[user.role];
     for (const rKey of REPORT_PERMISSION_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(user.customPermissions, rKey)) {
+      if (isMaster) {
+        effective[rKey] = true;
+      } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, rKey)) {
         effective[rKey] = Boolean(user.customPermissions[rKey]);
       } else {
         effective[rKey] = Boolean(reportDefaults?.[rKey]);
       }
     }
+    const cscDefaults = DEFAULT_CSC_PERMISSION_MATRIX[user.role];
     for (const cKey of CSC_OPERATOR_PERMISSION_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(user.customPermissions, cKey)) {
-        effective[cKey] = Boolean(user.customPermissions[cKey]);
-      } else if (user.role === "ADMIN") {
+      if (isMaster) {
         effective[cKey] = true;
-      } else if (user.role === "MANAGER" || user.role === "STAFF") {
-        effective[cKey] = cKey !== "csc.rateEdit" && cKey !== "csc.reportView";
+      } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, cKey)) {
+        effective[cKey] = Boolean(user.customPermissions[cKey]);
       } else {
-        effective[cKey] = cKey === "csc.reportView" && user.role === "AUDITOR";
+        effective[cKey] = Boolean(cscDefaults?.[cKey]);
       }
     }
-    if (this.externalPermissionResolver) {
+    if (!isMaster && this.externalPermissionResolver) {
       const extra = this.externalPermissionResolver(user.userId, user.customRoleCode);
       for (const [k, v] of Object.entries(extra)) {
         if (v) effective[k] = true;
@@ -39972,7 +39730,7 @@ var SecurityStore = class {
   }
   hasPermission(user, moduleKey, permission) {
     if (user.status !== "ACTIVE") return false;
-    if (this.isMasterAdminUser(user)) {
+    if (user.role === "ADMIN" || this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -39980,7 +39738,7 @@ var SecurityStore = class {
   }
   hasReportPermission(user, permissionKey) {
     if (user.status !== "ACTIVE") return false;
-    if (this.isMasterAdminUser(user)) {
+    if (user.role === "ADMIN" || this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -40613,10 +40371,11 @@ var SecurityStore = class {
     }
     return pruned;
   }
-  sanitizePublicUser(user, viewerRole) {
+  sanitizePublicUser(user, viewer) {
     const now = Date.now();
     const hasActiveLock = Boolean(user.lockedUntil && user.lockedUntil > now);
     const hasExpiredLock = Boolean(user.lockedUntil && user.lockedUntil <= now);
+    const includePermissions = viewer === true;
     return {
       id: user.id,
       userId: user.userId,
@@ -40654,7 +40413,7 @@ var SecurityStore = class {
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
       passwordChangedAt: user.passwordChangedAt,
-      permissions: viewerRole === "ADMIN" || viewerRole === "MANAGER" ? this.getEffectivePermissions(user) : void 0
+      permissions: includePermissions ? this.getEffectivePermissions(user) : void 0
     };
   }
   exportAuthSnapshot() {
@@ -40861,6 +40620,76 @@ var SecurityStore = class {
     }
     this.pruneExpiredSecurityState(hydrateNow);
     this.ensureCoreUsersIntegrity();
+  }
+  restoreExactAuthSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    this.users.splice(
+      0,
+      this.users.length,
+      ...snapshot.users.map((u) => ({
+        ...u,
+        customPermissions: { ...u.customPermissions ?? {} },
+        recoveryCodeHashes: Array.isArray(u.recoveryCodeHashes) ? [...u.recoveryCodeHashes] : void 0
+      }))
+    );
+    this.sessions.clear();
+    for (const s2 of snapshot.sessions) {
+      this.sessions.set(s2.tokenHash, { ...s2 });
+    }
+    this.revokedTokenHashes.clear();
+    for (const h of snapshot.revokedTokenHashes) {
+      this.revokedTokenHashes.add(h);
+    }
+    this.registrationRequests.splice(
+      0,
+      this.registrationRequests.length,
+      ...snapshot.registrationRequests.map((r) => ({ ...r }))
+    );
+    this.securityLogs.splice(0, this.securityLogs.length, ...snapshot.securityLogs.map((l) => ({ ...l })));
+    this.auditLogs.splice(0, this.auditLogs.length, ...snapshot.auditLogs.map((l) => ({ ...l })));
+    this.permissionHistory.splice(
+      0,
+      this.permissionHistory.length,
+      ...snapshot.permissionHistory.map((h) => ({ ...h }))
+    );
+    this.departments.splice(0, this.departments.length, ...snapshot.departments.map((d) => ({ ...d })));
+    this.managerServiceAssignments.splice(
+      0,
+      this.managerServiceAssignments.length,
+      ...snapshot.managerServiceAssignments.map((a) => ({ ...a, permissions: [...a.permissions] }))
+    );
+    this.staffServiceRequests.splice(
+      0,
+      this.staffServiceRequests.length,
+      ...snapshot.staffServiceRequests.map((r) => ({
+        ...r,
+        requestedPermissions: [...r.requestedPermissions]
+      }))
+    );
+    this.staffServicePermissions.splice(
+      0,
+      this.staffServicePermissions.length,
+      ...snapshot.staffServicePermissions.map((p) => ({ ...p, permissions: [...p.permissions] }))
+    );
+    this.serviceApprovalLogs.splice(
+      0,
+      this.serviceApprovalLogs.length,
+      ...snapshot.serviceApprovalLogs.map((l) => ({ ...l }))
+    );
+    this.phase02Notifications.splice(
+      0,
+      this.phase02Notifications.length,
+      ...snapshot.phase02Notifications.map((n) => ({ ...n }))
+    );
+    if (snapshot.userSequence) {
+      this.sequenceService.hydrateState(snapshot.userSequence);
+    }
+    if (snapshot.counters) {
+      this.nextUserNumericId = snapshot.counters.nextUserNumericId;
+      this.nextRequestNumericId = snapshot.counters.nextRequestNumericId;
+      this.nextLogId = snapshot.counters.nextLogId;
+      this.nextSvcSeq = snapshot.counters.nextSvcSeq;
+    }
   }
 };
 
@@ -43657,7 +43486,7 @@ function registerAuthRoutes(deps) {
       return apiSuccess2(
         res,
         {
-          user: store.sanitizePublicUser(user, user.role),
+          user: store.sanitizePublicUser(user, true),
           permissions: store.getEffectivePermissions(user),
           csrfToken,
           accessToken: rawToken,
@@ -44584,7 +44413,7 @@ function registerAuthRoutes(deps) {
       const csrfToken = cookies["mun_csrf"] ? decodeURIComponent(cookies["mun_csrf"]) : null;
       return apiSuccess2(res, {
         authenticated: true,
-        user: store?.sanitizePublicUser ? store.sanitizePublicUser(user, user.role) : user,
+        user: store?.sanitizePublicUser ? store.sanitizePublicUser(user, true) : user,
         permissions: store?.getEffectivePermissions ? store.getEffectivePermissions(user) : {},
         passwordExpired: phase08Store?.isPasswordExpired ? phase08Store.isPasswordExpired(user) : false,
         csrfToken,
@@ -44812,7 +44641,7 @@ function registerAuthRoutes(deps) {
       return apiSuccess2(
         res,
         {
-          user: store.sanitizePublicUser(user, user.role),
+          user: store.sanitizePublicUser(user, true),
           permissions: store.getEffectivePermissions(user),
           csrfToken,
           accessToken: rawToken,
@@ -44936,7 +44765,7 @@ function registerAuthRoutes(deps) {
     const csrfMatch = cookieHeader.match(/(?:^|;\s*)mun_csrf=([^;]+)/);
     const csrfToken = csrfMatch ? decodeURIComponent(csrfMatch[1]) : null;
     return apiSuccess2(res, {
-      user: store.sanitizePublicUser(user, user.role),
+      user: store.sanitizePublicUser(user, true),
       permissions: store.getEffectivePermissions(user),
       passwordExpired: phase08Store.isPasswordExpired(user),
       csrfToken,
@@ -45013,8 +44842,1482 @@ function registerAuthRoutes(deps) {
   );
 }
 
-// server/phase03Store.ts
+// server/firestoreRepo.ts
 var import_node_crypto5 = __toESM(require("node:crypto"), 1);
+var MAX_FIRESTORE_DOC_BYTES = 9e5;
+var MAX_BATCH_OPS = 400;
+var committedDocHashes = /* @__PURE__ */ new WeakMap();
+var committedCollectionIds = /* @__PURE__ */ new WeakMap();
+function getHashMap(anchor) {
+  let map = committedDocHashes.get(anchor);
+  if (!map) {
+    map = /* @__PURE__ */ new Map();
+    committedDocHashes.set(anchor, map);
+  }
+  return map;
+}
+function getCollectionIdMap(anchor) {
+  let map = committedCollectionIds.get(anchor);
+  if (!map) {
+    map = /* @__PURE__ */ new Map();
+    committedCollectionIds.set(anchor, map);
+  }
+  return map;
+}
+function recordCommittedId(colIdMap, collection, cleanId) {
+  let set = colIdMap.get(collection);
+  if (!set) {
+    set = /* @__PURE__ */ new Set();
+    colIdMap.set(collection, set);
+  }
+  set.add(cleanId);
+}
+function stableHash(value) {
+  const json = JSON.stringify(value) ?? "";
+  return import_node_crypto5.default.createHash("sha1").update(json).digest("hex");
+}
+function makeDocKey(collection, id) {
+  return `${collection}/${sanitizeKey(id)}`;
+}
+function assertDocWithinLimit(collection, docId, payload) {
+  const size = Buffer.byteLength(JSON.stringify(payload) ?? "", "utf8");
+  if (size > MAX_FIRESTORE_DOC_BYTES) {
+    throw new FirestorePersistenceError(
+      `Document ${collection}/${docId} (${size} bytes) exceeds 900KB Firestore limit (STORAGE_NOT_ENABLED).`,
+      503,
+      "STORAGE_NOT_ENABLED"
+    );
+  }
+}
+async function flushOpsInBatches(firestore, ops, context) {
+  if (ops.length === 0) return;
+  for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
+    const slice = ops.slice(i, i + MAX_BATCH_OPS);
+    await assertRequiredAdminFirestoreWrite(`${context}[${i}:${i + slice.length}]`, async () => {
+      const batch = firestore.batch();
+      for (const op of slice) {
+        const cleanId = sanitizeKey(op.id);
+        const ref = firestore.collection(op.collection).doc(cleanId);
+        if (op.delete) {
+          batch.delete(ref);
+        } else if (op.data) {
+          const cleanData = stripUndefinedDeep(op.data);
+          assertDocWithinLimit(op.collection, cleanId, cleanData);
+          batch.set(ref, cleanData, { merge: true });
+        }
+      }
+      await batch.commit();
+    });
+  }
+}
+function collectArrayDocs(ops, collection, items, getId, extraFields) {
+  for (let i = 0; i < items.length; i += 1) {
+    const raw = items[i];
+    if (!raw || typeof raw !== "object") continue;
+    const obj = raw;
+    const id = getId(obj, i);
+    if (!id) continue;
+    const data = extraFields ? { ...obj, ...extraFields(obj) } : { ...obj };
+    ops.push({ collection, id, data });
+  }
+}
+function buildDomainOps(domain, stores) {
+  const ops = [];
+  const include = (target) => domain === "all" || domain === target;
+  if (include("security")) {
+    const sec = stores.securityStore;
+    collectArrayDocs(ops, "auth_users", sec.users, (u) => String(u.userId || u.id));
+    collectArrayDocs(
+      ops,
+      "auth_sessions",
+      Array.from(sec.sessions.values()),
+      (s2) => String(s2.id || s2.sessionId)
+    );
+    collectArrayDocs(ops, "departments", sec.departments, (d) => String(d.code || d.id));
+    collectArrayDocs(
+      ops,
+      "managerServiceAssignments",
+      sec.managerServiceAssignments,
+      (a) => String(a.assignmentCode || a.id)
+    );
+    collectArrayDocs(
+      ops,
+      "staffServiceRequests",
+      sec.staffServiceRequests,
+      (r) => String(r.requestCode || r.id)
+    );
+    collectArrayDocs(
+      ops,
+      "staffServicePermissions",
+      sec.staffServicePermissions,
+      (p) => String(p.permissionCode || p.id)
+    );
+    collectArrayDocs(
+      ops,
+      "serviceApprovalLogs",
+      sec.serviceApprovalLogs.slice(0, 500),
+      (l) => String(l.logCode || l.id)
+    );
+    collectArrayDocs(
+      ops,
+      "notifications",
+      sec.phase02Notifications.slice(0, 500),
+      (n) => String(n.notificationCode || n.id),
+      (n) => ({
+        notificationId: String(n.notificationCode || n.id),
+        recipientUid: String(n.recipientUserId || ""),
+        channel: "DASHBOARD",
+        eventKey: String(n.triggerType || "SECURITY_EVENT"),
+        messagePreview: String(n.message || n.title || "")
+      })
+    );
+    collectArrayDocs(
+      ops,
+      "securityLogs",
+      sec.securityLogs.slice(0, 500),
+      (l) => `SEC-${String(l.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "auth_audit_logs",
+      sec.auditLogs.slice(0, 500),
+      (l) => `AUD-${String(l.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "auth_audit_logs",
+      sec.permissionHistory.slice(0, 500),
+      (h) => `PERM-${String(h.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "auth_audit_logs",
+      sec.registrationRequests,
+      (r) => `REG-${String(r.requestId || r.id)}`
+    );
+    ops.push({
+      collection: "sequences",
+      id: "userSequence",
+      data: { ...sec.sequenceService.exportState(), kind: "userSequence" }
+    });
+  }
+  if (include("phase03")) {
+    const p3 = stores.phase03Store;
+    const masterDocs = [
+      ["companyProfile", p3.companyProfile],
+      ["globalConfig", p3.globalConfig],
+      ["notificationTemplates", { items: p3.notificationTemplates }],
+      ["printSettings", p3.printSettings],
+      ["documentTemplates", { items: p3.documentTemplates }],
+      ["paymentQrSettings", p3.paymentQrSettings],
+      ["securityPolicy", p3.securityPolicy],
+      ["customerPrivacy", p3.customerPrivacy],
+      ["dashboardPreferences", p3.dashboardPreferences],
+      ["reportSettings", p3.reportSettings],
+      ["appearanceTheme", p3.appearanceTheme],
+      ["maintenanceSettings", p3.maintenanceSettings],
+      ["userLanguagePrefs", { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
+      ["integrationsConfig", p3.exportIntegrationsSnapshot()],
+      ["settingsHistory", { items: p3.settingsHistory.slice(0, 500) }],
+      ["completedRateSnapshots", { items: p3.completedRateSnapshots.slice(0, 500) }]
+    ];
+    for (const [docId, docData] of masterDocs) {
+      ops.push({ collection: "masterSettings", id: docId, data: { ...docData, docId } });
+    }
+    collectArrayDocs(ops, "serviceRates", p3.serviceRates, (r) => String(r.serviceCode || r.id));
+    collectArrayDocs(ops, "branches", p3.branches, (b) => String(b.branchCode || b.id));
+    collectArrayDocs(ops, "counters", p3.counters, (c) => String(c.counterCode || c.id));
+    collectArrayDocs(
+      ops,
+      "settingsProposals",
+      p3.settingsProposals,
+      (p) => String(p.proposalId || p.id)
+    );
+    collectArrayDocs(
+      ops,
+      "dailyCashClosings",
+      p3.dailyCashClosings,
+      (c) => String(c.closingCode || c.id)
+    );
+    collectArrayDocs(
+      ops,
+      "uploadedDocuments",
+      p3.uploadedDocuments,
+      (d) => String(d.docId || d.id)
+    );
+    collectArrayDocs(
+      ops,
+      "systemBackups",
+      p3.backupLogs.map(({ encryptedPayload: _omit, ...safe }) => safe),
+      (b) => String(b.backupCode || b.id)
+    );
+    ops.push({
+      collection: "sequences",
+      id: "docSequence",
+      data: { ...p3.docSequence.exportState(), kind: "docSequence" }
+    });
+  }
+  if (include("erp") || include("appointments") || include("rewards")) {
+    const erp = stores.erpStore;
+    const erpSnap = erp.exportSnapshot();
+    if (include("erp")) {
+      collectArrayDocs(ops, "erp_customers", erp.customers, (c) => String(c.customerId || c.id));
+      for (const delId of erp.deletedCustomerIds) {
+        ops.push({
+          collection: "erp_customer_tombstones",
+          id: delId,
+          data: { customerId: delId, deletedAt: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      collectArrayDocs(
+        ops,
+        "serviceCategories",
+        erp.serviceCategories,
+        (c) => String(c.code || c.id)
+      );
+      collectArrayDocs(
+        ops,
+        "serviceSubcategories",
+        erp.serviceSubcategories,
+        (s2) => String(s2.code || s2.id)
+      );
+      collectArrayDocs(ops, "services", erp.services, (s2) => String(s2.serviceId || s2.serviceCode));
+      for (const delId of erp.deletedServiceIds) {
+        ops.push({
+          collection: "deleted_services",
+          id: delId,
+          data: { serviceId: delId, deletedAt: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      collectArrayDocs(
+        ops,
+        "applications",
+        erp.applications,
+        (a) => String(a.applicationNo || a.id)
+      );
+      collectArrayDocs(
+        ops,
+        "uploadedDocuments",
+        erp.documents,
+        (d) => String(d.fileUuid || d.id)
+      );
+      collectArrayDocs(
+        ops,
+        "deliveryRecords",
+        erp.deliveries,
+        (d) => String(d.applicationNo ? `DEL-${d.applicationNo}-${d.id}` : d.id)
+      );
+      collectArrayDocs(ops, "payments", erp.payments, (p) => String(p.transactionId || p.id));
+      for (const p of erp.payments) {
+        if (p.receiptNo) {
+          ops.push({
+            collection: "receipts",
+            id: p.receiptNo,
+            data: {
+              receiptNo: p.receiptNo,
+              transactionId: p.transactionId,
+              applicationNo: p.applicationNo,
+              customerId: p.customerId,
+              amount: p.amount,
+              method: p.paymentMethod,
+              status: p.verificationStatus,
+              date: p.recordedAt,
+              createdBy: p.collectedBy
+            }
+          });
+        }
+        if (p.invoiceNo) {
+          ops.push({
+            collection: "invoices",
+            id: p.invoiceNo,
+            data: {
+              invoiceNo: p.invoiceNo,
+              transactionId: p.transactionId,
+              applicationNo: p.applicationNo,
+              customerId: p.customerId,
+              amount: p.amount,
+              method: p.paymentMethod,
+              status: p.verificationStatus,
+              date: p.recordedAt,
+              createdBy: p.collectedBy
+            }
+          });
+        }
+      }
+      collectArrayDocs(ops, "refunds", erp.refunds, (r) => String(r.refundId || r.id));
+      collectArrayDocs(ops, "expenses", erp.expenses, (e) => String(e.voucherNo || e.id));
+      collectArrayDocs(ops, "income", erp.incomeVouchers, (v) => String(v.incomeNo || v.id));
+      collectArrayDocs(ops, "feedbacks", erp.feedbacks, (f) => `FB-${String(f.id)}`);
+      collectArrayDocs(
+        ops,
+        "notifications",
+        erp.notifications.slice(0, 500),
+        (n) => `NOTIF-${String(n.id)}`
+      );
+      ops.push({
+        collection: "masterSettings",
+        id: "erpWorkflowAux",
+        data: {
+          referenceFields: erp.referenceFields,
+          reassignmentRequests: erp.reassignmentRequests,
+          followUps: erp.followUps,
+          notes: erp.notes,
+          cancellationRequests: erp.cancellationRequests,
+          activities: erp.activities.slice(0, 400),
+          exportLogs: erp.exportLogs.slice(0, 300),
+          deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
+          deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
+          deletedApplicationNos: Array.from(erp.deletedApplicationNos)
+        }
+      });
+      ops.push({
+        collection: "sequences",
+        id: "erpSequences",
+        data: {
+          nextIds: erpSnap.nextIds,
+          serviceCodeSequences: erpSnap.serviceCodeSequences,
+          issuedServiceCodes: erpSnap.issuedServiceCodes
+        }
+      });
+    }
+    if (include("appointments")) {
+      collectArrayDocs(
+        ops,
+        "appointments",
+        erp.appointments,
+        (a) => String(a.appointmentId || a.id)
+      );
+      ops.push({
+        collection: "settings",
+        id: "appointmentSettings",
+        data: {
+          ...erp.appointmentSettings,
+          settingKey: "appointmentSettings",
+          updatedByUid: "SYSTEM",
+          createdAt: erp.appointmentSettings.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          updatedAt: erp.appointmentSettings.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+        }
+      });
+      ops.push({
+        collection: "sequences",
+        id: "appointmentTokenSequences",
+        data: { tokens: erpSnap.appointmentTokenSequences }
+      });
+    }
+    if (include("rewards")) {
+      ops.push({
+        collection: "rewardSettings",
+        id: erp.rewardCampaignSettings.settingId || "default",
+        data: erp.rewardCampaignSettings
+      });
+      collectArrayDocs(ops, "rewardScratchCards", erp.scratchCards, (c) => String(c.cardId));
+      collectArrayDocs(
+        ops,
+        "rewardReferralEarnings",
+        erp.referralEarnings,
+        (e) => String(e.earningId)
+      );
+      collectArrayDocs(
+        ops,
+        "rewardLedger",
+        erp.rewardLedger.slice(0, 500),
+        (l) => String(l.ledgerId)
+      );
+      collectArrayDocs(
+        ops,
+        "rewardAuditLogs",
+        erp.campaignAuditLogs.slice(0, 500),
+        (a) => String(a.auditId)
+      );
+    }
+  }
+  if (include("csc")) {
+    const csc = stores.cscStore;
+    collectArrayDocs(ops, "cscCustomCategories", csc.categories, (c) => String(c.id));
+    collectArrayDocs(ops, "cscServiceOverrides", csc.services, (s2) => String(s2.id));
+    collectArrayDocs(
+      ops,
+      "cscRateHistory",
+      csc.rateHistory.slice(0, 400),
+      (r) => `RATE-${String(r.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "cscRateHistory",
+      csc.serviceHistory.slice(0, 400),
+      (s2) => `SVC-${String(s2.id)}`
+    );
+    collectArrayDocs(ops, "pvcSlabs", csc.pvcSlabs, (s2) => String(s2.id));
+    collectArrayDocs(ops, "pvcSlabs", csc.pvcCardTypes, (t) => `CARDTYPE-${String(t.id)}`);
+    collectArrayDocs(
+      ops,
+      "pvcRateHistory",
+      csc.pvcRateHistory.slice(0, 400),
+      (r) => String(r.id)
+    );
+    collectArrayDocs(ops, "wholesaleShops", csc.wholesaleShops, (w) => String(w.id));
+    collectArrayDocs(
+      ops,
+      "pvcOrders",
+      csc.pvcOrders,
+      (o) => String(o.orderId || o.id || o.orderNumber)
+    );
+    collectArrayDocs(
+      ops,
+      "erp_customers",
+      csc.customers,
+      (c) => `CSC-${String(c.customerId || c.id || c.customerCode)}`,
+      () => ({ _cscExtended: true })
+    );
+    collectArrayDocs(
+      ops,
+      "cscOrders",
+      csc.orders,
+      (o) => String(o.orderId || o.id || o.orderNumber)
+    );
+    collectArrayDocs(
+      ops,
+      "cscGrievances",
+      csc.grievances,
+      (g) => String(g.trackingId || g.grievanceId || g.id)
+    );
+    collectArrayDocs(ops, "cscDocuments", csc.documents, (d) => String(d.docId || d.id));
+    ops.push({
+      collection: "masterSettings",
+      id: "cscPaymentMethods",
+      data: {
+        items: csc.paymentMethods,
+        deletedSlabIds: Array.from(csc.deletedSlabIds),
+        deletedCategoryIds: Array.from(csc.deletedCategoryIds),
+        deletedServiceIds: Array.from(csc.deletedServiceIds)
+      }
+    });
+    const cscSnap = csc.exportSnapshot();
+    ops.push({
+      collection: "sequences",
+      id: "cscSequences",
+      data: cscSnap.sequences
+    });
+  }
+  if (include("annapurna")) {
+    const ann = stores.annapurnaStore;
+    collectArrayDocs(ops, "annapurnaCases", ann.cases, (c) => String(c.caseId));
+    ops.push({
+      collection: "sequences",
+      id: "annapurnaSequences",
+      data: { caseCounter: ann.exportSnapshot().caseCounter }
+    });
+  }
+  if (include("finance")) {
+    const fin = stores.financeStore;
+    collectArrayDocs(ops, "financeAccounts", fin.chartOfAccounts, (a) => String(a.accountCode));
+    collectArrayDocs(ops, "financeVouchers", fin.vouchers, (v) => String(v.voucherNo || v.id));
+    collectArrayDocs(ops, "financePeriods", fin.fiscalPeriods, (p) => String(p.periodCode || p.id));
+    collectArrayDocs(
+      ops,
+      "pnbCspLedger",
+      fin.pnbCspLedger,
+      (p) => String(p.cspTxnId || p.entryCode || p.id)
+    );
+    collectArrayDocs(
+      ops,
+      "financeSuppliers",
+      fin.suppliers,
+      (s2) => String(s2.supplierId || s2.supplierCode || s2.id)
+    );
+    collectArrayDocs(
+      ops,
+      "financeSupplierBills",
+      fin.supplierBills,
+      (b) => String(b.billNo || b.id)
+    );
+    collectArrayDocs(
+      ops,
+      "financeBankStatements",
+      fin.bankStatements,
+      (s2) => String(s2.lineId || s2.lineCode || s2.id)
+    );
+    collectArrayDocs(
+      ops,
+      "financeAssetsLoans",
+      fin.fixedAssets,
+      (a) => `ASSET-${String(a.assetCode || a.assetId || a.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "financeAssetsLoans",
+      fin.loans,
+      (l) => `LOAN-${String(l.loanCode || l.loanId || l.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "financeAssetsLoans",
+      fin.investments,
+      (i) => `INV-${String(i.investmentCode || i.investmentId || i.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "financeVaultDocs",
+      fin.documentVault,
+      (d) => String(d.vaultId || d.vaultCode || d.id)
+    );
+    collectArrayDocs(ops, "financeTasks", fin.tasks, (t) => String(t.taskId || t.taskCode || t.id));
+    collectArrayDocs(
+      ops,
+      "financeFraudAlerts",
+      fin.fraudAlerts,
+      (a) => String(a.alertId || a.alertCode || a.id)
+    );
+    collectArrayDocs(
+      ops,
+      "employees",
+      fin.employees,
+      (e) => String(e.empId || e.employeeCode || e.id)
+    );
+    collectArrayDocs(
+      ops,
+      "attendance",
+      fin.attendanceRecords,
+      (a) => String(a.attendanceId || a.id)
+    );
+    collectArrayDocs(ops, "payrollRuns", fin.payrollRuns, (p) => String(p.runId || p.runCode || p.id));
+    collectArrayDocs(ops, "products", fin.products, (p) => String(p.sku || p.id));
+    ops.push({
+      collection: "financeAccounts",
+      id: "FIN_CONFIG_BUNDLE",
+      data: {
+        entities: fin.entities,
+        fiscalYears: fin.fiscalYears,
+        cashCounters: fin.cashCounters,
+        cashTransfers: fin.cashTransfers,
+        paymentModes: fin.paymentModes,
+        customerCredits: fin.customerCredits,
+        bankAccounts: fin.bankAccounts,
+        cheques: fin.cheques,
+        taxEntries: fin.taxEntries,
+        budgets: fin.budgets,
+        recurringRules: fin.recurringRules,
+        inventoryMovements: fin.inventoryMovements.slice(0, 500),
+        partners: fin.partners,
+        franchises: fin.franchises,
+        subscriptions: fin.subscriptions,
+        currencyRates: fin.currencyRates,
+        approvalMatrix: fin.approvalMatrix,
+        compliancePolicies: fin.compliancePolicies,
+        importBatches: fin.importBatches,
+        auditObservations: fin.auditObservations,
+        whiteLabelSettings: fin.whiteLabelSettings,
+        workflowRules: fin.workflowRules,
+        notificationRules: fin.notificationRules,
+        latestAuditCertificate: fin.latestAuditCertificate,
+        aiQueryHistory: fin.aiQueryHistory.slice(0, 100)
+      }
+    });
+    const finSnap = fin.exportSnapshot();
+    ops.push({
+      collection: "sequences",
+      id: "financeSequences",
+      data: {
+        voucherCounter: finSnap.voucherCounter,
+        seqCounters: finSnap.seqCounters
+      }
+    });
+  }
+  if (include("reports")) {
+    const rep = stores.reportStore;
+    const repSnap = rep.exportSnapshot();
+    collectArrayDocs(ops, "reportTemplates", rep.templates, (t) => String(t.templateCode || t.id));
+    collectArrayDocs(ops, "reportArchives", rep.archives, (a) => String(a.archiveCode || a.id));
+    for (const [k, v] of Object.entries(repSnap.encryptedArchiveBlobs)) {
+      ops.push({
+        collection: "reportArchiveBlobs",
+        id: k,
+        data: { storageFileName: k, encryptedBlob: v, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    collectArrayDocs(ops, "reportSchedules", rep.schedules, (s2) => String(s2.scheduleCode || s2.id));
+    collectArrayDocs(
+      ops,
+      "reportScheduleRuns",
+      rep.scheduleRuns.slice(0, 400),
+      (r) => String(r.runCode || r.id)
+    );
+    collectArrayDocs(
+      ops,
+      "reportAuditLogs",
+      rep.auditLogs.slice(0, 400),
+      (l) => String(l.auditCode || l.id)
+    );
+    ops.push({
+      collection: "sequences",
+      id: "reportSequences",
+      data: {
+        nextTemplateId: repSnap.nextTemplateId,
+        nextScheduleId: repSnap.nextScheduleId,
+        nextRunId: repSnap.nextRunId,
+        nextArchiveId: repSnap.nextArchiveId,
+        nextAuditId: repSnap.nextAuditId
+      }
+    });
+  }
+  if (include("phase08")) {
+    const p8 = stores.phase08Store;
+    const p8Snap = p8.exportSnapshot();
+    collectArrayDocs(
+      ops,
+      "auditLogs",
+      p8.tamperAuditLogs.slice(0, 500),
+      (a) => String(a.auditUuid || a.id)
+    );
+    collectArrayDocs(
+      ops,
+      "registeredDevices",
+      Array.from(p8.registeredDevices.values()),
+      (d) => `${String(d.userId)}_${String(d.deviceHash)}`
+    );
+    collectArrayDocs(ops, "deletedRecords", p8.deletedRecords, (r) => String(r.deletionCode));
+    collectArrayDocs(ops, "securityAlerts", p8.securityAlerts, (a) => String(a.alertCode));
+    collectArrayDocs(
+      ops,
+      "securityIncidents",
+      p8.securityIncidents,
+      (i) => String(i.incidentCode)
+    );
+    collectArrayDocs(ops, "systemBackups", p8.backupHistory, (b) => String(b.backupCode));
+    collectArrayDocs(
+      ops,
+      "systemRestoreHistory",
+      p8.restoreHistory,
+      (r) => String(r.restoreCode)
+    );
+    for (const [k, v] of p8Snap.encryptedBackupPayloads) {
+      ops.push({
+        collection: "phase08_backup_bundles",
+        id: k,
+        data: { backupCode: k, serializedBundle: v, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    ops.push({
+      collection: "systemSecurity",
+      id: "phase08CoreConfig",
+      data: {
+        settings: p8Snap.settings,
+        keyRing: p8Snap.keyRing,
+        otpLogs: p8Snap.otpLogs.slice(0, 300),
+        customRoles: p8Snap.customRoles,
+        permissionGroups: p8Snap.permissionGroups,
+        temporaryPermissions: p8Snap.temporaryPermissions,
+        permissionChangeRequests: p8Snap.permissionChangeRequests,
+        lastAuditHash: p8Snap.lastAuditHash,
+        backupSchedules: p8Snap.backupSchedules,
+        storageLocations: p8Snap.storageLocations,
+        backupIntegrityLogs: p8Snap.backupIntegrityLogs.slice(0, 300),
+        dataRecoveryLogs: p8Snap.dataRecoveryLogs.slice(0, 300),
+        adminSecurityNotifications: p8Snap.adminSecurityNotifications.slice(0, 300),
+        cloudCredentialSealed: p8Snap.cloudCredentialSealed,
+        nextSeq: p8Snap.nextSeq,
+        backupVersionCounter: p8Snap.backupVersionCounter
+      }
+    });
+  }
+  if (include("qa")) {
+    const qa = stores.qaStore;
+    const qaSnap = qa.exportSnapshot();
+    collectArrayDocs(ops, "qaTestCases", qa.testCases, (c) => String(c.caseCode));
+    collectArrayDocs(
+      ops,
+      "qaExecutions",
+      qa.executions.slice(0, 200),
+      (e) => String(e.executionCode)
+    );
+    collectArrayDocs(ops, "qaBugs", qa.bugs, (b) => String(b.bugCode));
+    collectArrayDocs(
+      ops,
+      "qaReconciliations",
+      qa.financialReconciliations,
+      (r) => String(r.reconciliationCode)
+    );
+    collectArrayDocs(ops, "qaBackupDrills", qa.backupDrills, (d) => String(d.drillCode));
+    collectArrayDocs(ops, "qaUatSessions", qa.uatSessions, (u) => String(u.uatCode));
+    collectArrayDocs(ops, "qaReleases", qa.releaseHistory, (r) => String(r.releaseCode));
+    ops.push({
+      collection: "qaRegistry",
+      id: "qaRegistryState",
+      data: {
+        environments: qaSnap.environments,
+        suites: qaSnap.suites,
+        results: qaSnap.results.slice(0, 300),
+        securityFindings: qaSnap.securityFindings,
+        performanceResults: qaSnap.performanceResults,
+        regressionRuns: qaSnap.regressionRuns,
+        browserMatrix: qaSnap.browserMatrix,
+        attachments: qaSnap.attachments,
+        latestApproval: qaSnap.latestApproval,
+        bugNotifications: qaSnap.bugNotifications.slice(0, 200),
+        nextSeq: qaSnap.nextSeq
+      }
+    });
+  }
+  return ops;
+}
+var DOMAIN_SYNCED_COLLECTIONS = {
+  security: ["departments", "managerServiceAssignments", "staffServiceRequests", "staffServicePermissions"],
+  phase03: ["serviceRates", "branches", "counters", "settingsProposals", "dailyCashClosings"],
+  erp: [
+    "serviceCategories",
+    "serviceSubcategories",
+    "services",
+    "applications",
+    "deliveryRecords",
+    "payments",
+    "receipts",
+    "invoices",
+    "refunds",
+    "expenses",
+    "income",
+    "feedbacks"
+  ],
+  appointments: ["appointments"],
+  rewards: ["rewardScratchCards", "rewardReferralEarnings"],
+  csc: ["cscCustomCategories", "cscServiceOverrides", "pvcOrders", "wholesaleShops", "cscOrders", "cscGrievances", "cscDocuments"],
+  annapurna: ["annapurnaCases"],
+  finance: [
+    "financeVouchers",
+    "financePeriods",
+    "pnbCspLedger",
+    "financeSuppliers",
+    "financeSupplierBills",
+    "financeBankStatements",
+    "financeVaultDocs",
+    "financeTasks",
+    "financeFraudAlerts",
+    "employees",
+    "attendance",
+    "payrollRuns",
+    "products"
+  ],
+  reports: ["reportTemplates", "reportArchives", "reportSchedules"],
+  phase08: ["deletedRecords", "securityAlerts", "securityIncidents", "systemBackups"],
+  qa: ["qaTestCases", "qaBugs", "qaReconciliations", "qaBackupDrills", "qaUatSessions", "qaReleases"]
+};
+async function commitDomainToFirestore(domain, stores, opts) {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return 0;
+  }
+  const firestore = await requireAdminFirestore(`commit/${domain}`);
+  const ops = buildDomainOps(domain, stores);
+  const hashMap = getHashMap(stores);
+  const colIdMap = getCollectionIdMap(stores);
+  const changedOps = [];
+  const nextHashes = /* @__PURE__ */ new Map();
+  const currentIdsByCol = /* @__PURE__ */ new Map();
+  for (const op of ops) {
+    const cleanId = sanitizeKey(op.id);
+    if (!cleanId) continue;
+    recordCommittedId(currentIdsByCol, op.collection, cleanId);
+    const key = makeDocKey(op.collection, cleanId);
+    const cleanData = op.delete ? { __deleted: true } : stripUndefinedDeep(op.data ?? {});
+    const hash2 = stableHash(cleanData);
+    nextHashes.set(key, hash2);
+    if (opts?.forceFull || hashMap.get(key) !== hash2) {
+      changedOps.push(op.delete ? op : { ...op, data: cleanData });
+    }
+  }
+  const activeDomains = domain === "all" ? Object.keys(DOMAIN_SYNCED_COLLECTIONS) : [domain];
+  const deletedKeys = [];
+  for (const dom of activeDomains) {
+    for (const col of DOMAIN_SYNCED_COLLECTIONS[dom] ?? []) {
+      const prevSet = colIdMap.get(col);
+      if (!prevSet) continue;
+      const curSet = currentIdsByCol.get(col) ?? /* @__PURE__ */ new Set();
+      for (const prevId of prevSet) {
+        if (!curSet.has(prevId)) {
+          changedOps.push({ collection: col, id: prevId, delete: true });
+          deletedKeys.push({ col, id: prevId, key: makeDocKey(col, prevId) });
+        }
+      }
+    }
+  }
+  if (domain === "all" || domain === "erp") {
+    const prevCusts = colIdMap.get("erp_customers");
+    const curCusts = currentIdsByCol.get("erp_customers") ?? /* @__PURE__ */ new Set();
+    if (prevCusts) {
+      for (const prevId of prevCusts) {
+        if (!prevId.startsWith("CSC-") && !curCusts.has(prevId)) {
+          changedOps.push({ collection: "erp_customers", id: prevId, delete: true });
+          deletedKeys.push({ col: "erp_customers", id: prevId, key: makeDocKey("erp_customers", prevId) });
+        }
+      }
+    }
+  }
+  if (domain === "all" || domain === "csc") {
+    const prevSlabs = colIdMap.get("pvcSlabs");
+    const curSlabs = currentIdsByCol.get("pvcSlabs") ?? /* @__PURE__ */ new Set();
+    if (prevSlabs) {
+      for (const prevId of prevSlabs) {
+        if (!curSlabs.has(prevId)) {
+          changedOps.push({ collection: "pvcSlabs", id: prevId, delete: true });
+          deletedKeys.push({ col: "pvcSlabs", id: prevId, key: makeDocKey("pvcSlabs", prevId) });
+        }
+      }
+    }
+  }
+  if (domain === "all" || domain === "finance") {
+    const prevAccts = colIdMap.get("financeAccounts");
+    const curAccts = currentIdsByCol.get("financeAccounts") ?? /* @__PURE__ */ new Set();
+    if (prevAccts) {
+      for (const prevId of prevAccts) {
+        if (prevId !== "FIN_CONFIG_BUNDLE" && !curAccts.has(prevId)) {
+          changedOps.push({ collection: "financeAccounts", id: prevId, delete: true });
+          deletedKeys.push({ col: "financeAccounts", id: prevId, key: makeDocKey("financeAccounts", prevId) });
+        }
+      }
+    }
+  }
+  if (changedOps.length === 0) {
+    return 0;
+  }
+  await flushOpsInBatches(firestore, changedOps, `commitDomain(${domain})`);
+  for (const [k, h] of nextHashes.entries()) {
+    hashMap.set(k, h);
+  }
+  for (const [col, ids] of currentIdsByCol.entries()) {
+    if (col === "erp_customers" && domain !== "all") {
+      const existing = colIdMap.get("erp_customers") ?? /* @__PURE__ */ new Set();
+      for (const prevId of Array.from(existing)) {
+        if (domain === "erp" && !prevId.startsWith("CSC-")) existing.delete(prevId);
+        if (domain === "csc" && prevId.startsWith("CSC-")) existing.delete(prevId);
+      }
+      for (const id of ids) existing.add(id);
+      colIdMap.set("erp_customers", existing);
+    } else {
+      colIdMap.set(col, ids);
+    }
+  }
+  for (const d of deletedKeys) {
+    hashMap.delete(d.key);
+    colIdMap.get(d.col)?.delete(d.id);
+  }
+  return changedOps.length;
+}
+async function readCollectionDocs(firestore, collection) {
+  const snap = await firestore.collection(collection).get();
+  const list = [];
+  snap.forEach((d) => {
+    list.push({ id: d.id, data: d.data() || {} });
+  });
+  return list;
+}
+async function hydrateAllStoresFromFirestore(stores) {
+  if (isTestRuntimeWithoutEmulator()) return false;
+  await preloadFirebaseAdminModules();
+  if (!isFirebaseAdminActive()) return false;
+  const firestore = getFirebaseAdminFirestore();
+  if (!firestore) return false;
+  const hashMap = getHashMap(stores);
+  const colIdMap = getCollectionIdMap(stores);
+  let hydratedAny = false;
+  const loadCol = async (col) => {
+    try {
+      const docs = await readCollectionDocs(firestore, col);
+      for (const d of docs) {
+        const cleanId = sanitizeKey(d.id);
+        hashMap.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+        recordCommittedId(colIdMap, col, cleanId);
+      }
+      if (docs.length > 0) hydratedAny = true;
+      return docs;
+    } catch (err) {
+      console.warn(`[FirestoreRepo Hydrate Warning] ${col}:`, formatAdminFirestoreError(col, err).message);
+      return [];
+    }
+  };
+  const [
+    departments,
+    managerAssignments,
+    staffRequests,
+    staffPerms,
+    serviceApprovalLogs,
+    masterSettingsDocs,
+    serviceRates,
+    branches,
+    counters,
+    settingsProposals,
+    dailyCashClosings,
+    uploadedDocs,
+    sequencesDocs,
+    erpCustomers,
+    legacyCustomers,
+    custTombstones,
+    serviceCats,
+    serviceSubcats,
+    servicesDocs,
+    deletedServicesDocs,
+    applicationsDocs,
+    deliveriesDocs,
+    paymentsDocs,
+    refundsDocs,
+    expensesDocs,
+    incomeDocs,
+    feedbacksDocs,
+    appointmentsDocs,
+    appSettingsDocs,
+    rewardSettingsDocs,
+    rewardCardsDocs,
+    rewardRefDocs,
+    rewardLedgerDocs,
+    rewardAuditDocs,
+    cscCatsDocs,
+    cscSvcsDocs,
+    cscRateHistDocs,
+    pvcSlabsDocs,
+    pvcRateHistDocs,
+    wholesaleDocs,
+    pvcOrdersDocs,
+    cscOrdersDocs,
+    cscGrievancesDocs,
+    cscDocsDocs,
+    annapurnaDocs,
+    finAcctsDocs,
+    finVouchersDocs,
+    finPeriodsDocs,
+    pnbCspDocs,
+    finSuppliersDocs,
+    finBillsDocs,
+    finBankDocs,
+    finAssetsLoansDocs,
+    finVaultDocs,
+    finTasksDocs,
+    finFraudDocs,
+    employeesDocs,
+    attendanceDocs,
+    payrollDocs,
+    productsDocs,
+    repTemplatesDocs,
+    repArchivesDocs,
+    repBlobsDocs,
+    repSchedDocs,
+    repRunsDocs,
+    repAuditDocs,
+    auditLogsDocs,
+    regDevicesDocs,
+    deletedRecordsDocs,
+    secAlertsDocs,
+    secIncidentsDocs,
+    sysBackupsDocs,
+    sysRestoreDocs,
+    p8BundlesDocs,
+    sysSecurityDocs,
+    qaCasesDocs,
+    qaExecDocs,
+    qaBugsDocs,
+    qaReconDocs,
+    qaDrillDocs,
+    qaUatDocs,
+    qaRelDocs,
+    qaRegDocs
+  ] = await Promise.all([
+    loadCol("departments"),
+    loadCol("managerServiceAssignments"),
+    loadCol("staffServiceRequests"),
+    loadCol("staffServicePermissions"),
+    loadCol("serviceApprovalLogs"),
+    loadCol("masterSettings"),
+    loadCol("serviceRates"),
+    loadCol("branches"),
+    loadCol("counters"),
+    loadCol("settingsProposals"),
+    loadCol("dailyCashClosings"),
+    loadCol("uploadedDocuments"),
+    loadCol("sequences"),
+    loadCol("erp_customers"),
+    loadCol("customers"),
+    loadCol("erp_customer_tombstones"),
+    loadCol("serviceCategories"),
+    loadCol("serviceSubcategories"),
+    loadCol("services"),
+    loadCol("deleted_services"),
+    loadCol("applications"),
+    loadCol("deliveryRecords"),
+    loadCol("payments"),
+    loadCol("refunds"),
+    loadCol("expenses"),
+    loadCol("income"),
+    loadCol("feedbacks"),
+    loadCol("appointments"),
+    loadCol("settings"),
+    loadCol("rewardSettings"),
+    loadCol("rewardScratchCards"),
+    loadCol("rewardReferralEarnings"),
+    loadCol("rewardLedger"),
+    loadCol("rewardAuditLogs"),
+    loadCol("cscCustomCategories"),
+    loadCol("cscServiceOverrides"),
+    loadCol("cscRateHistory"),
+    loadCol("pvcSlabs"),
+    loadCol("pvcRateHistory"),
+    loadCol("wholesaleShops"),
+    loadCol("pvcOrders"),
+    loadCol("cscOrders"),
+    loadCol("cscGrievances"),
+    loadCol("cscDocuments"),
+    loadCol("annapurnaCases"),
+    loadCol("financeAccounts"),
+    loadCol("financeVouchers"),
+    loadCol("financePeriods"),
+    loadCol("pnbCspLedger"),
+    loadCol("financeSuppliers"),
+    loadCol("financeSupplierBills"),
+    loadCol("financeBankStatements"),
+    loadCol("financeAssetsLoans"),
+    loadCol("financeVaultDocs"),
+    loadCol("financeTasks"),
+    loadCol("financeFraudAlerts"),
+    loadCol("employees"),
+    loadCol("attendance"),
+    loadCol("payrollRuns"),
+    loadCol("products"),
+    loadCol("reportTemplates"),
+    loadCol("reportArchives"),
+    loadCol("reportArchiveBlobs"),
+    loadCol("reportSchedules"),
+    loadCol("reportScheduleRuns"),
+    loadCol("reportAuditLogs"),
+    loadCol("auditLogs"),
+    loadCol("registeredDevices"),
+    loadCol("deletedRecords"),
+    loadCol("securityAlerts"),
+    loadCol("securityIncidents"),
+    loadCol("systemBackups"),
+    loadCol("systemRestoreHistory"),
+    loadCol("phase08_backup_bundles"),
+    loadCol("systemSecurity"),
+    loadCol("qaTestCases"),
+    loadCol("qaExecutions"),
+    loadCol("qaBugs"),
+    loadCol("qaReconciliations"),
+    loadCol("qaBackupDrills"),
+    loadCol("qaUatSessions"),
+    loadCol("qaReleases"),
+    loadCol("qaRegistry")
+  ]);
+  const masterMap = new Map(masterSettingsDocs.map((d) => [d.id, d.data]));
+  const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
+  if (departments.length > 0) {
+    stores.securityStore.departments.splice(
+      0,
+      stores.securityStore.departments.length,
+      ...departments.map((d) => d.data)
+    );
+  }
+  if (managerAssignments.length > 0) {
+    stores.securityStore.managerServiceAssignments.splice(
+      0,
+      stores.securityStore.managerServiceAssignments.length,
+      ...managerAssignments.map((d) => d.data)
+    );
+  }
+  if (staffRequests.length > 0) {
+    stores.securityStore.staffServiceRequests.splice(
+      0,
+      stores.securityStore.staffServiceRequests.length,
+      ...staffRequests.map((d) => d.data)
+    );
+  }
+  if (staffPerms.length > 0) {
+    stores.securityStore.staffServicePermissions.splice(
+      0,
+      stores.securityStore.staffServicePermissions.length,
+      ...staffPerms.map((d) => d.data)
+    );
+  }
+  if (serviceApprovalLogs.length > 0) {
+    stores.securityStore.serviceApprovalLogs.splice(
+      0,
+      stores.securityStore.serviceApprovalLogs.length,
+      ...serviceApprovalLogs.map((d) => d.data)
+    );
+  }
+  const userSeq = seqMap.get("userSequence");
+  if (userSeq) {
+    stores.securityStore.sequenceService.hydrateState(userSeq);
+  }
+  const docSeq = seqMap.get("docSequence");
+  if (docSeq) {
+    stores.phase03Store.docSequence.hydrateState(docSeq);
+  }
+  stores.phase03Store.hydrateSnapshot({
+    ...masterMap.get("companyProfile") ? { companyProfile: masterMap.get("companyProfile") } : {},
+    ...masterMap.get("globalConfig") ? { globalConfig: masterMap.get("globalConfig") } : {},
+    ...Array.isArray(masterMap.get("notificationTemplates")?.items) ? { notificationTemplates: masterMap.get("notificationTemplates").items } : {},
+    ...masterMap.get("printSettings") ? { printSettings: masterMap.get("printSettings") } : {},
+    ...Array.isArray(masterMap.get("documentTemplates")?.items) ? { documentTemplates: masterMap.get("documentTemplates").items } : {},
+    ...masterMap.get("paymentQrSettings") ? { paymentQrSettings: masterMap.get("paymentQrSettings") } : {},
+    ...masterMap.get("securityPolicy") ? { securityPolicy: masterMap.get("securityPolicy") } : {},
+    ...masterMap.get("customerPrivacy") ? { customerPrivacy: masterMap.get("customerPrivacy") } : {},
+    ...masterMap.get("dashboardPreferences") ? { dashboardPreferences: masterMap.get("dashboardPreferences") } : {},
+    ...masterMap.get("reportSettings") ? { reportSettings: masterMap.get("reportSettings") } : {},
+    ...masterMap.get("appearanceTheme") ? { appearanceTheme: masterMap.get("appearanceTheme") } : {},
+    ...masterMap.get("maintenanceSettings") ? { maintenanceSettings: masterMap.get("maintenanceSettings") } : {},
+    ...masterMap.get("userLanguagePrefs")?.prefs ? { userLanguagePrefs: masterMap.get("userLanguagePrefs").prefs } : {},
+    ...Array.isArray(masterMap.get("settingsHistory")?.items) ? { settingsHistory: masterMap.get("settingsHistory").items } : {},
+    ...Array.isArray(masterMap.get("completedRateSnapshots")?.items) ? { completedRateSnapshots: masterMap.get("completedRateSnapshots").items } : {},
+    ...serviceRates.length > 0 ? { serviceRates: serviceRates.map((d) => d.data) } : {},
+    ...branches.length > 0 ? { branches: branches.map((d) => d.data) } : {},
+    ...counters.length > 0 ? { counters: counters.map((d) => d.data) } : {},
+    ...settingsProposals.length > 0 ? { settingsProposals: settingsProposals.map((d) => d.data) } : {},
+    ...dailyCashClosings.length > 0 ? { dailyCashClosings: dailyCashClosings.map((d) => d.data) } : {},
+    ...uploadedDocs.some((d) => d.data.docId) ? {
+      uploadedDocuments: uploadedDocs.filter((d) => Boolean(d.data.docId)).map((d) => d.data)
+    } : {}
+  });
+  if (masterMap.get("integrationsConfig")) {
+    stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get("integrationsConfig"));
+  }
+  const erpAux = masterMap.get("erpWorkflowAux") ?? {};
+  const erpSeq = seqMap.get("erpSequences") ?? {};
+  const appSettingsDoc = appSettingsDocs.find((d) => d.id === "appointmentSettings")?.data;
+  const appTokenSeq = seqMap.get("appointmentTokenSequences")?.tokens;
+  const nonCscErpCustomers = [
+    ...legacyCustomers.map((d) => d.data),
+    ...erpCustomers.filter((d) => !d.data._cscExtended && !d.id.startsWith("CSC-")).map((d) => d.data)
+  ];
+  const dedupedErpCustomers = Array.from(
+    new Map(
+      nonCscErpCustomers.filter((c) => Boolean(c?.customerId)).map((c) => [c.customerId, c])
+    ).values()
+  );
+  const deletedServiceIds = new Set(Array.from(stores.erpStore.deletedServiceIds));
+  const deletedServiceCodes = new Set(Array.from(stores.erpStore.deletedServiceCodes));
+  for (const ds of deletedServicesDocs) {
+    if (typeof ds.data.serviceId === "string") deletedServiceIds.add(ds.data.serviceId);
+    if (typeof ds.data.serviceCode === "string") deletedServiceCodes.add(ds.data.serviceCode);
+    if (ds.id) deletedServiceIds.add(ds.id);
+  }
+  stores.erpStore.hydrateSnapshot({
+    ...dedupedErpCustomers.length > 0 ? { customers: dedupedErpCustomers } : {},
+    ...custTombstones.length > 0 ? { deletedCustomerIds: custTombstones.map((d) => String(d.data.customerId || d.id)) } : {},
+    ...serviceCats.length > 0 ? { serviceCategories: serviceCats.map((d) => d.data) } : {},
+    ...serviceSubcats.length > 0 ? { serviceSubcategories: serviceSubcats.map((d) => d.data) } : {},
+    ...servicesDocs.length > 0 ? { services: servicesDocs.map((d) => d.data) } : {},
+    deletedServiceIds: Array.from(deletedServiceIds),
+    deletedServiceCodes: Array.from(deletedServiceCodes),
+    ...applicationsDocs.length > 0 ? { applications: applicationsDocs.map((d) => d.data) } : {},
+    ...uploadedDocs.some((d) => d.data.fileUuid) ? {
+      documents: uploadedDocs.filter((d) => Boolean(d.data.fileUuid)).map((d) => d.data)
+    } : {},
+    ...deliveriesDocs.length > 0 ? { deliveries: deliveriesDocs.map((d) => d.data) } : {},
+    ...paymentsDocs.length > 0 ? { payments: paymentsDocs.map((d) => d.data) } : {},
+    ...refundsDocs.length > 0 ? { refunds: refundsDocs.map((d) => d.data) } : {},
+    ...expensesDocs.length > 0 ? { expenses: expensesDocs.map((d) => d.data) } : {},
+    ...incomeDocs.length > 0 ? { incomeVouchers: incomeDocs.map((d) => d.data) } : {},
+    ...feedbacksDocs.length > 0 ? { feedbacks: feedbacksDocs.map((d) => d.data) } : {},
+    ...appointmentsDocs.length > 0 ? { appointments: appointmentsDocs.map((d) => d.data) } : {},
+    ...appSettingsDoc ? { appointmentSettings: appSettingsDoc } : {},
+    ...appTokenSeq ? { appointmentTokenSequences: appTokenSeq } : {},
+    ...rewardSettingsDocs.length > 0 ? { rewardCampaignSettings: rewardSettingsDocs[0].data } : {},
+    ...rewardCardsDocs.length > 0 ? { scratchCards: rewardCardsDocs.map((d) => d.data) } : {},
+    ...rewardRefDocs.length > 0 ? { referralEarnings: rewardRefDocs.map((d) => d.data) } : {},
+    ...rewardLedgerDocs.length > 0 ? { rewardLedger: rewardLedgerDocs.map((d) => d.data) } : {},
+    ...rewardAuditDocs.length > 0 ? { campaignAuditLogs: rewardAuditDocs.map((d) => d.data) } : {},
+    ...Array.isArray(erpAux.referenceFields) ? { referenceFields: erpAux.referenceFields } : {},
+    ...Array.isArray(erpAux.reassignmentRequests) ? { reassignmentRequests: erpAux.reassignmentRequests } : {},
+    ...Array.isArray(erpAux.followUps) ? { followUps: erpAux.followUps } : {},
+    ...Array.isArray(erpAux.notes) ? { notes: erpAux.notes } : {},
+    ...Array.isArray(erpAux.cancellationRequests) ? { cancellationRequests: erpAux.cancellationRequests } : {},
+    ...Array.isArray(erpAux.activities) ? { activities: erpAux.activities } : {},
+    ...Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs } : {},
+    ...Array.isArray(erpAux.deletedCategoryCodes) ? { deletedCategoryCodes: erpAux.deletedCategoryCodes } : {},
+    ...Array.isArray(erpAux.deletedSubcategoryCodes) ? { deletedSubcategoryCodes: erpAux.deletedSubcategoryCodes } : {},
+    ...Array.isArray(erpAux.deletedApplicationNos) ? { deletedApplicationNos: erpAux.deletedApplicationNos } : {},
+    ...erpSeq.nextIds ? { nextIds: erpSeq.nextIds } : {},
+    ...erpSeq.serviceCodeSequences ? { serviceCodeSequences: erpSeq.serviceCodeSequences } : {},
+    ...Array.isArray(erpSeq.issuedServiceCodes) ? { issuedServiceCodes: erpSeq.issuedServiceCodes } : {}
+  });
+  const cscPayMethods = masterMap.get("cscPaymentMethods") ?? {};
+  const cscSeq = seqMap.get("cscSequences");
+  const cscCustomers = erpCustomers.filter((d) => Boolean(d.data._cscExtended) || d.id.startsWith("CSC-")).map((d) => {
+    const copy = { ...d.data };
+    delete copy._cscExtended;
+    return copy;
+  });
+  stores.cscStore.hydrateSnapshot({
+    ...cscCatsDocs.length > 0 ? { categories: cscCatsDocs.map((d) => d.data) } : {},
+    ...cscSvcsDocs.length > 0 ? { services: cscSvcsDocs.map((d) => d.data) } : {},
+    ...cscRateHistDocs.some((d) => d.id.startsWith("RATE-")) ? {
+      rateHistory: cscRateHistDocs.filter((d) => d.id.startsWith("RATE-")).map((d) => d.data)
+    } : {},
+    ...cscRateHistDocs.some((d) => d.id.startsWith("SVC-")) ? {
+      serviceHistory: cscRateHistDocs.filter((d) => d.id.startsWith("SVC-")).map((d) => d.data)
+    } : {},
+    ...pvcSlabsDocs.some((d) => d.id.startsWith("CARDTYPE-")) ? {
+      pvcCardTypes: pvcSlabsDocs.filter((d) => d.id.startsWith("CARDTYPE-")).map((d) => d.data)
+    } : {},
+    ...pvcSlabsDocs.some((d) => !d.id.startsWith("CARDTYPE-")) ? {
+      pvcSlabs: pvcSlabsDocs.filter((d) => !d.id.startsWith("CARDTYPE-")).map((d) => d.data)
+    } : {},
+    ...pvcRateHistDocs.length > 0 ? { pvcRateHistory: pvcRateHistDocs.map((d) => d.data) } : {},
+    ...wholesaleDocs.length > 0 ? { wholesaleShops: wholesaleDocs.map((d) => d.data) } : {},
+    ...pvcOrdersDocs.length > 0 ? { pvcOrders: pvcOrdersDocs.map((d) => d.data) } : {},
+    ...cscCustomers.length > 0 ? { customers: cscCustomers } : {},
+    ...cscOrdersDocs.length > 0 ? { orders: cscOrdersDocs.map((d) => d.data) } : {},
+    ...cscGrievancesDocs.length > 0 ? { grievances: cscGrievancesDocs.map((d) => d.data) } : {},
+    ...cscDocsDocs.length > 0 ? { documents: cscDocsDocs.map((d) => d.data) } : {},
+    ...Array.isArray(cscPayMethods.items) ? { paymentMethods: cscPayMethods.items } : {},
+    ...Array.isArray(cscPayMethods.deletedSlabIds) ? { deletedSlabIds: cscPayMethods.deletedSlabIds } : {},
+    ...Array.isArray(cscPayMethods.deletedCategoryIds) ? { deletedCategoryIds: cscPayMethods.deletedCategoryIds } : {},
+    ...Array.isArray(cscPayMethods.deletedServiceIds) ? { deletedServiceIds: cscPayMethods.deletedServiceIds } : {},
+    ...cscSeq ? { sequences: cscSeq } : {}
+  });
+  const annSeq = seqMap.get("annapurnaSequences");
+  if (annapurnaDocs.length > 0) {
+    stores.annapurnaStore.hydrateSnapshot({
+      cases: annapurnaDocs.map((d) => d.data),
+      caseCounter: Number(annSeq?.caseCounter || annapurnaDocs.length)
+    });
+  }
+  const finConfig = finAcctsDocs.find((d) => d.id === "FIN_CONFIG_BUNDLE")?.data ?? {};
+  const finCoaDocs = finAcctsDocs.filter((d) => d.id !== "FIN_CONFIG_BUNDLE");
+  const finSeq = seqMap.get("financeSequences") ?? {};
+  stores.financeStore.hydrateSnapshot({
+    ...finConfig,
+    ...finCoaDocs.length > 0 ? { chartOfAccounts: finCoaDocs.map((d) => d.data) } : {},
+    ...finVouchersDocs.length > 0 ? { vouchers: finVouchersDocs.map((d) => d.data) } : {},
+    ...finPeriodsDocs.length > 0 ? { fiscalPeriods: finPeriodsDocs.map((d) => d.data) } : {},
+    ...pnbCspDocs.length > 0 ? { pnbCspLedger: pnbCspDocs.map((d) => d.data) } : {},
+    ...finSuppliersDocs.length > 0 ? { suppliers: finSuppliersDocs.map((d) => d.data) } : {},
+    ...finBillsDocs.length > 0 ? { supplierBills: finBillsDocs.map((d) => d.data) } : {},
+    ...finBankDocs.length > 0 ? { bankStatements: finBankDocs.map((d) => d.data) } : {},
+    ...finAssetsLoansDocs.some((d) => d.id.startsWith("ASSET-")) ? {
+      fixedAssets: finAssetsLoansDocs.filter((d) => d.id.startsWith("ASSET-")).map((d) => d.data)
+    } : {},
+    ...finAssetsLoansDocs.some((d) => d.id.startsWith("LOAN-")) ? {
+      loans: finAssetsLoansDocs.filter((d) => d.id.startsWith("LOAN-")).map((d) => d.data)
+    } : {},
+    ...finAssetsLoansDocs.some((d) => d.id.startsWith("INV-")) ? {
+      investments: finAssetsLoansDocs.filter((d) => d.id.startsWith("INV-")).map((d) => d.data)
+    } : {},
+    ...finVaultDocs.length > 0 ? { documentVault: finVaultDocs.map((d) => d.data) } : {},
+    ...finTasksDocs.length > 0 ? { tasks: finTasksDocs.map((d) => d.data) } : {},
+    ...finFraudDocs.length > 0 ? { fraudAlerts: finFraudDocs.map((d) => d.data) } : {},
+    ...employeesDocs.length > 0 ? { employees: employeesDocs.map((d) => d.data) } : {},
+    ...attendanceDocs.length > 0 ? { attendanceRecords: attendanceDocs.map((d) => d.data) } : {},
+    ...payrollDocs.length > 0 ? { payrollRuns: payrollDocs.map((d) => d.data) } : {},
+    ...productsDocs.length > 0 ? { products: productsDocs.map((d) => d.data) } : {},
+    ...typeof finSeq.voucherCounter === "number" ? { voucherCounter: finSeq.voucherCounter } : {},
+    ...finSeq.seqCounters ? { seqCounters: finSeq.seqCounters } : {}
+  });
+  const repSeq = seqMap.get("reportSequences") ?? {};
+  const repBlobMap = {};
+  for (const b of repBlobsDocs) {
+    const fname = String(b.data.storageFileName || b.id);
+    if (typeof b.data.encryptedBlob === "string") repBlobMap[fname] = b.data.encryptedBlob;
+  }
+  stores.reportStore.hydrateSnapshot({
+    ...repTemplatesDocs.length > 0 ? { templates: repTemplatesDocs.map((d) => d.data) } : {},
+    ...repArchivesDocs.length > 0 ? { archives: repArchivesDocs.map((d) => d.data) } : {},
+    ...Object.keys(repBlobMap).length > 0 ? { encryptedArchiveBlobs: repBlobMap } : {},
+    ...repSchedDocs.length > 0 ? { schedules: repSchedDocs.map((d) => d.data) } : {},
+    ...repRunsDocs.length > 0 ? { scheduleRuns: repRunsDocs.map((d) => d.data) } : {},
+    ...typeof repSeq === "object" && repSeq ? repSeq : {}
+  });
+  const p8Core = sysSecurityDocs.find((d) => d.id === "phase08CoreConfig")?.data ?? {};
+  stores.phase08Store.hydrateSnapshot({
+    ...p8Core,
+    ...auditLogsDocs.length > 0 ? { tamperAuditLogs: auditLogsDocs.map((d) => d.data) } : {},
+    ...regDevicesDocs.length > 0 ? {
+      registeredDevices: regDevicesDocs.map((d) => [
+        `${String(d.data.userId)}_${String(d.data.deviceHash)}`,
+        d.data
+      ])
+    } : {},
+    ...deletedRecordsDocs.length > 0 ? { deletedRecords: deletedRecordsDocs.map((d) => d.data) } : {},
+    ...secAlertsDocs.length > 0 ? { securityAlerts: secAlertsDocs.map((d) => d.data) } : {},
+    ...secIncidentsDocs.length > 0 ? { securityIncidents: secIncidentsDocs.map((d) => d.data) } : {},
+    ...sysBackupsDocs.some((d) => String(d.id).startsWith("BAK-")) ? {
+      backupHistory: sysBackupsDocs.filter((d) => String(d.id).startsWith("BAK-")).map((d) => d.data)
+    } : {},
+    ...sysRestoreDocs.length > 0 ? { restoreHistory: sysRestoreDocs.map((d) => d.data) } : {},
+    ...p8BundlesDocs.length > 0 ? {
+      encryptedBackupPayloads: p8BundlesDocs.filter((d) => typeof d.data.serializedBundle === "string").map((d) => [String(d.data.backupCode || d.id), String(d.data.serializedBundle)])
+    } : {}
+  });
+  const qaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data ?? {};
+  stores.qaStore.hydrateSnapshot({
+    ...qaReg,
+    ...qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data) } : {},
+    ...qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data) } : {},
+    ...qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data) } : {},
+    ...qaReconDocs.length > 0 ? { financialReconciliations: qaReconDocs.map((d) => d.data) } : {},
+    ...qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data) } : {},
+    ...qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data) } : {},
+    ...qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data) } : {}
+  });
+  return hydratedAny;
+}
+function captureDomainSnapshots(domains, stores) {
+  const has = (d) => domains.includes("all") || domains.includes(d);
+  const snap = {};
+  if (has("security")) {
+    snap.security = structuredClone(stores.securityStore.exportAuthSnapshot());
+  }
+  if (has("phase03")) {
+    snap.phase03 = structuredClone(stores.phase03Store.exportSnapshot());
+    snap.phase03Integrations = structuredClone(stores.phase03Store.exportIntegrationsSnapshot());
+    snap.phase03DocSequence = structuredClone(stores.phase03Store.docSequence.exportState());
+  }
+  if (has("erp") || has("appointments") || has("rewards")) {
+    snap.erp = structuredClone(stores.erpStore.exportSnapshot());
+  }
+  if (has("csc")) {
+    snap.csc = structuredClone(stores.cscStore.exportSnapshot());
+  }
+  if (has("annapurna")) {
+    snap.annapurna = structuredClone(stores.annapurnaStore.exportSnapshot());
+  }
+  if (has("finance")) {
+    snap.finance = structuredClone(stores.financeStore.exportSnapshot());
+  }
+  if (has("reports")) {
+    snap.reports = structuredClone(stores.reportStore.exportSnapshot());
+  }
+  if (has("phase08")) {
+    snap.phase08 = structuredClone(stores.phase08Store.exportSnapshot());
+  }
+  if (has("qa")) {
+    snap.qa = structuredClone(stores.qaStore.exportSnapshot());
+  }
+  return snap;
+}
+function restoreDomainSnapshots(stores, snap) {
+  if (!snap) return;
+  if (snap.security) stores.securityStore.restoreExactAuthSnapshot(snap.security);
+  if (snap.phase03) stores.phase03Store.hydrateSnapshot(snap.phase03);
+  if (snap.phase03Integrations) {
+    stores.phase03Store.hydrateIntegrationsSnapshot(snap.phase03Integrations);
+  }
+  if (snap.phase03DocSequence) {
+    stores.phase03Store.docSequence.hydrateState(snap.phase03DocSequence);
+  }
+  if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp);
+  if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc);
+  if (snap.annapurna) stores.annapurnaStore.hydrateSnapshot(snap.annapurna);
+  if (snap.finance) stores.financeStore.hydrateSnapshot(snap.finance);
+  if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports);
+  if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08);
+  if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa);
+}
+var READ_ONLY_POST_PATHS = /* @__PURE__ */ new Set([
+  "/api/auth/login-credentials",
+  "/api/auth/login",
+  "/api/finance/customer-portal/lookup",
+  "/api/erp/applications/check-duplicate",
+  "/api/service-permissions/check",
+  "/api/service-permissions/execute",
+  "/api/system/runtime-status",
+  "/api/reports/preview",
+  "/api/v1/reports/preview",
+  "/api/reports/custom-builder/preview"
+]);
+function resolveDomainsForApiPath(method, reqPath) {
+  const upper = method.toUpperCase();
+  if (!["POST", "PUT", "PATCH", "DELETE"].includes(upper)) return [];
+  const clean = (reqPath || "").split("?")[0];
+  if (READ_ONLY_POST_PATHS.has(clean)) return [];
+  if (clean.startsWith("/api/system/") && clean !== "/api/system/runtime-snapshot/restore") return [];
+  if (clean === "/api/v1/security/purge-demo-data") return ["all"];
+  if ([
+    "/api/users",
+    "/api/roles",
+    "/api/permissions",
+    "/api/registration-requests",
+    "/api/sessions",
+    "/api/departments",
+    "/api/service-permissions/",
+    "/api/notifications/security/"
+  ].some((p) => clean.startsWith(p))) {
+    return ["security", "phase08"];
+  }
+  if (clean.startsWith("/api/auth/")) {
+    if (clean === "/api/auth/logout" || clean === "/api/auth/firebase-session" || clean.startsWith("/api/auth/sessions") || clean.startsWith("/api/auth/totp") || clean.startsWith("/api/auth/verify-") || clean.startsWith("/api/auth/password-reset")) {
+      return ["security", "phase08"];
+    }
+    return [];
+  }
+  if (clean.startsWith("/api/appointments") || clean.startsWith("/api/public/appointments")) {
+    return ["appointments", "phase08"];
+  }
+  if (clean.startsWith("/api/erp/rewards") || clean.startsWith("/api/rewards")) {
+    return ["rewards", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/erp/")) {
+    return ["erp", "phase08"];
+  }
+  if (clean.startsWith("/api/csc/")) {
+    return ["csc", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/annapurna/")) {
+    return ["annapurna", "csc", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/finance/") || clean.startsWith("/api/v1/employees") || clean.startsWith("/api/v1/attendance") || clean.startsWith("/api/v1/products") || clean.startsWith("/api/v1/inventory")) {
+    return ["finance", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/reports/") || clean.startsWith("/api/v1/reports/")) {
+    return ["reports", "phase08"];
+  }
+  if (clean.startsWith("/api/phase08/") || clean.startsWith("/api/security/") || clean.startsWith("/api/v1/security/") || clean.startsWith("/api/v1/backup")) {
+    return ["phase08", "security"];
+  }
+  if (clean.startsWith("/api/qa/") || clean.startsWith("/api/v1/qa/")) {
+    return ["qa", "phase08"];
+  }
+  if ([
+    "/api/master-settings",
+    "/api/service-rates",
+    "/api/daily-cash",
+    "/api/documents",
+    "/api/backups",
+    "/api/settings-proposals",
+    "/api/counters",
+    "/api/document-sequences",
+    "/api/integrations",
+    "/api/branches"
+  ].some((p) => clean.startsWith(p))) {
+    return ["phase03", "phase08"];
+  }
+  if (clean === "/api/system/runtime-snapshot/restore") {
+    return ["all"];
+  }
+  return [];
+}
+function resolveSseTopicsForDomains(domains) {
+  const topics = /* @__PURE__ */ new Set();
+  for (const d of domains) {
+    if (d === "all") {
+      return [
+        "security",
+        "users",
+        "master-settings",
+        "erp",
+        "appointments",
+        "rewards",
+        "csc",
+        "annapurna",
+        "finance",
+        "reports",
+        "phase08",
+        "qa"
+      ];
+    }
+    if (d === "security") topics.add("users").add("security");
+    else if (d === "phase03") topics.add("master-settings");
+    else topics.add(d);
+  }
+  return Array.from(topics);
+}
+
+// server/phase03Store.ts
+var import_node_crypto6 = __toESM(require("node:crypto"), 1);
 var DocumentSequenceGenerator = class {
   constructor() {
     this.counters = /* @__PURE__ */ new Map();
@@ -45730,7 +47033,7 @@ var Phase03Store = class {
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
       id: this.nextBackupId++,
-      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto5.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto6.default.randomBytes(2).toString("hex").toUpperCase()}`,
       storageTarget,
       encryptionAlgo: "AES-256-GCM",
       checksumSha256,
@@ -45844,7 +47147,7 @@ var Phase03Store = class {
 };
 
 // server/phase03Routes.ts
-var import_node_crypto6 = __toESM(require("node:crypto"), 1);
+var import_node_crypto7 = __toESM(require("node:crypto"), 1);
 function apiOk(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -46964,7 +48267,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     }
     const item = {
       id: p3.uploadedDocuments.length + 1,
-      fileUuid: `doc-${import_node_crypto6.default.randomUUID()}`,
+      fileUuid: `doc-${import_node_crypto7.default.randomUUID()}`,
       originalName: sanitizeText(String(originalName || "document.pdf")),
       mimeType,
       fileSizeBytes: Number(fileSizeBytes),
@@ -47077,7 +48380,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
 }
 
 // server/erpRoutes.ts
-var import_node_crypto8 = __toESM(require("node:crypto"), 1);
+var import_node_crypto9 = __toESM(require("node:crypto"), 1);
 
 // shared/billingDiscount.ts
 function roundCurrency2(amount) {
@@ -47121,7 +48424,7 @@ function calculateDiscountedBilling(input) {
 }
 
 // server/rewardsService.ts
-var import_node_crypto7 = __toESM(require("node:crypto"), 1);
+var import_node_crypto8 = __toESM(require("node:crypto"), 1);
 function round2(n) {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
 }
@@ -47168,7 +48471,7 @@ function generateCustomerReferralCode(customerId) {
   if (clean.startsWith("MCC-")) {
     return `REF-${clean.slice(4)}`;
   }
-  return `REF-${clean.replace(/[^A-Z0-9-]/g, "") || import_node_crypto7.default.randomBytes(4).toString("hex").toUpperCase()}`;
+  return `REF-${clean.replace(/[^A-Z0-9-]/g, "") || import_node_crypto8.default.randomBytes(4).toString("hex").toUpperCase()}`;
 }
 function resolveCustomerByReferralInput(erp, rawCode) {
   const trimmed = String(rawCode || "").trim();
@@ -47254,7 +48557,7 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(Math.max(0, currentBal - remaining));
         createdExpiryLedger = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -47564,7 +48867,7 @@ async function redeemRewardsForInvoice(erp, params) {
         const currBal = getWalletBalanceFromLedger(erp, params.customerId, "SCRATCH");
         const balAfter = round2(Math.max(0, currBal - scratchRedeemed));
         const ledgerEntry = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: params.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -47605,7 +48908,7 @@ async function redeemRewardsForInvoice(erp, params) {
       referralRedeemed = targetReferral;
       const balAfter = round2(Math.max(0, availableReferral - referralRedeemed));
       const refEntry = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: params.customerId,
         ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: "REFERRAL",
@@ -47726,7 +49029,7 @@ async function issueScratchCardForInvoice(erp, params) {
         (settings.consolationPoolSlots ?? 10) - stats.consolationsToday
       );
       const totalTickets = remainingPrizes.length + remainingConsolationSlots;
-      const pick = import_node_crypto7.default.randomInt(0, Math.max(1, totalTickets));
+      const pick = import_node_crypto8.default.randomInt(0, Math.max(1, totalTickets));
       if (pick < remainingPrizes.length) {
         const candidate = remainingPrizes[pick];
         if (candidate <= stats.remainingBudget + 1e-3) {
@@ -47736,7 +49039,7 @@ async function issueScratchCardForInvoice(erp, params) {
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const expiresAt = addDaysToIsoTimestamp(nowIso, settings.scratchExpiryDays || 30);
-    const cardId = `SC-${campaignDate.replace(/-/g, "")}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`;
+    const cardId = `SC-${campaignDate.replace(/-/g, "")}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`;
     const outcome = prizeAmount > 0 ? "WON" : "CONSOLATION";
     const card = {
       cardId,
@@ -47805,7 +49108,7 @@ async function revealScratchCard(erp, cardId, actorUserId) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(currentBal + card.prizeAmount);
         createdLedger = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -47899,7 +49202,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
       return { earning: null, alreadyCredited: false, skippedReason: "Computed referral amount is 0." };
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`;
     const referrerUid = resolveCustomerFirebaseUid(erp, referrer.customerId);
     const earning = {
       earningId,
@@ -47925,7 +49228,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
     const prevBal = getWalletBalanceFromLedger(erp, referrer.customerId, "REFERRAL");
     const nextBal = round2(prevBal + earnedAmount);
     const ledgerEntry = {
-      ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: referrer.customerId,
       ...referrerUid ? { customerUid: referrerUid } : {},
       walletType: "REFERRAL",
@@ -47996,7 +49299,7 @@ async function reverseRewardsForInvoice(erp, params) {
       }
       const currBal = getWalletBalanceFromLedger(erp, entry.customerId, entry.walletType);
       const revLedger = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: entry.customerId,
         ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: entry.walletType,
@@ -48033,7 +49336,7 @@ async function reverseRewardsForInvoice(erp, params) {
       const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
       const nextBal = round2(Math.max(0, currBal - earning.earnedAmount));
       const revLedger = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: earning.referrerCustomerId,
         ...referrerUid ? { customerUid: referrerUid } : {},
         walletType: "REFERRAL",
@@ -48072,7 +49375,7 @@ async function reverseRewardsForInvoice(erp, params) {
         if (!erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) {
           const currBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
           const revLedger = {
-            ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+            ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
             customerId: card.customerId,
             ...ownerUid ? { customerUid: ownerUid } : {},
             walletType: "SCRATCH",
@@ -48163,7 +49466,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
     const reason = sanitizeText(
       String(input.reason || (rateChanged ? "Referral rate configuration updated" : "Campaign settings updated"))
     );
-    const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`;
     let lifetimeAdjustmentSummary;
     const touchedEarnings = [];
     const createdAdjLedger = [];
@@ -48198,7 +49501,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
         const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
         const nextBal = round2(Math.max(0, currBal + delta));
         const adjEntry = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: earning.referrerCustomerId,
           ...referrerUid ? { customerUid: referrerUid } : {},
           walletType: "REFERRAL",
@@ -48303,7 +49606,7 @@ async function manualAdjustCustomerWallet(erp, params) {
       if (params.direction === "CREDIT") {
         const expAt = addDaysToIsoTimestamp(nowIso, erp.rewardCampaignSettings.scratchExpiryDays || 30);
         createdCard = {
-          cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`,
+          cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`,
           customerId: customer.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           customerName: customer.fullName,
@@ -48319,7 +49622,7 @@ async function manualAdjustCustomerWallet(erp, params) {
           issuedAt: nowIso,
           scratchedAt: nowIso,
           expiresAt: expAt,
-          idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto7.default.randomBytes(4).toString("hex")}`
+          idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto8.default.randomBytes(4).toString("hex")}`
         };
         erp.scratchCards.unshift(createdCard);
       } else {
@@ -48352,7 +49655,7 @@ async function manualAdjustCustomerWallet(erp, params) {
     const currBal = getWalletBalanceFromLedger(erp, customer.customerId, params.walletType);
     const nextBal = round2(Math.max(0, currBal + signedAmount));
     const entry = {
-      ledgerId: `LED-${Date.now()}-${import_node_crypto7.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: customer.customerId,
       ...ownerUid ? { customerUid: ownerUid } : {},
       walletType: params.walletType,
@@ -48363,12 +49666,12 @@ async function manualAdjustCustomerWallet(erp, params) {
       status: "POSTED",
       reason: `Admin ${params.direction}: ${reason}`,
       actorUserId: params.actorUserId,
-      idempotencyKey: `MANUAL-ADJ:${Date.now()}:${import_node_crypto7.default.randomBytes(4).toString("hex")}`,
+      idempotencyKey: `MANUAL-ADJ:${Date.now()}:${import_node_crypto8.default.randomBytes(4).toString("hex")}`,
       createdAt: nowIso
     };
     erp.rewardLedger.unshift(entry);
     const auditLog = {
-      auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`,
       changeType: "WALLET_ADJUSTMENT",
       targetCustomerId: customer.customerId,
       walletType: params.walletType,
@@ -52023,7 +53326,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       const mime = d.mimeType;
       erp.documents.unshift({
         id: erp.nextNumericId("doc"),
-        fileUuid: import_node_crypto8.default.randomUUID(),
+        fileUuid: import_node_crypto9.default.randomUUID(),
         applicationNo,
         customerId: customer.customerId,
         docKey: sanitizeText(String(d.docKey || "supporting_doc")),
@@ -52693,7 +53996,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const newDoc = {
       id: erp.nextNumericId("doc"),
-      fileUuid: import_node_crypto8.default.randomUUID(),
+      fileUuid: import_node_crypto9.default.randomUUID(),
       applicationNo: application.applicationNo,
       customerId: application.customerId,
       docKey: sanitizeText(String(docKey || "supporting_doc")),
@@ -54571,7 +55874,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
 }
 
 // server/appointmentRoutes.ts
-var import_node_crypto9 = __toESM(require("node:crypto"), 1);
+var import_node_crypto10 = __toESM(require("node:crypto"), 1);
 var import_qrcode2 = __toESM(require_lib3(), 1);
 var INACTIVE_SLOT_STATUSES = /* @__PURE__ */ new Set(["Cancelled", "Rescheduled"]);
 var OTP_TTL_MS = 5 * 60 * 1e3;
@@ -55327,7 +56630,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       );
     }
     const challengeId = `aptotp_${generateToken(12)}`;
-    const salt = import_node_crypto9.default.randomBytes(16).toString("hex");
+    const salt = import_node_crypto10.default.randomBytes(16).toString("hex");
     const otp = generateNumericOtp(6);
     const otpHash = hmacOtp(otp, `${challengeId}:${salt}`);
     const challenge = {
@@ -55992,7 +57295,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Custom start/end times must be valid HH:mm.", 400);
     }
     const record = {
-      holidayId: `HOL-${date}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      holidayId: `HOL-${date}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`,
       date,
       name,
       type,
@@ -60441,7 +61744,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
 // server/reports/reportStore.ts
 var import_node_fs3 = __toESM(require("node:fs"), 1);
 var import_node_path3 = __toESM(require("node:path"), 1);
-var import_node_crypto10 = __toESM(require("node:crypto"), 1);
+var import_node_crypto11 = __toESM(require("node:crypto"), 1);
 var ReportStore = class {
   constructor(options) {
     this.templates = [];
@@ -60631,7 +61934,7 @@ var ReportStore = class {
     const versionNo = existingVersions.length > 0 ? Math.max(...existingVersions.map((v) => v.versionNo)) + 1 : 1;
     const archiveCode = `ARC-${params.financialYear.replace("-", "")}-${String(
       this.nextArchiveId
-    ).padStart(5, "0")}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    ).padStart(5, "0")}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`;
     const base64Raw = params.fileBuffer.toString("base64");
     const encryptedBlob = encryptSensitiveField(base64Raw);
     const checksumSha256 = sha256(params.fileBuffer.toString("hex"));
@@ -67926,7 +69229,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
 // server/phase08/phase08Store.ts
 var import_node_fs5 = __toESM(require("node:fs"), 1);
 var import_node_path5 = __toESM(require("node:path"), 1);
-var import_node_crypto11 = __toESM(require("node:crypto"), 1);
+var import_node_crypto12 = __toESM(require("node:crypto"), 1);
 var APP_BOOT_TIME = Date.now();
 function getCurrentFinancialYear(date = /* @__PURE__ */ new Date()) {
   const ist = new Date(date.getTime() + 330 * 6e4);
@@ -68273,7 +69576,7 @@ var Phase08Store = class {
   }
   recordBeforeAfterAudit(entry) {
     const createdAt = (/* @__PURE__ */ new Date()).toISOString();
-    const auditUuid = import_node_crypto11.default.randomUUID();
+    const auditUuid = import_node_crypto12.default.randomUUID();
     const previousHash = this.lastAuditHash;
     const frozenBefore = entry.beforeValues ? JSON.parse(JSON.stringify(entry.beforeValues)) : null;
     const frozenAfter = entry.afterValues ? JSON.parse(JSON.stringify(entry.afterValues)) : null;
@@ -68758,7 +70061,7 @@ var Phase08Store = class {
     const existingVoucherNos = new Set(this.financeStore.vouchers.map((v) => v.voucherNo));
     const backupVouchers = parsed.finance?.vouchers ?? [];
     const duplicateVouchers = backupVouchers.filter((v) => existingVoucherNos.has(v.voucherNo)).length;
-    const previewId = `PRV-${import_node_crypto11.default.randomBytes(6).toString("hex").toUpperCase()}`;
+    const previewId = `PRV-${import_node_crypto12.default.randomBytes(6).toString("hex").toUpperCase()}`;
     const preview = {
       previewId,
       backupCode,
@@ -70837,7 +72140,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
 }
 
 // server/backup/backupOrchestrator.ts
-var import_node_crypto12 = __toESM(require("node:crypto"), 1);
+var import_node_crypto13 = __toESM(require("node:crypto"), 1);
 
 // server/backup/backupMetadataStore.ts
 var import_node_fs6 = __toESM(require("node:fs"), 1);
@@ -71935,7 +73238,7 @@ var BackupOrchestrator = class {
     this.healthChecker = options?.healthChecker;
   }
   nextId(prefix) {
-    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${import_node_crypto12.default.randomBytes(3).toString("hex").toUpperCase()}`;
+    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${import_node_crypto13.default.randomBytes(3).toString("hex").toUpperCase()}`;
   }
   async buildConnectionStatus() {
     if (this.healthChecker) {
@@ -77928,6 +79231,18 @@ function createApp(store = new SecurityStore(), options = {}) {
   const persistSecurityState = () => {
     saveSecurityStoreToDisk(store, phase08Store, phase03Store);
   };
+  const storeBundle = {
+    securityStore: store,
+    phase03Store,
+    erpStore,
+    cscStore,
+    annapurnaStore,
+    financeStore,
+    reportStore,
+    phase08Store,
+    qaStore
+  };
+  app.locals.storeBundle = storeBundle;
   const persistRuntimeState = (minRevision, markWarm = true) => {
     if (markWarm) {
       runtimeWarm = true;
@@ -77945,12 +79260,6 @@ function createApp(store = new SecurityStore(), options = {}) {
       purgedAt: runtimePurgedAt
     };
     saveRuntimeStoresToDisk(erpStore, phase03Store, extraOpts);
-    if (markWarm && isFirebaseAdminActive()) {
-      const sanitized = sanitizeRuntimeStateForBrowser(
-        exportRuntimeStoresSnapshot(erpStore, phase03Store, extraOpts)
-      );
-      trackFirestoreSync("systemRuntime/current", syncFullRuntimeSnapshotToFirebase(sanitized));
-    }
   };
   const backupScheduler = new BackupSchedulerService(phase08Store);
   app.locals.cscStore = cscStore;
@@ -78057,54 +79366,20 @@ function createApp(store = new SecurityStore(), options = {}) {
       const isWriteMethod = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
       const isSystemRoute = req.path.startsWith("/api/system/");
       const isPurgeRoute = req.path === "/api/v1/security/purge-demo-data";
-      const isRuntimeMutation = isWriteMethod && !isSystemRoute && !isPurgeRoute && [
-        "/api/erp/",
-        "/api/appointments",
-        "/api/public/appointments/",
-        "/api/csc/",
-        "/api/annapurna/",
-        "/api/finance/",
-        "/api/v1/employees",
-        "/api/v1/attendance",
-        "/api/v1/products",
-        "/api/v1/inventory",
-        "/api/reports/",
-        "/api/v1/reports/",
-        "/api/master-settings",
-        "/api/service-rates",
-        "/api/daily-cash",
-        "/api/documents",
-        "/api/backups",
-        "/api/v1/backup",
-        "/api/settings-proposals",
-        "/api/counters",
-        "/api/document-sequences",
-        "/api/integrations",
-        "/api/phase08/",
-        "/api/security/",
-        "/api/v1/security/",
-        "/api/qa/",
-        "/api/v1/qa/"
-      ].some((prefix) => req.path.startsWith(prefix));
-      const isSecurityMutation = isWriteMethod && !isPurgeRoute && [
-        "/api/departments",
-        "/api/service-permissions/",
-        "/api/notifications/security/",
-        "/api/users",
-        "/api/roles",
-        "/api/permissions",
-        "/api/registration-requests",
-        "/api/sessions"
-      ].some((prefix) => req.path.startsWith(prefix));
+      const domains = isPurgeRoute ? [] : resolveDomainsForApiPath(req.method, req.path);
+      const isSecurityMutation = isWriteMethod && !isPurgeRoute && domains.includes("security");
+      const isRuntimeMutation = isWriteMethod && !isSystemRoute && !isPurgeRoute && domains.some((d) => d !== "security");
+      const shouldCommitFirestore = domains.length > 0 && isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();
+      const preSnap = shouldCommitFirestore ? captureDomainSnapshots(domains, storeBundle) : null;
+      const preRevision = runtimeRevision;
+      const preWarm = runtimeWarm;
+      const preSavedAt = runtimeSavedAt;
       let flushed = false;
-      const applyHeadersAndPersist = () => {
-        if (!flushed) {
-          flushed = true;
-          if ((isRuntimeMutation || isSecurityMutation) && res.statusCode < 400) {
-            if (isSecurityMutation) persistSecurityState();
-            if (isRuntimeMutation) persistRuntimeState();
-          }
-        }
+      const applySyncMetadata = () => {
+        if (isSecurityMutation) persistSecurityState();
+        if (isRuntimeMutation) persistRuntimeState();
+      };
+      const applyHeaders = () => {
         if (!res.headersSent) {
           res.setHeader("X-Runtime-Boot-Id", runtimeBootId);
           res.setHeader("X-Runtime-Revision", String(runtimeRevision));
@@ -78116,19 +79391,88 @@ function createApp(store = new SecurityStore(), options = {}) {
         }
       };
       const origJson = res.json.bind(res);
-      res.json = ((body) => {
-        applyHeadersAndPersist();
-        return origJson(body);
-      });
       const origSend = res.send.bind(res);
-      res.send = ((body) => {
-        applyHeadersAndPersist();
-        return origSend(body);
+      const flushAndRespond = (sendFn) => {
+        if (flushed) {
+          applyHeaders();
+          return sendFn();
+        }
+        flushed = true;
+        const okResponse = res.statusCode < 400;
+        if (!okResponse) {
+          applyHeaders();
+          return sendFn();
+        }
+        if (!shouldCommitFirestore) {
+          if (isRuntimeMutation || isSecurityMutation) {
+            applySyncMetadata();
+          }
+          if (domains.length > 0) {
+            for (const topic of resolveSseTopicsForDomains(domains)) {
+              emitServerEvent(topic, { method: req.method, path: req.path });
+            }
+          }
+          applyHeaders();
+          return sendFn();
+        }
+        void (async () => {
+          const locals = res.locals;
+          try {
+            await Promise.all(domains.map((dom) => commitDomainToFirestore(dom, storeBundle)));
+            if (Array.isArray(locals.onFirestoreCommit)) {
+              for (const hook of locals.onFirestoreCommit) {
+                await hook();
+              }
+            }
+            applySyncMetadata();
+            for (const topic of resolveSseTopicsForDomains(domains)) {
+              emitServerEvent(topic, { method: req.method, path: req.path });
+            }
+            applyHeaders();
+            sendFn();
+          } catch (err) {
+            restoreDomainSnapshots(storeBundle, preSnap);
+            runtimeRevision = preRevision;
+            runtimeWarm = preWarm;
+            runtimeSavedAt = preSavedAt;
+            if (Array.isArray(locals.onFirestoreRollback)) {
+              for (const hook of locals.onFirestoreRollback) {
+                await hook().catch(() => {
+                });
+              }
+            }
+            if (!res.headersSent) {
+              res.removeHeader("Set-Cookie");
+              const errStatus = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+              const errCode = err instanceof FirestorePersistenceError ? err.code : "FIRESTORE_WRITE_FAILED";
+              const errMsg = err instanceof Error ? err.message : "Required Firestore persistence failed; changes were rolled back.";
+              res.status(errStatus);
+              applyHeaders();
+              origJson({
+                success: false,
+                message: errMsg,
+                data: { code: errCode, rolledBack: true },
+                meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+              });
+            }
+          }
+        })();
+        return res;
+      };
+      res.json = ((body) => flushAndRespond(() => origJson(body)));
+      res.send = ((body) => flushAndRespond(() => origSend(body)));
+      res.on("finish", () => {
+        if (!flushed) {
+          flushed = true;
+          if ((isRuntimeMutation || isSecurityMutation) && res.statusCode < 400) {
+            applySyncMetadata();
+          }
+        }
       });
-      res.on("finish", applyHeadersAndPersist);
     }
     next();
   });
+  let coldHydrationPromise = null;
   app.use("/api/", async (req, _res, next) => {
     const cleanPath = (req.path || "").split("?")[0];
     if (cleanPath === "/auth/captcha" || cleanPath === "/auth/config" || cleanPath === "/version" || cleanPath === "/health" || cleanPath === "/system/health") {
@@ -78162,7 +79506,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         return next();
       }
       await preloadFirebaseAdminModules();
-      if (isFirebaseAdminActive()) {
+      if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
         const isAuthEndpoint = cleanPath.startsWith("/auth/");
         const authHydration = hydrateAuthStateFromFirebase(store);
         if (isAuthEndpoint) {
@@ -78171,58 +79515,30 @@ function createApp(store = new SecurityStore(), options = {}) {
             new Promise((resolve) => setTimeout(resolve, 4500))
           ]);
         } else {
-          const hydrationWork = Promise.all([
-            authHydration,
-            hydrateErpCustomersFromFirebase({
-              customers: erpStore.customers,
-              deletedCustomerIds: erpStore.deletedCustomerIds,
-              seedSequence: (cid) => erpStore.seedCustomerSequenceFromId(cid)
-            }),
-            hydrateDeletedServicesFromFirebase({
-              deletedServiceIds: erpStore.deletedServiceIds,
-              deletedServiceCodes: erpStore.deletedServiceCodes
-            }),
-            hydrateAppointmentsFromFirebase({
-              appointments: erpStore.appointments,
-              seedTokenSequence: (dt, seq) => erpStore.seedAppointmentTokenSequence(dt, seq)
-            }),
-            hydrateAppointmentSettingsFromFirebase(erpStore),
-            hydrateBranchesFromFirebase(phase03Store),
-            hydrateNotificationsFromFirebase(erpStore),
-            hydrateRewardsFromFirebase(erpStore),
-            hydrateAnnapurnaCasesFromFirebase(annapurnaStore),
-            !firebaseRuntimeHydrationAttempted && isServerCold() ? (async () => {
-              firebaseRuntimeHydrationAttempted = true;
-              const fbSnap = await hydrateFullRuntimeSnapshotFromFirebase();
-              if (fbSnap && typeof fbSnap === "object") {
-                const ok9 = applyRuntimeSnapshotToStores(
-                  fbSnap,
-                  options.erpStore ? null : erpStore,
-                  phase03Store,
-                  {
-                    hydratePhase03: !options.phase03Store,
-                    cscStore: options.cscStore ? void 0 : cscStore,
-                    annapurnaStore: options.annapurnaStore ? void 0 : annapurnaStore,
-                    financeStore: options.financeStore ? void 0 : financeStore,
-                    reportStore: options.reportStore ? void 0 : reportStore,
-                    phase08Store: options.phase08Store ? void 0 : phase08Store,
-                    qaStore: options.qaStore ? void 0 : qaStore
-                  }
-                );
-                if (ok9) {
+          if (!firebaseRuntimeHydrationAttempted && isServerCold()) {
+            if (!coldHydrationPromise) {
+              coldHydrationPromise = (async () => {
+                firebaseRuntimeHydrationAttempted = true;
+                const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
+                if (hydrated) {
                   wasHydratedOnBoot = true;
                   runtimeWarm = true;
-                  runtimeRevision = Math.max(1, Number(fbSnap.revision || 1));
-                  runtimeSavedAt = fbSnap.savedAt ?? null;
-                  runtimePurgedAt = fbSnap.purgedAt ?? null;
+                  runtimeRevision = Math.max(1, runtimeRevision);
+                  runtimeSavedAt = runtimeSavedAt || (/* @__PURE__ */ new Date()).toISOString();
                 }
-              }
-            })() : Promise.resolve()
-          ]);
-          await Promise.race([
-            hydrationWork,
-            new Promise((resolve) => setTimeout(resolve, 3500))
-          ]);
+              })();
+            }
+            const work = Promise.all([authHydration, coldHydrationPromise]);
+            await Promise.race([
+              work,
+              new Promise((resolve) => setTimeout(resolve, 4500))
+            ]);
+          } else {
+            await Promise.race([
+              authHydration,
+              new Promise((resolve) => setTimeout(resolve, 2500))
+            ]);
+          }
         }
       }
     } catch (err) {
@@ -78597,41 +79913,55 @@ data: ${serialized}
     }
   };
   app.locals.emitServerEvent = emitServerEvent;
-  app.get("/api/events/stream", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.setHeader("X-Accel-Buffering", "no");
-    if (typeof res.flushHeaders === "function") {
-      res.flushHeaders();
-    }
-    const clientId = crypto.randomUUID();
-    sseClients.set(clientId, { res, userId: actor.userId, role: actor.role });
-    res.write(
-      `event: connected
+  app.get(
+    "/api/events/stream",
+    (req, res, next) => {
+      if (req.query && req.query.token !== void 0) {
+        return apiError(
+          res,
+          "Query-string session tokens are disabled for security. Send Authorization Bearer header or HTTP-only session cookie.",
+          400
+        );
+      }
+      return next();
+    },
+    requireAuth,
+    (req, res) => {
+      const actor = req.authUser;
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      if (typeof res.flushHeaders === "function") {
+        res.flushHeaders();
+      }
+      const clientId = crypto.randomUUID();
+      sseClients.set(clientId, { res, userId: actor.userId, role: actor.role });
+      res.write(
+        `event: connected
 data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* @__PURE__ */ new Date()).toISOString() })}
 
 `
-    );
-    const keepalive = setInterval(() => {
-      try {
-        res.write(`: ping ${Date.now()}
+      );
+      const keepalive = setInterval(() => {
+        try {
+          res.write(`: ping ${Date.now()}
 
 `);
-      } catch {
+        } catch {
+          clearInterval(keepalive);
+          sseClients.delete(clientId);
+        }
+      }, 25e3);
+      if (typeof keepalive.unref === "function") {
+        keepalive.unref();
+      }
+      req.on("close", () => {
         clearInterval(keepalive);
         sseClients.delete(clientId);
-      }
-    }, 25e3);
-    if (typeof keepalive.unref === "function") {
-      keepalive.unref();
+      });
     }
-    req.on("close", () => {
-      clearInterval(keepalive);
-      sseClients.delete(clientId);
-    });
-  });
+  );
   app.get("/api/system/runtime-status", requireAuth, (_req, res) => {
     return apiSuccess(res, getRuntimeMeta());
   });
@@ -78757,6 +80087,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     verifyFirebaseToken: options.verifyFirebaseToken ?? verifyFirebaseIdToken,
     fetchFirestoreUserDoc: options.fetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken
   });
+  const canActorInspectPermissions = (actor, target) => actor.userId === target.userId || store.isMasterAdminUser(actor) || store.hasPermission(actor, "permissions", "VIEW");
   app.get(
     "/api/users",
     requireAuth,
@@ -78769,7 +80100,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       );
       return apiSuccess(
         res,
-        visible.map((u) => store.sanitizePublicUser(u, actor.role))
+        visible.map((u) => store.sanitizePublicUser(u, canActorInspectPermissions(actor, u)))
       );
     }
   );
@@ -78833,6 +80164,9 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
             summary: `Secondary Admin ${actor.userId} blocked from creating ADMIN account.`
           });
           return apiError(res, "Only Master Admin can create ADMIN accounts.", 403);
+        }
+        if (["MANAGER", "AUDITOR"].includes(targetRole) && !store.hasPermission(actor, "users", "MANAGE")) {
+          return apiError(res, `Explicit users.MANAGE permission required to create ${targetRole} accounts.`, 403);
         }
       } else if (actor.role === "MANAGER") {
         if (!["STAFF", "EMPLOYEE"].includes(targetRole)) {
@@ -79054,7 +80388,10 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       });
       return apiSuccess(
         res,
-        { user: store.sanitizePublicUser(newUser, actor.role), requiresApproval: false },
+        {
+          user: store.sanitizePublicUser(newUser, canActorInspectPermissions(actor, newUser)),
+          requiresApproval: false
+        },
         `User ${newUser.userId} created.`,
         201
       );
@@ -79072,7 +80409,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     if (target.role === "ADMIN" && actor.userId !== target.userId && !store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
       return apiError(res, "Forbidden: insufficient permissions to inspect Admin accounts.", 403);
     }
-    return apiSuccess(res, store.sanitizePublicUser(target, actor.role));
+    return apiSuccess(res, store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)));
   });
   app.put("/api/users/:id", requireAuth, (req, res) => {
     const actor = req.authUser;
@@ -79150,7 +80487,11 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       deviceInfo: getDeviceInfo(req),
       summary: `Profile details updated for ${target.userId}.`
     });
-    return apiSuccess(res, store.sanitizePublicUser(target, actor.role), "Profile updated.");
+    return apiSuccess(
+      res,
+      store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)),
+      "Profile updated."
+    );
   });
   app.post("/api/users/:id/change-password", requireAuth, async (req, res) => {
     try {
@@ -79357,7 +80698,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           changed: true,
           requiresRelogin: revokeCurrentSession,
           ...revokeCurrentSession ? {} : { csrfToken: refreshedCsrf, accessToken: refreshedRawToken },
-          user: store.sanitizePublicUser(target, target.role)
+          user: store.sanitizePublicUser(target, true)
         },
         revokeCurrentSession ? "Password successfully changed. Please log in again with your new password." : "Password changed successfully."
       );
@@ -79501,7 +80842,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           {
             updated: true,
             revokedSessions,
-            user: store.sanitizePublicUser(target, actor.role)
+            user: store.sanitizePublicUser(target, canActorInspectPermissions(actor, target))
           },
           `Password updated for ${target.userId}. ${revokedSessions} active session(s) revoked.`
         );
@@ -79598,7 +80939,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       });
       return apiSuccess(
         res,
-        store.sanitizePublicUser(target, actor.role),
+        store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)),
         `Account ${target.userId} marked ${nextStatus}.`
       );
     }
@@ -79953,7 +81294,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           requestId: reqRecord.requestId,
           status: reqRecord.status,
           issuedUserId,
-          user: store.sanitizePublicUser(newUser, actor.role)
+          user: store.sanitizePublicUser(newUser, canActorInspectPermissions(actor, newUser))
         },
         `Request approved. User ID ${issuedUserId} activated.`
       );
@@ -80240,8 +81581,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   });
   app.get("/api/service-permissions/overview", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "STAFF" && !store.isMasterAdminUser(actor) && !store.hasPermission(actor, "permissions", "VIEW")) {
-      return apiError(res, "Forbidden: permissions.VIEW permission required.", 403);
+    if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "permissions", "VIEW") && !store.hasPermission(actor, "services", "EXECUTE")) {
+      return apiError(res, "Forbidden: permissions.VIEW or services.EXECUTE permission required.", 403);
     }
     store.expireStaleServicePermissions();
     const canViewAllScopes = store.isMasterAdminUser(actor) || store.hasPermission(actor, "permissions", "MANAGE") || actor.role === "AUDITOR" && store.hasPermission(actor, "permissions", "VIEW");

@@ -60,7 +60,176 @@ interface PendingDocOp {
 }
 
 const MAX_FIRESTORE_DOC_BYTES = 900_000;
+const SHARD_TARGET_BYTES = 360_000;
+const BLOB_SHARD_LIMIT = 400_000;
 const MAX_BATCH_OPS = 400;
+
+function splitStringChunks(serialized: string, maxBytes = BLOB_SHARD_LIMIT): string[] {
+  if (!serialized) return [];
+  if (Buffer.byteLength(serialized, 'utf8') <= maxBytes) return [serialized];
+  const chunks: string[] = [];
+  let cursor = 0;
+  while (cursor < serialized.length) {
+    let end = Math.min(serialized.length, cursor + maxBytes);
+    while (end > cursor + 1 && Buffer.byteLength(serialized.slice(cursor, end), 'utf8') > maxBytes) {
+      end -= Math.max(1, Math.floor((end - cursor) / 8));
+    }
+    chunks.push(serialized.slice(cursor, end));
+    cursor = end;
+  }
+  return chunks;
+}
+
+function pushShardedBundleOps(
+  ops: PendingDocOp[],
+  opts: {
+    manifestCollection: string;
+    manifestId: string;
+    shardCollection: string;
+    bundle: Record<string, unknown>;
+  }
+): void {
+  const inlineFields: Record<string, unknown> = {};
+  const shardRefs: Record<string, { type: 'array' | 'object'; shardIds: string[]; count?: number }> = {};
+
+  for (const [key, val] of Object.entries(opts.bundle)) {
+    if (val === undefined) continue;
+    const valBytes = Buffer.byteLength(JSON.stringify(val) ?? 'null', 'utf8');
+    if (Array.isArray(val)) {
+      const shardIds: string[] = [];
+      let currentChunk: unknown[] = [];
+      let currentBytes = 2;
+      const flushChunk = () => {
+        const idx = shardIds.length;
+        const shardId = `${opts.manifestId}__${key}__${String(idx).padStart(4, '0')}`;
+        shardIds.push(shardId);
+        ops.push({
+          collection: opts.shardCollection,
+          id: shardId,
+          data: {
+            manifestId: opts.manifestId,
+            sectionKey: key,
+            kind: 'array',
+            chunkIndex: idx,
+            items: currentChunk,
+          },
+        });
+        currentChunk = [];
+        currentBytes = 2;
+      };
+      for (const item of val) {
+        const itemJson = JSON.stringify(item) ?? 'null';
+        const itemBytes = Buffer.byteLength(itemJson, 'utf8') + 2;
+        if (currentChunk.length > 0 && currentBytes + itemBytes > SHARD_TARGET_BYTES) {
+          flushChunk();
+        }
+        if (itemBytes > SHARD_TARGET_BYTES) {
+          // Single item still must fit under 900KB Firestore limit; isolate it in its own shard doc
+          currentChunk.push(item);
+          flushChunk();
+        } else {
+          currentChunk.push(item);
+          currentBytes += itemBytes;
+        }
+      }
+      if (currentChunk.length > 0 || shardIds.length === 0) {
+        flushChunk();
+      }
+      shardRefs[key] = { type: 'array', shardIds, count: val.length };
+    } else if (val && typeof val === 'object' && valBytes > 24_000) {
+      const serialized = JSON.stringify(val);
+      const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
+      const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, '0')}`);
+      chunks.forEach((chunkData, idx) => {
+        ops.push({
+          collection: opts.shardCollection,
+          id: shardIds[idx],
+          data: {
+            manifestId: opts.manifestId,
+            sectionKey: key,
+            kind: 'json',
+            chunkIndex: idx,
+            chunkCount: chunks.length,
+            chunkData,
+          },
+        });
+      });
+      shardRefs[key] = { type: 'object', shardIds };
+    } else {
+      inlineFields[key] = val;
+    }
+  }
+
+  ops.push({
+    collection: opts.manifestCollection,
+    id: opts.manifestId,
+    data: {
+      manifestId: opts.manifestId,
+      sharded: true,
+      shardCollection: opts.shardCollection,
+      inlineFields,
+      shardRefs,
+      updatedAt: new Date().toISOString(),
+    },
+  });
+}
+
+function reconstructShardedBundle(
+  legacyDoc: Record<string, unknown> | undefined,
+  manifestDoc: Record<string, unknown> | undefined,
+  shardDocs: Array<{ id: string; data: Record<string, unknown> }>
+): Record<string, unknown> {
+  const base: Record<string, unknown> = legacyDoc ? { ...legacyDoc } : {};
+  if (!manifestDoc || manifestDoc.sharded !== true) {
+    return manifestDoc ? { ...base, ...manifestDoc } : base;
+  }
+
+  const shardById = new Map<string, Record<string, unknown>>(
+    shardDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
+  const inline = (manifestDoc.inlineFields ?? {}) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(inline)) {
+    base[k] = v;
+  }
+
+  const shardRefs = (manifestDoc.shardRefs ?? {}) as Record<
+    string,
+    { type?: 'array' | 'object'; shardIds?: string[] }
+  >;
+  for (const [key, ref] of Object.entries(shardRefs)) {
+    const ids = Array.isArray(ref?.shardIds) ? ref.shardIds : [];
+    if (ids.length === 0) continue;
+    if (ref.type === 'array') {
+      const merged: unknown[] = [];
+      for (const sid of ids) {
+        const sData = shardById.get(sanitizeKey(sid));
+        if (sData && Array.isArray(sData.items)) {
+          merged.push(...sData.items);
+        }
+      }
+      base[key] = merged;
+    } else if (ref.type === 'object') {
+      const parts: string[] = [];
+      let complete = true;
+      for (const sid of ids) {
+        const sData = shardById.get(sanitizeKey(sid));
+        if (!sData || typeof sData.chunkData !== 'string') {
+          complete = false;
+          break;
+        }
+        parts.push(sData.chunkData);
+      }
+      if (complete && parts.length > 0) {
+        try {
+          base[key] = JSON.parse(parts.join(''));
+        } catch {
+          // Retain legacy value if malformed
+        }
+      }
+    }
+  }
+  return base;
+}
 
 // Per-process hash cache keyed by `${collection}/${docId}` so only mutated/new/removed documents
 // are transmitted to Firestore on domain commits, eliminating redundant writes and avoiding 900 KB snapshots.
@@ -697,10 +866,11 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     );
     collectArrayDocs(ops, 'payrollRuns', fin.payrollRuns, (p) => String(p.runId || p.runCode || p.id));
     collectArrayDocs(ops, 'products', fin.products, (p) => String(p.sku || p.id));
-    ops.push({
-      collection: 'financeAccounts',
-      id: 'FIN_CONFIG_BUNDLE',
-      data: {
+    pushShardedBundleOps(ops, {
+      manifestCollection: 'financeConfig',
+      manifestId: 'FIN_CONFIG_BUNDLE',
+      shardCollection: 'financeConfigChunks',
+      bundle: {
         entities: fin.entities,
         fiscalYears: fin.fiscalYears,
         cashCounters: fin.cashCounters,
@@ -746,11 +916,46 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     collectArrayDocs(ops, 'reportTemplates', rep.templates, (t) => String(t.templateCode || t.id));
     collectArrayDocs(ops, 'reportArchives', rep.archives, (a) => String(a.archiveCode || a.id));
     for (const [k, v] of Object.entries(repSnap.encryptedArchiveBlobs)) {
-      ops.push({
-        collection: 'reportArchiveBlobs',
-        id: k,
-        data: { storageFileName: k, encryptedBlob: v, updatedAt: new Date().toISOString() },
-      });
+      const totalBytes = Buffer.byteLength(v, 'utf8');
+      if (totalBytes <= BLOB_SHARD_LIMIT) {
+        ops.push({
+          collection: 'reportArchiveBlobs',
+          id: k,
+          data: { storageFileName: k, encryptedBlob: v, sharded: false, totalBytes, updatedAt: new Date().toISOString() },
+        });
+      } else {
+        const safeParent = sanitizeKey(k);
+        const chunks = splitStringChunks(v, BLOB_SHARD_LIMIT);
+        const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, '0')}`);
+        chunks.forEach((chunkData, idx) => {
+          ops.push({
+            collection: 'reportArchiveBlobChunks',
+            id: chunkIds[idx],
+            data: {
+              parentId: safeParent,
+              storageFileName: k,
+              chunkIndex: idx,
+              chunkCount: chunks.length,
+              chunkData,
+              updatedAt: new Date().toISOString(),
+            },
+          });
+        });
+        ops.push({
+          collection: 'reportArchiveBlobs',
+          id: k,
+          data: {
+            storageFileName: k,
+            encryptedBlob: null,
+            sharded: true,
+            chunkCollection: 'reportArchiveBlobChunks',
+            chunkCount: chunks.length,
+            chunkIds,
+            totalBytes,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+      }
     }
     collectArrayDocs(ops, 'reportSchedules', rep.schedules, (s) => String(s.scheduleCode || s.id));
     collectArrayDocs(ops, 'reportScheduleRuns', rep.scheduleRuns.slice(0, 400), (r) =>
@@ -795,16 +1000,52 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       String(r.restoreCode)
     );
     for (const [k, v] of p8Snap.encryptedBackupPayloads) {
-      ops.push({
-        collection: 'phase08_backup_bundles',
-        id: k,
-        data: { backupCode: k, serializedBundle: v, updatedAt: new Date().toISOString() },
-      });
+      const totalBytes = Buffer.byteLength(v, 'utf8');
+      if (totalBytes <= BLOB_SHARD_LIMIT) {
+        ops.push({
+          collection: 'phase08_backup_bundles',
+          id: k,
+          data: { backupCode: k, serializedBundle: v, sharded: false, totalBytes, updatedAt: new Date().toISOString() },
+        });
+      } else {
+        const safeParent = sanitizeKey(k);
+        const chunks = splitStringChunks(v, BLOB_SHARD_LIMIT);
+        const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, '0')}`);
+        chunks.forEach((chunkData, idx) => {
+          ops.push({
+            collection: 'phase08_backup_bundle_chunks',
+            id: chunkIds[idx],
+            data: {
+              parentId: safeParent,
+              backupCode: k,
+              chunkIndex: idx,
+              chunkCount: chunks.length,
+              chunkData,
+              updatedAt: new Date().toISOString(),
+            },
+          });
+        });
+        ops.push({
+          collection: 'phase08_backup_bundles',
+          id: k,
+          data: {
+            backupCode: k,
+            serializedBundle: null,
+            sharded: true,
+            chunkCollection: 'phase08_backup_bundle_chunks',
+            chunkCount: chunks.length,
+            chunkIds,
+            totalBytes,
+            updatedAt: new Date().toISOString(),
+          },
+        });
+      }
     }
-    ops.push({
-      collection: 'systemSecurity',
-      id: 'phase08CoreConfig',
-      data: {
+    pushShardedBundleOps(ops, {
+      manifestCollection: 'systemSecurityConfig',
+      manifestId: 'phase08CoreConfig',
+      shardCollection: 'systemSecurityChunks',
+      bundle: {
         settings: p8Snap.settings,
         keyRing: p8Snap.keyRing,
         otpLogs: p8Snap.otpLogs.slice(0, 300),
@@ -840,10 +1081,11 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     collectArrayDocs(ops, 'qaBackupDrills', qa.backupDrills, (d) => String(d.drillCode));
     collectArrayDocs(ops, 'qaUatSessions', qa.uatSessions, (u) => String(u.uatCode));
     collectArrayDocs(ops, 'qaReleases', qa.releaseHistory, (r) => String(r.releaseCode));
-    ops.push({
-      collection: 'qaRegistry',
-      id: 'qaRegistryState',
-      data: {
+    pushShardedBundleOps(ops, {
+      manifestCollection: 'qaRegistryShards',
+      manifestId: 'qaRegistryState',
+      shardCollection: 'qaRegistryShards',
+      bundle: {
         environments: qaSnap.environments,
         suites: qaSnap.suites,
         results: qaSnap.results.slice(0, 300),
@@ -1072,6 +1314,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   const colIdMap = getCollectionIdMap(stores);
   let hydratedAny = false;
 
+  const failedCols: Array<{ col: string; message: string }> = [];
   const loadCol = async (col: string) => {
     try {
       const docs = await readCollectionDocs(firestore, col);
@@ -1083,7 +1326,9 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
       if (docs.length > 0) hydratedAny = true;
       return docs;
     } catch (err) {
-      console.warn(`[FirestoreRepo Hydrate Warning] ${col}:`, formatAdminFirestoreError(col, err).message);
+      const formatted = formatAdminFirestoreError(col, err);
+      console.error(`[FirestoreRepo Hydrate Error] ${col}:`, formatted.message);
+      failedCols.push({ col, message: formatted.message });
       return [];
     }
   };
@@ -1135,6 +1380,8 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     cscDocsDocs,
     annapurnaDocs,
     finAcctsDocs,
+    finConfigDocs,
+    finConfigChunkDocs,
     finVouchersDocs,
     finPeriodsDocs,
     pnbCspDocs,
@@ -1152,6 +1399,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     repTemplatesDocs,
     repArchivesDocs,
     repBlobsDocs,
+    repBlobChunksDocs,
     repSchedDocs,
     repRunsDocs,
     repAuditDocs,
@@ -1163,7 +1411,10 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     sysBackupsDocs,
     sysRestoreDocs,
     p8BundlesDocs,
+    p8BundleChunksDocs,
     sysSecurityDocs,
+    sysSecurityConfigDocs,
+    sysSecurityChunkDocs,
     qaCasesDocs,
     qaExecDocs,
     qaBugsDocs,
@@ -1172,6 +1423,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     qaUatDocs,
     qaRelDocs,
     qaRegDocs,
+    qaRegShardDocs,
   ] = await Promise.all([
     loadCol('departments'),
     loadCol('managerServiceAssignments'),
@@ -1219,6 +1471,8 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('cscDocuments'),
     loadCol('annapurnaCases'),
     loadCol('financeAccounts'),
+    loadCol('financeConfig'),
+    loadCol('financeConfigChunks'),
     loadCol('financeVouchers'),
     loadCol('financePeriods'),
     loadCol('pnbCspLedger'),
@@ -1236,6 +1490,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('reportTemplates'),
     loadCol('reportArchives'),
     loadCol('reportArchiveBlobs'),
+    loadCol('reportArchiveBlobChunks'),
     loadCol('reportSchedules'),
     loadCol('reportScheduleRuns'),
     loadCol('reportAuditLogs'),
@@ -1247,7 +1502,10 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('systemBackups'),
     loadCol('systemRestoreHistory'),
     loadCol('phase08_backup_bundles'),
+    loadCol('phase08_backup_bundle_chunks'),
     loadCol('systemSecurity'),
+    loadCol('systemSecurityConfig'),
+    loadCol('systemSecurityChunks'),
     loadCol('qaTestCases'),
     loadCol('qaExecutions'),
     loadCol('qaBugs'),
@@ -1256,7 +1514,16 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('qaUatSessions'),
     loadCol('qaReleases'),
     loadCol('qaRegistry'),
+    loadCol('qaRegistryShards'),
   ]);
+
+  if (failedCols.length > 0) {
+    throw new FirestorePersistenceError(
+      `Firestore cold-start hydration aborted due to read failures on ${failedCols.length} collection(s) (${failedCols.slice(0, 5).map((f) => f.col).join(', ')}): ${failedCols[0].message}`,
+      503,
+      'FIRESTORE_HYDRATION_FAILED'
+    );
+  }
 
   const masterMap = new Map(masterSettingsDocs.map((d) => [d.id, d.data]));
   const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
@@ -1537,8 +1804,10 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     });
   }
 
-  // Hydrate Finance
-  const finConfig = finAcctsDocs.find((d) => d.id === 'FIN_CONFIG_BUNDLE')?.data ?? {};
+  // Hydrate Finance (sharded bundle + legacy FIN_CONFIG_BUNDLE fallback)
+  const legacyFinConfig = finAcctsDocs.find((d) => d.id === 'FIN_CONFIG_BUNDLE')?.data;
+  const finConfigManifest = finConfigDocs.find((d) => d.id === 'FIN_CONFIG_BUNDLE')?.data;
+  const finConfig = reconstructShardedBundle(legacyFinConfig, finConfigManifest, finConfigChunkDocs);
   const finCoaDocs = finAcctsDocs.filter((d) => d.id !== 'FIN_CONFIG_BUNDLE');
   const finSeq = seqMap.get('financeSequences') ?? {};
   stores.financeStore.hydrateSnapshot({
@@ -1588,12 +1857,31 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     ...(finSeq.seqCounters ? { seqCounters: finSeq.seqCounters as never } : {}),
   } as never);
 
-  // Hydrate Reports
+  // Hydrate Reports (sharded blobs + legacy single-doc fallback)
   const repSeq = seqMap.get('reportSequences') ?? {};
+  const repBlobChunkMap = new Map<string, Record<string, unknown>>(
+    repBlobChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
   const repBlobMap: Record<string, string> = {};
   for (const b of repBlobsDocs) {
     const fname = String(b.data.storageFileName || b.id);
-    if (typeof b.data.encryptedBlob === 'string') repBlobMap[fname] = b.data.encryptedBlob;
+    if (typeof b.data.encryptedBlob === 'string' && b.data.encryptedBlob) {
+      repBlobMap[fname] = b.data.encryptedBlob;
+    } else if (b.data.sharded === true && Array.isArray(b.data.chunkIds)) {
+      const parts: string[] = [];
+      let complete = true;
+      for (const cid of b.data.chunkIds as string[]) {
+        const c = repBlobChunkMap.get(sanitizeKey(cid));
+        if (!c || typeof c.chunkData !== 'string') {
+          complete = false;
+          break;
+        }
+        parts.push(c.chunkData);
+      }
+      if (complete && parts.length > 0) {
+        repBlobMap[fname] = parts.join('');
+      }
+    }
   }
   stores.reportStore.hydrateSnapshot({
     ...(repTemplatesDocs.length > 0 ? { templates: repTemplatesDocs.map((d) => d.data as never) } : {}),
@@ -1601,11 +1889,38 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     ...(Object.keys(repBlobMap).length > 0 ? { encryptedArchiveBlobs: repBlobMap } : {}),
     ...(repSchedDocs.length > 0 ? { schedules: repSchedDocs.map((d) => d.data as never) } : {}),
     ...(repRunsDocs.length > 0 ? { scheduleRuns: repRunsDocs.map((d) => d.data as never) } : {}),
+    ...(repAuditDocs.length > 0 ? { auditLogs: repAuditDocs.map((d) => d.data as never) } : {}),
     ...(typeof repSeq === 'object' && repSeq ? (repSeq as Record<string, unknown>) : {}),
   } as never);
 
-  // Hydrate Phase 08
-  const p8Core = sysSecurityDocs.find((d) => d.id === 'phase08CoreConfig')?.data ?? {};
+  // Hydrate Phase 08 (sharded bundles + legacy single-doc fallback)
+  const legacyP8Core = sysSecurityDocs.find((d) => d.id === 'phase08CoreConfig')?.data;
+  const p8CoreManifest = sysSecurityConfigDocs.find((d) => d.id === 'phase08CoreConfig')?.data;
+  const p8Core = reconstructShardedBundle(legacyP8Core, p8CoreManifest, sysSecurityChunkDocs);
+  const p8ChunkMap = new Map<string, Record<string, unknown>>(
+    p8BundleChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
+  const p8Payloads: Array<[string, string]> = [];
+  for (const d of p8BundlesDocs) {
+    const code = String(d.data.backupCode || d.id);
+    if (typeof d.data.serializedBundle === 'string' && d.data.serializedBundle) {
+      p8Payloads.push([code, d.data.serializedBundle]);
+    } else if (d.data.sharded === true && Array.isArray(d.data.chunkIds)) {
+      const parts: string[] = [];
+      let complete = true;
+      for (const cid of d.data.chunkIds as string[]) {
+        const c = p8ChunkMap.get(sanitizeKey(cid));
+        if (!c || typeof c.chunkData !== 'string') {
+          complete = false;
+          break;
+        }
+        parts.push(c.chunkData);
+      }
+      if (complete && parts.length > 0) {
+        p8Payloads.push([code, parts.join('')]);
+      }
+    }
+  }
   stores.phase08Store.hydrateSnapshot({
     ...p8Core,
     ...(auditLogsDocs.length > 0 ? { tamperAuditLogs: auditLogsDocs.map((d) => d.data as never) } : {}),
@@ -1632,17 +1947,13 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
         }
       : {}),
     ...(sysRestoreDocs.length > 0 ? { restoreHistory: sysRestoreDocs.map((d) => d.data as never) } : {}),
-    ...(p8BundlesDocs.length > 0
-      ? {
-          encryptedBackupPayloads: p8BundlesDocs
-            .filter((d) => typeof d.data.serializedBundle === 'string')
-            .map((d) => [String(d.data.backupCode || d.id), String(d.data.serializedBundle)]),
-        }
-      : {}),
+    ...(p8Payloads.length > 0 ? { encryptedBackupPayloads: p8Payloads } : {}),
   } as never);
 
-  // Hydrate Phase 09 QA
-  const qaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data ?? {};
+  // Hydrate Phase 09 QA (sharded bundle + legacy qaRegistryState fallback)
+  const legacyQaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data;
+  const qaRegManifest = qaRegShardDocs.find((d) => d.id === 'qaRegistryState')?.data;
+  const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
   stores.qaStore.hydrateSnapshot({
     ...qaReg,
     ...(qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data as never) } : {}),
@@ -1734,7 +2045,6 @@ export function restoreDomainSnapshots(
 }
 
 const READ_ONLY_POST_PATHS = new Set<string>([
-  '/api/auth/login-credentials',
   '/api/auth/login',
   '/api/finance/customer-portal/lookup',
   '/api/erp/applications/check-duplicate',
@@ -1772,6 +2082,15 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
     if (
       clean === '/api/auth/logout' ||
       clean === '/api/auth/firebase-session' ||
+      clean === '/api/auth/login-credentials' ||
+      clean === '/api/auth/forgot-password' ||
+      clean === '/api/auth/reset-password' ||
+      clean === '/api/auth/sync-firebase-password-reset' ||
+      clean === '/api/auth/send-otp' ||
+      clean === '/api/auth/resend-otp' ||
+      clean === '/api/auth/reauthenticate' ||
+      clean.startsWith('/api/auth/mobile-otp') ||
+      clean.startsWith('/api/auth/sms/') ||
       clean.startsWith('/api/auth/sessions') ||
       clean.startsWith('/api/auth/totp') ||
       clean.startsWith('/api/auth/verify-') ||
@@ -1789,6 +2108,9 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   }
   if (clean.startsWith('/api/erp/')) {
     return ['erp', 'phase08'];
+  }
+  if (clean.startsWith('/api/csc/reports/')) {
+    return ['reports', 'csc', 'erp', 'phase08'];
   }
   if (clean.startsWith('/api/csc/')) {
     return ['csc', 'erp', 'phase08'];
@@ -1893,8 +2215,19 @@ export async function commitRecordRevision<T extends Record<string, unknown>>(op
   docId: string;
   record: T;
   actorUserId?: string;
+  requireExpectedIfExisting?: boolean;
 }): Promise<T & { _rev: number; updatedAt: string }> {
-  const expectedRev = extractExpectedRevision(opts.req);
+  const explicitRev = extractExpectedRevision(opts.req);
+  const recordRev =
+    typeof opts.record._rev === 'number' && Number.isFinite(opts.record._rev) && opts.record._rev > 0
+      ? opts.record._rev
+      : undefined;
+  const expectedRev =
+    explicitRev !== undefined
+      ? explicitRev
+      : opts.requireExpectedIfExisting !== false
+        ? recordRev
+        : undefined;
   const saved = await upsertEntityWithRevision(opts.collection, opts.docId, opts.record, {
     expectedRev,
     actorUserId: opts.actorUserId,

@@ -23,7 +23,7 @@ import {
   applyPermanentOtpConsentLockToCustomer,
   isCustomerOtpConsentLocked,
 } from './erpStore.js';
-import { AuthChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
+import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
 
 export const ENABLE_FIREBASE_STORAGE = false;
 
@@ -916,6 +916,31 @@ export async function removeAuthChallengeFromFirebase(challengeId: string): Prom
   }
 }
 
+export async function syncOtpChallengeToFirebase(challenge: OtpChallenge): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('otp challenge write');
+  const safeId = sanitizeKey(challenge.id);
+  const payload = Object.fromEntries(
+    Object.entries(challenge).filter(([, value]) => value !== undefined)
+  );
+  try {
+    await firestore.collection('otp_challenges').doc(safeId).set(payload, { merge: true });
+  } catch (err) {
+    throw formatAdminFirestoreError(`otp_challenges/${safeId}`, err);
+  }
+}
+
+export async function removeOtpChallengeFromFirebase(challengeId: string): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore('otp challenge delete');
+  const safeId = sanitizeKey(challengeId);
+  try {
+    await firestore.collection('otp_challenges').doc(safeId).delete();
+  } catch (err) {
+    throw formatAdminFirestoreError(`otp_challenges delete ${safeId}`, err);
+  }
+}
+
 export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
@@ -928,37 +953,55 @@ export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise
   }
 }
 
-let hydrationPromise: Promise<void> | null = null;
+const authHydrationPromises = new WeakMap<object, Promise<void>>();
+const hydratedAuthTargets = new WeakSet<object>();
 
-export async function hydrateAuthStateFromFirebase(target: {
-  users: ServerUser[];
-  sessions: Map<string, ServerSession>;
-  authChallenges: Map<string, AuthChallenge>;
-}): Promise<void> {
+export function isAuthStateHydrated(target: { users: ServerUser[] }): boolean {
+  return hydratedAuthTargets.has(target.users);
+}
+
+export async function hydrateAuthStateFromFirebase(
+  target: {
+    users: ServerUser[];
+    sessions: Map<string, ServerSession>;
+    authChallenges: Map<string, AuthChallenge>;
+    otpChallenges?: Map<string, OtpChallenge>;
+  },
+  opts?: { timeoutMs?: number }
+): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
-  if (hydrationPromise) return hydrationPromise;
+  const existingPromise = authHydrationPromises.get(target.users);
+  if (existingPromise) return existingPromise;
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) return;
 
-  hydrationPromise = (async () => {
+  const timeoutMs = Math.max(4500, Number(opts?.timeoutMs ?? 15000));
+  const promise = (async () => {
     try {
-      const withTimeout = <T>(p: Promise<T>, label: string): Promise<T> =>
-        Promise.race([
-          p,
-          new Promise<T>((_, reject) =>
-            setTimeout(() => reject(new Error(`Firestore ${label} read timed out`)), 4500)
-          ),
-        ]);
+      const readAll = Promise.all([
+        firestore.collection('auth_users').get(),
+        firestore.collection('auth_sessions').where('status', '==', 'ACTIVE').get(),
+        firestore.collection('auth_challenges').get(),
+        target.otpChallenges ? firestore.collection('otp_challenges').get() : Promise.resolve(null),
+      ]);
 
-      const [uSnap, sSnap, cSnap] = await withTimeout(
-        Promise.all([
-          firestore.collection('auth_users').get(),
-          firestore.collection('auth_sessions').where('status', '==', 'ACTIVE').get(),
-          firestore.collection('auth_challenges').get(),
-        ]),
-        'auth state'
-      );
+      const [uSnap, sSnap, cSnap, oSnap] = await Promise.race([
+        readAll,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new FirestorePersistenceError(
+                  `Firestore auth hydration timed out after ${timeoutMs}ms.`,
+                  503,
+                  'FIRESTORE_HYDRATION_TIMEOUT'
+                )
+              ),
+            timeoutMs
+          )
+        ),
+      ]);
 
       const rawUsers: Record<string, Partial<ServerUser>> = {};
       uSnap.forEach((d) => {
@@ -1068,6 +1111,20 @@ export async function hydrateAuthStateFromFirebase(target: {
           }
           if (typeof rec.firebaseUid === 'string' && rec.firebaseUid && !existing.firebaseUid) {
             existing.firebaseUid = rec.firebaseUid;
+          }
+          if (typeof rec.mobileVerified === 'boolean') existing.mobileVerified = rec.mobileVerified;
+          if (typeof rec.emailVerified === 'boolean') existing.emailVerified = rec.emailVerified;
+          if (typeof rec.failedLoginAttempts === 'number') {
+            existing.failedLoginAttempts = rec.failedLoginAttempts;
+          }
+          if (rec.lockedUntil !== undefined) {
+            existing.lockedUntil = rec.lockedUntil ?? null;
+          }
+          if (rec.customPermissions && typeof rec.customPermissions === 'object') {
+            existing.customPermissions = rec.customPermissions;
+          }
+          if (typeof rec.customRoleCode === 'string') {
+            existing.customRoleCode = rec.customRoleCode || undefined;
           }
           // Enforce single designated Admin (MC2627110001: SARMINA KHATUN) and Manager (MC2627110002: MAMUN REJA)
           if (upperId === 'MC2627110001') {
@@ -1193,14 +1250,31 @@ export async function hydrateAuthStateFromFirebase(target: {
           target.authChallenges.set(ch.id, ch);
         }
       }
+
+      if (oSnap && target.otpChallenges) {
+        oSnap.forEach((d) => {
+          const ch = d.data() as OtpChallenge;
+          if (ch?.id && Number(ch.expiresAt) > now) {
+            target.otpChallenges!.set(ch.id, ch);
+          }
+        });
+      }
+
+      hydratedAuthTargets.add(target.users);
     } catch (err) {
-      hydrationPromise = null;
+      authHydrationPromises.delete(target.users);
+      hydratedAuthTargets.delete(target.users);
+      if (err instanceof FirestorePersistenceError) {
+        throw err;
+      }
       const formatted = formatAdminFirestoreError('auth hydration', err);
       console.error('[Firestore Auth Hydration Error]', formatted.message);
+      throw new FirestorePersistenceError(formatted.message, 503, 'FIRESTORE_HYDRATION_FAILED');
     }
   })();
 
-  return hydrationPromise;
+  authHydrationPromises.set(target.users, promise);
+  return promise;
 }
 
 function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {
@@ -1745,6 +1819,29 @@ export async function hydrateDeletedServicesFromFirebase(target: {
   }
 }
 
+const BLOB_CHUNK_CHAR_LIMIT = 400_000;
+
+function splitUtf8Chunks(serialized: string, maxBytesPerChunk = BLOB_CHUNK_CHAR_LIMIT): string[] {
+  if (!serialized) return [];
+  if (Buffer.byteLength(serialized, 'utf8') <= maxBytesPerChunk) {
+    return [serialized];
+  }
+  const chunks: string[] = [];
+  let cursor = 0;
+  while (cursor < serialized.length) {
+    let end = Math.min(serialized.length, cursor + maxBytesPerChunk);
+    while (
+      end > cursor + 1 &&
+      Buffer.byteLength(serialized.slice(cursor, end), 'utf8') > maxBytesPerChunk
+    ) {
+      end -= Math.max(1, Math.floor((end - cursor) / 8));
+    }
+    chunks.push(serialized.slice(cursor, end));
+    cursor = end;
+  }
+  return chunks;
+}
+
 export async function syncReportArchiveBlobToFirebase(
   storageFileName: string,
   encryptedBlob: string,
@@ -1753,19 +1850,53 @@ export async function syncReportArchiveBlobToFirebase(
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('report archive write');
   const safeId = sanitizeKey(storageFileName);
+  const now = new Date().toISOString();
+  const totalBytes = Buffer.byteLength(encryptedBlob, 'utf8');
   try {
-    if (Buffer.byteLength(encryptedBlob, 'utf8') > 900_000) {
-      throw new FirestorePersistenceError(
-        'Report archive exceeds Firestore document size limit and Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
-        503,
-        'STORAGE_NOT_ENABLED'
-      );
+    if (totalBytes <= BLOB_CHUNK_CHAR_LIMIT) {
+      await firestore.collection('reportArchiveBlobs').doc(safeId).set({
+        ...meta,
+        storageFileName,
+        encryptedBlob,
+        sharded: false,
+        totalBytes,
+        updatedAt: now,
+      });
+      return;
     }
+
+    const chunks = splitUtf8Chunks(encryptedBlob, BLOB_CHUNK_CHAR_LIMIT);
+    const chunkIds = chunks.map((_, idx) => `${safeId}__chunk_${String(idx).padStart(4, '0')}`);
+    for (let i = 0; i < chunks.length; i += 200) {
+      const batch = firestore.batch();
+      const slice = chunks.slice(i, i + 200);
+      slice.forEach((chunkData, offset) => {
+        const chunkIndex = i + offset;
+        const chunkId = chunkIds[chunkIndex];
+        batch.set(firestore.collection('reportArchiveBlobChunks').doc(chunkId), {
+          parentId: safeId,
+          storageFileName,
+          chunkIndex,
+          chunkCount: chunks.length,
+          chunkData,
+          updatedAt: now,
+        });
+      });
+      await batch.commit();
+    }
+
+    const cleanMeta = { ...meta };
+    delete (cleanMeta as Record<string, unknown>).encryptedBlob;
     await firestore.collection('reportArchiveBlobs').doc(safeId).set({
-      ...meta,
+      ...cleanMeta,
       storageFileName,
-      encryptedBlob,
-      updatedAt: new Date().toISOString(),
+      encryptedBlob: null,
+      sharded: true,
+      chunkCollection: 'reportArchiveBlobChunks',
+      chunkCount: chunks.length,
+      chunkIds,
+      totalBytes,
+      updatedAt: now,
     });
   } catch (err) {
     if (err instanceof FirestorePersistenceError) throw err;
@@ -1780,9 +1911,36 @@ export async function readReportArchiveBlobFromFirebase(storageFileName: string)
   try {
     const snap = await firestore.collection('reportArchiveBlobs').doc(safeId).get();
     if (!snap.exists) return null;
-    const data = snap.data() as { encryptedBlob?: string; storageObjectPath?: string } | undefined;
+    const data = snap.data() as
+      | {
+          encryptedBlob?: string | null;
+          storageObjectPath?: string;
+          sharded?: boolean;
+          chunkIds?: string[];
+          chunkCount?: number;
+        }
+      | undefined;
     if (typeof data?.encryptedBlob === 'string' && data.encryptedBlob) {
       return data.encryptedBlob;
+    }
+    if (data?.sharded === true && Array.isArray(data.chunkIds) && data.chunkIds.length > 0) {
+      const chunkSnaps = await Promise.all(
+        data.chunkIds.map((cid) => firestore.collection('reportArchiveBlobChunks').doc(sanitizeKey(cid)).get())
+      );
+      const parts: string[] = [];
+      for (let i = 0; i < chunkSnaps.length; i++) {
+        const cSnap = chunkSnaps[i];
+        if (!cSnap.exists) {
+          throw new FirestorePersistenceError(
+            `Missing archive chunk ${data.chunkIds[i]} for ${storageFileName}.`,
+            503,
+            'FIRESTORE_CHUNK_MISSING'
+          );
+        }
+        const cData = cSnap.data() as { chunkData?: string } | undefined;
+        parts.push(String(cData?.chunkData ?? ''));
+      }
+      return parts.join('');
     }
     if (typeof data?.storageObjectPath === 'string' && data.storageObjectPath) {
       throw new FirestorePersistenceError(
@@ -1806,19 +1964,51 @@ export async function syncPhase08BackupBundleToFirebase(
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('phase08 backup write');
   const safeId = sanitizeKey(backupCode);
+  const now = new Date().toISOString();
+  const totalBytes = Buffer.byteLength(serializedBundle, 'utf8');
   try {
-    if (Buffer.byteLength(serializedBundle, 'utf8') > 900_000) {
-      throw new FirestorePersistenceError(
-        'Encrypted backup bundle exceeds Firestore document size limit and Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
-        503,
-        'STORAGE_NOT_ENABLED'
-      );
+    if (totalBytes <= BLOB_CHUNK_CHAR_LIMIT) {
+      await firestore.collection('phase08_backup_bundles').doc(safeId).set({
+        backupCode,
+        serializedBundle,
+        sharded: false,
+        totalBytes,
+        record,
+        updatedAt: now,
+      });
+      return;
     }
+
+    const chunks = splitUtf8Chunks(serializedBundle, BLOB_CHUNK_CHAR_LIMIT);
+    const chunkIds = chunks.map((_, idx) => `${safeId}__chunk_${String(idx).padStart(4, '0')}`);
+    for (let i = 0; i < chunks.length; i += 200) {
+      const batch = firestore.batch();
+      const slice = chunks.slice(i, i + 200);
+      slice.forEach((chunkData, offset) => {
+        const chunkIndex = i + offset;
+        const chunkId = chunkIds[chunkIndex];
+        batch.set(firestore.collection('phase08_backup_bundle_chunks').doc(chunkId), {
+          parentId: safeId,
+          backupCode,
+          chunkIndex,
+          chunkCount: chunks.length,
+          chunkData,
+          updatedAt: now,
+        });
+      });
+      await batch.commit();
+    }
+
     await firestore.collection('phase08_backup_bundles').doc(safeId).set({
       backupCode,
-      serializedBundle,
+      serializedBundle: null,
+      sharded: true,
+      chunkCollection: 'phase08_backup_bundle_chunks',
+      chunkCount: chunks.length,
+      chunkIds,
+      totalBytes,
       record,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     });
   } catch (err) {
     if (err instanceof FirestorePersistenceError) throw err;
@@ -1833,9 +2023,37 @@ export async function readPhase08BackupBundleFromFirebase(backupCode: string): P
   try {
     const snap = await firestore.collection('phase08_backup_bundles').doc(safeId).get();
     if (!snap.exists) return null;
-    const data = snap.data() as { serializedBundle?: string; storageObjectPath?: string } | undefined;
+    const data = snap.data() as
+      | {
+          serializedBundle?: string | null;
+          storageObjectPath?: string;
+          sharded?: boolean;
+          chunkIds?: string[];
+        }
+      | undefined;
     if (typeof data?.serializedBundle === 'string' && data.serializedBundle) {
       return data.serializedBundle;
+    }
+    if (data?.sharded === true && Array.isArray(data.chunkIds) && data.chunkIds.length > 0) {
+      const chunkSnaps = await Promise.all(
+        data.chunkIds.map((cid) =>
+          firestore.collection('phase08_backup_bundle_chunks').doc(sanitizeKey(cid)).get()
+        )
+      );
+      const parts: string[] = [];
+      for (let i = 0; i < chunkSnaps.length; i++) {
+        const cSnap = chunkSnaps[i];
+        if (!cSnap.exists) {
+          throw new FirestorePersistenceError(
+            `Missing encrypted backup chunk ${data.chunkIds[i]} for ${backupCode}.`,
+            503,
+            'FIRESTORE_CHUNK_MISSING'
+          );
+        }
+        const cData = cSnap.data() as { chunkData?: string } | undefined;
+        parts.push(String(cData?.chunkData ?? ''));
+      }
+      return parts.join('');
     }
     if (typeof data?.storageObjectPath === 'string' && data.storageObjectPath) {
       throw new FirestorePersistenceError(

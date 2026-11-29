@@ -259,6 +259,16 @@ test('Phase 12 Rules Audit: DRAFT_firestore.rules enforces pinned identities, ze
     'cscGrievances/{trackingId}',
     'cscDocuments/{docId}',
     'annapurnaCases/{caseId}',
+    'otp_challenges/{docId}',
+    'idempotencyKeys/{docId}',
+    'system_restore_previews/{docId}',
+    'financeConfig/{docId}',
+    'financeConfigChunks/{docId}',
+    'systemSecurityConfig/{docId}',
+    'systemSecurityChunks/{docId}',
+    'qaRegistryShards/{docId}',
+    'phase08_backup_bundle_chunks/{docId}',
+    'reportArchiveBlobChunks/{docId}',
   ];
 
   for (const colMatch of backendOnlyCollections) {
@@ -269,6 +279,13 @@ test('Phase 12 Rules Audit: DRAFT_firestore.rules enforces pinned identities, ze
       `Collection ${colMatch} must strictly enforce allow read, write: if false;`
     );
   }
+
+  // Notification rules must separate allow get (with isValidId) and allow list (without isValidId)
+  assert.match(
+    draftRules,
+    /match \/notifications\/\{notificationId\}[\s\S]*?allow get: if isValidId\(notificationId\)[\s\S]*?allow list: if isMasterAdmin\(\) \|\| \(/,
+    'Notification rules must split allow get and allow list cleanly'
+  );
 
   // 7. Verify Storage remains explicitly disabled in DRAFT_storage.rules
   assert.match(draftStorage, /match \/\{allPaths=\*\*\}[\s\S]*?allow read, write: if false;/);
@@ -412,13 +429,39 @@ test('Phase 12 Role Matrix (Master Admin, Secondary Admin, Manager, Staff): Dyna
     );
     assert.equal(secSuspendMaster.status, 403, 'Secondary ADMIN cannot suspend Master Admin');
 
-    // Verify documented compatibility behavior for secondary ADMIN (role==='ADMIN' bypass in current backend)
+    // Secondary ADMIN has NO blanket permission bypass and respects Master Admin grants/revocations
     const secAdminTargetObj = h.store.findUserByUserId(secondaryAdminId)!;
     assert.equal(secAdminTargetObj.isMasterAdmin, false);
     assert.equal(
       h.store.hasPermission(secAdminTargetObj, 'finance_engine', 'FINANCIAL'),
-      true,
-      'Compatibility check: SecurityStore.hasPermission currently grants ADMIN unconditional module access'
+      false,
+      'Secondary ADMIN must NOT receive unconditional finance_engine.FINANCIAL bypass'
+    );
+    assert.equal(
+      h.store.hasPermission(secAdminTargetObj, 'permissions', 'EDIT'),
+      false,
+      'Secondary ADMIN must NOT receive unconditional permissions.EDIT bypass'
+    );
+    const secAdminUsersDeniedCheck = await reqApi(
+      baseUrl,
+      'PUT',
+      `/api/users/${secondaryAdminId}/permissions`,
+      { permissions: { 'customers.VIEW': false } },
+      secondaryAdmin.cookies
+    );
+    assert.equal(secAdminUsersDeniedCheck.status, 403, 'Secondary ADMIN cannot self-grant permissions');
+    const revokeSecCustomers = await reqApi(
+      baseUrl,
+      'PUT',
+      `/api/users/${secondaryAdminId}/permissions`,
+      { permissions: { 'customers.VIEW': false } },
+      master.cookies
+    );
+    assert.equal(revokeSecCustomers.status, 200);
+    assert.equal(
+      h.store.hasPermission(secAdminTargetObj, 'customers', 'VIEW'),
+      false,
+      'Master Admin revocation of customers.VIEW must enforce on Secondary ADMIN'
     );
 
     // 5. MANAGER (MC2627110002) tests: no automatic admin privileges & honors explicit revocation

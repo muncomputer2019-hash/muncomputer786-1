@@ -7,6 +7,7 @@ import { ServerUser } from './types.js';
 import {
   expireDueScratchCardsForCustomer,
   filterFeedbacksForActor,
+  flushPendingRewardExpiryWrites,
   getCustomerRewardsOverview,
   getDailyScratchPoolStats,
   getTodayIstDateStr,
@@ -61,7 +62,7 @@ export function registerRewardsRoutes(
   cscStore?: CscStore
 ) {
   // 1. Role-Aware Rewards & Referral Summary
-  app.get('/api/erp/rewards/summary', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/erp/rewards/summary', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const nowIso = new Date().toISOString();
 
@@ -69,6 +70,7 @@ export function registerRewardsRoutes(
       const linked = resolveLinkedErpCustomerForActor(erp, actor);
       if (linked) {
         expireDueScratchCardsForCustomer(erp, linked.customerId, nowIso, 'SYSTEM');
+        await flushPendingRewardExpiryWrites(erp).catch(() => {});
       }
       const customerOverview = linked ? getCustomerRewardsOverview(erp, linked.customerId) : null;
       const s = erp.rewardCampaignSettings;
@@ -102,6 +104,7 @@ export function registerRewardsRoutes(
     }
 
     expireDueScratchCardsForCustomer(erp, undefined, nowIso, 'SYSTEM');
+    await flushPendingRewardExpiryWrites(erp).catch(() => {});
     const today = typeof req.query.date === 'string' && req.query.date.trim()
       ? req.query.date.trim()
       : getTodayIstDateStr();

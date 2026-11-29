@@ -80,6 +80,7 @@ export class BackupOrchestrator {
   }
 
   async getDashboardTelemetry(): Promise<BackupDashboardTelemetry> {
+    await this.store.ensureHydrated();
     const cfg = this.store.config;
     const conn = await this.buildConnectionStatus();
 
@@ -105,10 +106,7 @@ export class BackupOrchestrator {
       latestStorageManifest?.totalFiles ??
       (latestStorage?.totalFilesBackedUp || 0);
 
-    const nowMs = Date.now();
-    const activeLocks = Array.from(this.store.locks.values()).filter(
-      (l) => Date.parse(l.expiresAt) > nowMs
-    );
+    const activeLocks = await this.store.getActiveLocksFromFirestore();
 
     const failedHistory = this.store.history.filter(
       (h) => h.status === 'FAILED' || h.status === 'PARTIAL'
@@ -168,6 +166,7 @@ export class BackupOrchestrator {
     >,
     actor: { userId: string; role: string }
   ): Promise<SystemBackupConfig> {
+    await this.store.ensureHydrated();
     const cur = this.store.config;
     const next: SystemBackupConfig = {
       ...cur,
@@ -217,6 +216,7 @@ export class BackupOrchestrator {
     actorRole?: string;
     idempotencyKey?: string;
   }): Promise<{ record: SystemBackupHistoryRecord; deduplicated: boolean }> {
+    await this.store.ensureHydrated();
     const cfg = this.store.config;
 
     // Respect automatic schedule pause only for SCHEDULER trigger; manual backups can always run
@@ -526,6 +526,7 @@ export class BackupOrchestrator {
     backupId: string,
     actor: { userId: string; role: string }
   ): Promise<SystemBackupHistoryRecord> {
+    await this.store.ensureHydrated();
     const existing = this.store.history.find((h) => h.backupId === backupId);
     if (!existing) {
       throw new Error(`Backup record ${backupId} not found.`);
@@ -611,6 +612,7 @@ export class BackupOrchestrator {
     backupId: string,
     actor: { userId: string; role: string }
   ): Promise<SystemBackupManifest> {
+    await this.store.ensureHydrated();
     const record = this.store.history.find((h) => h.backupId === backupId);
     if (!record || !record.manifestId) {
       throw new Error(`Storage backup manifest not found for backup ${backupId}.`);
@@ -639,6 +641,7 @@ export class BackupOrchestrator {
     targetStorageBucket?: string;
     actor: { userId: string; role: string };
   }): Promise<RestorePreviewResult> {
+    await this.store.ensureHydrated();
     const record = this.store.history.find((h) => h.backupId === params.backupId);
     if (!record) {
       throw new Error(`Backup ${params.backupId} does not exist.`);
@@ -742,7 +745,7 @@ export class BackupOrchestrator {
       expiresAt: new Date(now + 15 * 60 * 1000).toISOString(),
     };
 
-    this.store.restorePreviews.set(previewId, preview);
+    await this.store.saveRestorePreview(preview);
     await this.store.addAuditLog({
       logId: this.nextId('BAUD'),
       action: 'RESTORE_PREVIEWED',
@@ -759,16 +762,17 @@ export class BackupOrchestrator {
     confirmationText: string;
     actor: { userId: string; role: string };
   }): Promise<SystemRestoreHistoryRecord> {
+    await this.store.ensureHydrated();
     if (String(params.confirmationText || '').trim().toUpperCase() !== 'CONFIRM RESTORE') {
       throw new Error('Explicit confirmation text "CONFIRM RESTORE" is required before executing restore.');
     }
 
-    const preview = this.store.restorePreviews.get(params.previewId);
+    const preview = await this.store.getRestorePreview(params.previewId);
     if (!preview) {
       throw new Error('Valid non-expired restore preview ID is required. Run dry-run preview first.');
     }
     if (Date.parse(preview.expiresAt) < Date.now()) {
-      this.store.restorePreviews.delete(params.previewId);
+      await this.store.deleteRestorePreview(params.previewId);
       throw new Error('Restore preview expired. Re-run dry-run preview before restoring.');
     }
 
@@ -844,7 +848,7 @@ export class BackupOrchestrator {
       };
 
       await this.store.addRestoreHistory(historyRecord);
-      this.store.restorePreviews.delete(params.previewId);
+      await this.store.deleteRestorePreview(params.previewId);
       await this.store.addAuditLog({
         logId: this.nextId('BAUD'),
         action: 'RESTORE_EXECUTED',
@@ -907,6 +911,7 @@ export class BackupOrchestrator {
   }
 
   async runRetentionCleanup(actor: { userId: string; role: string }): Promise<RetentionCleanupResult> {
+    await this.store.ensureHydrated();
     return this.retentionService.applyRetentionPolicy({
       actorUserId: actor.userId,
       actorRole: actor.role,

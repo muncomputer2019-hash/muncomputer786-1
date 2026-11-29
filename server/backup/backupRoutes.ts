@@ -1,8 +1,13 @@
 import { Express, Request, RequestHandler, Response } from 'express';
 import type { SecurityStore } from '../securityStore.js';
+import { FirestorePersistenceError } from '../firebaseAdminDb.js';
 import { ServerUser } from '../types.js';
 import { BackupOrchestrator } from './backupOrchestrator.js';
 import { BackupComponentType } from './backupTypes.js';
+
+function errStatus(err: unknown, fallback: number): number {
+  return err instanceof FirestorePersistenceError ? err.statusCode : fallback;
+}
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -92,6 +97,7 @@ export function registerFirebaseBackupRoutes(
       const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun('/admin/dashboard', 'GET', undefined, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -99,7 +105,7 @@ export function registerFirebaseBackupRoutes(
         const telemetry = await orchestrator.getDashboardTelemetry();
         return ok(res, telemetry, 'Firebase backup & restore telemetry loaded.');
       } catch (err) {
-        return fail(res, err instanceof Error ? err.message : 'Unable to load backup telemetry.', 500);
+        return fail(res, err instanceof Error ? err.message : 'Unable to load backup telemetry.', errStatus(err, 500));
       }
     });
 
@@ -107,6 +113,7 @@ export function registerFirebaseBackupRoutes(
       const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const b = req.body ?? {};
         const forwarded = await tryForwardToCloudRun('/admin/config', 'PUT', b, actor);
         if (forwarded.forwarded) {
@@ -115,7 +122,7 @@ export function registerFirebaseBackupRoutes(
         const updated = await orchestrator.updateConfig(b, actor);
         return ok(res, updated, 'Automatic backup configuration updated.');
       } catch (err) {
-        return fail(res, err instanceof Error ? err.message : 'Failed to update backup config.', 400);
+        return fail(res, err instanceof Error ? err.message : 'Failed to update backup config.', errStatus(err, 400));
       }
     });
 
@@ -128,6 +135,7 @@ export function registerFirebaseBackupRoutes(
           ? b.component
           : 'COMPLETE';
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun('/admin/run', 'POST', { component }, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -149,7 +157,7 @@ export function registerFirebaseBackupRoutes(
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Backup execution failed.';
-        const statusCode = msg.toLowerCase().includes('lock') ? 409 : 500;
+        const statusCode = msg.toLowerCase().includes('lock') ? 409 : errStatus(err, 500);
         return fail(res, msg, statusCode);
       }
     });
@@ -158,6 +166,7 @@ export function registerFirebaseBackupRoutes(
       const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun(
           `/admin/verify/${encodeURIComponent(req.params.backupId)}`,
           'POST',
@@ -171,7 +180,7 @@ export function registerFirebaseBackupRoutes(
         return ok(res, updated, `Backup ${updated.backupId} verified: ${updated.verificationStatus}.`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Verification failed.';
-        return fail(res, msg, msg.includes('not found') ? 404 : 400);
+        return fail(res, msg, msg.includes('not found') ? 404 : errStatus(err, 400));
       }
     });
 
@@ -179,6 +188,7 @@ export function registerFirebaseBackupRoutes(
       const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun(
           `/admin/manifest/${encodeURIComponent(req.params.backupId)}`,
           'GET',
@@ -192,7 +202,7 @@ export function registerFirebaseBackupRoutes(
         return ok(res, manifest, 'Authorized storage backup manifest loaded.');
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Manifest lookup failed.';
-        return fail(res, msg, msg.includes('not found') ? 404 : 400);
+        return fail(res, msg, msg.includes('not found') ? 404 : errStatus(err, 400));
       }
     });
 
@@ -200,6 +210,7 @@ export function registerFirebaseBackupRoutes(
       const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun('/admin/retention/run', 'POST', {}, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -207,7 +218,7 @@ export function registerFirebaseBackupRoutes(
         const result = await orchestrator.runRetentionCleanup(actor);
         return ok(res, result, 'Retention policy enforcement completed safely.');
       } catch (err) {
-        return fail(res, err instanceof Error ? err.message : 'Retention check failed.', 500);
+        return fail(res, err instanceof Error ? err.message : 'Retention check failed.', errStatus(err, 500));
       }
     });
 
@@ -220,6 +231,7 @@ export function registerFirebaseBackupRoutes(
           ? b.scope
           : 'COMPLETE';
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun('/admin/restore/preview', 'POST', b, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -236,7 +248,7 @@ export function registerFirebaseBackupRoutes(
         });
         return ok(res, preview, 'Restore dry-run preview generated.');
       } catch (err) {
-        return fail(res, err instanceof Error ? err.message : 'Restore preview blocked.', 400);
+        return fail(res, err instanceof Error ? err.message : 'Restore preview blocked.', errStatus(err, 400));
       }
     });
 
@@ -245,6 +257,7 @@ export function registerFirebaseBackupRoutes(
       if (!actor) return;
       const b = req.body ?? {};
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun('/admin/restore/execute', 'POST', b, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -256,7 +269,7 @@ export function registerFirebaseBackupRoutes(
         });
         return ok(res, record, `Restore ${record.restoreId} completed (${record.status}).`);
       } catch (err) {
-        return fail(res, err instanceof Error ? err.message : 'Restore failed.', 400);
+        return fail(res, err instanceof Error ? err.message : 'Restore failed.', errStatus(err, 400));
       }
     });
   }

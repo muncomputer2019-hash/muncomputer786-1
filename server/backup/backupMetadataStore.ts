@@ -45,6 +45,7 @@ export const BACKUP_COLLECTIONS = {
   history: 'system_backup_history',
   manifests: 'system_backup_manifests',
   restoreHistory: 'system_restore_history',
+  restorePreviews: 'system_restore_previews',
   alerts: 'system_backup_alerts',
   auditLogs: 'system_backup_audit_logs',
   locks: 'system_backup_locks',
@@ -73,6 +74,8 @@ export class BackupMetadataStore {
 
   private readonly persistencePath: string | null;
   private readonly useAdminFirestore: boolean;
+  private hydrationPromise: Promise<void> | null = null;
+  private hydratedFromCloud = false;
 
   constructor(options?: {
     persistencePath?: string | null;
@@ -196,12 +199,34 @@ export class BackupMetadataStore {
     }
   }
 
+  async ensureHydrated(forceRefresh = false): Promise<void> {
+    if (!this.useAdminFirestore) return;
+    if (!isFirebaseAdminActive()) return;
+    if (this.hydratedFromCloud && !forceRefresh) return;
+    if (this.hydrationPromise && !forceRefresh) return this.hydrationPromise;
+    this.hydrationPromise = this.hydrateFromFirestore().catch((err) => {
+      this.hydrationPromise = null;
+      this.hydratedFromCloud = false;
+      throw err;
+    });
+    return this.hydrationPromise;
+  }
+
   async hydrateFromFirestore(): Promise<void> {
     if (!this.useAdminFirestore) return;
     const db = getFirebaseAdminFirestore();
-    if (!db) return;
+    if (!db) {
+      if (isFirebaseAdminActive()) {
+        throw new FirestorePersistenceError(
+          'Firestore unavailable during backup metadata hydration.',
+          503,
+          'FIRESTORE_UNAVAILABLE'
+        );
+      }
+      return;
+    }
     try {
-      const [cfgSnap, histSnap, jobsSnap, manSnap, rstSnap, alertSnap, auditSnap] = await Promise.all([
+      const [cfgSnap, histSnap, jobsSnap, manSnap, rstSnap, alertSnap, auditSnap, lockSnap, previewSnap] = await Promise.all([
         db.collection(BACKUP_COLLECTIONS.config).doc('default').get(),
         db.collection(BACKUP_COLLECTIONS.history).orderBy('startedAt', 'desc').limit(200).get(),
         db.collection(BACKUP_COLLECTIONS.jobs).orderBy('startedAt', 'desc').limit(150).get(),
@@ -209,6 +234,8 @@ export class BackupMetadataStore {
         db.collection(BACKUP_COLLECTIONS.restoreHistory).orderBy('executedAt', 'desc').limit(100).get(),
         db.collection(BACKUP_COLLECTIONS.alerts).orderBy('createdAt', 'desc').limit(100).get(),
         db.collection(BACKUP_COLLECTIONS.auditLogs).orderBy('createdAt', 'desc').limit(200).get(),
+        db.collection(BACKUP_COLLECTIONS.locks).get(),
+        db.collection(BACKUP_COLLECTIONS.restorePreviews).get(),
       ]);
       if (cfgSnap.exists) {
         this.config = { ...this.config, ...(cfgSnap.data() as Partial<SystemBackupConfig>), id: 'default' };
@@ -219,8 +246,25 @@ export class BackupMetadataStore {
       if (!rstSnap.empty) this.restoreHistory = rstSnap.docs.map((d) => d.data() as SystemRestoreHistoryRecord);
       if (!alertSnap.empty) this.alerts = alertSnap.docs.map((d) => d.data() as SystemBackupAlert);
       if (!auditSnap.empty) this.auditLogs = auditSnap.docs.map((d) => d.data() as SystemBackupAuditLog);
+      const nowMs = Date.now();
+      this.locks.clear();
+      lockSnap.docs.forEach((d) => {
+        const lock = d.data() as BackupExecutionLock;
+        if (lock?.lockId && Date.parse(lock.expiresAt) > nowMs) {
+          this.locks.set(lock.lockId, lock);
+        }
+      });
+      previewSnap.docs.forEach((d) => {
+        const prev = d.data() as RestorePreviewResult;
+        if (prev?.previewId && Date.parse(prev.expiresAt) > nowMs) {
+          this.restorePreviews.set(prev.previewId, prev);
+        }
+      });
+      this.hydratedFromCloud = true;
       this.persistToDisk();
     } catch (err) {
+      this.hydratedFromCloud = false;
+      this.hydrationPromise = null;
       logSafeFirestoreSyncError('BackupMetadataStore.hydrateFromFirestore', err);
       throw new FirestorePersistenceError(
         'Failed to hydrate backup metadata from Firestore.',
@@ -371,6 +415,80 @@ export class BackupMetadataStore {
 
     this.locks.set(lockId, nextLock);
     return true;
+  }
+
+  async saveRestorePreview(preview: RestorePreviewResult): Promise<void> {
+    this.restorePreviews.set(preview.previewId, preview);
+    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restorePreviews, preview.previewId, preview);
+  }
+
+  async getRestorePreview(previewId: string): Promise<RestorePreviewResult | undefined> {
+    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+      const db = getFirebaseAdminFirestore();
+      if (db) {
+        try {
+          const snap = await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).get();
+          if (snap.exists) {
+            const data = snap.data() as RestorePreviewResult;
+            this.restorePreviews.set(previewId, data);
+            return data;
+          }
+          return this.restorePreviews.get(previewId);
+        } catch (err) {
+          logSafeFirestoreSyncError(`BackupMetadataStore.getRestorePreview(${previewId})`, err);
+          throw new FirestorePersistenceError(
+            'Unable to verify restore preview in Firestore.',
+            503,
+            'FIRESTORE_READ_FAILED'
+          );
+        }
+      }
+    }
+    return this.restorePreviews.get(previewId);
+  }
+
+  async deleteRestorePreview(previewId: string): Promise<void> {
+    this.restorePreviews.delete(previewId);
+    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+      const db = getFirebaseAdminFirestore();
+      if (db) {
+        try {
+          await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).delete();
+        } catch (err) {
+          logSafeFirestoreSyncError(`BackupMetadataStore.deleteRestorePreview(${previewId})`, err);
+        }
+      }
+    }
+  }
+
+  async getActiveLocksFromFirestore(): Promise<BackupExecutionLock[]> {
+    const nowMs = Date.now();
+    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+      const db = getFirebaseAdminFirestore();
+      if (db) {
+        try {
+          const snap = await db.collection(BACKUP_COLLECTIONS.locks).get();
+          this.locks.clear();
+          const list: BackupExecutionLock[] = [];
+          snap.docs.forEach((d) => {
+            const lock = d.data() as BackupExecutionLock;
+            if (lock?.lockId && Date.parse(lock.expiresAt) > nowMs) {
+              this.locks.set(lock.lockId, lock);
+              list.push(lock);
+            }
+          });
+          return list;
+        } catch (err) {
+          logSafeFirestoreSyncError('BackupMetadataStore.getActiveLocksFromFirestore', err);
+          throw new FirestorePersistenceError(
+            'Unable to read active backup locks from Firestore.',
+            503,
+            'FIRESTORE_READ_FAILED'
+          );
+        }
+      }
+    }
+    return Array.from(this.locks.values()).filter((l) => Date.parse(l.expiresAt) > nowMs);
   }
 
   async releaseLock(lockId: string, ownerJobId: string): Promise<void> {

@@ -25,14 +25,17 @@ import {
   sendFast2SmsTemplateMessage,
 } from './fast2smsService.js';
 import {
+  assertRequiredAdminFirestoreWrite,
   fetchFirestoreUserDocWithIdToken,
+  FirestorePersistenceError,
   isFirebaseAdminActive,
   logSafeFirestoreSyncError,
   removeAuthChallengeFromFirebase,
+  removeOtpChallengeFromFirebase,
   syncAuthChallengeToFirebase,
+  syncOtpChallengeToFirebase,
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
-  trackFirestoreSync,
   type VerifiedFirestoreUserProfile,
   verifyFirebaseIdToken,
 } from './firebaseAdminDb.js';
@@ -44,7 +47,15 @@ import {
 import { Phase03Store } from './phase03Store.js';
 import { Phase08Store } from './phase08/phase08Store.js';
 import { parsePrivacyDeviceMetadata } from './phase08/phase08Crypto.js';
-import { AuthChallenge, AuthChallengeStage, ModuleKey, PermissionType, ServerSession, ServerUser } from './types.js';
+import {
+  AuthChallenge,
+  AuthChallengeStage,
+  ModuleKey,
+  OtpChallenge,
+  PermissionType,
+  ServerSession,
+  ServerUser,
+} from './types.js';
 import {
   isPredictableDefaultPasswordFormat,
   validateStrongPassword,
@@ -220,12 +231,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     return `${prefix}.${sealed}`;
   };
 
-  const loadValidChallenge = (
+  const loadValidChallenge = async (
     challengeId: unknown,
     expectedStage: AuthChallengeStage,
     req: Request,
     res: Response
-  ): AuthChallenge | null => {
+  ): Promise<AuthChallenge | null> => {
     const id = String(challengeId || '').trim();
     if (!id) {
       apiError(res, 'Authentication challenge ID is required.', 422);
@@ -305,7 +316,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
     if (challenge.expiresAt <= Date.now()) {
       store.authChallenges.delete(id);
-      trackFirestoreSync(`auth_challenges delete ${id}`, removeAuthChallengeFromFirebase(id));
+      await removeAuthChallengeFromFirebase(id).catch((err) => {
+        logSafeFirestoreSyncError(`auth_challenges delete ${id}`, err);
+      });
       apiError(res, 'Authentication challenge timed out. Restart login from Step 1.', 401);
       return null;
     }
@@ -589,6 +602,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         isSeededLocal && firebaseAuthRejected === true && !firebaseFreshVerified
       );
 
+      const prevUserBeforeStep1 = structuredClone(user);
+
       if (staleDefaultRejectedByFirebase || (!localPasswordMatches && !firebaseFreshVerified)) {
         const currentFailed =
           typeof user.failedLoginAttempts === 'number' && Number.isFinite(user.failedLoginAttempts)
@@ -632,8 +647,20 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             });
           }
         }
+        try {
+          await assertRequiredAdminFirestoreWrite(`auth_users/${user.userId} failed-attempt`, () =>
+            syncUserRecordToFirebase(user)
+          );
+        } catch (err) {
+          Object.assign(user, prevUserBeforeStep1);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError(
+            res,
+            err instanceof Error ? err.message : 'Unable to persist login security state to Cloud Firestore.',
+            status
+          );
+        }
         persistSecurityState?.();
-        trackFirestoreSync(`auth_users/${user.userId}`, syncUserRecordToFirebase(user));
         return apiError(
           res,
           shouldLock
@@ -644,6 +671,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       // Valid Step 1 credentials -> synchronize verified Firebase password & flags permanently
+      const prevPwdHistory = [...(phase08Store.passwordHistory.get(user.userId) ?? [])];
       user.failedLoginAttempts = 0;
       user.lockedUntil = null;
       if (firebaseFreshVerified && decodedFb) {
@@ -686,8 +714,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           console.error('[Auth Step 1 Rehash Warning]', rehashErr);
         }
       }
-      persistSecurityState?.();
-      trackFirestoreSync(`auth_users/${user.userId}`, syncUserRecordToFirebase(user));
 
       const now = Date.now();
       const userAgentHash = sha256(getDeviceInfo(req));
@@ -719,7 +745,26 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         expiresAt: now + CHALLENGE_TTL_MS,
       };
       store.authChallenges.set(challengeId, challenge);
-      trackFirestoreSync(`auth_challenges/${challengeId}`, syncAuthChallengeToFirebase(challenge));
+      try {
+        await assertRequiredAdminFirestoreWrite(`login-credentials ${user.userId}`, () =>
+          Promise.all([syncUserRecordToFirebase(user), syncAuthChallengeToFirebase(challenge)])
+        );
+      } catch (err) {
+        Object.assign(user, prevUserBeforeStep1);
+        if (prevPwdHistory.length > 0) {
+          phase08Store.passwordHistory.set(user.userId, prevPwdHistory);
+        } else {
+          phase08Store.passwordHistory.delete(user.userId);
+        }
+        store.authChallenges.delete(challengeId);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist authentication challenge to Cloud Firestore.',
+          status
+        );
+      }
+      persistSecurityState?.();
 
       const captchaCfg = getCaptchaConfig();
       const svgChallenge = issueSvgCaptcha(store);
@@ -758,7 +803,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   app.post('/api/auth/verify-captcha', authRateLimiter, async (req, res) => {
     try {
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
-      const challenge = loadValidChallenge(challengeId, 'CAPTCHA', req, res);
+      const challenge = await loadValidChallenge(challengeId, 'CAPTCHA', req, res);
       if (!challenge) return;
 
       const user = store.findUserByUserId(challenge.userId);
@@ -908,9 +953,23 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         or: challenge.otpResendAvailableAt,
         ds: challenge.otpDeliveryStatus,
       });
+      const prevChallengeSnap = structuredClone(challenge);
       const nextChallenge: AuthChallenge = { ...challenge, id: ch2Id };
       store.authChallenges.set(ch2Id, nextChallenge);
-      trackFirestoreSync(`auth_challenges/${ch2Id}`, syncAuthChallengeToFirebase(nextChallenge));
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_challenges/${ch2Id}`, () =>
+          syncAuthChallengeToFirebase(nextChallenge)
+        );
+      } catch (err) {
+        store.authChallenges.delete(ch2Id);
+        Object.assign(challenge, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist OTP challenge to Cloud Firestore.',
+          status
+        );
+      }
 
       phase08Store.recordOtpLog({
         challengeId: ch2Id,
@@ -976,7 +1035,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         store.authChallenges.has(rawId) || rawId.startsWith('ch2.');
 
       if (isLoginChallenge) {
-        const authChallenge = loadValidChallenge(rawId, 'SMS_OTP', req, res);
+        const authChallenge = await loadValidChallenge(rawId, 'SMS_OTP', req, res);
         if (!authChallenge) return;
         if (authChallenge.otpResendAvailableAt && authChallenge.otpResendAvailableAt > Date.now()) {
           const waitSec = Math.ceil((authChallenge.otpResendAvailableAt - Date.now()) / 1000);
@@ -1013,6 +1072,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           return apiError(res, smsResult.detail || 'Fast2SMS failed to resend OTP.', 502);
         }
 
+        const prevChallengeSnap = structuredClone(authChallenge);
+        const prevRevokedHash = sha256(`ch2-used:${authChallenge.id}`);
+        const prevHadRevoked = store.revokedTokenHashes.has(prevRevokedHash);
+        const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
+
         const otpSentAt = Date.now();
         recentSends.push(otpSentAt);
         phase08Store.otpResendWindows.set(user.userId, recentSends);
@@ -1021,9 +1085,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
 
         // Burn superseded challenge token to prevent old OTP replay across workers
-        store.revokedTokenHashes.add(sha256(`ch2-used:${authChallenge.id}`));
+        store.revokedTokenHashes.add(prevRevokedHash);
         store.authChallenges.delete(authChallenge.id);
-        trackFirestoreSync(`auth_challenges delete ${authChallenge.id}`, removeAuthChallengeFromFirebase(authChallenge.id));
 
         const now = otpSentAt;
         const otpSaltId = authChallenge.otpSaltId || authChallenge.id;
@@ -1051,7 +1114,29 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
         const updatedChallenge: AuthChallenge = { ...authChallenge, id: updatedCh2Id };
         store.authChallenges.set(updatedCh2Id, updatedChallenge);
-        trackFirestoreSync(`auth_challenges/${updatedCh2Id}`, syncAuthChallengeToFirebase(updatedChallenge));
+        try {
+          await assertRequiredAdminFirestoreWrite(`auth_challenges resend ${updatedCh2Id}`, () =>
+            Promise.all([
+              removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+              syncAuthChallengeToFirebase(updatedChallenge),
+            ])
+          );
+        } catch (err) {
+          store.authChallenges.delete(updatedCh2Id);
+          store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+          if (!prevHadRevoked) store.revokedTokenHashes.delete(prevRevokedHash);
+          if (prevCooldown !== undefined) {
+            store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+          } else {
+            store.otpStep1Cooldowns.delete(user.userId);
+          }
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError(
+            res,
+            err instanceof Error ? err.message : 'Unable to persist resent OTP challenge to Cloud Firestore.',
+            status
+          );
+        }
 
         store.addSecurityLog({
           actorUserId: user.userId,
@@ -1152,6 +1237,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       const now = Date.now();
       let nextChallengeId = existing.id;
+      const prevExistingSnap = structuredClone(existing);
+      const fpUsedHash = sha256(`fp-used:${existing.id}`);
+      const prevHadFpUsed = store.revokedTokenHashes.has(fpUsedHash);
+
       if (existing.purpose === 'PASSWORD_RESET' && existing.id.startsWith('fp1.')) {
         const otpSaltKey = generateToken(16);
         const expiresAt = now + store.otpTtlMs;
@@ -1170,9 +1259,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           )
         ).toString('base64url');
         nextChallengeId = `fp1.${sealedReset}`;
-        store.revokedTokenHashes.add(sha256(`fp-used:${existing.id}`));
-        store.otpChallenges.delete(existing.id);
-        store.otpChallenges.set(nextChallengeId, {
+        const rotatedRecord: OtpChallenge = {
           ...existing,
           id: nextChallengeId,
           otpHash: nextHash,
@@ -1180,7 +1267,28 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           expiresAt,
           resendAvailableAt,
           channel: (channel ? String(channel).toUpperCase() : existing.channel || 'SMS') as 'SMS',
-        });
+        };
+        store.revokedTokenHashes.add(fpUsedHash);
+        store.otpChallenges.delete(existing.id);
+        store.otpChallenges.set(nextChallengeId, rotatedRecord);
+        try {
+          await assertRequiredAdminFirestoreWrite(`otp_challenges resend ${nextChallengeId}`, () =>
+            Promise.all([
+              removeOtpChallengeFromFirebase(prevExistingSnap.id),
+              syncOtpChallengeToFirebase(rotatedRecord),
+            ])
+          );
+        } catch (err) {
+          store.otpChallenges.delete(nextChallengeId);
+          store.otpChallenges.set(prevExistingSnap.id, prevExistingSnap);
+          if (!prevHadFpUsed) store.revokedTokenHashes.delete(fpUsedHash);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError(
+            res,
+            err instanceof Error ? err.message : 'Unable to persist resent OTP challenge to Cloud Firestore.',
+            status
+          );
+        }
         persistSecurityState?.();
       } else {
         existing.otpHash = hmacOtp(newOtp, existing.id);
@@ -1188,6 +1296,19 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         existing.expiresAt = now + store.otpTtlMs;
         existing.resendAvailableAt = now + store.otpResendCooldownMs;
         existing.channel = (channel ? String(channel).toUpperCase() : existing.channel || 'SMS') as 'SMS';
+        try {
+          await assertRequiredAdminFirestoreWrite(`otp_challenges/${existing.id}`, () =>
+            syncOtpChallengeToFirebase(existing)
+          );
+        } catch (err) {
+          Object.assign(existing, prevExistingSnap);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError(
+            res,
+            err instanceof Error ? err.message : 'Unable to persist resent OTP challenge to Cloud Firestore.',
+            status
+          );
+        }
       }
 
       store.addSecurityLog({
@@ -1230,7 +1351,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   app.post('/api/auth/verify-sms-otp', authRateLimiter, async (req, res) => {
     try {
       const { challengeId, otp } = req.body ?? {};
-      const challenge = loadValidChallenge(challengeId, 'SMS_OTP', req, res);
+      const challenge = await loadValidChallenge(challengeId, 'SMS_OTP', req, res);
       if (!challenge) return;
 
       const cleanOtp = String(otp || '').replace(/\s+/g, '');
@@ -1251,6 +1372,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, 'Maximum OTP verification attempts exceeded.', 429);
       }
 
+      const prevChallengeSnap = structuredClone(challenge);
       challenge.otpAttempts += 1;
       if (otpLog) otpLog.attemptsUsed = challenge.otpAttempts;
 
@@ -1261,6 +1383,19 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           otpLog.outcome =
             challenge.otpAttempts >= challenge.otpMaxAttempts ? 'LOCKED' : 'FAILED';
         }
+        try {
+          await assertRequiredAdminFirestoreWrite(`auth_challenges/${challenge.id}`, () =>
+            syncAuthChallengeToFirebase(challenge)
+          );
+        } catch (err) {
+          Object.assign(challenge, prevChallengeSnap);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError(
+            res,
+            err instanceof Error ? err.message : 'Unable to persist OTP attempt state to Cloud Firestore.',
+            status
+          );
+        }
         store.addSecurityLog({
           actorUserId: challenge.userId,
           eventType: 'OTP_FAILED',
@@ -1269,7 +1404,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           deviceInfo: getDeviceInfo(req),
           summary: `Step 3 SMS OTP failed (${challenge.otpAttempts}/${challenge.otpMaxAttempts}).`,
         });
-        trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
         return apiError(
           res,
           `Invalid SMS OTP. ${Math.max(0, challenge.otpMaxAttempts - challenge.otpAttempts)} attempt(s) remaining.`,
@@ -1282,29 +1416,24 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, 'User account is unavailable.', 403);
       }
 
+      const prevUserSnap = structuredClone(user);
+      const ch2UsedHash = sha256(`ch2-used:${challenge.id}`);
+      const prevHadCh2Used = store.revokedTokenHashes.has(ch2UsedHash);
+
       challenge.otpVerifiedAt = Date.now();
       challenge.otpHash = undefined; // Replay protection: burn OTP hash immediately
       challenge.stage = 'TOTP';
-      store.revokedTokenHashes.add(sha256(`ch2-used:${challenge.id}`));
+      store.revokedTokenHashes.add(ch2UsedHash);
       store.authChallenges.delete(challenge.id);
-      trackFirestoreSync(`auth_challenges delete ${challenge.id}`, removeAuthChallengeFromFirebase(challenge.id));
       if (otpLog) {
         otpLog.outcome = 'VERIFIED';
         otpLog.verifiedAt = new Date().toISOString();
       }
 
-      store.addSecurityLog({
-        actorUserId: user.userId,
-        eventType: 'OTP_VERIFIED',
-        result: 'SUCCESS',
-        ipAddress: getClientIp(req),
-        deviceInfo: getDeviceInfo(req),
-        summary: 'Step 3 Fast2SMS OTP verified; advancing to Step 4 Google Authenticator.',
-      });
-
       let requiresSetup = !(user.totpEnabled && user.totpSecretEncrypted);
       let qrCodeDataUrl: string | undefined;
       let manualSecret: string | undefined;
+      let userSecretProvisioned = false;
 
       if (requiresSetup) {
         // Reuse pending secret if already generated for this challenge, else generate fresh 160-bit Base32 secret
@@ -1320,8 +1449,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           base32Secret = new OTPAuth.Secret({ size: 20 }).base32;
           user.totpSecretEncrypted = encryptTotpSecret(base32Secret);
           user.totpEnabled = false;
-          persistSecurityState?.();
-          trackFirestoreSync(`users ${user.userId}`, syncUserRecordToFirebase(user));
+          userSecretProvisioned = true;
         }
 
         const totp = createTotpInstance(user, base32Secret);
@@ -1349,7 +1477,39 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
       const totpChallenge: AuthChallenge = { ...challenge, id: ch3Id };
       store.authChallenges.set(ch3Id, totpChallenge);
-      trackFirestoreSync(`auth_challenges ${totpChallenge.id}`, syncAuthChallengeToFirebase(totpChallenge));
+
+      try {
+        await assertRequiredAdminFirestoreWrite(`verify-sms-otp ${ch3Id}`, () =>
+          Promise.all([
+            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+            syncAuthChallengeToFirebase(totpChallenge),
+            userSecretProvisioned ? syncUserRecordToFirebase(user) : Promise.resolve(),
+          ])
+        );
+      } catch (err) {
+        store.authChallenges.delete(ch3Id);
+        store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        if (!prevHadCh2Used) store.revokedTokenHashes.delete(ch2UsedHash);
+        Object.assign(user, prevUserSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist OTP verification state to Cloud Firestore.',
+          status
+        );
+      }
+
+      if (userSecretProvisioned) {
+        persistSecurityState?.();
+      }
+      store.addSecurityLog({
+        actorUserId: user.userId,
+        eventType: 'OTP_VERIFIED',
+        result: 'SUCCESS',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: 'Step 3 Fast2SMS OTP verified; advancing to Step 4 Google Authenticator.',
+      });
 
       return apiSuccess(
         res,
@@ -1380,10 +1540,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // LAYER 4: GOOGLE AUTHENTICATOR (TOTP) / RECOVERY -> ISSUES SESSION COOKIES
   // =========================================================================
-  app.post('/api/auth/verify-totp', authRateLimiter, (req, res) => {
+  app.post('/api/auth/verify-totp', authRateLimiter, async (req, res) => {
     try {
       const { challengeId, code, recoveryCode } = req.body ?? {};
-      const challenge = loadValidChallenge(challengeId, 'TOTP', req, res);
+      const challenge = await loadValidChallenge(challengeId, 'TOTP', req, res);
       if (!challenge) return;
 
       if (!challenge.captchaVerifiedAt || !challenge.otpVerifiedAt) {
@@ -1410,6 +1570,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, 'Enter a 6-digit Google Authenticator code or recovery code.', 422);
       }
 
+      const prevChallengeSnap = structuredClone(challenge);
+      const prevUserSnap = structuredClone(user);
       challenge.totpAttempts += 1;
 
       let verifiedByRecovery = false;
@@ -1417,6 +1579,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       if (cleanRecovery) {
         if (!user.totpEnabled || !user.recoveryCodeHashes?.length) {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError(res, 'Recovery codes are not available for this account.', 400);
         }
         const candidateHash = hashRecoveryCode(cleanRecovery);
@@ -1424,6 +1587,19 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           verifyTimingSafeHex(candidateHash, h)
         );
         if (matchIdx === -1) {
+          try {
+            await assertRequiredAdminFirestoreWrite(`auth_challenges/${challenge.id}`, () =>
+              syncAuthChallengeToFirebase(challenge)
+            );
+          } catch (err) {
+            Object.assign(challenge, prevChallengeSnap);
+            const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+            return apiError(
+              res,
+              err instanceof Error ? err.message : 'Unable to persist TOTP attempt state to Cloud Firestore.',
+              status
+            );
+          }
           store.addSecurityLog({
             actorUserId: user.userId,
             eventType: 'TOTP_FAILED',
@@ -1432,7 +1608,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             deviceInfo: getDeviceInfo(req),
             summary: `Invalid TOTP recovery code (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`,
           });
-          trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
           return apiError(
             res,
             `Invalid recovery code. ${Math.max(0, challenge.totpMaxAttempts - challenge.totpAttempts)} attempt(s) remaining.`,
@@ -1442,31 +1617,39 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         // Consume single-use recovery code permanently
         user.recoveryCodeHashes.splice(matchIdx, 1);
         verifiedByRecovery = true;
-        store.addSecurityLog({
-          actorUserId: user.userId,
-          eventType: 'RECOVERY_USED',
-          result: 'SUCCESS',
-          ipAddress: getClientIp(req),
-          deviceInfo: getDeviceInfo(req),
-          summary: `Single-use recovery code verified during login (${user.recoveryCodeHashes.length} remaining).`,
-        });
       } else {
         if (!/^\d{6}$/.test(cleanCode)) {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError(res, 'Enter a valid 6-digit Google Authenticator code.', 422);
         }
         if (!user.totpSecretEncrypted) {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError(res, 'Authenticator secret not provisioned for this challenge.', 400);
         }
         let base32Secret = '';
         try {
           base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
         } catch {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError(res, 'Unable to decrypt authenticator secret.', 500);
         }
 
         const totp = createTotpInstance(user, base32Secret);
         const delta = totp.validate({ token: cleanCode, window: 1 });
         if (delta === null) {
+          try {
+            await assertRequiredAdminFirestoreWrite(`auth_challenges/${challenge.id}`, () =>
+              syncAuthChallengeToFirebase(challenge)
+            );
+          } catch (err) {
+            Object.assign(challenge, prevChallengeSnap);
+            const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+            return apiError(
+              res,
+              err instanceof Error ? err.message : 'Unable to persist TOTP attempt state to Cloud Firestore.',
+              status
+            );
+          }
           store.addSecurityLog({
             actorUserId: user.userId,
             eventType: 'TOTP_FAILED',
@@ -1475,7 +1658,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             deviceInfo: getDeviceInfo(req),
             summary: `Step 4 Google Authenticator code failed (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`,
           });
-          trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
           return apiError(
             res,
             `Invalid 6-digit Google Authenticator code. ${Math.max(0, challenge.totpMaxAttempts - challenge.totpAttempts)} attempt(s) remaining.`,
@@ -1489,6 +1671,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           typeof user.lastTotpStepUsed === 'number' &&
           currentStep <= user.lastTotpStepUsed
         ) {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError(
             res,
             'This Google Authenticator code has already been used. Wait for the next 30-second code.',
@@ -1504,25 +1687,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           const plainRecoveryCodes = generateRecoveryCodes(8);
           user.recoveryCodeHashes = plainRecoveryCodes.map((rc) => hashRecoveryCode(rc));
           newlyGeneratedRecoveryCodes = plainRecoveryCodes;
-
-          store.addSecurityLog({
-            actorUserId: user.userId,
-            eventType: 'TOTP_ENROLLED',
-            result: 'SUCCESS',
-            ipAddress: getClientIp(req),
-            deviceInfo: getDeviceInfo(req),
-            summary: `Google Authenticator enrolled and 8 hashed recovery codes issued for ${user.userId}.`,
-          });
         }
-
-        store.addSecurityLog({
-          actorUserId: user.userId,
-          eventType: 'TOTP_VERIFIED',
-          result: 'SUCCESS',
-          ipAddress: getClientIp(req),
-          deviceInfo: getDeviceInfo(req),
-          summary: `Step 4 Google Authenticator verified for ${user.userId}.`,
-        });
       }
 
       // Device tracking & verification policy
@@ -1541,6 +1706,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
 
       if (device.verificationStatus === 'REVOKED' || device.verificationStatus === 'SUSPICIOUS') {
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
         return apiError(
           res,
           `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Admin to restore device access.`,
@@ -1548,7 +1715,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         );
       }
 
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+      );
+      const ch3UsedHash = sha256(`ch3-used:${challenge.id}`);
+      const prevHadCh3Used = store.revokedTokenHashes.has(ch3UsedHash);
+      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
+
       // Enforce concurrent session limit cleanly (evict oldest session beyond limit)
+      const evictedSessions: ServerSession[] = [];
       const activeUserSessions = Array.from(store.sessions.values())
         .filter((s) => s.userId === user.userId && s.status === 'ACTIVE' && s.expiresAt > Date.now())
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -1556,7 +1731,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         const oldest = activeUserSessions.shift();
         if (oldest) {
           oldest.status = 'REVOKED';
-          trackFirestoreSync(`sessions ${oldest.id}`, syncSessionRecordToFirebase(oldest));
+          evictedSessions.push(oldest);
         }
       }
 
@@ -1603,15 +1778,65 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       };
 
       store.sessions.set(session.tokenHash, session);
-      store.revokedTokenHashes.add(sha256(`ch3-used:${challenge.id}`));
+      store.revokedTokenHashes.add(ch3UsedHash);
       store.otpStep1Cooldowns.delete(user.userId);
       store.authChallenges.delete(challenge.id);
 
-      persistSecurityState?.();
-      trackFirestoreSync(`users ${user.userId}`, syncUserRecordToFirebase(user));
-      trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
-      trackFirestoreSync(`auth_challenges delete ${challenge.id}`, removeAuthChallengeFromFirebase(challenge.id));
+      try {
+        await assertRequiredAdminFirestoreWrite(`verify-totp session ${session.id}`, () =>
+          Promise.all([
+            syncUserRecordToFirebase(user),
+            syncSessionRecordToFirebase(session),
+            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+            ...evictedSessions.map((s) => syncSessionRecordToFirebase(s)),
+          ])
+        );
+      } catch (err) {
+        Object.assign(user, prevUserSnap);
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s, k) => store.sessions.set(k, s));
+        if (!prevHadCh3Used) store.revokedTokenHashes.delete(ch3UsedHash);
+        if (prevCooldown !== undefined) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+        store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist authenticated session to Cloud Firestore.',
+          status
+        );
+      }
 
+      if (verifiedByRecovery) {
+        store.addSecurityLog({
+          actorUserId: user.userId,
+          eventType: 'RECOVERY_USED',
+          result: 'SUCCESS',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Single-use recovery code verified during login (${user.recoveryCodeHashes?.length ?? 0} remaining).`,
+        });
+      } else {
+        if (newlyGeneratedRecoveryCodes) {
+          store.addSecurityLog({
+            actorUserId: user.userId,
+            eventType: 'TOTP_ENROLLED',
+            result: 'SUCCESS',
+            ipAddress: getClientIp(req),
+            deviceInfo: getDeviceInfo(req),
+            summary: `Google Authenticator enrolled and 8 hashed recovery codes issued for ${user.userId}.`,
+          });
+        }
+        store.addSecurityLog({
+          actorUserId: user.userId,
+          eventType: 'TOTP_VERIFIED',
+          result: 'SUCCESS',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Step 4 Google Authenticator verified for ${user.userId}.`,
+        });
+      }
+
+      persistSecurityState?.();
       setSessionCookies(res, rawToken, csrfToken, ttl);
 
       store.addSecurityLog({
@@ -1690,7 +1915,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // NON-LOGIN OTP VERIFICATION (MOBILE_VERIFICATION / SENSITIVE_ACTION ONLY)
   // =========================================================================
-  app.post('/api/auth/verify-otp', authRateLimiter, (req, res) => {
+  app.post('/api/auth/verify-otp', authRateLimiter, async (req, res) => {
     const { challengeId, otp } = req.body ?? {};
     if (!challengeId || !otp) {
       return apiError(res, 'Challenge ID and verification code are required.', 422);
@@ -1719,9 +1944,23 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return apiError(res, 'Maximum verification attempts exceeded.', 429);
     }
 
+    const prevChallengeSnap = structuredClone(challenge);
     challenge.attempts += 1;
     const expected = hmacOtp(String(otp).trim(), challenge.id);
     if (!verifyTimingSafeHex(expected, challenge.otpHash)) {
+      try {
+        await assertRequiredAdminFirestoreWrite(`otp_challenges/${challenge.id}`, () =>
+          syncOtpChallengeToFirebase(challenge)
+        );
+      } catch (err) {
+        Object.assign(challenge, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist OTP attempt state to Cloud Firestore.',
+          status
+        );
+      }
       return apiError(
         res,
         `Invalid OTP. ${challenge.maxAttempts - challenge.attempts} attempt(s) remaining.`,
@@ -1730,6 +1969,42 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
 
     challenge.verified = true;
+    if (challenge.purpose === 'SENSITIVE_ACTION') {
+      store.otpChallenges.delete(challenge.id);
+      try {
+        await assertRequiredAdminFirestoreWrite(`otp_challenges delete ${challenge.id}`, () =>
+          removeOtpChallengeFromFirebase(challenge.id)
+        );
+      } catch (err) {
+        store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist OTP verification to Cloud Firestore.',
+          status
+        );
+      }
+      return apiSuccess(
+        res,
+        { verified: true, purpose: 'SENSITIVE_ACTION' },
+        'Sensitive action step-up OTP verified.'
+      );
+    }
+
+    try {
+      await assertRequiredAdminFirestoreWrite(`otp_challenges/${challenge.id}`, () =>
+        syncOtpChallengeToFirebase(challenge)
+      );
+    } catch (err) {
+      Object.assign(challenge, prevChallengeSnap);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist OTP verification to Cloud Firestore.',
+        status
+      );
+    }
+
     if (challenge.purpose === 'MOBILE_VERIFICATION') {
       return apiSuccess(
         res,
@@ -1738,15 +2013,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           verificationToken: challenge.id,
         },
         'Mobile number verified via OTP.'
-      );
-    }
-
-    if (challenge.purpose === 'SENSITIVE_ACTION') {
-      store.otpChallenges.delete(challenge.id);
-      return apiSuccess(
-        res,
-        { verified: true, purpose: 'SENSITIVE_ACTION' },
-        'Sensitive action step-up OTP verified.'
       );
     }
 
@@ -1774,7 +2040,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, smsRes.detail || 'Failed to dispatch Fast2SMS OTP.', 502);
       }
 
-      store.otpChallenges.set(challengeId, {
+      const otpRecord: OtpChallenge = {
         id: challengeId,
         target: String(mobile).trim(),
         purpose: 'MOBILE_VERIFICATION',
@@ -1784,7 +2050,21 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         resendAvailableAt: now + store.otpResendCooldownMs,
         expiresAt: now + store.otpTtlMs,
         verified: false,
-      });
+      };
+      store.otpChallenges.set(challengeId, otpRecord);
+      try {
+        await assertRequiredAdminFirestoreWrite(`otp_challenges/${challengeId}`, () =>
+          syncOtpChallengeToFirebase(otpRecord)
+        );
+      } catch (err) {
+        store.otpChallenges.delete(challengeId);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist mobile OTP challenge to Cloud Firestore.',
+          status
+        );
+      }
 
       return apiSuccess(
         res,
@@ -1865,7 +2145,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       ).toString('base64url');
       const challengeId = `fp1.${sealedReset}`;
 
-      store.otpChallenges.set(challengeId, {
+      const resetOtpRecord: OtpChallenge = {
         id: challengeId,
         target: cleanMobile,
         purpose: 'PASSWORD_RESET',
@@ -1876,7 +2156,21 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         expiresAt,
         verified: false,
         userId: user.userId,
-      });
+      };
+      store.otpChallenges.set(challengeId, resetOtpRecord);
+      try {
+        await assertRequiredAdminFirestoreWrite(`otp_challenges/${challengeId}`, () =>
+          syncOtpChallengeToFirebase(resetOtpRecord)
+        );
+      } catch (err) {
+        store.otpChallenges.delete(challengeId);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist password reset OTP challenge to Cloud Firestore.',
+          status
+        );
+      }
 
       store.addSecurityLog({
         actorUserId: user.userId,
@@ -2074,6 +2368,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         );
       }
 
+      const prevUserSnap = structuredClone(user);
+      const prevChallengeSnap = structuredClone(challenge);
+      const prevHistory = [...(phase08Store.passwordHistory.get(user.userId) ?? [])];
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+      );
+      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
+
       const nextHash = hashPassword(cleanNewPassword);
       user.passwordHash = nextHash;
       user.passwordAlgo = 'bcrypt-12';
@@ -2090,16 +2393,42 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       store.revokedTokenHashes.add(sha256(`fp-used:${challenge.id}`));
       store.otpStep1Cooldowns.delete(user.userId);
 
+      const revokedSessionsToSync: ServerSession[] = [];
       for (const [tokenHashKey, session] of store.sessions.entries()) {
         if (session.userId === user.userId && session.status === 'ACTIVE') {
           session.status = 'REVOKED';
           store.revokedTokenHashes.add(tokenHashKey);
           if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+          revokedSessionsToSync.push(session);
         }
       }
-      store.saveSnapshot();
 
+      try {
+        await assertRequiredAdminFirestoreWrite(`reset-password ${user.userId}`, () =>
+          Promise.all([
+            syncUserRecordToFirebase(user),
+            removeOtpChallengeFromFirebase(prevChallengeSnap.id),
+            ...revokedSessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
+          ])
+        );
+      } catch (err) {
+        Object.assign(user, prevUserSnap);
+        store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        phase08Store.passwordHistory.set(user.userId, prevHistory);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s, k) => store.sessions.set(k, s));
+        if (prevCooldown !== undefined) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist password reset to Cloud Firestore.',
+          status
+        );
+      }
+
+      store.saveSnapshot();
       store.addSecurityLog({
         actorUserId: user.userId,
         eventType: 'PASSWORD_RESET',
@@ -2129,10 +2458,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
       persistSecurityState?.();
       persistRuntimeState?.();
-      await Promise.race([
-        Promise.allSettled([syncUserRecordToFirebase(user)]),
-        new Promise((resolve) => setTimeout(resolve, 4500)),
-      ]);
       void sendFast2SmsTemplateMessage({
         mobile: user.mobile,
         purpose: 'PASSWORD_CHANGED',
@@ -2200,6 +2525,14 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiSuccess(res, { synced: false }, 'Firebase password reset recorded.');
       }
 
+      const prevUserSnap = structuredClone(user);
+      const prevHistory = [...(phase08Store.passwordHistory.get(user.userId) ?? [])];
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+      );
+      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
+
       const nextHash = hashPassword(cleanNew);
       const nowIso = new Date().toISOString();
       user.passwordHash = nextHash;
@@ -2220,13 +2553,37 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       phase08Store.pushPasswordHistory(user.userId, nextHash);
       store.otpStep1Cooldowns.delete(user.userId);
 
+      const revokedSessionsToSync: ServerSession[] = [];
       for (const [tokenHashKey, session] of store.sessions.entries()) {
         if (session.userId === user.userId && session.status === 'ACTIVE') {
           session.status = 'REVOKED';
           store.revokedTokenHashes.add(tokenHashKey);
           if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+          revokedSessionsToSync.push(session);
         }
+      }
+
+      try {
+        await assertRequiredAdminFirestoreWrite(`sync-firebase-password-reset ${user.userId}`, () =>
+          Promise.all([
+            syncUserRecordToFirebase(user),
+            ...revokedSessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
+          ])
+        );
+      } catch (err) {
+        Object.assign(user, prevUserSnap);
+        phase08Store.passwordHistory.set(user.userId, prevHistory);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s, k) => store.sessions.set(k, s));
+        if (prevCooldown !== undefined) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist Firebase password reset sync to Cloud Firestore.',
+          status
+        );
       }
 
       store.addSecurityLog({
@@ -2246,10 +2603,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
       persistSecurityState?.();
       persistRuntimeState?.();
-      await Promise.race([
-        Promise.allSettled([syncUserRecordToFirebase(user)]),
-        new Promise((resolve) => setTimeout(resolve, 4500)),
-      ]);
       if (user.mobile) {
         void sendFast2SmsTemplateMessage({
           mobile: user.mobile,
@@ -2299,12 +2652,25 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const actor = req.authUser!;
       const newSecret = new OTPAuth.Secret({ size: 20 });
       const base32Secret = newSecret.base32;
+      const prevActorSnap = structuredClone(actor);
       actor.totpSecretEncrypted = encryptTotpSecret(base32Secret);
       // Do NOT enable until user proves live 6-digit code via /totp/confirm-setup
       actor.totpEnabled = false;
       actor.updatedAt = new Date().toISOString();
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} totp-setup`, () =>
+          syncUserRecordToFirebase(actor)
+        );
+      } catch (err) {
+        Object.assign(actor, prevActorSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist authenticator setup to Cloud Firestore.',
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
 
       const totp = createTotpInstance(actor, base32Secret);
       const qrCodeDataUrl = await QRCode.toDataURL(totp.toString(), { width: 220, margin: 1 });
@@ -2323,7 +2689,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   });
 
-  const handleConfirmTotpSetup = (req: AuthedRequest, res: Response) => {
+  const handleConfirmTotpSetup = async (req: AuthedRequest, res: Response) => {
     const actor = req.authUser!;
     const { secret, code } = req.body ?? {};
     const cleanCode = String(code || '').trim();
@@ -2343,6 +2709,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return apiError(res, 'No pending TOTP setup key found. Request /api/auth/totp/setup first.', 400);
     }
 
+    const prevActorSnap = structuredClone(actor);
     try {
       const totp = createTotpInstance(actor, base32Secret);
       const delta = totp.validate({ token: cleanCode, window: 1 });
@@ -2357,8 +2724,20 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       actor.lastTotpStepUsed = Math.floor(Date.now() / 30_000) + delta;
       actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
       actor.updatedAt = actor.totpEnrolledAt;
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} totp-confirm`, () =>
+          syncUserRecordToFirebase(actor)
+        );
+      } catch (err) {
+        Object.assign(actor, prevActorSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist authenticator confirmation to Cloud Firestore.',
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
 
       store.addSecurityLog({
         actorUserId: actor.userId,
@@ -2386,7 +2765,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   app.post('/api/auth/totp/confirm-setup', requireAuth, handleConfirmTotpSetup);
   app.post('/api/auth/totp/enable', requireAuth, handleConfirmTotpSetup);
 
-  app.post('/api/auth/totp/verify-code', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/totp/verify-code', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const { code } = req.body ?? {};
     const cleanCode = String(code || '').trim();
@@ -2397,6 +2776,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return apiError(res, 'Google Authenticator is not yet linked to this account.', 400);
     }
 
+    const prevActorSnap = structuredClone(actor);
     try {
       const base32Secret = decryptTotpSecret(actor.totpSecretEncrypted);
       const totp = createTotpInstance(actor, base32Secret);
@@ -2414,15 +2794,27 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
       actor.lastTotpStepUsed = currentStep;
       actor.updatedAt = new Date().toISOString();
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} totp-verify`, () =>
+          syncUserRecordToFirebase(actor)
+        );
+      } catch (err) {
+        Object.assign(actor, prevActorSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist authenticator step to Cloud Firestore.',
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
       return apiSuccess(res, { verified: true }, 'Google Authenticator code verified.');
     } catch {
       return apiError(res, 'Unable to verify Google Authenticator code.', 500);
     }
   });
 
-  app.post('/api/auth/totp/disable', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/totp/disable', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!store.isMasterAdminUser(actor)) {
       return apiError(
@@ -2431,14 +2823,27 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         403
       );
     }
+    const prevActorSnap = structuredClone(actor);
     actor.totpSecretEncrypted = undefined;
     actor.totpEnabled = false;
     actor.totpEnrolledAt = undefined;
     actor.lastTotpStepUsed = undefined;
     actor.recoveryCodeHashes = undefined;
     actor.updatedAt = new Date().toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} totp-disable`, () =>
+        syncUserRecordToFirebase(actor)
+      );
+    } catch (err) {
+      Object.assign(actor, prevActorSnap);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist authenticator reset to Cloud Firestore.',
+        status
+      );
+    }
     persistSecurityState?.();
-    trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
 
     store.addSecurityLog({
       actorUserId: actor.userId,
@@ -2451,7 +2856,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     return apiSuccess(res, { totpEnabled: false }, 'Google Authenticator reset.');
   });
 
-  app.post('/api/auth/recovery-codes/regenerate', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/recovery-codes/regenerate', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!actor.totpEnabled || !actor.totpSecretEncrypted) {
       return apiError(res, 'Enroll Google Authenticator before generating recovery codes.', 400);
@@ -2465,11 +2870,24 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
     }
 
+    const prevActorSnap = structuredClone(actor);
     const recoveryCodes = generateRecoveryCodes(8);
     actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
     actor.updatedAt = new Date().toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(`auth_users/${actor.userId} recovery-regenerate`, () =>
+        syncUserRecordToFirebase(actor)
+      );
+    } catch (err) {
+      Object.assign(actor, prevActorSnap);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist recovery codes to Cloud Firestore.',
+        status
+      );
+    }
     persistSecurityState?.();
-    trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
 
     store.addSecurityLog({
       actorUserId: actor.userId,
@@ -2493,7 +2911,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   app.post(
     '/api/auth/admin/reset-authenticator/:userId',
     requireAuth,
-    (req: AuthedRequest, res) => {
+    async (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
         return apiError(res, 'Forbidden: Missing users.MANAGE permission to reset another user authenticator.', 403);
@@ -2506,6 +2924,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, 'Only Master Admin can reset an Admin authenticator.', 403);
       }
 
+      const prevTargetSnap = structuredClone(target);
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+      );
+
       target.totpSecretEncrypted = undefined;
       target.totpEnabled = false;
       target.totpEnrolledAt = undefined;
@@ -2515,17 +2939,37 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       // Revoke all active sessions of the target user immediately on emergency TOTP reset
       let revokedCount = 0;
+      const sessionsToSync: ServerSession[] = [];
       for (const [tokenHashKey, s] of store.sessions.entries()) {
         if (s.userId === target.userId && s.status === 'ACTIVE') {
           s.status = 'REVOKED';
           store.revokedTokenHashes.add(tokenHashKey);
           if (s.tokenHash) store.revokedTokenHashes.add(s.tokenHash);
           revokedCount += 1;
-          trackFirestoreSync(`sessions ${s.id}`, syncSessionRecordToFirebase(s));
+          sessionsToSync.push(s);
         }
       }
+      try {
+        await assertRequiredAdminFirestoreWrite(`admin/reset-authenticator ${target.userId}`, () =>
+          Promise.all([
+            syncUserRecordToFirebase(target),
+            ...sessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
+          ])
+        );
+      } catch (err) {
+        Object.assign(target, prevTargetSnap);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s, k) => store.sessions.set(k, s));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist authenticator reset to Cloud Firestore.',
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${target.userId}`, syncUserRecordToFirebase(target));
 
       store.addSecurityLog({
         actorUserId: actor.userId,
@@ -2548,7 +2992,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // SESSION LIFECYCLE, RE-AUTHENTICATION & AUTH AUDIT LOGS
   // =========================================================================
-  app.post('/api/auth/reauthenticate', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/reauthenticate', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const currentSession = req.authSession!;
     const { password } = req.body ?? {};
@@ -2565,6 +3009,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
       return apiError(res, 'Re-authentication failed: invalid password.', 401);
     }
+
+    const prevRevoked = new Set(store.revokedTokenHashes);
+    const prevSessionsSnap = new Map(
+      Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+    );
 
     const nowMs = Date.now();
     const remainingTtlMs = Math.max(1000, currentSession.maxAllowedExpiresAt - nowMs);
@@ -2589,7 +3038,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     currentSession.status = 'REVOKED';
     store.revokedTokenHashes.add(currentSession.tokenHash);
     store.sessions.delete(currentSession.tokenHash);
-    trackFirestoreSync(`sessions ${currentSession.id}`, syncSessionRecordToFirebase(currentSession));
 
     const rotatedSession: ServerSession = {
       ...currentSession,
@@ -2601,9 +3049,28 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       reauthenticatedUntil,
     };
     store.sessions.set(rotatedSession.tokenHash, rotatedSession);
-    persistSecurityState?.();
-    trackFirestoreSync(`sessions ${rotatedSession.id}`, syncSessionRecordToFirebase(rotatedSession));
 
+    try {
+      await assertRequiredAdminFirestoreWrite(`reauthenticate ${rotatedSession.id}`, () =>
+        Promise.all([
+          syncSessionRecordToFirebase(currentSession),
+          syncSessionRecordToFirebase(rotatedSession),
+        ])
+      );
+    } catch (err) {
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      store.sessions.clear();
+      prevSessionsSnap.forEach((s, k) => store.sessions.set(k, s));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist rotated session to Cloud Firestore.',
+        status
+      );
+    }
+
+    persistSecurityState?.();
     setSessionCookies(res, rotatedRawToken, rotatedCsrf, remainingTtlMs);
 
     store.addSecurityLog({
@@ -2634,9 +3101,13 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     );
   });
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
     const session = req.authSession!;
     const user = req.authUser!;
+    const prevStatus = session.status;
+    const prevRevoked = new Set(store.revokedTokenHashes);
+    const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
+
     session.status = 'REVOKED';
     for (const [tokenHashKey, s] of store.sessions.entries()) {
       if (s.id === session.id) {
@@ -2646,7 +3117,22 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     if (session.tokenHash) {
       store.revokedTokenHashes.add(session.tokenHash);
     }
-    trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+    try {
+      await assertRequiredAdminFirestoreWrite(`auth_sessions/${session.id} logout`, () =>
+        syncSessionRecordToFirebase(session)
+      );
+    } catch (err) {
+      session.status = prevStatus;
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      if (prevCooldown !== undefined) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist session logout to Cloud Firestore.',
+        status
+      );
+    }
     clearSessionCookies(res);
 
     store.otpStep1Cooldowns.delete(user.userId);
@@ -2958,8 +3444,23 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       };
 
       store.sessions.set(session.tokenHash, session);
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_sessions/${session.id}`, () =>
+          Promise.all([
+            syncUserRecordToFirebase(user),
+            syncSessionRecordToFirebase(session),
+          ])
+        );
+      } catch (err) {
+        store.sessions.delete(session.tokenHash);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist Firebase bridge session to Cloud Firestore.',
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
       setSessionCookies(res, rawToken, csrfToken, ttl);
 
       return apiSuccess(
@@ -3083,6 +3584,16 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
 
       const delivered = Boolean(smsResult.sent && !smsResult.sandboxMode);
+      store.addSecurityLog({
+        actorUserId: matchedUser?.userId || decoded.uid,
+        eventType: 'OTP_SENT',
+        result: delivered ? 'SUCCESS' : 'FAILURE',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: `Protected SMS OTP relay (${normalizedPurpose}) ${delivered ? 'delivered' : 'fallback'} for mobile suffix ${cleanMobile.slice(-4)}.`,
+      });
+      persistSecurityState?.();
+
       return apiSuccess(
         res,
         {
@@ -3154,7 +3665,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     return apiSuccess(res, list);
   });
 
-  app.post('/api/auth/sessions/:id/revoke', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/sessions/:id/revoke', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const targetSession = Array.from(store.sessions.values()).find(
       (s) => s.id === req.params.id
@@ -3166,10 +3677,26 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return apiError(res, 'Forbidden: cannot revoke another user session.', 403);
     }
 
+    const prevStatus = targetSession.status;
+    const prevRevoked = new Set(store.revokedTokenHashes);
     targetSession.status = 'REVOKED';
     store.revokedTokenHashes.add(targetSession.tokenHash);
+    try {
+      await assertRequiredAdminFirestoreWrite(`auth_sessions/${targetSession.id} revoke`, () =>
+        syncSessionRecordToFirebase(targetSession)
+      );
+    } catch (err) {
+      targetSession.status = prevStatus;
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist session revocation to Cloud Firestore.',
+        status
+      );
+    }
     persistSecurityState?.();
-    trackFirestoreSync(`auth_sessions/${targetSession.id}`, syncSessionRecordToFirebase(targetSession));
     if (targetSession.id === req.authSession!.id) {
       clearSessionCookies(res);
     }

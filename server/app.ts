@@ -47,7 +47,6 @@ import {
   purgeDemoDataFromFirebaseAdmin,
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
-  trackFirestoreSync,
   type VerifiedFirestoreUserProfile,
   verifyFirebaseIdToken,
 } from './firebaseAdminDb.js';
@@ -533,9 +532,10 @@ export function createApp(
     next();
   });
 
-  // Hydrate persistent auth & dedicated Firestore ERP collections once on cold-start
+  // Hydrate persistent auth & dedicated Firestore ERP collections once on cold-start without silent bailout
   let coldHydrationPromise: Promise<void> | null = null;
-  app.use('/api/', async (req, _res, next) => {
+  let coldHydrationStatus: 'idle' | 'hydrating' | 'ready' | 'failed' = 'idle';
+  app.use('/api/', async (req, res, next) => {
     const cleanPath = (req.path || '').split('?')[0];
     if (
       cleanPath === '/auth/captcha' ||
@@ -547,75 +547,50 @@ export function createApp(
       return next();
     }
     try {
-      if (cleanPath === '/auth/session-status') {
-        const cookieHdr = String(req.headers.cookie || '');
-        const authHdr = String(req.headers.authorization || '');
-        const hasSessionHint =
-          cookieHdr.includes('mun_session=') || authHdr.toLowerCase().startsWith('bearer ');
-        if (!hasSessionHint) {
-          void preloadFirebaseAdminModules()
-            .then(() => {
-              if (isFirebaseAdminActive()) {
-                return hydrateAuthStateFromFirebase(store);
-              }
-              return undefined;
-            })
-            .catch((err) => {
-              logSafeFirestoreSyncError('session-status preload', err);
-            });
-          return next();
-        }
-        await Promise.race([
-          preloadFirebaseAdminModules().then(() => {
-            if (isFirebaseAdminActive()) {
-              return hydrateAuthStateFromFirebase(store);
-            }
-            return undefined;
-          }),
-          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
-        ]);
-        return next();
-      }
       await preloadFirebaseAdminModules();
       if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
         const isAuthEndpoint = cleanPath.startsWith('/auth/');
-        const authHydration = hydrateAuthStateFromFirebase(store);
         if (isAuthEndpoint) {
-          await Promise.race([
-            authHydration,
-            new Promise<void>((resolve) => setTimeout(resolve, 4500)),
-          ]);
-        } else {
-          if (!firebaseRuntimeHydrationAttempted && isServerCold()) {
-            if (!coldHydrationPromise) {
-              coldHydrationPromise = (async () => {
-                firebaseRuntimeHydrationAttempted = true;
+          await hydrateAuthStateFromFirebase(store);
+        } else if (coldHydrationStatus !== 'ready' || !firebaseRuntimeHydrationAttempted) {
+          if (!coldHydrationPromise) {
+            coldHydrationStatus = 'hydrating';
+            coldHydrationPromise = (async () => {
+              try {
+                await hydrateAuthStateFromFirebase(store);
                 const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
+                firebaseRuntimeHydrationAttempted = true;
+                coldHydrationStatus = 'ready';
                 if (hydrated) {
                   wasHydratedOnBoot = true;
                   runtimeWarm = true;
                   runtimeRevision = Math.max(1, runtimeRevision);
                   runtimeSavedAt = runtimeSavedAt || new Date().toISOString();
                 }
-              })();
-            }
-            const work = Promise.all([authHydration, coldHydrationPromise]);
-            await Promise.race([
-              work,
-              new Promise<void>((resolve) => setTimeout(resolve, 4500)),
-            ]);
-          } else {
-            await Promise.race([
-              authHydration,
-              new Promise<void>((resolve) => setTimeout(resolve, 2500)),
-            ]);
+              } catch (err) {
+                coldHydrationStatus = 'failed';
+                coldHydrationPromise = null;
+                firebaseRuntimeHydrationAttempted = false;
+                throw err;
+              }
+            })();
           }
+          await coldHydrationPromise;
+        } else {
+          await hydrateAuthStateFromFirebase(store);
         }
       }
+      return next();
     } catch (err) {
-      console.error('[API Firebase Hydration Middleware Error]', err);
+      logSafeFirestoreSyncError('API Firebase Hydration Middleware', err);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      const code = err instanceof FirestorePersistenceError ? err.code : 'FIRESTORE_HYDRATION_FAILED';
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Cloud Firestore cold-start hydration failed. Retry shortly.';
+      return apiError(res, msg, status, { code: [code] });
     }
-    next();
   });
 
   // Rate limiting middleware for /api/auth/*
@@ -1390,6 +1365,9 @@ export function createApp(
       if (store.isMasterAdminUser(actor)) {
         // MASTER_ADMIN can create ADMIN, MANAGER, STAFF, EMPLOYEE, AUDITOR, CUSTOMER
       } else if (actor.role === 'ADMIN') {
+        if (!store.hasPermission(actor, 'users', 'ADD')) {
+          return apiError(res, 'Forbidden: users.ADD permission required to create accounts.', 403);
+        }
         if (targetRole === 'ADMIN') {
           store.addSecurityLog({
             actorUserId: actor.userId,
@@ -1594,17 +1572,29 @@ export function createApp(
         passwordChangedAt: now,
         customPermissions: {},
       };
+      const prevHistory = [...(phase08Store.passwordHistory.get(newUser.userId) ?? [])];
       store.users.unshift(newUser);
       phase08Store.pushPasswordHistory(newUser.userId, newUser.passwordHash);
-      persistSecurityState();
-      if (isFirebaseAdminActive()) {
-        await Promise.race([
-          syncUserRecordToFirebase(newUser).catch((err) => {
-            logSafeFirestoreSyncError(`auth_users/${newUser.userId}`, err);
-          }),
-          new Promise((resolve) => setTimeout(resolve, 2500)),
-        ]);
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${newUser.userId}`, () =>
+          syncUserRecordToFirebase(newUser)
+        );
+      } catch (err) {
+        const idx = store.users.findIndex((u) => u.userId === newUser.userId);
+        if (idx !== -1) store.users.splice(idx, 1);
+        if (prevHistory.length > 0) {
+          phase08Store.passwordHistory.set(newUser.userId, prevHistory);
+        } else {
+          phase08Store.passwordHistory.delete(newUser.userId);
+        }
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist new user to Cloud Firestore.',
+          status
+        );
       }
+      persistSecurityState();
 
       store.addAuditLog({
         actorUserId: actor.userId,
@@ -1672,7 +1662,7 @@ export function createApp(
     return apiSuccess(res, store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)));
   });
 
-  app.put('/api/users/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/users/:id', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
     if (!target) return apiError(res, 'User not found.', 404);
@@ -1685,6 +1675,7 @@ export function createApp(
       return apiError(res, 'Forbidden: only Master Admin can modify another Admin account.', 403);
     }
 
+    const prevTarget = structuredClone(target);
     const {
       fullName,
       email,
@@ -1737,8 +1728,20 @@ export function createApp(
       store.ensureCoreUsersIntegrity();
     }
     target.updatedAt = new Date().toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(`auth_users/${target.userId}`, () =>
+        syncUserRecordToFirebase(target)
+      );
+    } catch (err) {
+      Object.assign(target, prevTarget);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist user profile update to Cloud Firestore.',
+        status
+      );
+    }
     persistSecurityState();
-    trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
 
     store.addAuditLog({
       actorUserId: actor.userId,
@@ -1863,6 +1866,13 @@ export function createApp(
     }
 
     const revokeCurrentSession = Boolean(req.body?.revokeCurrentSession);
+    const prevTarget = structuredClone(target);
+    const prevHistory = [...(phase08Store.passwordHistory.get(target.userId) ?? [])];
+    const prevRevoked = new Set(store.revokedTokenHashes);
+    const prevSessionsSnapshot = new Map(
+      Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+    );
+
     const nextHash = hashPassword(cleanNew);
     target.passwordHash = nextHash;
     target.passwordAlgo = 'bcrypt-12';
@@ -1875,9 +1885,9 @@ export function createApp(
     phase08Store.pushPasswordHistory(target.userId, nextHash);
     target.passwordChangedAt = new Date().toISOString();
     target.updatedAt = target.passwordChangedAt;
-    store.saveSnapshot();
 
     const currentSess = req.authSession!;
+    const sessionsToSync: ServerSession[] = [];
     // Revoke other active sessions (and current session if revokeCurrentSession is requested for first-login relogin)
     for (const [tokenHashKey, session] of store.sessions.entries()) {
       if (
@@ -1888,7 +1898,7 @@ export function createApp(
         session.status = 'REVOKED';
         store.revokedTokenHashes.add(tokenHashKey);
         if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
+        sessionsToSync.push(session);
       }
     }
 
@@ -1899,9 +1909,10 @@ export function createApp(
       if (currentSess.tokenHash) {
         store.revokedTokenHashes.add(currentSess.tokenHash);
       }
-      trackFirestoreSync(`auth_sessions/${currentSess.id}`, syncSessionRecordToFirebase(currentSess));
+      if (!sessionsToSync.includes(currentSess)) {
+        sessionsToSync.push(currentSess);
+      }
     } else {
-      const remainingTtlMs = Math.max(1000, currentSess.maxAllowedExpiresAt - Date.now());
       refreshedCsrf = generateToken(24);
       const refreshedSealed = Buffer.from(
         encryptSensitiveField(
@@ -1925,8 +1936,34 @@ export function createApp(
       const nextTokenHash = sha256(refreshedRawToken);
       currentSess.tokenHash = nextTokenHash;
       store.sessions.set(nextTokenHash, currentSess);
+      if (!sessionsToSync.includes(currentSess)) {
+        sessionsToSync.push(currentSess);
+      }
     }
 
+    try {
+      await assertRequiredAdminFirestoreWrite(`auth_users/${target.userId} change-password`, () =>
+        Promise.all([
+          syncUserRecordToFirebase(target),
+          ...sessionsToSync.map((sess) => syncSessionRecordToFirebase(sess)),
+        ])
+      );
+    } catch (err) {
+      Object.assign(target, prevTarget);
+      phase08Store.passwordHistory.set(target.userId, prevHistory);
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      store.sessions.clear();
+      prevSessionsSnapshot.forEach((s, k) => store.sessions.set(k, s));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist password change to Cloud Firestore.',
+        status
+      );
+    }
+
+    store.saveSnapshot();
     store.addSecurityLog({
       actorUserId: actor.userId,
       targetUserId: target.userId,
@@ -1965,19 +2002,6 @@ export function createApp(
     store.otpStep1Cooldowns.delete(target.userId);
     persistSecurityState();
     persistRuntimeState(undefined, false);
-    if (isFirebaseAdminActive()) {
-      await Promise.race([
-        Promise.allSettled([
-          syncUserRecordToFirebase(target).catch((err) => {
-            logSafeFirestoreSyncError(`auth_users/${target.userId}`, err);
-          }),
-          syncSessionRecordToFirebase(currentSess).catch((err) => {
-            logSafeFirestoreSyncError(`auth_sessions/${currentSess.id}`, err);
-          }),
-        ]),
-        new Promise((resolve) => setTimeout(resolve, 2500)),
-      ]);
-    }
     if (revokeCurrentSession) {
       clearSessionCookies(res);
     } else {
@@ -2083,6 +2107,13 @@ export function createApp(
         effectiveNewPassword = cleanNew;
       }
 
+      const prevTarget = structuredClone(target);
+      const prevHistory = [...(phase08Store.passwordHistory.get(target.userId) ?? [])];
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnapshot = new Map(
+        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+      );
+
       const nextHash = hashPassword(effectiveNewPassword);
       const nowIso = new Date().toISOString();
       target.passwordHash = nextHash;
@@ -2098,14 +2129,37 @@ export function createApp(
       phase08Store.pushPasswordHistory(target.userId, nextHash);
 
       let revokedSessions = 0;
+      const sessionsToSync: ServerSession[] = [];
       for (const [tokenHashKey, session] of store.sessions.entries()) {
         if (session.userId === target.userId && session.status === 'ACTIVE') {
           session.status = 'REVOKED';
           store.revokedTokenHashes.add(tokenHashKey);
           if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
           revokedSessions += 1;
-          trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
+          sessionsToSync.push(session);
         }
+      }
+
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${target.userId} set-password`, () =>
+          Promise.all([
+            syncUserRecordToFirebase(target),
+            ...sessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
+          ])
+        );
+      } catch (err) {
+        Object.assign(target, prevTarget);
+        phase08Store.passwordHistory.set(target.userId, prevHistory);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnapshot.forEach((s, k) => store.sessions.set(k, s));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist admin password update to Cloud Firestore.',
+          status
+        );
       }
 
       store.addAuditLog({
@@ -2153,10 +2207,6 @@ export function createApp(
 
       persistSecurityState();
       persistRuntimeState(undefined, false);
-      await Promise.race([
-        Promise.allSettled([syncUserRecordToFirebase(target)]),
-        new Promise((resolve) => setTimeout(resolve, 4500)),
-      ]);
 
         return apiSuccess(
           res,
@@ -2180,7 +2230,7 @@ export function createApp(
     '/api/users/:id/status',
     requireAuth,
     requirePermission('users', 'EDIT'),
-    (req: AuthedRequest, res) => {
+    async (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, 'User not found.', 404);
@@ -2216,6 +2266,12 @@ export function createApp(
         return apiError(res, 'Core team profile is protected and cannot be permanently deactivated or rejected.', 403);
       }
 
+      const prevTarget = structuredClone(target);
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnapshot = new Map(
+        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+      );
+
       const prevStatus = target.status;
       target.status = nextStatus;
       target.updatedAt = new Date().toISOString();
@@ -2223,17 +2279,38 @@ export function createApp(
         target.failedLoginAttempts = 0;
         target.lockedUntil = null;
       }
-      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
 
+      const sessionsToSync: ServerSession[] = [];
       // Immediately revoke sessions if suspended or deactivated
       if (nextStatus === 'SUSPENDED' || nextStatus === 'DEACTIVATED') {
         for (const s of store.sessions.values()) {
           if (s.userId === target.userId && s.status === 'ACTIVE') {
             s.status = 'REVOKED';
             store.revokedTokenHashes.add(s.tokenHash);
-            trackFirestoreSync(`auth_sessions/${s.id}`, syncSessionRecordToFirebase(s));
+            sessionsToSync.push(s);
           }
         }
+      }
+
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${target.userId} status`, () =>
+          Promise.all([
+            syncUserRecordToFirebase(target),
+            ...sessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
+          ])
+        );
+      } catch (err) {
+        Object.assign(target, prevTarget);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnapshot.forEach((s, k) => store.sessions.set(k, s));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist account status update to Cloud Firestore.',
+          status
+        );
       }
       persistSecurityState();
 
@@ -2279,7 +2356,7 @@ export function createApp(
     '/api/users/:id',
     requireAuth,
     requirePermission('users', 'DELETE'),
-    (req: AuthedRequest, res) => {
+    async (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
         return apiError(res, 'Forbidden: users.MANAGE or Master Admin authority required to deactivate accounts.', 403);
@@ -2302,17 +2379,45 @@ export function createApp(
         return apiError(res, 'Cannot delete your own active session account.', 400);
       }
 
+      const prevTarget = structuredClone(target);
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnapshot = new Map(
+        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+      );
+
       const prev = target.status;
       target.status = 'DEACTIVATED';
       target.updatedAt = new Date().toISOString();
-      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
+      const sessionsToSync: ServerSession[] = [];
       for (const s of store.sessions.values()) {
         if (s.userId === target.userId && s.status === 'ACTIVE') {
           s.status = 'REVOKED';
           store.revokedTokenHashes.add(s.tokenHash);
-          trackFirestoreSync(`auth_sessions/${s.id}`, syncSessionRecordToFirebase(s));
+          sessionsToSync.push(s);
         }
       }
+
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${target.userId} deactivate`, () =>
+          Promise.all([
+            syncUserRecordToFirebase(target),
+            ...sessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
+          ])
+        );
+      } catch (err) {
+        Object.assign(target, prevTarget);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnapshot.forEach((s, k) => store.sessions.set(k, s));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist account deactivation to Cloud Firestore.',
+          status
+        );
+      }
+
       persistSecurityState();
       store.addSecurityLog({
         actorUserId: actor.userId,
@@ -2610,6 +2715,8 @@ export function createApp(
         passwordChangedAt: now,
         customPermissions: {},
       };
+      const prevReqRecord = structuredClone(reqRecord);
+      const prevHistory = [...(phase08Store.passwordHistory.get(newUser.userId) ?? [])];
       store.users.unshift(newUser);
       phase08Store.pushPasswordHistory(newUser.userId, newUser.passwordHash);
 
@@ -2619,15 +2726,27 @@ export function createApp(
       reqRecord.reviewNotes = sanitizeText(String(req.body?.notes || 'Approved and activated.'));
       reqRecord.issuedUserId = issuedUserId;
       reqRecord.updatedAt = now;
-      persistSecurityState();
-      if (isFirebaseAdminActive()) {
-        await Promise.race([
-          syncUserRecordToFirebase(newUser).catch((err) => {
-            logSafeFirestoreSyncError(`auth_users/${newUser.userId}`, err);
-          }),
-          new Promise((resolve) => setTimeout(resolve, 2500)),
-        ]);
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${newUser.userId} approve`, () =>
+          syncUserRecordToFirebase(newUser)
+        );
+      } catch (err) {
+        const idx = store.users.findIndex((u) => u.userId === newUser.userId);
+        if (idx !== -1) store.users.splice(idx, 1);
+        if (prevHistory.length > 0) {
+          phase08Store.passwordHistory.set(newUser.userId, prevHistory);
+        } else {
+          phase08Store.passwordHistory.delete(newUser.userId);
+        }
+        Object.assign(reqRecord, prevReqRecord);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist approved staff user to Cloud Firestore.',
+          status
+        );
       }
+      persistSecurityState();
 
       store.addAuditLog({
         actorUserId: actor.userId,
@@ -2740,7 +2859,7 @@ export function createApp(
     '/api/users/:id/permissions',
     requireAuth,
     requirePermission('permissions', 'EDIT'),
-    (req: AuthedRequest, res) => {
+    async (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       // Strictly Master Admin exclusive for granting/revoking user permissions
       if (!store.isMasterAdminUser(actor)) {
@@ -2779,6 +2898,10 @@ export function createApp(
         return apiError(res, 'Permissions object is required.', 422);
       }
 
+      const prevCustomPermissions = { ...target.customPermissions };
+      const prevUpdatedAt = target.updatedAt;
+      const prevPermHistLen = store.permissionHistory.length;
+
       const before = store.getEffectivePermissions(target);
       let changedCount = 0;
 
@@ -2807,8 +2930,24 @@ export function createApp(
       }
 
       target.updatedAt = new Date().toISOString();
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_users/${target.userId} permissions`, () =>
+          syncUserRecordToFirebase(target)
+        );
+      } catch (err) {
+        target.customPermissions = prevCustomPermissions;
+        target.updatedAt = prevUpdatedAt;
+        if (store.permissionHistory.length > prevPermHistLen) {
+          store.permissionHistory.splice(0, store.permissionHistory.length - prevPermHistLen);
+        }
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist permission changes to Cloud Firestore.',
+          status
+        );
+      }
       persistSecurityState();
-      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
 
       if (changedCount > 0) {
         store.addSecurityLog({
@@ -2918,7 +3057,7 @@ export function createApp(
     return apiSuccess(res, list);
   });
 
-  app.delete('/api/sessions/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/sessions/:id', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const targetSession = Array.from(store.sessions.values()).find(
       (s) => s.id === req.params.id
@@ -2931,6 +3070,8 @@ export function createApp(
       return apiError(res, 'Forbidden: cannot revoke another user session.', 403);
     }
 
+    const prevStatus = targetSession.status;
+    const prevRevoked = new Set(store.revokedTokenHashes);
     targetSession.status = 'REVOKED';
     for (const [tokenHashKey, s] of store.sessions.entries()) {
       if (s.id === targetSession.id) {
@@ -2940,8 +3081,22 @@ export function createApp(
     if (targetSession.tokenHash) {
       store.revokedTokenHashes.add(targetSession.tokenHash);
     }
+    try {
+      await assertRequiredAdminFirestoreWrite(`auth_sessions/${targetSession.id} revoke`, () =>
+        syncSessionRecordToFirebase(targetSession)
+      );
+    } catch (err) {
+      targetSession.status = prevStatus;
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist session revocation to Cloud Firestore.',
+        status
+      );
+    }
     persistSecurityState();
-    trackFirestoreSync(`auth_sessions/${targetSession.id}`, syncSessionRecordToFirebase(targetSession));
     if (targetSession.id === req.authSession!.id) {
       clearSessionCookies(res);
     }
@@ -3370,8 +3525,8 @@ export function createApp(
   const firebaseBackupOrchestrator =
     options.firebaseBackupOrchestrator ?? new BackupOrchestrator();
   if (process.env.NODE_ENV !== 'test' && options.enableBackupScheduler !== false) {
-    void firebaseBackupOrchestrator.store.hydrateFromFirestore().catch((err) => {
-      logSafeFirestoreSyncError('firebaseBackupOrchestrator hydrateFromFirestore', err);
+    void firebaseBackupOrchestrator.store.ensureHydrated().catch((err) => {
+      logSafeFirestoreSyncError('firebaseBackupOrchestrator ensureHydrated', err);
     });
   }
   registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator, store);

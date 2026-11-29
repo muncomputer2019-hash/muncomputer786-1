@@ -24,8 +24,27 @@ import {
   syncRewardLedgerEntryToFirebase,
   syncRewardSettingsToFirebase,
   syncScratchCardToFirebase,
-  trackFirestoreSync,
 } from './firebaseAdminDb.js';
+
+const pendingExpiryWrites = new WeakMap<
+  ErpStore,
+  { cards: Map<string, ScratchCardRecord>; ledgers: Map<string, RewardLedgerEntry> }
+>();
+
+export async function flushPendingRewardExpiryWrites(erp: ErpStore): Promise<void> {
+  const bucket = pendingExpiryWrites.get(erp);
+  if (!bucket || (bucket.cards.size === 0 && bucket.ledgers.size === 0)) return;
+  const cards = Array.from(bucket.cards.values());
+  const ledgers = Array.from(bucket.ledgers.values());
+  bucket.cards.clear();
+  bucket.ledgers.clear();
+  await assertRequiredAdminFirestoreWrite('rewards/expiry_flush', async () => {
+    await Promise.all([
+      ...cards.map((c) => syncScratchCardToFirebase(c)),
+      ...ledgers.map((l) => syncRewardLedgerEntryToFirebase(l)),
+    ]);
+  });
+}
 
 function round2(n: number): number {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
@@ -234,13 +253,15 @@ export function expireDueScratchCardsForCustomer(
     } else if (card.outcome === 'CONSOLATION') {
       card.redemptionStatus = 'NONE';
     }
-    trackFirestoreSync(
-      `reward card expiry ${card.cardId}`,
-      Promise.all([
-        syncScratchCardToFirebase(card),
-        createdExpiryLedger ? syncRewardLedgerEntryToFirebase(createdExpiryLedger) : Promise.resolve(),
-      ])
-    );
+    let bucket = pendingExpiryWrites.get(erp);
+    if (!bucket) {
+      bucket = { cards: new Map(), ledgers: new Map() };
+      pendingExpiryWrites.set(erp, bucket);
+    }
+    bucket.cards.set(card.cardId, card);
+    if (createdExpiryLedger) {
+      bucket.ledgers.set(createdExpiryLedger.ledgerId, createdExpiryLedger);
+    }
   }
   return expiredCount;
 }
@@ -636,6 +657,7 @@ export async function redeemRewardsForInvoice(
 
     const nowIso = new Date().toISOString();
     expireDueScratchCardsForCustomer(erp, params.customerId, nowIso, params.actorUserId);
+    await flushPendingRewardExpiryWrites(erp);
     const ownerUid = resolveCustomerFirebaseUid(erp, params.customerId);
 
     const targetScratch = round2(Math.max(0, params.scratchDiscountAmount));
@@ -948,6 +970,7 @@ export async function revealScratchCard(
     }
     if (Date.parse(card.expiresAt) <= Date.parse(nowIso)) {
       expireDueScratchCardsForCustomer(erp, card.customerId, nowIso, actorUserId);
+      await flushPendingRewardExpiryWrites(erp).catch(() => {});
       throw new Error('This scratch card has expired and can no longer be scratched.');
     }
     if (card.status === 'SCRATCHED') {

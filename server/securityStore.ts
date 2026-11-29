@@ -892,7 +892,7 @@ export class SecurityStore {
     permission: PermissionType
   ): boolean {
     if (user.status !== 'ACTIVE') return false;
-    if (user.role === 'ADMIN' || this.isMasterAdminUser(user)) {
+    if (this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -904,7 +904,7 @@ export class SecurityStore {
     permissionKey: ReportGranularPermissionKey
   ): boolean {
     if (user.status !== 'ACTIVE') return false;
-    if (user.role === 'ADMIN' || this.isMasterAdminUser(user)) {
+    if (this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);

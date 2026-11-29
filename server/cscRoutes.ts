@@ -20,6 +20,8 @@ import {
   reverseRewardsForInvoice,
   validateAndBindReferralForNewCustomer,
 } from './rewardsService.js';
+import { FirestorePersistenceError } from './firebaseAdminDb.js';
+import { commitRecordRevision, executeIdempotentMutation } from './firestoreRepo.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -1060,8 +1062,31 @@ export function registerCscRoutes(
     if (!hasOperatorPerm(actor, 'csc.paymentEntry')) {
       return fail(res, 'Forbidden: missing csc.paymentEntry permission.', 403);
     }
+    const existingOrder = cscStore.orders.find(
+      (o) => o.orderId === req.params.orderId || o.id === req.params.orderId
+    );
+    const prevOrderSnap = existingOrder ? structuredClone(existingOrder) : null;
     try {
-      const result = cscStore.collectOrderPayment(req.params.orderId, req.body ?? {}, actor);
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `csc:orders:payment:${req.params.orderId}`,
+        actorUserId: actor.userId,
+        run: async () => {
+          const collected = cscStore.collectOrderPayment(req.params.orderId, req.body ?? {}, actor);
+          await commitRecordRevision({
+            req,
+            collection: 'cscOrders',
+            docId: collected.order.orderId,
+            record: collected.order as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          return collected;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, 'Order payment already recorded (idempotent replay).', 200);
+      }
       if (erpStore) {
         if (result.order.paymentStatus === 'Refunded') {
           await reverseRewardsForInvoice(erpStore, {
@@ -1092,6 +1117,12 @@ export function registerCscRoutes(
       onPersistRuntime?.();
       return ok(res, result, 'Order payment updated.', 201);
     } catch (err) {
+      if (existingOrder && prevOrderSnap) {
+        Object.assign(existingOrder, prevOrderSnap);
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
       return fail(res, err instanceof Error ? err.message : 'Payment error.', 422);
     }
   });

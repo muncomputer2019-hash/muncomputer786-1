@@ -28,11 +28,9 @@ import {
 import {
   assertRequiredAdminFirestoreWrite,
   FirestorePersistenceError,
-  logSafeFirestoreSyncError,
   syncAppointmentSettingsToFirebase,
   syncAppointmentToFirebase,
   syncNotificationToFirebase,
-  trackFirestoreSync,
 } from './firebaseAdminDb.js';
 import {
   AppointmentHolidayRecord,
@@ -906,7 +904,9 @@ export function registerAppointmentRoutes(
       createdAt: new Date().toISOString(),
     };
     erp.notifications.unshift(dashNotif);
-    trackFirestoreSync(`notifications/${dashNotificationId}`, syncNotificationToFirebase(dashNotif));
+    await assertRequiredAdminFirestoreWrite(`notifications/${dashNotificationId}`, () =>
+      syncNotificationToFirebase(dashNotif)
+    );
 
     let smsDispatched = false;
     let smsSummary = 'Dashboard alert recorded';
@@ -957,7 +957,9 @@ export function registerAppointmentRoutes(
         createdAt: new Date().toISOString(),
       };
       erp.notifications.unshift(smsNotif);
-      trackFirestoreSync(`notifications/${smsNotificationId}`, syncNotificationToFirebase(smsNotif));
+      await assertRequiredAdminFirestoreWrite(`notifications/${smsNotificationId}`, () =>
+        syncNotificationToFirebase(smsNotif)
+      );
     }
 
     record.notificationDispatched = true;
@@ -2058,7 +2060,9 @@ export function registerAppointmentRoutes(
         createdAt: nowIso,
       };
       erp.notifications.unshift(holNotif);
-      trackFirestoreSync(`notifications/${holNotificationId}`, syncNotificationToFirebase(holNotif));
+      await assertRequiredAdminFirestoreWrite(`notifications/${holNotificationId}`, () =>
+        syncNotificationToFirebase(holNotif)
+      );
     }
 
     onPersistRuntime?.();

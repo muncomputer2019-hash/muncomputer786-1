@@ -412,13 +412,18 @@ service cloud.firestore {
     //    notifications and mark isRead = true.
     // =========================================================================
     match /notifications/{notificationId} {
-      allow get, list: if isValidId(notificationId) && (
+      allow get: if isValidId(notificationId) && (
         isMasterAdmin() ||
         (
           isActiveSignedInUser() &&
           'recipientUid' in existing() &&
           existing().recipientUid == request.auth.uid
         )
+      );
+      allow list: if isMasterAdmin() || (
+        isActiveSignedInUser() &&
+        'recipientUid' in existing() &&
+        existing().recipientUid == request.auth.uid
       );
       allow create, delete: if false;
       allow update: if isValidId(notificationId) &&
@@ -548,5 +553,17 @@ service cloud.firestore {
     match /cscGrievances/{trackingId} { allow read, write: if false; }
     match /cscDocuments/{docId} { allow read, write: if false; }
     match /annapurnaCases/{caseId} { allow read, write: if false; }
+
+    // --- 6G. Phase 12 Sharded State, Previews, Idempotency & Persistent OTP ---
+    match /otp_challenges/{docId} { allow read, write: if false; }
+    match /idempotencyKeys/{docId} { allow read, write: if false; }
+    match /system_restore_previews/{docId} { allow read, write: if false; }
+    match /financeConfig/{docId} { allow read, write: if false; }
+    match /financeConfigChunks/{docId} { allow read, write: if false; }
+    match /systemSecurityConfig/{docId} { allow read, write: if false; }
+    match /systemSecurityChunks/{docId} { allow read, write: if false; }
+    match /qaRegistryShards/{docId} { allow read, write: if false; }
+    match /phase08_backup_bundle_chunks/{docId} { allow read, write: if false; }
+    match /reportArchiveBlobChunks/{docId} { allow read, write: if false; }
   }
 }

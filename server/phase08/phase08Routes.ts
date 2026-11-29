@@ -19,7 +19,8 @@ import {
 } from './phase08Types.js';
 import { parsePrivacyDeviceMetadata } from './phase08Crypto.js';
 import {
-  logSafeFirestoreSyncError,
+  assertRequiredAdminFirestoreWrite,
+  FirestorePersistenceError,
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
 } from '../firebaseAdminDb.js';
@@ -79,13 +80,10 @@ export function registerPhase08Routes(
   persistSecurityState?: () => void
 ) {
   const router = Router();
-  const revokeSessionEntry = (tokenHashKey: string, session: ServerSession) => {
+  const markSessionRevokedLocal = (tokenHashKey: string, session: ServerSession) => {
     session.status = 'REVOKED';
     if (tokenHashKey) securityStore.revokedTokenHashes.add(tokenHashKey);
     if (session.tokenHash) securityStore.revokedTokenHashes.add(session.tokenHash);
-    void syncSessionRecordToFirebase(session).catch((err) =>
-      logSafeFirestoreSyncError(`phase08 revoke session (${session.sessionId || session.id})`, err)
-    );
   };
 
   const requireMasterAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
@@ -483,7 +481,7 @@ export function registerPhase08Routes(
     return apiOk(res, { device, revokedSessions }, 'Device revoked.');
   });
 
-  router.post('/emergency/lock-user/:userId', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
+  router.post('/emergency/lock-user/:userId', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const target = securityStore.findUserByUserId(req.params.userId);
     if (!target) return apiFail(res, 'Target user not found.', 404);
@@ -492,20 +490,45 @@ export function registerPhase08Routes(
     }
     const reason = sanitizeText(String(req.body?.reason || 'Emergency security lock triggered by Admin'));
     const before = { status: target.status, lockedUntil: target.lockedUntil };
+    const prevTarget = structuredClone(target);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+    );
 
     target.status = 'SUSPENDED';
     target.lockedUntil = Date.now() + 24 * 60 * 60_000;
     target.updatedAt = new Date().toISOString();
     let revokedSessions = 0;
+    const sessionsToSync: ServerSession[] = [];
     for (const [tokenHashKey, s] of securityStore.sessions.entries()) {
       if (s.userId === target.userId && s.status === 'ACTIVE') {
-        revokeSessionEntry(tokenHashKey, s);
+        markSessionRevokedLocal(tokenHashKey, s);
+        sessionsToSync.push(s);
         revokedSessions += 1;
       }
     }
-    void syncUserRecordToFirebase(target).catch((err) =>
-      logSafeFirestoreSyncError(`phase08 emergency lock (${target.userId})`, err)
-    );
+
+    try {
+      await assertRequiredAdminFirestoreWrite(`phase08 emergency lock (${target.userId})`, () =>
+        Promise.all([
+          syncUserRecordToFirebase(target),
+          ...sessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
+        ])
+      );
+    } catch (err) {
+      Object.assign(target, prevTarget);
+      securityStore.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+      securityStore.sessions.clear();
+      prevSessions.forEach((s, k) => securityStore.sessions.set(k, s));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiFail(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist emergency lock to Cloud Firestore.',
+        status
+      );
+    }
 
     p8.raiseSecurityAlert({
       category: 'ACCOUNT_LOCKOUT',
@@ -532,17 +555,41 @@ export function registerPhase08Routes(
     return apiOk(res, { userId: target.userId, status: target.status, revokedSessions }, 'Emergency lock executed.');
   });
 
-  router.post('/emergency/revoke-all-sessions/:userId', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
+  router.post('/emergency/revoke-all-sessions/:userId', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const target = securityStore.findUserByUserId(req.params.userId);
     if (!target) return apiFail(res, 'Target user not found.', 404);
 
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+    );
+
     let revokedSessions = 0;
+    const sessionsToSync: ServerSession[] = [];
     for (const [tokenHashKey, s] of securityStore.sessions.entries()) {
       if (s.userId === target.userId && s.status === 'ACTIVE') {
-        revokeSessionEntry(tokenHashKey, s);
+        markSessionRevokedLocal(tokenHashKey, s);
+        sessionsToSync.push(s);
         revokedSessions += 1;
       }
+    }
+
+    try {
+      await assertRequiredAdminFirestoreWrite(`phase08 revoke-all-sessions (${target.userId})`, () =>
+        Promise.all(sessionsToSync.map((s) => syncSessionRecordToFirebase(s)))
+      );
+    } catch (err) {
+      securityStore.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+      securityStore.sessions.clear();
+      prevSessions.forEach((s, k) => securityStore.sessions.set(k, s));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiFail(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist session revocation to Cloud Firestore.',
+        status
+      );
     }
 
     p8.recordBeforeAfterAudit({
@@ -724,7 +771,7 @@ export function registerPhase08Routes(
     return apiOk(res, created, 'Custom role created.', 201);
   });
 
-  router.post('/custom-roles/:roleCode/assign', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
+  router.post('/custom-roles/:roleCode/assign', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const roleDef = p8.customRoles.find((r) => r.roleCode === req.params.roleCode);
     if (!roleDef) return apiFail(res, 'Custom role not found.', 404);
@@ -737,12 +784,24 @@ export function registerPhase08Routes(
       return apiFail(res, 'Cannot reassign Master Admin account to a custom sub-role.', 403);
     }
 
-    const prevCode = target.customRoleCode || null;
+    const prevCode = target.customRoleCode;
+    const prevUpdatedAt = target.updatedAt;
     target.customRoleCode = roleDef.roleCode;
     target.updatedAt = new Date().toISOString();
-    void syncUserRecordToFirebase(target).catch((err) =>
-      logSafeFirestoreSyncError(`phase08 custom role (${target.userId})`, err)
-    );
+    try {
+      await assertRequiredAdminFirestoreWrite(`phase08 custom role (${target.userId})`, () =>
+        syncUserRecordToFirebase(target)
+      );
+    } catch (err) {
+      target.customRoleCode = prevCode;
+      target.updatedAt = prevUpdatedAt;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiFail(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist custom role assignment to Cloud Firestore.',
+        status
+      );
+    }
 
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -750,7 +809,7 @@ export function registerPhase08Routes(
       actionType: 'ASSIGN_CUSTOM_ROLE',
       module: 'roles',
       recordId: target.userId,
-      beforeValues: { customRoleCode: prevCode },
+      beforeValues: { customRoleCode: prevCode || null },
       afterValues: { customRoleCode: roleDef.roleCode },
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
@@ -769,7 +828,7 @@ export function registerPhase08Routes(
     return apiOk(res, p8.permissionGroups);
   });
 
-  router.post('/permission-groups/:groupCode/apply', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
+  router.post('/permission-groups/:groupCode/apply', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const group = p8.permissionGroups.find((g) => g.groupCode === req.params.groupCode);
     if (!group) return apiFail(res, 'Permission group not found.', 404);
@@ -783,15 +842,27 @@ export function registerPhase08Routes(
     }
 
     const before = { ...target.customPermissions };
+    const prevUpdatedAt = target.updatedAt;
     for (const [k, v] of Object.entries(group.permissions)) {
       if (v && isValidPermissionKey(k)) {
         target.customPermissions[k] = true;
       }
     }
     target.updatedAt = new Date().toISOString();
-    void syncUserRecordToFirebase(target).catch((err) =>
-      logSafeFirestoreSyncError(`phase08 apply permission group (${target.userId})`, err)
-    );
+    try {
+      await assertRequiredAdminFirestoreWrite(`phase08 apply permission group (${target.userId})`, () =>
+        syncUserRecordToFirebase(target)
+      );
+    } catch (err) {
+      target.customPermissions = before;
+      target.updatedAt = prevUpdatedAt;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiFail(
+        res,
+        err instanceof Error ? err.message : 'Unable to persist permission group changes to Cloud Firestore.',
+        status
+      );
+    }
 
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -945,7 +1016,7 @@ export function registerPhase08Routes(
     return apiOk(res, request, 'Permission change request queued for Admin approval.', 201);
   });
 
-  router.post('/permission-requests/:requestCode/review', requireAuth, requireMasterAdmin, (req: AuthedRequest, res) => {
+  router.post('/permission-requests/:requestCode/review', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const reqItem = p8.permissionChangeRequests.find((r) => r.requestCode === req.params.requestCode);
     if (!reqItem) return apiFail(res, 'Permission request not found.', 404);
@@ -967,6 +1038,8 @@ export function registerPhase08Routes(
     }
 
     const beforePerms = { ...target.customPermissions };
+    const prevTargetUpdatedAt = target.updatedAt;
+    const prevReq = structuredClone(reqItem);
     reqItem.status = approve ? 'APPROVED' : 'REJECTED';
     reqItem.reviewedBy = actor.userId;
     reqItem.reviewNotes = notes;
@@ -979,9 +1052,21 @@ export function registerPhase08Routes(
         }
       }
       target.updatedAt = reqItem.reviewedAt;
-      void syncUserRecordToFirebase(target).catch((err) =>
-        logSafeFirestoreSyncError(`phase08 approve permission change (${target.userId})`, err)
-      );
+      try {
+        await assertRequiredAdminFirestoreWrite(`phase08 approve permission change (${target.userId})`, () =>
+          syncUserRecordToFirebase(target)
+        );
+      } catch (err) {
+        Object.assign(reqItem, prevReq);
+        target.customPermissions = beforePerms;
+        target.updatedAt = prevTargetUpdatedAt;
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist approved permission change to Cloud Firestore.',
+          status
+        );
+      }
     }
 
     p8.recordBeforeAfterAudit({

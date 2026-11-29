@@ -11,6 +11,8 @@ import {
   splitLoanEmi,
 } from './accountingEngine.js';
 import { JournalLineInput, VoucherType } from './financeTypes.js';
+import { FirestorePersistenceError } from '../firebaseAdminDb.js';
+import { commitRecordRevision, executeIdempotentMutation } from '../firestoreRepo.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -454,7 +456,7 @@ export function registerFinanceRoutes(
   // ==========================================================================
   // 5. MULTI-CASH COUNTERS, INTER-COUNTER TRANSFERS & PNB CSP ISOLATION (Mod 04, 81)
   // ==========================================================================
-  app.post('/api/finance/cash-transfers', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/finance/cash-transfers', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
     if (!actor) return;
 
@@ -482,38 +484,67 @@ export function registerFinanceRoutes(
       debitAcc = bank.coaAccountCode;
     }
 
-    const v = finance.postSystemVoucher({
-      entityCode: 'ENT-MAIN',
-      costCenter: 'TREASURY',
-      voucherDate: new Date().toISOString().slice(0, 10),
-      voucherType: 'Contra',
-      referenceType: 'CASH_TRANSFER',
-      referenceId: `${fromCounterCode}->${toTargetCode}`,
-      narration: `Cash Handover/Deposit: ${fromCounterCode} to ${toTargetCode} (${notes || 'Counter settlement'})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: debitAcc, debitAmount: amt, creditAmount: 0, description: `Transfer in to ${toTargetCode}` },
-        { accountCode: creditAcc, debitAmount: 0, creditAmount: amt, description: `Transfer out from ${fromCounterCode}` },
-      ],
-    });
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'finance:cash-transfers:create',
+        actorUserId: actor.userId,
+        run: async () => {
+          const v = finance.postSystemVoucher({
+            entityCode: 'ENT-MAIN',
+            costCenter: 'TREASURY',
+            voucherDate: new Date().toISOString().slice(0, 10),
+            voucherType: 'Contra',
+            referenceType: 'CASH_TRANSFER',
+            referenceId: `${fromCounterCode}->${toTargetCode}`,
+            narration: `Cash Handover/Deposit: ${fromCounterCode} to ${toTargetCode} (${notes || 'Counter settlement'})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: debitAcc, debitAmount: amt, creditAmount: 0, description: `Transfer in to ${toTargetCode}` },
+              { accountCode: creditAcc, debitAmount: 0, creditAmount: amt, description: `Transfer out from ${fromCounterCode}` },
+            ],
+          });
 
-    const record = {
-      transferId: finance.nextCode('XFER'),
-      fromCounterCode: fromCounter.counterCode,
-      toTargetType: toTargetType as 'COUNTER' | 'BANK' | 'PETTY_CASH',
-      toTargetCode: String(toTargetCode),
-      amount: amt,
-      voucherNo: v.voucherNo,
-      transferDate: new Date().toISOString().slice(0, 10),
-      initiatedBy: actor.userId,
-      approvedBy: actor.userId,
-      notes: sanitizeText(String(notes || '')),
-    };
-    finance.cashTransfers.unshift(record);
-    finance.recomputeCounterBalances();
-    finance.saveEncryptedSnapshotToDisk();
-    return ok(res, record, `Contra transfer ${record.transferId} posted (${v.voucherNo}).`, 201);
+          const record = {
+            transferId: finance.nextCode('XFER'),
+            fromCounterCode: fromCounter.counterCode,
+            toTargetType: toTargetType as 'COUNTER' | 'BANK' | 'PETTY_CASH',
+            toTargetCode: String(toTargetCode),
+            amount: amt,
+            voucherNo: v.voucherNo,
+            transferDate: new Date().toISOString().slice(0, 10),
+            initiatedBy: actor.userId,
+            approvedBy: actor.userId,
+            notes: sanitizeText(String(notes || '')),
+          };
+          finance.cashTransfers.unshift(record);
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: 'financeVouchers',
+            docId: v.voucherNo,
+            record: v as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { record, voucherNo: v.voucherNo };
+        },
+      });
+      if (duplicate) {
+        return ok(res, result.record, `Contra transfer ${result.record.transferId} already posted (idempotent replay).`, 200);
+      }
+      return ok(res, result.record, `Contra transfer ${result.record.transferId} posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Cash transfer failed.', 422);
+    }
   });
 
   app.post('/api/finance/pnb-csp', requireAuth, (req: AuthedRequest, res) => {
@@ -916,7 +947,7 @@ export function registerFinanceRoutes(
     return ok(res, record, `Attendance saved (${record.employeeName}: ${status}).`, existing ? 200 : 201);
   });
 
-  app.post('/api/finance/payroll/run', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/finance/payroll/run', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'employees', 'FINANCIAL');
     if (!actor) return;
     if (!securityStore.hasPermission(actor, 'finance_engine', 'FINANCIAL')) {
@@ -930,57 +961,86 @@ export function registerFinanceRoutes(
     const activeEmps = finance.employees.filter((e) => e.status === 'Active');
     if (activeEmps.length === 0) return fail(res, 'No active employees.', 400);
 
-    let grossTotal = 0;
-    let totalDeductions = 0;
-    let netPayableTotal = 0;
-    const slips = activeEmps.map((e) => {
-      const gross = round2(e.basicSalary + e.hra + e.allowances);
-      const deductions = round2(e.pfDeduction + e.tdsDeduction);
-      const netPay = round2(Math.max(0, gross - deductions));
-      grossTotal = round2(grossTotal + gross);
-      totalDeductions = round2(totalDeductions + deductions);
-      netPayableTotal = round2(netPayableTotal + netPay);
-      return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
-    });
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:payroll:run:${monthCode}`,
+        actorUserId: actor.userId,
+        run: async () => {
+          let grossTotal = 0;
+          let totalDeductions = 0;
+          let netPayableTotal = 0;
+          const slips = activeEmps.map((e) => {
+            const gross = round2(e.basicSalary + e.hra + e.allowances);
+            const deductions = round2(e.pfDeduction + e.tdsDeduction);
+            const netPay = round2(Math.max(0, gross - deductions));
+            grossTotal = round2(grossTotal + gross);
+            totalDeductions = round2(totalDeductions + deductions);
+            netPayableTotal = round2(netPayableTotal + netPay);
+            return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
+          });
 
-    const lines: JournalLineInput[] = [
-      { accountCode: '6010', debitAmount: grossTotal, creditAmount: 0, description: `Monthly Payroll Gross (${monthCode})` },
-      { accountCode: '1010', debitAmount: 0, creditAmount: netPayableTotal, description: `Net Salary Bank Disbursement (${monthCode})` },
-    ];
-    if (totalDeductions > 0) {
-      lines.push({ accountCode: '2120', debitAmount: 0, creditAmount: totalDeductions, description: `PF & TDS Statutory Payroll Deductions (${monthCode})` });
+          const lines: JournalLineInput[] = [
+            { accountCode: '6010', debitAmount: grossTotal, creditAmount: 0, description: `Monthly Payroll Gross (${monthCode})` },
+            { accountCode: '1010', debitAmount: 0, creditAmount: netPayableTotal, description: `Net Salary Bank Disbursement (${monthCode})` },
+          ];
+          if (totalDeductions > 0) {
+            lines.push({ accountCode: '2120', debitAmount: 0, creditAmount: totalDeductions, description: `PF & TDS Statutory Payroll Deductions (${monthCode})` });
+          }
+
+          const v = finance.postSystemVoucher({
+            idempotencyKey: `payroll-run:${monthCode}`,
+            entityCode: 'ENT-MAIN',
+            costCenter: 'HR_PAYROLL',
+            voucherDate: new Date().toISOString().slice(0, 10),
+            voucherType: 'Payroll',
+            referenceType: 'PAYROLL_RUN',
+            referenceId: monthCode,
+            narration: `Payroll Run ${monthCode} for ${activeEmps.length} staff`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines,
+          });
+
+          const run = {
+            runId: finance.nextCode('PAY'),
+            monthCode,
+            runDate: new Date().toISOString().slice(0, 10),
+            employeeCount: activeEmps.length,
+            grossTotal,
+            totalDeductions,
+            netPayableTotal,
+            voucherNo: v.voucherNo,
+            status: 'Paid' as const,
+            processedBy: actor.userId,
+            slips,
+          };
+          finance.payrollRuns.unshift(run);
+          await commitRecordRevision({
+            req,
+            collection: 'payrollRuns',
+            docId: run.runId,
+            record: run as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { run, voucherNo: v.voucherNo };
+        },
+      });
+      if (duplicate) {
+        return ok(res, result.run, `Payroll ${result.run.runId} already posted (idempotent replay).`, 200);
+      }
+      return ok(res, result.run, `Payroll ${result.run.runId} posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Payroll run failed.', 422);
     }
-
-    const v = finance.postSystemVoucher({
-      idempotencyKey: `payroll-run:${monthCode}`,
-      entityCode: 'ENT-MAIN',
-      costCenter: 'HR_PAYROLL',
-      voucherDate: new Date().toISOString().slice(0, 10),
-      voucherType: 'Payroll',
-      referenceType: 'PAYROLL_RUN',
-      referenceId: monthCode,
-      narration: `Payroll Run ${monthCode} for ${activeEmps.length} staff`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines,
-    });
-
-    const run = {
-      runId: finance.nextCode('PAY'),
-      monthCode,
-      runDate: new Date().toISOString().slice(0, 10),
-      employeeCount: activeEmps.length,
-      grossTotal,
-      totalDeductions,
-      netPayableTotal,
-      voucherNo: v.voucherNo,
-      status: 'Paid' as const,
-      processedBy: actor.userId,
-      slips,
-    };
-    finance.payrollRuns.unshift(run);
-    finance.saveEncryptedSnapshotToDisk();
-    return ok(res, run, `Payroll ${run.runId} posted (${v.voucherNo}).`, 201);
   });
 
   // ==========================================================================
@@ -1087,7 +1147,7 @@ export function registerFinanceRoutes(
     return ok(res, prod, `Product ${prod.sku} created.`, 201);
   });
 
-  app.post('/api/v1/inventory/purchase', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/v1/inventory/purchase', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinancePerm(req, res, 'inventory', 'ADD');
     if (!actor) return;
     const { sku, quantity, unitCost, paymentAccount } = req.body ?? {};
@@ -1097,49 +1157,77 @@ export function registerFinanceRoutes(
     const cost = round2(Number(unitCost || 0));
     if (qty <= 0 || cost <= 0) return fail(res, 'Quantity and unit cost must be positive.', 422);
 
-    const totalCost = round2(qty * cost);
-    const creditAcc = paymentAccount === '2001' ? '2001' : paymentAccount === '1001' ? '1001' : '1010';
-    const v = finance.postSystemVoucher({
-      entityCode: 'ENT-MAIN',
-      costCenter: 'POS_INVENTORY',
-      voucherDate: new Date().toISOString().slice(0, 10),
-      voucherType: 'Purchase',
-      referenceType: 'INVENTORY_PURCHASE',
-      referenceId: prod.sku,
-      narration: `Stock Purchase In: ${qty} x ${prod.name} @ ₹${cost} (${prod.valuationMethod})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: '1200', debitAmount: totalCost, creditAmount: 0 },
-        { accountCode: creditAcc, debitAmount: 0, creditAmount: totalCost },
-      ],
-    });
-    prod.batches.push({
-      batchId: finance.nextCode('BAT'),
-      receivedDate: new Date().toISOString().slice(0, 10),
-      qtyRemaining: qty,
-      unitCost: cost,
-    });
-    const mov = {
-      movementId: finance.nextCode('MOV'),
-      sku: prod.sku,
-      productName: prod.name,
-      movementType: 'PURCHASE_IN' as const,
-      quantity: qty,
-      unitCost: cost,
-      cogsTotal: totalCost,
-      saleTotal: 0,
-      gstAmount: 0,
-      voucherNo: v.voucherNo,
-      actorUserId: actor.userId,
-      recordedAt: new Date().toISOString(),
-      notes: 'Restock purchase batch',
-    };
-    finance.inventoryMovements.unshift(mov);
-    return ok(res, mov, `Added ${qty} units to ${prod.sku}.`, 201);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:inventory:purchase:${prod.sku}`,
+        actorUserId: actor.userId,
+        run: async () => {
+          const totalCost = round2(qty * cost);
+          const creditAcc = paymentAccount === '2001' ? '2001' : paymentAccount === '1001' ? '1001' : '1010';
+          const v = finance.postSystemVoucher({
+            entityCode: 'ENT-MAIN',
+            costCenter: 'POS_INVENTORY',
+            voucherDate: new Date().toISOString().slice(0, 10),
+            voucherType: 'Purchase',
+            referenceType: 'INVENTORY_PURCHASE',
+            referenceId: prod.sku,
+            narration: `Stock Purchase In: ${qty} x ${prod.name} @ ₹${cost} (${prod.valuationMethod})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: '1200', debitAmount: totalCost, creditAmount: 0 },
+              { accountCode: creditAcc, debitAmount: 0, creditAmount: totalCost },
+            ],
+          });
+          prod.batches.push({
+            batchId: finance.nextCode('BAT'),
+            receivedDate: new Date().toISOString().slice(0, 10),
+            qtyRemaining: qty,
+            unitCost: cost,
+          });
+          const mov = {
+            movementId: finance.nextCode('MOV'),
+            sku: prod.sku,
+            productName: prod.name,
+            movementType: 'PURCHASE_IN' as const,
+            quantity: qty,
+            unitCost: cost,
+            cogsTotal: totalCost,
+            saleTotal: 0,
+            gstAmount: 0,
+            voucherNo: v.voucherNo,
+            actorUserId: actor.userId,
+            recordedAt: new Date().toISOString(),
+            notes: 'Restock purchase batch',
+          };
+          finance.inventoryMovements.unshift(mov);
+          await commitRecordRevision({
+            req,
+            collection: 'products',
+            docId: prod.sku,
+            record: prod as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          return mov;
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, `Purchase for ${prod.sku} already recorded (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Added ${qty} units to ${prod.sku}.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
+      return fail(res, err instanceof Error ? err.message : 'Inventory purchase failed.', 422);
+    }
   });
 
-  app.post('/api/v1/inventory/pos-sale', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/v1/inventory/pos-sale', requireAuth, async (req: AuthedRequest, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
       ['inventory', 'ADD'],
       ['receipts', 'ADD'],
@@ -1151,73 +1239,97 @@ export function registerFinanceRoutes(
     if (!prod) return fail(res, 'Product SKU not found.', 404);
     const qty = Math.floor(Number(quantity || 0));
 
+    const finSnap = structuredClone(finance.exportSnapshot());
     try {
-      const { cogsTotal, unitCogsAvg } = calculateInventorySaleCogs(prod, qty, true);
-      const baseRevenue = round2(prod.sellingPrice * qty);
-      const gstAmount = round2(baseRevenue * (prod.gstRatePct / 100));
-      const grandTotal = round2(baseRevenue + gstAmount);
-      const cashOrBankAcc = paymentMethod === 'Cash' ? '1001' : '1010';
-
-      const lines: JournalLineInput[] = [
-        { accountCode: cashOrBankAcc, debitAmount: grandTotal, creditAmount: 0, description: `POS Sale received (${paymentMethod || 'Cash'})` },
-        { accountCode: '4010', debitAmount: 0, creditAmount: baseRevenue, description: `POS Hardware Sale: ${qty} x ${prod.name}` },
-        { accountCode: '5001', debitAmount: cogsTotal, creditAmount: 0, description: `COGS (${prod.valuationMethod})` },
-        { accountCode: '1200', debitAmount: 0, creditAmount: cogsTotal, description: `Inventory reduction (${prod.sku})` },
-      ];
-      if (gstAmount > 0) {
-        lines.push({ accountCode: '2110', debitAmount: 0, creditAmount: gstAmount, description: `Output GST @ ${prod.gstRatePct}%` });
-      }
-
-      const v = finance.postSystemVoucher({
-        entityCode: 'ENT-MAIN',
-        costCenter: 'POS_INVENTORY',
-        voucherDate: new Date().toISOString().slice(0, 10),
-        voucherType: 'Sales',
-        referenceType: 'POS_SALE',
-        referenceId: prod.sku,
-        narration: `POS Sale: ${qty} x ${prod.name} to ${customerName || 'Walk-in'} (COGS ${prod.valuationMethod} ₹${cogsTotal})`,
-        createdBy: actor.userId,
-        approvedBy: actor.userId,
-        lines,
-      });
-
-      const mov = {
-        movementId: finance.nextCode('MOV'),
-        sku: prod.sku,
-        productName: prod.name,
-        movementType: 'POS_SALE_OUT' as const,
-        quantity: qty,
-        unitCost: unitCogsAvg,
-        cogsTotal,
-        saleTotal: baseRevenue,
-        gstAmount,
-        voucherNo: v.voucherNo,
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:inventory:pos-sale:${prod.sku}`,
         actorUserId: actor.userId,
-        recordedAt: new Date().toISOString(),
-        notes: `Sold via ${paymentMethod || 'Cash'} to ${customerName || 'Walk-in Customer'}`,
-      };
-      finance.inventoryMovements.unshift(mov);
-      if (gstAmount > 0) {
-        finance.taxEntries.unshift({
-          taxEntryId: finance.nextCode('TAX'),
-          entryDate: new Date().toISOString().slice(0, 10),
-          returnType: 'GSTR-1 Outward',
-          partyName: sanitizeText(String(customerName || 'Walk-in POS Customer')),
-          gstinOrPan: 'UNREGISTERED-B2C',
-          hsnOrSection: prod.hsnSac,
-          taxableValue: baseRevenue,
-          cgst: round2(gstAmount / 2),
-          sgst: round2(gstAmount / 2),
-          igst: 0,
-          tdsOrTcs: 0,
-          voucherNo: v.voucherNo,
-          filingStatus: 'Ready for Return',
-        });
+        run: async () => {
+          const { cogsTotal, unitCogsAvg } = calculateInventorySaleCogs(prod, qty, true);
+          const baseRevenue = round2(prod.sellingPrice * qty);
+          const gstAmount = round2(baseRevenue * (prod.gstRatePct / 100));
+          const grandTotal = round2(baseRevenue + gstAmount);
+          const cashOrBankAcc = paymentMethod === 'Cash' ? '1001' : '1010';
+
+          const lines: JournalLineInput[] = [
+            { accountCode: cashOrBankAcc, debitAmount: grandTotal, creditAmount: 0, description: `POS Sale received (${paymentMethod || 'Cash'})` },
+            { accountCode: '4010', debitAmount: 0, creditAmount: baseRevenue, description: `POS Hardware Sale: ${qty} x ${prod.name}` },
+            { accountCode: '5001', debitAmount: cogsTotal, creditAmount: 0, description: `COGS (${prod.valuationMethod})` },
+            { accountCode: '1200', debitAmount: 0, creditAmount: cogsTotal, description: `Inventory reduction (${prod.sku})` },
+          ];
+          if (gstAmount > 0) {
+            lines.push({ accountCode: '2110', debitAmount: 0, creditAmount: gstAmount, description: `Output GST @ ${prod.gstRatePct}%` });
+          }
+
+          const v = finance.postSystemVoucher({
+            entityCode: 'ENT-MAIN',
+            costCenter: 'POS_INVENTORY',
+            voucherDate: new Date().toISOString().slice(0, 10),
+            voucherType: 'Sales',
+            referenceType: 'POS_SALE',
+            referenceId: prod.sku,
+            narration: `POS Sale: ${qty} x ${prod.name} to ${customerName || 'Walk-in'} (COGS ${prod.valuationMethod} ₹${cogsTotal})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines,
+          });
+
+          const mov = {
+            movementId: finance.nextCode('MOV'),
+            sku: prod.sku,
+            productName: prod.name,
+            movementType: 'POS_SALE_OUT' as const,
+            quantity: qty,
+            unitCost: unitCogsAvg,
+            cogsTotal,
+            saleTotal: baseRevenue,
+            gstAmount,
+            voucherNo: v.voucherNo,
+            actorUserId: actor.userId,
+            recordedAt: new Date().toISOString(),
+            notes: `Sold via ${paymentMethod || 'Cash'} to ${customerName || 'Walk-in Customer'}`,
+          };
+          finance.inventoryMovements.unshift(mov);
+          if (gstAmount > 0) {
+            finance.taxEntries.unshift({
+              taxEntryId: finance.nextCode('TAX'),
+              entryDate: new Date().toISOString().slice(0, 10),
+              returnType: 'GSTR-1 Outward',
+              partyName: sanitizeText(String(customerName || 'Walk-in POS Customer')),
+              gstinOrPan: 'UNREGISTERED-B2C',
+              hsnOrSection: prod.hsnSac,
+              taxableValue: baseRevenue,
+              cgst: round2(gstAmount / 2),
+              sgst: round2(gstAmount / 2),
+              igst: 0,
+              tdsOrTcs: 0,
+              voucherNo: v.voucherNo,
+              filingStatus: 'Ready for Return',
+            });
+          }
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: 'products',
+            docId: prod.sku,
+            record: prod as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { movement: mov, voucher: v };
+        },
+      });
+      if (duplicate) {
+        return ok(res, result, `POS Sale already completed (${result.voucher.voucherNo}) (idempotent replay).`, 200);
       }
-      finance.recomputeCounterBalances();
-      finance.saveEncryptedSnapshotToDisk();
-      return ok(res, { movement: mov, voucher: v }, `POS Sale completed (${v.voucherNo}).`, 201);
+      return ok(res, result, `POS Sale completed (${result.voucher.voucherNo}).`, 201);
     } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail(res, err.message, err.statusCode);
+      }
       return fail(res, err instanceof Error ? err.message : 'POS Sale failed.', 422);
     }
   });

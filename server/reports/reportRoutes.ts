@@ -1208,13 +1208,46 @@ export function registerReportRoutes(
     const filters = (req.body?.filters ?? {}) as ReportFilterInput;
     try {
       const dataset = dataEngine.generateReport(reportKey, actor, filters);
+      let archiveCode: string | null = null;
+      if (req.body?.saveToArchive !== false) {
+        const headerLine = dataset.columns
+          .map((c) => `"${String(c.label || c.key).replace(/"/g, '""')}"`)
+          .join(',');
+        const dataLines = dataset.rows.map((row) =>
+          dataset.columns
+            .map((c) => {
+              const rawVal = (row as Record<string, unknown>)[c.key];
+              const strVal = rawVal === null || rawVal === undefined ? '' : String(rawVal);
+              return `"${strVal.replace(/"/g, '""')}"`;
+            })
+            .join(',')
+        );
+        const csvBuf = Buffer.from([headerLine, ...dataLines].join('\n'), 'utf8');
+        const archived = reportStore.saveToArchive({
+          reportKey: dataset.reportKey,
+          reportTitle: dataset.title,
+          category: dataset.category,
+          financialYear: dataset.financialYear,
+          exportFormat: 'CSV',
+          rowCount: dataset.rows.length,
+          filtersSnapshot: filters as Record<string, unknown>,
+          fileBuffer: csvBuf,
+          passwordProtected: false,
+          generatedBy: actor.userId,
+          generatedRole: actor.role,
+        });
+        archiveCode = archived.archiveCode;
+      }
       reportStore.addAuditLog({
         actorUserId: actor.userId,
         actorRole: actor.role,
         action: 'GENERATE_REPORT',
         reportName: dataset.title,
         reportCategory: dataset.category,
-        filtersSnapshot: filters as Record<string, unknown>,
+        filtersSnapshot: {
+          ...(filters as Record<string, unknown>),
+          ...(archiveCode ? { archiveCode } : {}),
+        },
         dateRangeLabel: dataset.dateRangeLabel,
         exportFormat: 'VIEW',
         status: 'SUCCESS',

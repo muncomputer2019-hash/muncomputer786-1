@@ -17,9 +17,11 @@ import {
 } from './smsDefaults.js';
 import {
   assertRequiredAdminFirestoreWrite,
+  FirestorePersistenceError,
   logSafeFirestoreSyncError,
   syncBranchToFirebase,
 } from './firebaseAdminDb.js';
+import { commitRecordRevision, executeIdempotentMutation } from './firestoreRepo.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -974,7 +976,7 @@ export function registerPhase03Routes(
     return apiOk(res, filtered);
   });
 
-  app.post('/api/daily-cash', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/daily-cash', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!securityStore.hasPermission(actor, 'daily_cash', 'ADD')) {
       return apiFail(res, 'Forbidden: Missing daily_cash.ADD permission.', 403);
@@ -1005,67 +1007,112 @@ export function registerPhase03Routes(
 
     const requiresAdminApproval =
       diff !== 0 && !securityStore.hasPermission(actor, 'daily_cash', 'APPROVE');
-    const now = new Date().toISOString();
-    const record = {
-      id: p3.dailyCashClosings.length + 1,
-      closingCode: p3.nextClosingCode(),
-      branchId: 1,
-      counterCode: sanitizeText(String(counterCode || 'CTR-01')),
-      closingDate: sanitizeText(String(closingDate || '16/11/2026')),
-      openingCash: open,
-      cashReceived: received,
-      cashExpenses: expenses,
-      expectedCash: expected,
-      actualCashCount: actual,
-      cashDifference: diff,
-      differenceReason: sanitizeText(String(differenceReason || 'Balanced')),
-      submittedBy: actor.userId,
-      approvedBy: requiresAdminApproval ? null : actor.userId,
-      approvalStatus: (requiresAdminApproval ? 'Pending Admin Approval' : 'Approved') as
-        | 'Approved'
-        | 'Pending Admin Approval',
-      createdAt: now,
-      correctionAudit: [
-        {
-          action: diff === 0 ? 'SUBMITTED_BALANCED' : 'SUBMITTED_WITH_DIFFERENCE',
-          actor: actor.userId,
-          note:
-            diff === 0
-              ? `Expected ₹${expected}, Counted ₹${actual}`
-              : `Difference ₹${diff}: ${sanitizeText(String(differenceReason))}`,
-          at: now,
-        },
-      ],
-    };
+    const prevClosingsSnap = structuredClone(p3.dailyCashClosings);
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: 'phase03:daily-cash:create',
+        actorUserId: actor.userId,
+        run: async () => {
+          const now = new Date().toISOString();
+          const record = {
+            id: p3.dailyCashClosings.length + 1,
+            closingCode: p3.nextClosingCode(),
+            branchId: 1,
+            counterCode: sanitizeText(String(counterCode || 'CTR-01')),
+            closingDate: sanitizeText(String(closingDate || '16/11/2026')),
+            openingCash: open,
+            cashReceived: received,
+            cashExpenses: expenses,
+            expectedCash: expected,
+            actualCashCount: actual,
+            cashDifference: diff,
+            differenceReason: sanitizeText(String(differenceReason || 'Balanced')),
+            submittedBy: actor.userId,
+            approvedBy: requiresAdminApproval ? null : actor.userId,
+            approvalStatus: (requiresAdminApproval ? 'Pending Admin Approval' : 'Approved') as
+              | 'Approved'
+              | 'Pending Admin Approval',
+            createdAt: now,
+            correctionAudit: [
+              {
+                action: diff === 0 ? 'SUBMITTED_BALANCED' : 'SUBMITTED_WITH_DIFFERENCE',
+                actor: actor.userId,
+                note:
+                  diff === 0
+                    ? `Expected ₹${expected}, Counted ₹${actual}`
+                    : `Difference ₹${diff}: ${sanitizeText(String(differenceReason))}`,
+                at: now,
+              },
+            ],
+          };
 
-    p3.dailyCashClosings.unshift(record);
-    return apiOk(
-      res,
-      record,
-      requiresAdminApproval
-        ? 'Daily cash closing recorded; cash difference requires approval.'
-        : 'Daily cash closing recorded and approved.',
-      201
-    );
+          p3.dailyCashClosings.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: 'dailyCashClosings',
+            docId: record.closingCode,
+            record: record as unknown as Record<string, unknown>,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false,
+          });
+          return record;
+        },
+      });
+      if (duplicate) {
+        return apiOk(res, result, `Daily cash closing ${result.closingCode} already recorded (idempotent replay).`, 200);
+      }
+      return apiOk(
+        res,
+        result,
+        requiresAdminApproval
+          ? 'Daily cash closing recorded; cash difference requires approval.'
+          : 'Daily cash closing recorded and approved.',
+        201
+      );
+    } catch (err) {
+      p3.dailyCashClosings = prevClosingsSnap;
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, err instanceof Error ? err.message : 'Failed to record daily cash closing.', 503);
+    }
   });
 
   app.post(
     '/api/daily-cash/:code/approve',
     requireAuth,
     requireDailyCashApprove,
-    (req: AuthedRequest, res) => {
+    async (req: AuthedRequest, res) => {
       const actor = req.authUser!;
       const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
       if (!record) return apiFail(res, 'Closing record not found.', 404);
-      record.approvalStatus = 'Approved';
-      record.approvedBy = actor.userId;
-      record.correctionAudit.push({
-        action: 'ADMIN_APPROVED_VARIANCE',
-        actor: actor.userId,
-        note: sanitizeText(String(req.body?.note || 'Variance approved by Admin')),
-        at: new Date().toISOString(),
-      });
-      return apiOk(res, record, `Closing ${record.closingCode} approved.`);
+      const prevSnap = structuredClone(record);
+      try {
+        record.approvalStatus = 'Approved';
+        record.approvedBy = actor.userId;
+        record.correctionAudit.push({
+          action: 'ADMIN_APPROVED_VARIANCE',
+          actor: actor.userId,
+          note: sanitizeText(String(req.body?.note || 'Variance approved by Admin')),
+          at: new Date().toISOString(),
+        });
+        await commitRecordRevision({
+          req,
+          collection: 'dailyCashClosings',
+          docId: record.closingCode,
+          record: record as unknown as Record<string, unknown>,
+          actorUserId: actor.userId,
+        });
+        return apiOk(res, record, `Closing ${record.closingCode} approved.`);
+      } catch (err) {
+        Object.assign(record, prevSnap);
+        if (err instanceof FirestorePersistenceError) {
+          return apiFail(res, err.message, err.statusCode);
+        }
+        return apiFail(res, err instanceof Error ? err.message : 'Failed to approve daily cash closing.', 503);
+      }
     }
   );
 
