@@ -446,6 +446,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
   // 3. Core ERP: Customers, Services, Applications, Payments, Receipts, Invoices, Expenses, Income, Refunds, Deliveries, Feedbacks
   if (include('erp') || include('appointments') || include('rewards')) {
     const erp = stores.erpStore;
+    const erpSnap = erp.exportSnapshot();
     if (include('erp')) {
       collectArrayDocs(ops, 'erp_customers', erp.customers, (c) => String(c.customerId || c.id));
       for (const delId of erp.deletedCustomerIds) {
@@ -543,9 +544,9 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         collection: 'sequences',
         id: 'erpSequences',
         data: {
-          nextIds: erp.nextIds,
-          serviceCodeSequences: erp.serviceCodeSequences,
-          issuedServiceCodes: Array.from(erp.issuedServiceCodes.values()),
+          nextIds: erpSnap.nextIds,
+          serviceCodeSequences: erpSnap.serviceCodeSequences,
+          issuedServiceCodes: erpSnap.issuedServiceCodes,
         },
       });
     }
@@ -568,7 +569,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       ops.push({
         collection: 'sequences',
         id: 'appointmentTokenSequences',
-        data: { tokens: erp.appointmentTokenSequences },
+        data: { tokens: erpSnap.appointmentTokenSequences },
       });
     }
 
@@ -635,19 +636,11 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         deletedServiceIds: Array.from(csc.deletedServiceIds),
       },
     });
+    const cscSnap = csc.exportSnapshot();
     ops.push({
       collection: 'sequences',
       id: 'cscSequences',
-      data: {
-        orderSeq: csc.orderSeq,
-        pvcOrderSeq: csc.pvcOrderSeq,
-        grievanceSeq: csc.grievanceSeq,
-        receiptSeq: csc.receiptSeq,
-        docSeq: csc.docSeq,
-        customSvcSeq: csc.customSvcSeq,
-        shopSeq: csc.shopSeq,
-        custSeq: csc.custSeq,
-      },
+      data: cscSnap.sequences,
     });
   }
 
@@ -735,12 +728,13 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         aiQueryHistory: fin.aiQueryHistory.slice(0, 100),
       },
     });
+    const finSnap = fin.exportSnapshot();
     ops.push({
       collection: 'sequences',
       id: 'financeSequences',
       data: {
-        voucherCounter: fin.voucherCounter,
-        seqCounters: fin.seqCounters,
+        voucherCounter: finSnap.voucherCounter,
+        seqCounters: finSnap.seqCounters,
       },
     });
   }
@@ -748,9 +742,10 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
   // 7. Phase 07 Reporting & BI
   if (include('reports')) {
     const rep = stores.reportStore;
+    const repSnap = rep.exportSnapshot();
     collectArrayDocs(ops, 'reportTemplates', rep.templates, (t) => String(t.templateCode || t.id));
     collectArrayDocs(ops, 'reportArchives', rep.archives, (a) => String(a.archiveCode || a.id));
-    for (const [k, v] of rep.encryptedArchiveBlobs.entries()) {
+    for (const [k, v] of Object.entries(repSnap.encryptedArchiveBlobs)) {
       ops.push({
         collection: 'reportArchiveBlobs',
         id: k,
@@ -768,11 +763,11 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       collection: 'sequences',
       id: 'reportSequences',
       data: {
-        nextTemplateId: rep.nextTemplateId,
-        nextScheduleId: rep.nextScheduleId,
-        nextRunId: rep.nextRunId,
-        nextArchiveId: rep.nextArchiveId,
-        nextAuditId: rep.nextAuditId,
+        nextTemplateId: repSnap.nextTemplateId,
+        nextScheduleId: repSnap.nextScheduleId,
+        nextRunId: repSnap.nextRunId,
+        nextArchiveId: repSnap.nextArchiveId,
+        nextAuditId: repSnap.nextAuditId,
       },
     });
   }
@@ -799,7 +794,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     collectArrayDocs(ops, 'systemRestoreHistory', p8.restoreHistory, (r) =>
       String(r.restoreCode)
     );
-    for (const [k, v] of p8.encryptedBackupPayloads.entries()) {
+    for (const [k, v] of p8Snap.encryptedBackupPayloads) {
       ops.push({
         collection: 'phase08_backup_bundles',
         id: k,
@@ -1267,18 +1262,40 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
 
   // Hydrate Security RBAC collections
-  if (departments.length > 0) stores.securityStore.departments = departments.map((d) => d.data as never);
+  if (departments.length > 0) {
+    stores.securityStore.departments.splice(
+      0,
+      stores.securityStore.departments.length,
+      ...departments.map((d) => d.data as never)
+    );
+  }
   if (managerAssignments.length > 0) {
-    stores.securityStore.managerServiceAssignments = managerAssignments.map((d) => d.data as never);
+    stores.securityStore.managerServiceAssignments.splice(
+      0,
+      stores.securityStore.managerServiceAssignments.length,
+      ...managerAssignments.map((d) => d.data as never)
+    );
   }
   if (staffRequests.length > 0) {
-    stores.securityStore.staffServiceRequests = staffRequests.map((d) => d.data as never);
+    stores.securityStore.staffServiceRequests.splice(
+      0,
+      stores.securityStore.staffServiceRequests.length,
+      ...staffRequests.map((d) => d.data as never)
+    );
   }
   if (staffPerms.length > 0) {
-    stores.securityStore.staffServicePermissions = staffPerms.map((d) => d.data as never);
+    stores.securityStore.staffServicePermissions.splice(
+      0,
+      stores.securityStore.staffServicePermissions.length,
+      ...staffPerms.map((d) => d.data as never)
+    );
   }
   if (serviceApprovalLogs.length > 0) {
-    stores.securityStore.serviceApprovalLogs = serviceApprovalLogs.map((d) => d.data as never);
+    stores.securityStore.serviceApprovalLogs.splice(
+      0,
+      stores.securityStore.serviceApprovalLogs.length,
+      ...serviceApprovalLogs.map((d) => d.data as never)
+    );
   }
   const userSeq = seqMap.get('userSequence');
   if (userSeq) {
@@ -1584,8 +1601,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     ...(Object.keys(repBlobMap).length > 0 ? { encryptedArchiveBlobs: repBlobMap } : {}),
     ...(repSchedDocs.length > 0 ? { schedules: repSchedDocs.map((d) => d.data as never) } : {}),
     ...(repRunsDocs.length > 0 ? { scheduleRuns: repRunsDocs.map((d) => d.data as never) } : {}),
-    ...(repAuditDocs.length > 0 ? { auditLogs: repAuditDocs.map((d) => d.data as never) } : {}),
-    ...(repSeq as never),
+    ...(typeof repSeq === 'object' && repSeq ? (repSeq as Record<string, unknown>) : {}),
   } as never);
 
   // Hydrate Phase 08

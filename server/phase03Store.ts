@@ -988,7 +988,7 @@ export class Phase03Store {
     };
   }
 
-  public hydrateSnapshot(snapshot?: ReturnType<Phase03Store['exportSnapshot']> | null): void {
+  public hydrateSnapshot(snapshot?: Partial<ReturnType<Phase03Store['exportSnapshot']>> | null): void {
     if (!snapshot || typeof snapshot !== 'object') return;
     if (snapshot.companyProfile) this.companyProfile = snapshot.companyProfile;
     if (Array.isArray(snapshot.serviceRates)) this.serviceRates = snapshot.serviceRates;
