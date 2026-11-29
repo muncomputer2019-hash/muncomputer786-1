@@ -964,6 +964,7 @@ export async function hydrateAuthStateFromFirebase(
   target: {
     users: ServerUser[];
     sessions: Map<string, ServerSession>;
+    revokedTokenHashes?: Set<string>;
     authChallenges: Map<string, AuthChallenge>;
     otpChallenges?: Map<string, OtpChallenge>;
   },
@@ -981,7 +982,7 @@ export async function hydrateAuthStateFromFirebase(
     try {
       const readAll = Promise.all([
         firestore.collection('auth_users').get(),
-        firestore.collection('auth_sessions').where('status', '==', 'ACTIVE').get(),
+        firestore.collection('auth_sessions').get(),
         firestore.collection('auth_challenges').get(),
         target.otpChallenges ? firestore.collection('otp_challenges').get() : Promise.resolve(null),
       ]);
@@ -1240,8 +1241,12 @@ export async function hydrateAuthStateFromFirebase(
 
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
-        if (sess?.tokenHash && sess.status === 'ACTIVE' && Number(sess.expiresAt) > now) {
+        if (!sess?.tokenHash) continue;
+        if (sess.status === 'ACTIVE' && Number(sess.expiresAt) > now && !target.revokedTokenHashes?.has(sess.tokenHash)) {
           target.sessions.set(sess.tokenHash, sess);
+        } else {
+          target.sessions.delete(sess.tokenHash);
+          target.revokedTokenHashes?.add(sess.tokenHash);
         }
       }
 
@@ -1275,6 +1280,59 @@ export async function hydrateAuthStateFromFirebase(
 
   authHydrationPromises.set(target.users, promise);
   return promise;
+}
+
+export async function verifyActiveSessionInFirebase(
+  tokenHash: string,
+  userId: string
+): Promise<{
+  checked: boolean;
+  valid: boolean;
+  reason?: string;
+  remoteRole?: ServerUser['role'];
+  remoteStatus?: ServerUser['status'];
+  remotePasswordChangedAt?: string;
+}> {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return { checked: false, valid: true };
+  }
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) {
+    return { checked: false, valid: true };
+  }
+  const safeTokenKey = sanitizeKey(tokenHash);
+  const safeUserKey = sanitizeKey(userId.toUpperCase());
+  const [sessSnap, userSnap] = await Promise.all([
+    firestore.collection('auth_sessions').doc(safeTokenKey).get(),
+    firestore.collection('auth_users').doc(safeUserKey).get(),
+  ]);
+  if (sessSnap.exists) {
+    const sess = sessSnap.data() as Partial<ServerSession>;
+    if (sess.status !== 'ACTIVE' || (typeof sess.expiresAt === 'number' && sess.expiresAt <= Date.now())) {
+      return { checked: true, valid: false, reason: 'Session has been invalidated.' };
+    }
+  }
+  if (userSnap.exists) {
+    const u = userSnap.data() as Partial<ServerUser>;
+    if (u.status && u.status !== 'ACTIVE') {
+      return {
+        checked: true,
+        valid: false,
+        reason: 'User account is not active.',
+        remoteRole: u.role,
+        remoteStatus: u.status,
+      };
+    }
+    return {
+      checked: true,
+      valid: true,
+      remoteRole: u.role,
+      remoteStatus: u.status,
+      remotePasswordChangedAt: u.passwordChangedAt,
+    };
+  }
+  return { checked: true, valid: true };
 }
 
 function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {

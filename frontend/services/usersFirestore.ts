@@ -1,21 +1,4 @@
 import {
-  collection,
-  doc,
-  DocumentData,
-  DocumentReference,
-  DocumentSnapshot,
-  getDocFromServer,
-  getDocsFromServer,
-  onSnapshot,
-  query,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  Unsubscribe,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import {
   AccountStatus,
   RoleName,
   UserProfile,
@@ -27,19 +10,14 @@ import {
 import {
   auth,
   buildPermissionsForRole,
-  db,
   ensureBrowserLocalPersistence,
   extractFriendlyErrorMessage,
-  getCurrentUserIdPrefix,
-  handleFirestoreError,
   isFirebaseConfigured,
-  OperationType,
   provisionFirebaseEmailUserWithoutSwitchingSession,
   sendFirebasePasswordResetLink,
   signInFirebaseWithEmailPassword,
   signOutFirebase,
   syncFirstLoginOrProfileFirebasePassword,
-  timestampToIso,
   waitForFirebaseAuthReady,
 } from './firebase';
 import {
@@ -53,15 +31,12 @@ import {
   FirebaseSessionBridgeError,
 } from './firebaseSessionBridge';
 import {
-  CORE_USER_PROFILES,
   ensureFirestoreUserProfile,
   recordCloudSyncError,
   recordCloudSyncSuccess,
   reportModuleSyncError,
   reportModuleSyncState,
   resolveCanonicalCoreProfile,
-  runStrictCloudWriteWithRetry,
-  sanitizeFirestoreUserMetadata,
 } from './cloudSync';
 import {
   clearActiveCloudUserContext,
@@ -69,13 +44,16 @@ import {
   resolveFirestoreListenerScope,
   setActiveCloudUserContext,
 } from './firestoreAccess';
-import { SEQUENCES_COLLECTION } from './sequenceFirestore';
+import { securityRequest } from './securityApi';
+import {
+  API_SYNC_TOPICS,
+  assertAuthenticatedApiSession,
+  emitApiSyncTopic,
+  subscribeApiResource,
+} from './realtimeApiSync';
 
 export const USERS_COLLECTION = 'users';
 export const SESSIONS_COLLECTION = 'sessions';
-const ACTIVE_SESSION_ID_KEY = 'mun_active_fs_session_id';
-
-let inMemorySessionId: string | null = null;
 
 export class FirestoreAuthError extends Error {
   public readonly code: string;
@@ -101,416 +79,169 @@ export function normalizeIndianMobile(raw: string): string {
   return digits ? `+91${digits}` : '';
 }
 
-function getStoredSessionId(): string | null {
-  if (inMemorySessionId) return inMemorySessionId;
-  if (typeof window === 'undefined') return null;
-  try {
-    const val = window.sessionStorage?.getItem(ACTIVE_SESSION_ID_KEY)?.trim() || null;
-    inMemorySessionId = val;
-    return val;
-  } catch {
-    return null;
-  }
-}
-
-function setStoredSessionId(sessionId: string | null, _persistLocal = true): void {
-  inMemorySessionId = sessionId;
-  if (typeof window === 'undefined') return;
-  try {
-    if (sessionId) {
-      window.sessionStorage?.setItem(ACTIVE_SESSION_ID_KEY, sessionId);
-    } else {
-      window.sessionStorage?.removeItem(ACTIVE_SESSION_ID_KEY);
-    }
-  } catch {
-    // Ignore restricted web storage contexts
-  }
-}
-
-function mapFirestoreUserDocToProfile(docId: string, data: Record<string, unknown>): UserProfile {
-  const rawUserId = normalizeUserId(String(data.userId || docId));
-  const rawEmail = typeof data.email === 'string' ? data.email.trim() : '';
-  const firebaseUid = typeof data.uid === 'string' ? data.uid : docId;
-  const canonical = resolveCanonicalCoreProfile(firebaseUid, rawEmail, rawUserId);
-
-  const userId = canonical?.userId || rawUserId;
-  const fullName = canonical?.fullName || String(data.fullName || 'MUN User').trim();
-  const initials = fullName
+function buildAvatarInitials(fullName: string): string {
+  const initials = String(fullName || '')
+    .trim()
     .split(/\s+/)
     .filter(Boolean)
     .map((p) => p[0])
     .slice(0, 2)
     .join('')
     .toUpperCase();
-  const roleRaw = String(data.role || 'STAFF').toUpperCase();
-  const parsedRole: RoleName =
-    roleRaw === 'ADMIN' ||
-    roleRaw === 'MANAGER' ||
-    roleRaw === 'STAFF' ||
-    roleRaw === 'EMPLOYEE' ||
-    roleRaw === 'AUDITOR' ||
-    roleRaw === 'CUSTOMER'
-      ? (roleRaw as RoleName)
-      : 'STAFF';
-  const role: RoleName = canonical?.role || parsedRole;
-  const isMasterAdmin = canonical
-    ? canonical.isMasterAdmin
-    : userId === 'MC2627110002'
-      ? false
-      : Boolean(data.isMasterAdmin || userId === 'MC2627110001');
+  return initials || 'MC';
+}
 
-  const statusRaw = String(data.status || 'ACTIVE').toUpperCase();
-  const status: AccountStatus =
-    statusRaw === 'PENDING' ||
-    statusRaw === 'ACTIVE' ||
-    statusRaw === 'SUSPENDED' ||
-    statusRaw === 'DEACTIVATED' ||
-    statusRaw === 'REJECTED'
-      ? (statusRaw as AccountStatus)
-      : 'ACTIVE';
-  const seqDigits = userId.replace(/\D/g, '').slice(-4);
-  const numericId = Number(seqDigits) || Math.floor(Date.now() % 100000);
-
+function normalizeServerUserProfile(raw: Partial<UserProfile>): UserProfile {
+  const userId = normalizeUserId(String(raw.userId || ''));
+  const fullName = String(raw.fullName || 'MUN User').trim();
+  const role = (raw.role || 'STAFF') as RoleName;
+  const isMasterAdmin = userId === 'MC2627110002' ? false : Boolean(raw.isMasterAdmin || userId === 'MC2627110001');
   return {
-    id: numericId,
+    id: typeof raw.id === 'number' ? raw.id : Number(userId.replace(/\D/g, '').slice(-4)) || 1,
     userId,
-    firebaseUid,
+    firebaseUid: raw.firebaseUid,
     isMasterAdmin,
     fullName,
     role,
-    mobile: String(data.mobile || canonical?.mobile || ''),
-    email: canonical?.email || rawEmail,
-    address: String(data.address || canonical?.address || ''),
-    designation:
-      typeof data.designation === 'string' ? data.designation : canonical?.designation,
-    departmentCode:
-      typeof data.departmentCode === 'string' ? data.departmentCode : canonical?.departmentCode,
-    joiningDate:
-      typeof data.joiningDate === 'string' ? data.joiningDate : canonical?.joiningDate,
-    emergencyContact: typeof data.emergencyContact === 'string' ? data.emergencyContact : undefined,
-    profilePhotoUrl: typeof data.profilePhotoUrl === 'string' ? data.profilePhotoUrl : undefined,
-    aadhaarMasked: typeof data.aadhaarMasked === 'string' ? data.aadhaarMasked : undefined,
-    hasAadhaar: Boolean(data.hasAadhaar || data.aadhaarMasked),
-    branch: String(data.branch || canonical?.branch || 'Main Service Center'),
-    status,
-    mobileVerified: Boolean(data.mobileVerified ?? true),
-    emailVerified: Boolean(data.emailVerified ?? false),
-    isLocked: Boolean(data.isLocked ?? false),
-    mustChangePassword: Boolean(data.mustChangePassword ?? false),
-    isFirstLogin: Boolean(data.isFirstLogin ?? false),
-    passwordChanged: data.passwordChanged !== false,
-    passwordChangedAt:
-      typeof data.passwordChangedAt === 'string' && data.passwordChangedAt
-        ? data.passwordChangedAt
-        : undefined,
-    createdAt: timestampToIso(data.createdAt),
-    avatarInitials: initials || 'MC',
-    permissions: buildPermissionsForRole(role),
+    mobile: String(raw.mobile || ''),
+    email: String(raw.email || ''),
+    address: String(raw.address || ''),
+    designation: raw.designation,
+    departmentCode: raw.departmentCode,
+    joiningDate: raw.joiningDate,
+    emergencyContact: raw.emergencyContact,
+    profilePhotoUrl: raw.profilePhotoUrl,
+    aadhaarMasked: raw.aadhaarMasked,
+    hasAadhaar: Boolean(raw.hasAadhaar || raw.aadhaarMasked),
+    branch: String(raw.branch || 'Main Service Center'),
+    status: (raw.status || 'ACTIVE') as AccountStatus,
+    mobileVerified: Boolean(raw.mobileVerified ?? true),
+    emailVerified: Boolean(raw.emailVerified ?? false),
+    isLocked: Boolean(raw.isLocked ?? false),
+    mustChangePassword: Boolean(raw.mustChangePassword ?? false),
+    isFirstLogin: Boolean(raw.isFirstLogin ?? false),
+    passwordChanged: raw.passwordChanged !== false,
+    passwordChangedAt: raw.passwordChangedAt,
+    createdAt: raw.createdAt || new Date().toISOString(),
+    avatarInitials: raw.avatarInitials || buildAvatarInitials(fullName),
+    permissions: raw.permissions ?? buildPermissionsForRole(role),
   };
-}
-
-function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) out[k] = v;
-  }
-  return out as T;
-}
-
-async function requireAuthenticatedFirebaseUid(): Promise<string> {
-  if (!db || !isFirebaseConfigured()) {
-    throw new FirestoreAuthError(
-      'Cloud database (Firestore) is not initialized. Check Firebase configuration.',
-      'firebase-unconfigured'
-    );
-  }
-  const user =
-    (auth?.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : null) ??
-    (await waitForFirebaseAuthReady());
-  if (!user || user.isAnonymous) {
-    throw new FirestoreAuthError(
-      'Sign in with Email and Password to access Cloud Firestore.',
-      'unauthenticated'
-    );
-  }
-  return user.uid;
-}
-
-async function resolveUserDocRefByKey(userIdOrUid: string): Promise<{
-  ref: DocumentReference<DocumentData>;
-  snap: DocumentSnapshot<DocumentData>;
-} | null> {
-  if (!db) return null;
-  const cleanRaw = userIdOrUid.trim();
-  const normalizedId = normalizeUserId(cleanRaw);
-
-  const directRef = doc(db, USERS_COLLECTION, cleanRaw);
-  const directSnap = await getDocFromServer(directRef);
-  if (directSnap.exists()) {
-    return { ref: directRef, snap: directSnap };
-  }
-
-  if (normalizedId !== cleanRaw) {
-    const normRef = doc(db, USERS_COLLECTION, normalizedId);
-    const normSnap = await getDocFromServer(normRef);
-    if (normSnap.exists()) {
-      return { ref: normRef, snap: normSnap };
-    }
-  }
-
-  const byUserId = await getDocsFromServer(
-    query(collection(db, USERS_COLLECTION), where('userId', '==', normalizedId))
-  );
-  if (!byUserId.empty) {
-    const first = byUserId.docs[0];
-    return { ref: first.ref, snap: first };
-  }
-
-  const byUid = await getDocsFromServer(
-    query(collection(db, USERS_COLLECTION), where('uid', '==', cleanRaw))
-  );
-  if (!byUid.empty) {
-    const first = byUid.docs[0];
-    return { ref: first.ref, snap: first };
-  }
-
-  return null;
 }
 
 /**
  * Retained for compatibility: profile bootstrapping now runs automatically after
- * authenticated Email/Password login rather than via pre-login anonymous seeding.
+ * authenticated Email/Password login via backend API + self UID profile sync.
  */
 export async function ensureCoreUsersSeededInFirestore(): Promise<void> {
-  if (!db || !isFirebaseConfigured()) return;
+  if (!isFirebaseConfigured()) return;
   const activeUser = auth?.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : null;
   if (!activeUser) return;
   await ensureFirestoreUserProfile(activeUser);
 }
 
 /**
- * Real-time `onSnapshot` listener for the `users` collection.
+ * Real-time authenticated subscription for the user directory (`GET /api/users` + SSE).
  * Restricted strictly to ACTIVE ADMIN, MANAGER, or AUDITOR roles.
  */
 export function subscribeUsersFromFirestore(
   onData: (users: UserProfile[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !isFirebaseConfigured()) {
-    return () => {};
-  }
-
+): () => void {
   const scope = resolveFirestoreListenerScope('users', options);
   if (!scope.allowed) {
     reportModuleSyncState('users', { phase: 'empty', count: 0 });
     return () => {};
   }
 
-  let active = true;
-  let unsub: Unsubscribe | null = null;
-
   reportModuleSyncState('users', { phase: 'loading' });
 
-  void requireAuthenticatedFirebaseUid()
-    .then(() => {
-      if (!active || !db) return;
-      unsub = onSnapshot(
-        collection(db, USERS_COLLECTION),
-        (snap) => {
-          recordCloudSyncSuccess();
-          const byId = new Map<string, UserProfile>();
-          for (const d of snap.docs) {
-            const raw = d.data() as Record<string, unknown>;
-            const profile = mapFirestoreUserDocToProfile(d.id, raw);
-            byId.set(profile.userId, profile);
-            if (profile.email) {
-              cacheClientUserDirectoryEntry({
-                userId: profile.userId,
-                uid: profile.firebaseUid || d.id,
-                email: profile.email,
-                fullName: profile.fullName,
-                role: profile.role,
-                maskedMobile: profile.mobile,
-                updatedAt: new Date().toISOString(),
-              });
-            }
-          }
-          const sorted = Array.from(byId.values()).sort((a, b) => {
-            if (a.isMasterAdmin !== b.isMasterAdmin) return a.isMasterAdmin ? -1 : 1;
-            const aTime = Date.parse(a.createdAt || '') || 0;
-            const bTime = Date.parse(b.createdAt || '') || 0;
-            if (bTime !== aTime) return bTime - aTime;
-            return a.userId.localeCompare(b.userId);
+  return subscribeApiResource<UserProfile[]>(
+    API_SYNC_TOPICS.users,
+    async () => {
+      const res = await securityRequest<UserProfile[]>('/api/users');
+      const list = (Array.isArray(res.data) ? res.data : []).map((u) => normalizeServerUserProfile(u));
+      for (const profile of list) {
+        if (profile.email) {
+          cacheClientUserDirectoryEntry({
+            userId: profile.userId,
+            uid: profile.firebaseUid || profile.userId,
+            email: profile.email,
+            fullName: profile.fullName,
+            role: profile.role,
+            maskedMobile: profile.mobile,
+            updatedAt: new Date().toISOString(),
           });
-          reportModuleSyncState('users', {
-            phase: sorted.length > 0 ? 'ready' : 'empty',
-            count: sorted.length,
-          });
-          onData(sorted);
-        },
-        (err) => {
-          const msg = extractFriendlyErrorMessage(err, 'Failed to sync users from Firestore.');
-          recordCloudSyncError(msg);
-          reportModuleSyncError('users', err);
-          if (onError) onError(err);
         }
-      );
-    })
-    .catch((err) => {
-      if (!active) return;
+      }
+      return list.sort((a, b) => {
+        if (Boolean(a.isMasterAdmin) !== Boolean(b.isMasterAdmin)) return a.isMasterAdmin ? -1 : 1;
+        const aTime = Date.parse(a.createdAt || '') || 0;
+        const bTime = Date.parse(b.createdAt || '') || 0;
+        if (bTime !== aTime) return bTime - aTime;
+        return a.userId.localeCompare(b.userId);
+      });
+    },
+    (sorted) => {
+      recordCloudSyncSuccess();
+      reportModuleSyncState('users', {
+        phase: sorted.length > 0 ? 'ready' : 'empty',
+        count: sorted.length,
+      });
+      onData(sorted);
+    },
+    (err) => {
+      const msg = extractFriendlyErrorMessage(err, 'Failed to sync users from backend API.');
+      recordCloudSyncError(msg);
       reportModuleSyncError('users', err);
       if (onError) onError(err);
-    });
-
-  return () => {
-    active = false;
-    if (unsub) unsub();
-  };
+    }
+  );
 }
 
 /**
- * Real-time `onSnapshot` listener for the signed-in user's Firestore profile document.
+ * Real-time authenticated subscription for the signed-in user's authoritative backend profile (`/api/auth/me`).
  */
 export function subscribeCurrentUserFromFirestore(
   userId: string,
   onData: (user: UserProfile | null) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
+): () => void {
   const cleanId = normalizeUserId(userId);
-  if (!db || !isFirebaseConfigured() || !cleanId) {
+  if (!cleanId) {
     return () => {};
   }
-  let active = true;
-  let unsub: Unsubscribe | null = null;
+  const scope = resolveFirestoreListenerScope('user_self', {
+    ...options,
+    uid: options?.uid || cleanId,
+  });
+  if (!scope.allowed) {
+    return () => {};
+  }
 
-  void requireAuthenticatedFirebaseUid()
-    .then(async (uid) => {
-      if (!active || !db) return;
-      const scope = resolveFirestoreListenerScope('user_self', { ...options, uid });
-      if (!scope.allowed) {
-        return;
-      }
-      const uidRef = doc(db, USERS_COLLECTION, uid);
-      const uidSnap = await getDocFromServer(uidRef).catch((err) => {
-        console.warn('[usersFirestore] UID profile lookup failed:', err instanceof Error ? err.message : String(err));
-        return null;
+  return subscribeApiResource<UserProfile | null>(
+    API_SYNC_TOPICS.users,
+    async () => {
+      const res = await securityRequest<{
+        user?: UserProfile;
+        permissions?: Record<string, boolean>;
+      }>('/api/auth/me');
+      if (!res.data?.user) return null;
+      return normalizeServerUserProfile({
+        ...res.data.user,
+        permissions: res.data.permissions ?? res.data.user.permissions,
       });
-      if (!active || !db) return;
-
-      if (uidSnap?.exists()) {
-        unsub = onSnapshot(
-          uidRef,
-          (snap) => {
-            if (!snap.exists()) {
-              onData(null);
-              return;
-            }
-            recordCloudSyncSuccess();
-            onData(mapFirestoreUserDocToProfile(snap.id, snap.data() as Record<string, unknown>));
-          },
-          (err) => {
-            if (onError) onError(err);
-          }
-        );
-        return;
-      }
-
-      // List queries on /users are strictly restricted to ADMIN, MANAGER, or AUDITOR.
-      const listScope = resolveFirestoreListenerScope('users', { ...options, uid });
-      if (!listScope.allowed) {
-        return;
-      }
-
-      unsub = onSnapshot(
-        query(collection(db, USERS_COLLECTION), where('userId', '==', cleanId)),
-        (qSnap) => {
-          if (qSnap.empty) {
-            onData(null);
-            return;
-          }
-          recordCloudSyncSuccess();
-          const first = qSnap.docs[0];
-          onData(mapFirestoreUserDocToProfile(first.id, first.data() as Record<string, unknown>));
-        },
-        (err) => {
-          if (onError) onError(err);
-        }
-      );
-    })
-    .catch((err) => {
+    },
+    (profile) => {
+      recordCloudSyncSuccess();
+      onData(profile);
+    },
+    (err) => {
       if (onError) onError(err);
-    });
-
-  return () => {
-    active = false;
-    if (unsub) unsub();
-  };
-}
-
-async function allocateNextUserIdInFirestore(prefix: string, uid: string): Promise<string> {
-  if (!db) throw new Error('Firestore not initialized.');
-  const cleanPrefix = prefix.trim().toUpperCase() || getCurrentUserIdPrefix();
-  const seqKey = `USER_ID_${cleanPrefix}`;
-  const seqRef = doc(db, SEQUENCES_COLLECTION, seqKey);
-
-  let observedMax = 0;
-  try {
-    const snap = await getDocsFromServer(collection(db, USERS_COLLECTION));
-    for (const d of snap.docs) {
-      const data = d.data() as Record<string, unknown>;
-      const candidate = normalizeUserId(String(data.userId || d.id));
-      if (candidate.startsWith(cleanPrefix)) {
-        const suffix = candidate.slice(cleanPrefix.length);
-        if (/^\d+$/.test(suffix)) {
-          observedMax = Math.max(observedMax, Number(suffix));
-        }
-      }
-    }
-  } catch {
-    // Fall back to sequence floor
-  }
-
-  for (let attempt = 0; attempt < 25; attempt += 1) {
-    const seqNumber = await runTransaction(db, async (tx) => {
-      const seqSnap = await tx.get(seqRef);
-      if (!seqSnap.exists()) {
-        const nextVal = Math.max(1, observedMax + 1);
-        tx.set(seqRef, {
-          seqKey,
-          currentValue: nextVal,
-          updatedByUid: uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        return nextVal;
-      }
-      const raw = seqSnap.data() as Record<string, unknown>;
-      const existingVal = Math.max(
-        0,
-        Math.floor(typeof raw.currentValue === 'number' ? raw.currentValue : 0)
-      );
-      const nextVal = Math.max(existingVal + 1, observedMax + 1);
-      tx.update(seqRef, {
-        currentValue: nextVal,
-        updatedByUid: uid,
-        updatedAt: serverTimestamp(),
-      });
-      return nextVal;
-    });
-
-    const candidateId = `${cleanPrefix}${String(seqNumber).padStart(4, '0')}`;
-    const existingById = await getDocsFromServer(
-      query(collection(db, USERS_COLLECTION), where('userId', '==', candidateId))
-    );
-    if (existingById.empty) {
-      return candidateId;
-    }
-    observedMax = Math.max(observedMax, seqNumber);
-  }
-
-  throw new Error('Unable to allocate unique User ID in Firestore after retries.');
+    },
+    { pollIntervalMs: 30_000, immediate: false }
+  );
 }
 
 export interface CreateUserFirestoreInput {
@@ -533,12 +264,13 @@ export interface CreateUserFirestoreInput {
 }
 
 /**
- * Provisions a real Firebase Email/Password Auth user (without disturbing the Admin's session)
- * and stores their profile at `users/{uid}` and private PII at `users/{uid}/private/info`.
+ * Provisions a new user account via authenticated backend API (`POST /api/users`)
+ * and mirrors the Email/Password credential to Firebase Auth when configured.
  */
 export async function createUserInFirestore(
   input: CreateUserFirestoreInput
 ): Promise<UserProfile> {
+  assertAuthenticatedApiSession('create user account');
   const fullName = String(input.fullName || '').trim();
   if (fullName.length < 2) {
     throw new Error('Full legal name must be at least 2 characters.');
@@ -559,8 +291,6 @@ export async function createUserInFirestore(
   }
 
   const cleanAadhaar = String(input.aadhaarNumber || '').replace(/\D/g, '');
-  let aadhaarMasked: string | undefined;
-  let hasAadhaar = false;
   if (cleanAadhaar.length > 0) {
     if (cleanAadhaar.length !== 12) {
       throw new Error('Aadhaar number must be exactly 12 digits if provided.');
@@ -568,8 +298,6 @@ export async function createUserInFirestore(
     if (!input.aadhaarConsent) {
       throw new Error('Confirm informed user consent before storing masked Aadhaar.');
     }
-    aadhaarMasked = `XXXX XXXX ${cleanAadhaar.slice(-4)}`;
-    hasAadhaar = true;
   }
 
   if (!input.useStandardDefaultPassword) {
@@ -584,145 +312,124 @@ export async function createUserInFirestore(
     }
   }
 
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('Cloud database (Firestore) is not initialized.');
+  const res = await securityRequest<{
+    user?: UserProfile;
+    registrationRequest?: {
+      requestId: string;
+      applicantName: string;
+      requestedRole: RoleName;
+      mobile: string;
+      email?: string;
+      address: string;
+      designation?: string;
+      departmentCode?: string;
+      joiningDate?: string;
+      createdAt?: string;
+    };
+    requiresApproval?: boolean;
+  }>('/api/users', {
+    method: 'POST',
+    body: JSON.stringify({
+      fullName,
+      role: input.role,
+      mobile: normalizedMobile,
+      email: cleanEmailInput,
+      address,
+      branch: (input.branch || 'Main Service Center').trim(),
+      designation: (input.designation || 'CSC Counter Executive').trim(),
+      departmentCode: (input.departmentCode || 'DEPT-CSC').trim(),
+      joiningDate: (input.joiningDate || new Date().toISOString().slice(0, 10)).trim(),
+      emergencyContact: input.emergencyContact?.trim()
+        ? normalizeIndianMobile(input.emergencyContact)
+        : undefined,
+      useStandardDefaultPassword: input.useStandardDefaultPassword,
+      ...(input.useStandardDefaultPassword
+        ? {}
+        : {
+            password: String(input.password || '').trim(),
+            confirmPassword: String(input.confirmPassword || '').trim(),
+          }),
+      ...(cleanAadhaar
+        ? {
+            aadhaarNumber: cleanAadhaar,
+            aadhaarConsent: Boolean(input.aadhaarConsent),
+          }
+        : {}),
+    }),
+  });
 
-    const existingSnap = await getDocsFromServer(collection(db, USERS_COLLECTION));
-    for (const d of existingSnap.docs) {
-      const existingData = d.data() as Record<string, unknown>;
-      const existingDigits = String(existingData.mobile || '').replace(/\D/g, '').slice(-10);
-      if (existingDigits && existingDigits === mobileDigits && existingData.status !== 'DEACTIVATED') {
-        throw new Error(
-          `Mobile number ${normalizedMobile} is already registered to User ID ${existingData.userId || d.id}.`
-        );
-      }
-      const existingEmail = String(existingData.email || '').trim().toLowerCase();
-      if (existingEmail && existingEmail === cleanEmailInput && existingData.status !== 'DEACTIVATED') {
-        throw new Error(
-          `Email ${cleanEmailInput} is already registered to User ID ${existingData.userId || d.id}.`
-        );
-      }
-    }
+  emitApiSyncTopic(API_SYNC_TOPICS.users);
 
-    const prefix = getCurrentUserIdPrefix();
-    const userId = await allocateNextUserIdInFirestore(prefix, authUser.uid);
-    const effectivePassword = input.useStandardDefaultPassword
-      ? buildStandardDefaultPassword(userId, normalizedMobile)
-      : String(input.password || '').trim();
+  if (res.data?.requiresApproval && res.data.registrationRequest) {
+    const reqRec = res.data.registrationRequest;
+    return normalizeServerUserProfile({
+      userId: reqRec.requestId,
+      fullName: reqRec.applicantName,
+      role: reqRec.requestedRole || 'STAFF',
+      mobile: reqRec.mobile,
+      email: reqRec.email || cleanEmailInput,
+      address: reqRec.address,
+      designation: reqRec.designation,
+      departmentCode: reqRec.departmentCode,
+      joiningDate: reqRec.joiningDate,
+      status: 'PENDING',
+      createdAt: reqRec.createdAt || new Date().toISOString(),
+    });
+  }
 
-    const provisioned = await provisionFirebaseEmailUserWithoutSwitchingSession(
+  if (!res.data?.user) {
+    throw new Error('Backend did not return the created user profile.');
+  }
+
+  const createdUser = normalizeServerUserProfile(res.data.user);
+  const effectivePassword = input.useStandardDefaultPassword
+    ? buildStandardDefaultPassword(createdUser.userId, normalizedMobile)
+    : String(input.password || '').trim();
+
+  if (isFirebaseConfigured() && effectivePassword) {
+    await provisionFirebaseEmailUserWithoutSwitchingSession(
       cleanEmailInput,
       effectivePassword,
       fullName
-    );
+    ).catch((err) => {
+      console.warn(
+        '[usersFirestore] Non-fatal Firebase Auth secondary provision notice:',
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  }
 
-    const nowIso = new Date().toISOString();
-    const cleanEmergency = input.emergencyContact?.trim()
-      ? normalizeIndianMobile(input.emergencyContact)
-      : undefined;
-
-    const docRef = doc(db, USERS_COLLECTION, provisioned.uid);
-    const privRef = doc(db, USERS_COLLECTION, provisioned.uid, 'private', 'info');
-    const payload = sanitizeFirestoreUserMetadata(
-      stripUndefined({
-        uid: provisioned.uid,
-        userId,
-        fullName: fullName.slice(0, 120),
-        role: input.role,
-        status: 'ACTIVE',
-        branch: (input.branch || 'Main Service Center').trim().slice(0, 120),
-        designation: (input.designation || 'CSC Counter Executive').trim().slice(0, 120),
-        departmentCode: (input.departmentCode || 'DEPT-CSC').trim().slice(0, 40),
-        joiningDate: (input.joiningDate || nowIso.slice(0, 10)).trim().slice(0, 32),
-        mobile: normalizedMobile.slice(0, 32),
-        email: cleanEmailInput.slice(0, 160),
-        address: address.slice(0, 300),
-        emergencyContact: cleanEmergency ? cleanEmergency.slice(0, 32) : undefined,
-        aadhaarMasked,
-        hasAadhaar,
-        isMasterAdmin: false,
-        isFirstLogin: false,
-        passwordChanged: true,
-        mustChangePassword: false,
-        passwordChangedAt: nowIso,
-        mobileVerified: true,
-        emailVerified: false,
-        isLocked: false,
-        failedLoginAttempts: 0,
-        createdBy: normalizeUserId(input.actorUserId) || 'MC2627110001',
-        createdByUid: authUser.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-
-    try {
-      await setDoc(docRef, payload);
-      await setDoc(
-        privRef,
-        sanitizeFirestoreUserMetadata({
-          uid: provisioned.uid,
-          email: cleanEmailInput.slice(0, 160),
-          mobile: normalizedMobile.slice(0, 32),
-          address: address.slice(0, 300),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      ).catch((err) => {
-        console.warn('[usersFirestore] Private info sync warning:', err instanceof Error ? err.message : String(err));
-      });
-
-      cacheClientUserDirectoryEntry({
-        userId,
-        uid: provisioned.uid,
-        email: cleanEmailInput,
-        fullName,
-        role: input.role,
-        maskedMobile: normalizedMobile,
-        updatedAt: nowIso,
-      });
-
-      const verified = await getDocFromServer(docRef);
-      if (!verified.exists()) {
-        throw new Error(`User ${userId} write could not be verified on Firestore server.`);
-      }
-      return mapFirestoreUserDocToProfile(verified.id, verified.data() as Record<string, unknown>);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `${USERS_COLLECTION}/${provisioned.uid}`);
-    }
+  cacheClientUserDirectoryEntry({
+    userId: createdUser.userId,
+    uid: createdUser.firebaseUid || createdUser.userId,
+    email: createdUser.email || cleanEmailInput,
+    fullName: createdUser.fullName,
+    role: createdUser.role,
+    maskedMobile: createdUser.mobile || normalizedMobile,
+    updatedAt: new Date().toISOString(),
   });
+
+  return createdUser;
 }
 
 export async function updateUserStatusInFirestore(
   userId: string,
   nextStatus: AccountStatus
 ): Promise<UserProfile> {
+  assertAuthenticatedApiSession('update user status');
   const cleanId = normalizeUserId(userId);
   if (cleanId === 'MC2627110001' && nextStatus !== 'ACTIVE') {
     throw new Error('Master Admin account MC2627110001 cannot be suspended or deactivated.');
   }
-  return runStrictCloudWriteWithRetry(async () => {
-    if (!db) throw new Error('Firestore not initialized.');
-    const resolved = await resolveUserDocRefByKey(cleanId);
-    if (!resolved) {
-      throw new Error(`User ${cleanId} not found in Firestore.`);
+  const res = await securityRequest<UserProfile>(
+    `/api/users/${encodeURIComponent(cleanId)}/status`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus }),
     }
-    try {
-      const existing = resolved.snap.data() as Record<string, unknown>;
-      if (existing.isMasterAdmin && nextStatus !== 'ACTIVE') {
-        throw new Error('Protected Master Admin account cannot be suspended or deactivated.');
-      }
-      await updateDoc(resolved.ref, {
-        status: nextStatus,
-        isLocked: nextStatus === 'SUSPENDED',
-        updatedAt: serverTimestamp(),
-      });
-      const verified = await getDocFromServer(resolved.ref);
-      return mapFirestoreUserDocToProfile(verified.id, verified.data() as Record<string, unknown>);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${USERS_COLLECTION}/${resolved.snap.id}`);
-    }
-  });
+  );
+  emitApiSyncTopic(API_SYNC_TOPICS.users);
+  return normalizeServerUserProfile(res.data);
 }
 
 export async function updateUserProfileInFirestore(
@@ -735,52 +442,48 @@ export async function updateUserProfileInFirestore(
     emergencyContact?: string;
   }
 ): Promise<UserProfile> {
+  assertAuthenticatedApiSession('update user profile');
   const cleanId = normalizeUserId(userId);
-  return runStrictCloudWriteWithRetry(async () => {
-    if (!db) throw new Error('Firestore not initialized.');
-    const resolved = await resolveUserDocRefByKey(cleanId);
-    if (!resolved) {
-      throw new Error(`User ${cleanId} not found in Firestore.`);
+  const payload: Record<string, unknown> = {};
+  if (updates.fullName !== undefined && updates.fullName.trim()) {
+    payload.fullName = updates.fullName.trim().slice(0, 120);
+  }
+  if (updates.email !== undefined) {
+    payload.email = updates.email.trim().slice(0, 160);
+  }
+  if (updates.address !== undefined) {
+    payload.address = updates.address.trim().slice(0, 300);
+  }
+  if (updates.designation !== undefined) {
+    payload.designation = updates.designation.trim().slice(0, 120);
+  }
+  if (updates.emergencyContact !== undefined) {
+    payload.emergencyContact = updates.emergencyContact.trim()
+      ? normalizeIndianMobile(updates.emergencyContact).slice(0, 32)
+      : '';
+  }
+
+  const res = await securityRequest<UserProfile>(
+    `/api/users/${encodeURIComponent(cleanId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }
-    try {
-      const patch: Record<string, unknown> = {
-        updatedAt: serverTimestamp(),
-      };
-      if (updates.fullName !== undefined && updates.fullName.trim()) {
-        patch.fullName = updates.fullName.trim().slice(0, 120);
-      }
-      if (updates.email !== undefined) {
-        patch.email = updates.email.trim().slice(0, 160);
-      }
-      if (updates.address !== undefined) {
-        patch.address = updates.address.trim().slice(0, 300);
-      }
-      if (updates.designation !== undefined) {
-        patch.designation = updates.designation.trim().slice(0, 120);
-      }
-      if (updates.emergencyContact !== undefined) {
-        patch.emergencyContact = updates.emergencyContact.trim()
-          ? normalizeIndianMobile(updates.emergencyContact).slice(0, 32)
-          : '';
-      }
-      await updateDoc(resolved.ref, sanitizeFirestoreUserMetadata(patch));
-      const verified = await getDocFromServer(resolved.ref);
-      return mapFirestoreUserDocToProfile(verified.id, verified.data() as Record<string, unknown>);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${USERS_COLLECTION}/${resolved.snap.id}`);
-    }
-  });
+  );
+  emitApiSyncTopic(API_SYNC_TOPICS.users);
+  return normalizeServerUserProfile(res.data);
 }
 
 /**
  * Updates the currently signed-in user's real Firebase Auth password via reauthentication
- * and clears first-login/migration flags in Firestore.
+ * and persists the updated password hash + session rotation through `/api/users/:id/change-password`.
  */
 export async function changeUserPasswordInFirestore(
   userId: string,
   currentPassword: string,
   newPassword: string
 ): Promise<UserProfile> {
+  assertAuthenticatedApiSession('change account password');
   const cleanId = normalizeUserId(userId);
   const policyErr = validateStrongPassword(newPassword);
   if (policyErr) throw new Error(policyErr);
@@ -788,40 +491,54 @@ export async function changeUserPasswordInFirestore(
     throw new Error('New password must be different from your current password.');
   }
 
-  return runStrictCloudWriteWithRetry(async (fbUser) => {
-    if (!db) throw new Error('Firestore not initialized.');
-    const resolved = await resolveUserDocRefByKey(fbUser.uid) || (await resolveUserDocRefByKey(cleanId));
-    if (!resolved) {
-      throw new Error(`User ${cleanId} not found in Firestore.`);
-    }
-    const raw = resolved.snap.data() as Record<string, unknown>;
-    const syncRes = await syncFirstLoginOrProfileFirebasePassword({
-      userId: String(raw.userId || cleanId),
+  let fbEmail: string | null = null;
+  try {
+    const meRes = await securityRequest<{ user?: UserProfile }>('/api/auth/me');
+    fbEmail = meRes.data?.user?.email || null;
+  } catch {
+    fbEmail = null;
+  }
+
+  const syncRes = await syncFirstLoginOrProfileFirebasePassword({
+    userId: cleanId,
+    currentPassword,
+    newPassword,
+    profileEmail: fbEmail || auth?.currentUser?.email || null,
+    hasLinkedFirebaseAccount: Boolean(auth?.currentUser),
+  });
+  if (syncRes.status !== 'SYNCED' && isFirebaseConfigured() && auth?.currentUser) {
+    throw new Error('Current password could not be verified with Firebase Authentication.');
+  }
+
+  const res = await securityRequest<{
+    user: UserProfile;
+    accessToken?: string;
+    csrfToken?: string;
+  }>(`/api/users/${encodeURIComponent(cleanId)}/change-password`, {
+    method: 'POST',
+    body: JSON.stringify({
       currentPassword,
       newPassword,
-      displayName: String(raw.fullName || ''),
-      profileEmail: typeof raw.email === 'string' ? raw.email : fbUser.email,
-      hasLinkedFirebaseAccount: true,
-    });
-    if (syncRes.status !== 'SYNCED') {
-      throw new Error('Current password could not be verified with Firebase Authentication.');
-    }
-
-    const nowIso = new Date().toISOString();
-    await updateDoc(resolved.ref, {
-      mustChangePassword: false,
-      isFirstLogin: false,
-      passwordChanged: true,
-      passwordChangedAt: nowIso,
-      updatedAt: serverTimestamp(),
-    });
-    const verified = await getDocFromServer(resolved.ref);
-    return mapFirestoreUserDocToProfile(verified.id, verified.data() as Record<string, unknown>);
+      confirmPassword: newPassword,
+      firebaseIdToken: syncRes.firebaseIdToken,
+      firebaseAuthSyncStatus: syncRes.status,
+    }),
   });
+
+  if (res.data?.accessToken) {
+    setAuthToken(res.data.accessToken);
+  }
+  if (res.data?.csrfToken) {
+    setCsrfToken(res.data.csrfToken);
+  }
+
+  emitApiSyncTopic(API_SYNC_TOPICS.users);
+  return normalizeServerUserProfile(res.data.user);
 }
 
 /**
- * Sends a Firebase password reset email for another team user (or updates first-login flags cleanly).
+ * Backend-authorized Admin password update (`POST /api/users/:id/set-password`)
+ * paired with Firebase password reset email dispatch when the target has a real email.
  */
 export async function adminSetUserPasswordInFirestore(
   userId: string,
@@ -831,38 +548,39 @@ export async function adminSetUserPasswordInFirestore(
     requireChangeOnNextLogin?: boolean;
   }
 ): Promise<UserProfile> {
+  assertAuthenticatedApiSession('set user password');
   const cleanId = normalizeUserId(userId);
-  return runStrictCloudWriteWithRetry(async (fbUser) => {
-    if (!db) throw new Error('Firestore not initialized.');
-    const resolved = await resolveUserDocRefByKey(cleanId);
-    if (!resolved) {
-      throw new Error(`User ${cleanId} not found in Firestore.`);
-    }
-    const raw = resolved.snap.data() as Record<string, unknown>;
-    const targetEmail = String(raw.email || '').trim().toLowerCase();
-    const isSelf = fbUser.uid === resolved.snap.id || fbUser.uid === raw.uid;
+  if (!opts.useStandardDefaultPassword && opts.newPassword) {
+    const policyErr = validateStrongPassword(opts.newPassword.trim());
+    if (policyErr) throw new Error(policyErr);
+  }
 
-    if (isSelf && opts.newPassword && !opts.useStandardDefaultPassword) {
-      const policyErr = validateStrongPassword(opts.newPassword.trim());
-      if (policyErr) throw new Error(policyErr);
+  const res = await securityRequest<{ user: UserProfile }>(
+    `/api/users/${encodeURIComponent(cleanId)}/set-password`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        useStandardDefaultPassword: Boolean(opts.useStandardDefaultPassword),
+        newPassword: opts.newPassword?.trim(),
+        confirmPassword: opts.newPassword?.trim(),
+        requireChangeOnNextLogin: Boolean(opts.requireChangeOnNextLogin),
+      }),
     }
+  );
 
-    if (targetEmail && isEmailIdentifier(targetEmail) && !targetEmail.endsWith('.local')) {
-      await sendFirebasePasswordResetLink(targetEmail);
-    }
+  const updated = normalizeServerUserProfile(res.data.user);
+  const targetEmail = String(updated.email || '').trim().toLowerCase();
+  if (
+    isFirebaseConfigured() &&
+    targetEmail &&
+    isEmailIdentifier(targetEmail) &&
+    !targetEmail.endsWith('.local')
+  ) {
+    await sendFirebasePasswordResetLink(targetEmail);
+  }
 
-    const nowIso = new Date().toISOString();
-    const forceNext = Boolean(opts.requireChangeOnNextLogin && !opts.useStandardDefaultPassword);
-    await updateDoc(resolved.ref, {
-      mustChangePassword: forceNext,
-      isFirstLogin: forceNext,
-      passwordChanged: !forceNext,
-      passwordChangedAt: nowIso,
-      updatedAt: serverTimestamp(),
-    });
-    const verified = await getDocFromServer(resolved.ref);
-    return mapFirestoreUserDocToProfile(verified.id, verified.data() as Record<string, unknown>);
-  });
+  emitApiSyncTopic(API_SYNC_TOPICS.users);
+  return updated;
 }
 
 export interface VerifiedFirestoreLoginResult {
@@ -905,8 +623,8 @@ function resolveLoginEmailFromIdentifier(identifierInput: string): string {
 }
 
 /**
- * Real Firebase Email/Password authentication with persistent browserLocalPersistence
- * and strict verification against Firestore `users/{uid}`.
+ * Real Firebase Email/Password authentication with browserLocalPersistence
+ * bridged directly to server-authoritative Express session (`/api/auth/firebase-session`).
  */
 export async function verifyUserCredentialsInFirestore(
   identifierInput: string,
@@ -917,8 +635,8 @@ export async function verifyUserCredentialsInFirestore(
   if (!password) {
     throw new FirestoreAuthError('Enter your password.', 'invalid-password');
   }
-  if (!db || !isFirebaseConfigured()) {
-    throw new FirestoreAuthError('Cloud Firestore is unavailable.', 'unavailable');
+  if (!isFirebaseConfigured()) {
+    throw new FirestoreAuthError('Firebase Authentication is unavailable.', 'unavailable');
   }
 
   await ensureBrowserLocalPersistence();
@@ -927,131 +645,10 @@ export async function verifyUserCredentialsInFirestore(
   const { user: fbUser } = await signInFirebaseWithEmailPassword(resolvedEmail, password);
   if (!fbUser || fbUser.isAnonymous) {
     await signOutFirebase().catch(() => {});
-    throw new FirestoreAuthError('Anonymous authentication is strictly prohibited.', 'auth/operation-not-allowed');
-  }
-
-  const canonicalLoginCandidate = resolveCanonicalCoreProfile(fbUser.uid, fbUser.email, identifierInput);
-  if (canonicalLoginCandidate && fbUser.emailVerified) {
-    await ensureFirestoreUserProfile(fbUser);
-  }
-
-  const resolvedDoc =
-    (await resolveUserDocRefByKey(fbUser.uid)) ||
-    (canonicalLoginCandidate
-      ? await resolveUserDocRefByKey(canonicalLoginCandidate.userId).catch((err) => {
-          console.warn('[usersFirestore] Canonical profile lookup warning:', err instanceof Error ? err.message : String(err));
-          return null;
-        })
-      : null);
-
-  let profile: UserProfile;
-  let userRef: DocumentReference<DocumentData> | null = null;
-  if (resolvedDoc) {
-    const raw = resolvedDoc.snap.data() as Record<string, unknown>;
-    const status = String(raw.status || 'PENDING').toUpperCase();
-    if (status === 'SUSPENDED' || raw.isLocked === true) {
-      await signOutFirebase().catch(() => {});
-      throw new FirestoreAuthError(
-        `Account ${raw.userId || fbUser.email} is currently suspended. Contact Master Admin.`,
-        'account-suspended'
-      );
-    }
-    if (status === 'DEACTIVATED' || status === 'REJECTED') {
-      await signOutFirebase().catch(() => {});
-      throw new FirestoreAuthError(
-        `Account ${raw.userId || fbUser.email} is ${status.toLowerCase()} and cannot sign in.`,
-        'account-disabled'
-      );
-    }
-    if (status !== 'ACTIVE') {
-      await signOutFirebase().catch(() => {});
-      throw new FirestoreAuthError(
-        `Account ${raw.userId || fbUser.email} is awaiting Administrator approval.`,
-        'account-pending'
-      );
-    }
-    profile = mapFirestoreUserDocToProfile(resolvedDoc.snap.id, raw);
-    userRef = resolvedDoc.ref;
-  } else if (canonicalLoginCandidate) {
-    if (!fbUser.emailVerified) {
-      await signOutFirebase().catch(() => {});
-      throw new FirestoreAuthError(
-        'Verify your email address before initial core account bootstrap.',
-        'email-verification-required'
-      );
-    }
-    profile = mapFirestoreUserDocToProfile(fbUser.uid, {
-      uid: fbUser.uid,
-      userId: canonicalLoginCandidate.userId,
-      fullName: canonicalLoginCandidate.fullName,
-      role: canonicalLoginCandidate.role,
-      status: 'ACTIVE',
-      branch: canonicalLoginCandidate.branch,
-      email: canonicalLoginCandidate.email,
-      mobile: canonicalLoginCandidate.mobile,
-      address: canonicalLoginCandidate.address,
-      isMasterAdmin: Boolean(canonicalLoginCandidate.isMasterAdmin),
-      emailVerified: true,
-      mobileVerified: true,
-      passwordChanged: true,
-      createdAt: new Date().toISOString(),
-    });
-  } else {
-    await signOutFirebase().catch(() => {});
     throw new FirestoreAuthError(
-      'Your account has not been provisioned by an Administrator yet.',
-      'account-not-provisioned'
+      'Anonymous authentication is strictly prohibited.',
+      'auth/operation-not-allowed'
     );
-  }
-
-  profile.firebaseUid = fbUser.uid;
-  profile.email = fbUser.email || profile.email || resolvedEmail;
-  profile.emailVerified = Boolean(fbUser.emailVerified);
-
-  cacheClientUserDirectoryEntry({
-    userId: profile.userId,
-    uid: fbUser.uid,
-    email: profile.email,
-    fullName: profile.fullName,
-    role: profile.role,
-    maskedMobile: profile.mobile,
-    updatedAt: new Date().toISOString(),
-  });
-
-  const ttlMs = rememberMe ? 4 * 60 * 60 * 1000 : 2 * 60 * 60 * 1000;
-  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
-  const sessionId = `SESS_${fbUser.uid.slice(0, 12)}_${Date.now().toString(36)}`;
-  await setDoc(doc(db, SESSIONS_COLLECTION, sessionId), {
-    sessionId,
-    uid: fbUser.uid,
-    userId: profile.userId,
-    role: profile.role,
-    status: 'ACTIVE',
-    rememberMe: Boolean(rememberMe),
-    expiresAt,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  }).catch((err) => {
-    console.warn('[usersFirestore] Session audit doc write warning:', err instanceof Error ? err.message : String(err));
-  });
-  setStoredSessionId(sessionId, rememberMe);
-
-  if (userRef) {
-    await updateDoc(
-      userRef,
-      profile.role === 'ADMIN'
-        ? {
-            lastLoginAt: new Date().toISOString(),
-            emailVerified: Boolean(fbUser.emailVerified),
-            updatedAt: serverTimestamp(),
-          }
-        : {
-            lastLoginAt: new Date().toISOString(),
-            updatedAt: serverTimestamp(),
-          }
-    ).catch((err) => {
-      console.warn('[usersFirestore] lastLoginAt update warning:', err instanceof Error ? err.message : String(err));
-    });
   }
 
   let bridged;
@@ -1059,35 +656,36 @@ export async function verifyUserCredentialsInFirestore(
     bridged = await exchangeFirebaseIdTokenForExpressSession({
       firebaseUser: fbUser,
       rememberMe: Boolean(rememberMe),
+      forceRefresh: true,
     });
   } catch (bridgeErr) {
-    setStoredSessionId(null);
     setAuthToken(null);
     setCsrfToken(null);
     clearActiveCloudUserContext();
-    await updateDoc(doc(db, SESSIONS_COLLECTION, sessionId), {
-      status: 'REVOKED',
-      updatedAt: serverTimestamp(),
-    }).catch((err) => {
-      console.warn('[usersFirestore] Session revoke warning:', err instanceof Error ? err.message : String(err));
-    });
-    await signOutFirebase().catch((err) => {
-      console.warn('[usersFirestore] Firebase signout cleanup warning:', err instanceof Error ? err.message : String(err));
-    });
+    await signOutFirebase().catch(() => {});
     throw bridgeErr;
   }
 
   const mergedUser: UserProfile = {
-    ...profile,
-    ...bridged.user,
+    ...normalizeServerUserProfile(bridged.user),
     firebaseUid: fbUser.uid,
-    email: bridged.user.email || profile.email,
+    email: bridged.user.email || fbUser.email || resolvedEmail,
     emailVerified: Boolean(fbUser.emailVerified),
     permissions:
       Object.keys(bridged.permissions || {}).length > 0
         ? bridged.permissions
-        : buildPermissionsForRole(bridged.user.role || profile.role),
+        : buildPermissionsForRole(bridged.user.role),
   };
+
+  cacheClientUserDirectoryEntry({
+    userId: mergedUser.userId,
+    uid: fbUser.uid,
+    email: mergedUser.email,
+    fullName: mergedUser.fullName,
+    role: mergedUser.role,
+    maskedMobile: mergedUser.mobile,
+    updatedAt: new Date().toISOString(),
+  });
 
   setActiveCloudUserContext({
     role: mergedUser.role,
@@ -1101,114 +699,33 @@ export async function verifyUserCredentialsInFirestore(
     permissions: mergedUser.permissions ?? buildPermissionsForRole(mergedUser.role),
     accessToken: bridged.accessToken,
     csrfToken: bridged.csrfToken,
-    session: {
-      id: bridged.session.id || sessionId,
-      rememberMe: bridged.session.rememberMe,
-      expiresAt: bridged.session.expiresAt || expiresAt,
-    },
+    session: bridged.session,
   };
 }
 
 /**
- * Automatically restores the authenticated Email/Password Firebase Auth session via
- * `browserLocalPersistence`, loads the user's Firestore profile, and bridges into Express.
+ * Restores an authenticated Email/Password Firebase Auth session via
+ * `browserLocalPersistence` and bridges it into the authoritative Express session.
  */
 export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestoreLoginResult | null> {
-  if (!db || !isFirebaseConfigured()) {
+  if (!isFirebaseConfigured()) {
     return null;
   }
 
   await ensureBrowserLocalPersistence();
   const fbUser = await waitForFirebaseAuthReady();
   if (!fbUser || fbUser.isAnonymous) {
-    setStoredSessionId(null);
     setAuthToken(null);
     setCsrfToken(null);
     return null;
   }
-
-  const existingSessId = getStoredSessionId();
-  let existingRememberMe = true;
-  if (existingSessId) {
-    const sessSnap = await getDocFromServer(doc(db, SESSIONS_COLLECTION, existingSessId)).catch(
-      (err) => {
-        console.warn('[usersFirestore] Session status lookup warning:', err instanceof Error ? err.message : String(err));
-        return null;
-      }
-    );
-    if (sessSnap?.exists()) {
-      const sessData = sessSnap.data() as Record<string, unknown>;
-      const expiryMs =
-        typeof sessData.expiresAt === 'string' ? Date.parse(sessData.expiresAt) : Number.NaN;
-      const isExpired = Number.isFinite(expiryMs) && Date.now() >= expiryMs;
-      const uidMismatch = typeof sessData.uid === 'string' && sessData.uid !== fbUser.uid;
-      if (sessData.status === 'REVOKED' || isExpired || uidMismatch) {
-        setStoredSessionId(null);
-        setAuthToken(null);
-        setCsrfToken(null);
-        await signOutFirebase().catch((err) => {
-          console.warn('[usersFirestore] Session cleanup signout warning:', err instanceof Error ? err.message : String(err));
-        });
-        return null;
-      }
-      if (typeof sessData.rememberMe === 'boolean') {
-        existingRememberMe = sessData.rememberMe;
-      }
-    }
-  }
-
-  const canonicalRestoreCandidate = resolveCanonicalCoreProfile(fbUser.uid, fbUser.email, null);
-  if (canonicalRestoreCandidate && fbUser.emailVerified) {
-    await ensureFirestoreUserProfile(fbUser);
-  }
-  const resolvedDoc =
-    (await resolveUserDocRefByKey(fbUser.uid)) ||
-    (canonicalRestoreCandidate
-      ? await resolveUserDocRefByKey(canonicalRestoreCandidate.userId).catch((err) => {
-          console.warn('[usersFirestore] Restore profile fallback lookup warning:', err instanceof Error ? err.message : String(err));
-          return null;
-        })
-      : null);
-
-  let profile: UserProfile;
-  if (resolvedDoc) {
-    const userData = resolvedDoc.snap.data() as Record<string, unknown>;
-    if (String(userData.status || 'PENDING').toUpperCase() !== 'ACTIVE' || userData.isLocked) {
-      setStoredSessionId(null);
-      setAuthToken(null);
-      setCsrfToken(null);
-      clearActiveCloudUserContext();
-      await signOutFirebase().catch(() => {});
-      return null;
-    }
-    profile = mapFirestoreUserDocToProfile(resolvedDoc.snap.id, userData);
-  } else if (canonicalRestoreCandidate && fbUser.emailVerified) {
-    profile = mapFirestoreUserDocToProfile(fbUser.uid, {
-      ...canonicalRestoreCandidate,
-      uid: fbUser.uid,
-      status: 'ACTIVE',
-      mobileVerified: true,
-      emailVerified: true,
-      createdAt: new Date().toISOString(),
-    });
-  } else {
-    setStoredSessionId(null);
-    setAuthToken(null);
-    setCsrfToken(null);
-    clearActiveCloudUserContext();
-    await signOutFirebase().catch(() => {});
-    return null;
-  }
-
-  profile.firebaseUid = fbUser.uid;
-  profile.email = fbUser.email || profile.email;
-  profile.emailVerified = Boolean(fbUser.emailVerified);
 
   let bridged;
   try {
     bridged = await exchangeFirebaseIdTokenForExpressSession({
       firebaseUser: fbUser,
-      rememberMe: existingRememberMe,
+      rememberMe: true,
+      forceRefresh: false,
     });
   } catch (bridgeErr) {
     setAuthToken(null);
@@ -1218,54 +735,33 @@ export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestore
       bridgeErr instanceof FirebaseSessionBridgeError &&
       (bridgeErr.status === 401 || bridgeErr.status === 403 || bridgeErr.code === 'unauthenticated')
     ) {
-      setStoredSessionId(null);
       await signOutFirebase().catch(() => {});
     }
     throw bridgeErr;
   }
 
-  if (profile.email) {
-    cacheClientUserDirectoryEntry({
-      userId: profile.userId,
-      uid: fbUser.uid,
-      email: profile.email,
-      fullName: profile.fullName,
-      role: profile.role,
-      maskedMobile: profile.mobile,
-      updatedAt: new Date().toISOString(),
-    });
-  }
-
-  const sessionId = existingSessId || `SESS_${fbUser.uid.slice(0, 12)}_${Date.now().toString(36)}`;
-  const expiresAt = bridged.session.expiresAt || new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
-  if (!existingSessId) {
-    await setDoc(doc(db, SESSIONS_COLLECTION, sessionId), {
-      sessionId,
-      uid: fbUser.uid,
-      userId: profile.userId,
-      role: profile.role,
-      status: 'ACTIVE',
-      rememberMe: existingRememberMe,
-      expiresAt,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }).catch((err) => {
-      console.warn('[usersFirestore] Restore session write warning:', err instanceof Error ? err.message : String(err));
-    });
-    setStoredSessionId(sessionId, existingRememberMe);
-  }
-
   const mergedUser: UserProfile = {
-    ...profile,
-    ...bridged.user,
+    ...normalizeServerUserProfile(bridged.user),
     firebaseUid: fbUser.uid,
-    email: bridged.user.email || profile.email,
+    email: bridged.user.email || fbUser.email || '',
     emailVerified: Boolean(fbUser.emailVerified),
     permissions:
       Object.keys(bridged.permissions || {}).length > 0
         ? bridged.permissions
-        : buildPermissionsForRole(bridged.user.role || profile.role),
+        : buildPermissionsForRole(bridged.user.role),
   };
+
+  if (mergedUser.email) {
+    cacheClientUserDirectoryEntry({
+      userId: mergedUser.userId,
+      uid: fbUser.uid,
+      email: mergedUser.email,
+      fullName: mergedUser.fullName,
+      role: mergedUser.role,
+      maskedMobile: mergedUser.mobile,
+      updatedAt: new Date().toISOString(),
+    });
+  }
 
   setActiveCloudUserContext({
     role: mergedUser.role,
@@ -1279,27 +775,15 @@ export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestore
     permissions: mergedUser.permissions ?? buildPermissionsForRole(mergedUser.role),
     accessToken: bridged.accessToken,
     csrfToken: bridged.csrfToken,
-    session: {
-      id: bridged.session.id || sessionId,
-      rememberMe: bridged.session.rememberMe,
-      expiresAt,
-    },
+    session: bridged.session,
   };
 }
 
 export async function revokeActiveFirestoreSession(): Promise<void> {
-  const sessionId = getStoredSessionId();
-  if (sessionId && db && isFirebaseConfigured() && auth?.currentUser && !auth.currentUser.isAnonymous) {
-    try {
-      await updateDoc(doc(db, SESSIONS_COLLECTION, sessionId), {
-        status: 'REVOKED',
-        updatedAt: serverTimestamp(),
-      });
-    } catch {
-      // Non-blocking session cleanup
-    }
-  }
-  setStoredSessionId(null);
+  await securityRequest('/api/auth/logout', {
+    method: 'POST',
+    suppressNetworkErrorLog: true,
+  }).catch(() => {});
   setAuthToken(null);
   setCsrfToken(null);
   clearActiveCloudUserContext();

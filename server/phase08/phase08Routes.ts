@@ -8,7 +8,7 @@ import {
 } from '../securityStore.js';
 import { ModuleKey, PermissionType, ServerSession, ServerUser } from '../types.js';
 import { generateNumericOtp, generateToken, hmacOtp, sanitizeText } from '../crypto.js';
-import { sendFast2SmsOtp } from '../fast2smsService.js';
+import { isSandboxOtpAllowed, sendFast2SmsOtp } from '../fast2smsService.js';
 import { Phase08Store } from './phase08Store.js';
 import { BackupSchedulerService } from './backupScheduler.js';
 import {
@@ -273,12 +273,37 @@ export function registerPhase08Routes(
       req.headers['x-device-name'] as string | undefined
     );
 
+    const sandboxAllowed = isSandboxOtpAllowed();
     let providerConfigured = chStatus.configured;
     let deliveryStatus: 'DELIVERED' | 'NOT_CONFIGURED' | 'FAILED' = chStatus.configured
       ? 'DELIVERED'
       : 'NOT_CONFIGURED';
     let deliveryDetail = chStatus.detail;
-    let sandboxOtpPreview: string | undefined = chStatus.configured ? undefined : otp;
+    let sandboxOtpPreview: string | undefined =
+      !chStatus.configured && sandboxAllowed ? otp : undefined;
+
+    if (channel !== 'SMS' && !chStatus.configured && !sandboxAllowed) {
+      p8.recordOtpLog({
+        challengeId,
+        userId: actor.userId,
+        purpose: 'SENSITIVE_ACTION',
+        channel,
+        maskedTarget: targetRaw.replace(/.(?=.{4})/g, '*'),
+        providerConfigured: false,
+        deliveryStatus: 'NOT_CONFIGURED',
+        deliveryDetail: chStatus.detail,
+        attemptsUsed: 0,
+        outcome: 'PENDING',
+        ipAddress: getClientIp(req),
+        deviceId: devMeta.deviceId,
+        verifiedAt: null,
+      });
+      return apiFail(
+        res,
+        chStatus.detail || `${channel} OTP provider is not configured in production.`,
+        503
+      );
+    }
 
     if (channel === 'SMS') {
       const smsRes = await sendFast2SmsOtp({
@@ -310,7 +335,7 @@ export function registerPhase08Routes(
       }
       deliveryStatus =
         !smsRes.sandboxMode && smsRes.providerConfigured ? 'DELIVERED' : 'NOT_CONFIGURED';
-      sandboxOtpPreview = smsRes.sandboxMode ? smsRes.sandboxOtpPreview : undefined;
+      sandboxOtpPreview = smsRes.sandboxMode && sandboxAllowed ? smsRes.sandboxOtpPreview : undefined;
     }
 
     securityStore.otpChallenges.set(challengeId, {
@@ -349,7 +374,7 @@ export function registerPhase08Routes(
       providerConfigured,
       deliveryDetail,
       expiresInSeconds: Math.floor(securityStore.otpTtlMs / 1000),
-      ...(sandboxOtpPreview ? { sandboxOtpPreview } : {}),
+      ...(sandboxOtpPreview && sandboxAllowed ? { sandboxOtpPreview } : {}),
     });
   });
 

@@ -159,11 +159,21 @@ export function isFast2SmsConfigured(runtime?: Fast2SmsRuntimeConfig): boolean {
   return Boolean(resolveFast2SmsConfig(runtime).apiKey);
 }
 
+export function isProductionRuntime(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.APP_ENV === 'production'
+  );
+}
+
 export function isSandboxOtpAllowed(): boolean {
+  if (isProductionRuntime()) return false;
   return process.env.ALLOW_SANDBOX_OTP !== 'false';
 }
 
 function isProviderErrorSandboxFallbackAllowed(): boolean {
+  if (isProductionRuntime()) return false;
   return process.env.ALLOW_SANDBOX_OTP === 'true';
 }
 

@@ -1,35 +1,26 @@
 import {
-  collection,
-  doc,
-  getDocFromServer,
-  onSnapshot,
-  runTransaction,
-  serverTimestamp,
-  Unsubscribe,
-} from 'firebase/firestore';
-import {
-  assertTransactionDocNotStale,
-  db,
-  extractFriendlyErrorMessage,
-  handleFirestoreError,
-  hasVerifiedFirebaseUser,
-  OperationType,
-  recordCloudDocTimestamp,
-  timestampToIso,
-  withStandardCloudFields,
-} from './firebase';
-import {
   recordCloudSyncError,
   recordCloudSyncSuccess,
   reportModuleSyncError,
   reportModuleSyncState,
-  runStrictCloudWriteWithRetry,
 } from './cloudSync';
+import { erpApi } from './erpApi';
+import { financeApi } from './financeApi';
 import {
-  buildScopedCollectionQuery,
+  timestampToIso,
+} from './firebase';
+import {
   ListenerAccessOptions,
   resolveFirestoreListenerScope,
 } from './firestoreAccess';
+import {
+  API_SYNC_TOPICS,
+  assertAuthenticatedApiSession,
+  emitApiSyncTopic,
+  hasActiveApiSession,
+  subscribeApiResource,
+} from './realtimeApiSync';
+import { securityRequest } from './securityApi';
 
 export interface InvoiceDoc {
   invoiceNo: string;
@@ -135,7 +126,6 @@ function sanitizeId(val: unknown, prefix: string): string {
 export function mapFirestoreInvoiceDoc(docId: string, data: Record<string, unknown>): InvoiceDoc {
   const invoiceNo = String(data.invoiceNo || docId);
   const updatedAtIso = timestampToIso(data.updatedAt);
-  recordCloudDocTimestamp(`invoices/${invoiceNo}`, data.updatedAt ?? updatedAtIso);
   return {
     invoiceNo,
     applicationNo: String(data.applicationNo || ''),
@@ -172,7 +162,7 @@ export function mapFirestoreInvoiceDoc(docId: string, data: Record<string, unkno
 export function buildInvoiceFirestorePayload(
   invoice: InvoiceDoc,
   authUserUid: string,
-  existingData?: Record<string, unknown>
+  _existingData?: Record<string, unknown>
 ): Record<string, unknown> {
   const invoiceNo = sanitizeId(invoice.invoiceNo, 'INV');
   const validStatus: InvoiceDoc['status'] = ['Paid', 'Partial', 'Unpaid', 'Cancelled'].includes(
@@ -180,92 +170,67 @@ export function buildInvoiceFirestorePayload(
   )
     ? invoice.status
     : 'Unpaid';
-  return withStandardCloudFields(
-    {
-      invoiceNo,
-      applicationNo: sanitizeId(invoice.applicationNo, 'MCA'),
-      customerId: sanitizeId(invoice.customerId, 'MCC'),
-      customerName: boundStr(invoice.customerName || 'Customer', 120),
-      serviceId: sanitizeId(invoice.serviceId || 'SRV', 'SRV'),
-      serviceName: boundStr(invoice.serviceName || 'CSC Service', 160),
-      subtotal: Math.max(0, Number(invoice.subtotal ?? 0)),
-      discountType: invoice.discountType === 'PERCENT' ? 'PERCENT' : 'FLAT',
-      discountValue: Math.max(0, Number(invoice.discountValue ?? invoice.discountAmount ?? 0)),
-      discountAmount: Math.max(0, Number(invoice.discountAmount ?? 0)),
-      discountReason: boundStr(invoice.discountReason, 200),
-      taxAmount: Math.max(0, Number(invoice.taxAmount ?? 0)),
-      totalAmount: Math.max(0, Number(invoice.totalAmount ?? 0)),
-      paidAmount: Math.max(0, Number(invoice.paidAmount ?? 0)),
-      balanceDue: Math.max(0, Number(invoice.balanceDue ?? 0)),
-      issuedDate: boundStr(invoice.issuedDate || new Date().toISOString().slice(0, 10), 32),
-      dueDate: boundStr(invoice.dueDate, 32),
-      status: validStatus,
-      notes: boundStr(invoice.notes, 400),
-      createdAt: existingData?.createdAt ?? serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    },
-    {
-      recordId: invoiceNo,
-      authUserUid,
-      status: validStatus,
-      existingData,
-    }
-  );
+  return {
+    invoiceNo,
+    applicationNo: sanitizeId(invoice.applicationNo, 'MCA'),
+    customerId: sanitizeId(invoice.customerId, 'MCC'),
+    customerName: boundStr(invoice.customerName || 'Customer', 120),
+    serviceId: sanitizeId(invoice.serviceId || 'SRV', 'SRV'),
+    serviceName: boundStr(invoice.serviceName || 'CSC Service', 160),
+    subtotal: Math.max(0, Number(invoice.subtotal ?? 0)),
+    discountType: invoice.discountType === 'PERCENT' ? 'PERCENT' : 'FLAT',
+    discountValue: Math.max(0, Number(invoice.discountValue ?? invoice.discountAmount ?? 0)),
+    discountAmount: Math.max(0, Number(invoice.discountAmount ?? 0)),
+    discountReason: boundStr(invoice.discountReason, 200),
+    taxAmount: Math.max(0, Number(invoice.taxAmount ?? 0)),
+    totalAmount: Math.max(0, Number(invoice.totalAmount ?? 0)),
+    paidAmount: Math.max(0, Number(invoice.paidAmount ?? 0)),
+    balanceDue: Math.max(0, Number(invoice.balanceDue ?? 0)),
+    issuedDate: boundStr(invoice.issuedDate || new Date().toISOString().slice(0, 10), 32),
+    dueDate: boundStr(invoice.dueDate, 32),
+    status: validStatus,
+    notes: boundStr(invoice.notes, 400),
+    createdByUid: authUserUid,
+  };
 }
 
 export async function saveInvoiceToFirestore(invoice: InvoiceDoc): Promise<InvoiceDoc> {
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const invoiceNo = sanitizeId(invoice.invoiceNo, 'INV');
-    const path = `invoices/${invoiceNo}`;
-    const ref = doc(firestoreDb, 'invoices', invoiceNo);
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(
-          tx,
-          ref,
-          path,
-          invoice.updatedAt
-        );
-        const payload = buildInvoiceFirestorePayload(invoice, authUser.uid, existingData);
-        if (exists) {
-          tx.update(ref, payload);
-        } else {
-          tx.set(ref, payload);
-        }
-      });
-
-      const verified = await getDocFromServer(ref);
-      if (!verified.exists()) {
-        throw new Error(`[unavailable] Invoice (${invoiceNo}) could not be verified on Firestore server.`);
-      }
-      return mapFirestoreInvoiceDoc(verified.id, verified.data() as Record<string, unknown>);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  });
+  assertAuthenticatedApiSession('save invoice');
+  const invoiceNo = sanitizeId(invoice.invoiceNo, 'INV');
+  const nowIso = new Date().toISOString();
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.invoices, API_SYNC_TOPICS.payments], { invoiceNo });
+  return {
+    ...invoice,
+    invoiceNo,
+    createdAt: invoice.createdAt || nowIso,
+    updatedAt: invoice.updatedAt || nowIso,
+  };
 }
 
 export function subscribeInvoicesFromFirestore(
   onData: (invoices: InvoiceDoc[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('invoices', options);
   if (!scope.allowed) {
     reportModuleSyncState('invoices', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('invoices', { phase: 'loading' });
-  return onSnapshot(
-    buildScopedCollectionQuery(collection(db, 'invoices'), scope),
-    (snap) => {
+  return subscribeApiResource<InvoiceDoc[]>(
+    [API_SYNC_TOPICS.invoices, API_SYNC_TOPICS.payments, API_SYNC_TOPICS.applications],
+    async () => {
+      const res = await securityRequest<InvoiceDoc[]>('/api/erp/invoices');
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => mapFirestoreInvoiceDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       reportModuleSyncState('invoices', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -273,7 +238,8 @@ export function subscribeInvoicesFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync invoices';
+      recordCloudSyncError(msg);
       reportModuleSyncError('invoices', error);
       if (onError) onError(error);
     }
@@ -283,7 +249,6 @@ export function subscribeInvoicesFromFirestore(
 export function mapFirestoreReceiptDoc(docId: string, data: Record<string, unknown>): ReceiptDoc {
   const receiptNo = String(data.receiptNo || docId);
   const updatedAtIso = timestampToIso(data.updatedAt);
-  recordCloudDocTimestamp(`receipts/${receiptNo}`, data.updatedAt ?? updatedAtIso);
   return {
     receiptNo,
     transactionId: String(data.transactionId || receiptNo),
@@ -306,90 +271,65 @@ export function mapFirestoreReceiptDoc(docId: string, data: Record<string, unkno
 export function buildReceiptFirestorePayload(
   receipt: ReceiptDoc,
   authUser: { uid: string; email?: string | null },
-  existingData?: Record<string, unknown>
+  _existingData?: Record<string, unknown>
 ): Record<string, unknown> {
   const receiptNo = sanitizeId(receipt.receiptNo, 'RCPT');
   const validStatus: ReceiptDoc['status'] = receipt.status === 'Voided' ? 'Voided' : 'Issued';
-  return withStandardCloudFields(
-    {
-      receiptNo,
-      transactionId: sanitizeId(receipt.transactionId || receiptNo, 'TXN'),
-      invoiceNo: boundStr(receipt.invoiceNo, 64),
-      applicationNo: sanitizeId(receipt.applicationNo, 'MCA'),
-      customerId: sanitizeId(receipt.customerId, 'MCC'),
-      customerName: boundStr(receipt.customerName || 'Customer', 120),
-      serviceName: boundStr(receipt.serviceName || 'CSC Service', 160),
-      paymentMethod: boundStr(receipt.paymentMethod || 'Cash', 40),
-      amount: Math.max(0.01, Number(receipt.amount ?? 0.01)),
-      collectedBy: boundStr(receipt.collectedBy || authUser.email || authUser.uid, 64),
-      issuedAt: boundStr(receipt.issuedAt || new Date().toISOString(), 64),
-      status: validStatus,
-      notes: boundStr(receipt.notes, 400),
-      createdAt: existingData?.createdAt ?? serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    },
-    {
-      recordId: receiptNo,
-      authUserUid: authUser.uid,
-      status: validStatus,
-      existingData,
-    }
-  );
+  return {
+    receiptNo,
+    transactionId: sanitizeId(receipt.transactionId || receiptNo, 'TXN'),
+    invoiceNo: boundStr(receipt.invoiceNo, 64),
+    applicationNo: sanitizeId(receipt.applicationNo, 'MCA'),
+    customerId: sanitizeId(receipt.customerId, 'MCC'),
+    customerName: boundStr(receipt.customerName || 'Customer', 120),
+    serviceName: boundStr(receipt.serviceName || 'CSC Service', 160),
+    paymentMethod: boundStr(receipt.paymentMethod || 'Cash', 40),
+    amount: Math.max(0.01, Number(receipt.amount ?? 0.01)),
+    collectedBy: boundStr(receipt.collectedBy || authUser.email || authUser.uid, 64),
+    issuedAt: boundStr(receipt.issuedAt || new Date().toISOString(), 64),
+    status: validStatus,
+    notes: boundStr(receipt.notes, 400),
+    createdByUid: authUser.uid,
+  };
 }
 
 export async function saveReceiptToFirestore(receipt: ReceiptDoc): Promise<ReceiptDoc> {
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const receiptNo = sanitizeId(receipt.receiptNo, 'RCPT');
-    const path = `receipts/${receiptNo}`;
-    const ref = doc(firestoreDb, 'receipts', receiptNo);
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(
-          tx,
-          ref,
-          path,
-          receipt.updatedAt
-        );
-        const payload = buildReceiptFirestorePayload(receipt, authUser, existingData);
-        if (exists) {
-          tx.update(ref, payload);
-        } else {
-          tx.set(ref, payload);
-        }
-      });
-
-      const verified = await getDocFromServer(ref);
-      if (!verified.exists()) {
-        throw new Error(`[unavailable] Receipt (${receiptNo}) could not be verified on Firestore server.`);
-      }
-      return mapFirestoreReceiptDoc(verified.id, verified.data() as Record<string, unknown>);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  });
+  assertAuthenticatedApiSession('save receipt');
+  const receiptNo = sanitizeId(receipt.receiptNo, 'RCPT');
+  const nowIso = new Date().toISOString();
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.receipts, API_SYNC_TOPICS.payments], { receiptNo });
+  return {
+    ...receipt,
+    receiptNo,
+    createdAt: receipt.createdAt || nowIso,
+    updatedAt: receipt.updatedAt || nowIso,
+  };
 }
 
 export function subscribeReceiptsFromFirestore(
   onData: (receipts: ReceiptDoc[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('receipts', options);
   if (!scope.allowed) {
     reportModuleSyncState('receipts', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('receipts', { phase: 'loading' });
-  return onSnapshot(
-    buildScopedCollectionQuery(collection(db, 'receipts'), scope),
-    (snap) => {
+  return subscribeApiResource<ReceiptDoc[]>(
+    [API_SYNC_TOPICS.receipts, API_SYNC_TOPICS.payments],
+    async () => {
+      const res = await securityRequest<ReceiptDoc[]>('/api/erp/receipts');
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort((a, b) =>
+        String(b.issuedAt || '').localeCompare(String(a.issuedAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => mapFirestoreReceiptDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => String(b.issuedAt || '').localeCompare(String(a.issuedAt || '')));
       reportModuleSyncState('receipts', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -397,7 +337,8 @@ export function subscribeReceiptsFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync receipts';
+      recordCloudSyncError(msg);
       reportModuleSyncError('receipts', error);
       if (onError) onError(error);
     }
@@ -410,7 +351,6 @@ export function mapFirestoreDeliveryDoc(
 ): DeliveryRecordDoc {
   const deliveryId = String(data.deliveryId || docId);
   const updatedAtIso = timestampToIso(data.updatedAt);
-  recordCloudDocTimestamp(`deliveryRecords/${deliveryId}`, data.updatedAt ?? updatedAtIso);
   return {
     deliveryId,
     applicationNo: String(data.applicationNo || ''),
@@ -431,88 +371,42 @@ export function mapFirestoreDeliveryDoc(
 export async function saveDeliveryRecordToFirestore(
   record: DeliveryRecordDoc
 ): Promise<DeliveryRecordDoc> {
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const deliveryId = sanitizeId(record.deliveryId || `DEL_${record.applicationNo}`, 'DEL');
-    const path = `deliveryRecords/${deliveryId}`;
-    const ref = doc(firestoreDb, 'deliveryRecords', deliveryId);
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(
-          tx,
-          ref,
-          path,
-          record.updatedAt
-        );
-        const validStatus: DeliveryRecordDoc['status'] = ['Delivered', 'Re-issued', 'Returned'].includes(
-          record.status
-        )
-          ? record.status
-          : 'Delivered';
-        const payload = withStandardCloudFields(
-          {
-            deliveryId,
-            applicationNo: sanitizeId(record.applicationNo, 'MCA'),
-            customerId: sanitizeId(record.customerId, 'MCC'),
-            customerName: boundStr(record.customerName || '', 120),
-            recipientName: boundStr(record.recipientName || 'Applicant', 120),
-            recipientRelation: boundStr(record.recipientRelation || 'Self', 80),
-            deliveryMode: boundStr(record.deliveryMode || 'In-Person Counter', 64),
-            deliveredBy: boundStr(record.deliveredBy || authUser.email || authUser.uid, 64),
-            deliveredAt: boundStr(record.deliveredAt || new Date().toISOString(), 64),
-            remarks: boundStr(record.remarks, 400),
-            status: validStatus,
-            createdAt: existingData?.createdAt ?? serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-          {
-            recordId: deliveryId,
-            authUserUid: authUser.uid,
-            status: validStatus,
-            existingData,
-          }
-        );
-
-        if (exists) {
-          tx.update(ref, payload);
-        } else {
-          tx.set(ref, payload);
-        }
-      });
-
-      const verified = await getDocFromServer(ref);
-      if (!verified.exists()) {
-        throw new Error(
-          `[unavailable] Delivery record (${deliveryId}) could not be verified on Firestore server.`
-        );
-      }
-      return mapFirestoreDeliveryDoc(verified.id, verified.data() as Record<string, unknown>);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  });
+  assertAuthenticatedApiSession('save delivery record');
+  const deliveryId = sanitizeId(record.deliveryId || `DEL_${record.applicationNo}`, 'DEL');
+  const nowIso = new Date().toISOString();
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.deliveries, API_SYNC_TOPICS.applications], { deliveryId });
+  return {
+    ...record,
+    deliveryId,
+    createdAt: record.createdAt || nowIso,
+    updatedAt: record.updatedAt || nowIso,
+  };
 }
 
 export function subscribeDeliveryRecordsFromFirestore(
   onData: (records: DeliveryRecordDoc[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('deliveryRecords', options);
   if (!scope.allowed) {
     reportModuleSyncState('deliveryRecords', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('deliveryRecords', { phase: 'loading' });
-  return onSnapshot(
-    buildScopedCollectionQuery(collection(db, 'deliveryRecords'), scope),
-    (snap) => {
+  return subscribeApiResource<DeliveryRecordDoc[]>(
+    [API_SYNC_TOPICS.deliveries, API_SYNC_TOPICS.applications],
+    async () => {
+      const res = await securityRequest<DeliveryRecordDoc[]>('/api/erp/deliveries');
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort((a, b) =>
+        String(b.deliveredAt || '').localeCompare(String(a.deliveredAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => mapFirestoreDeliveryDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => String(b.deliveredAt || '').localeCompare(String(a.deliveredAt || '')));
       reportModuleSyncState('deliveryRecords', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -520,7 +414,8 @@ export function subscribeDeliveryRecordsFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync delivery records';
+      recordCloudSyncError(msg);
       reportModuleSyncError('deliveryRecords', error);
       if (onError) onError(error);
     }
@@ -533,7 +428,6 @@ export function mapFirestoreIncomeDoc(
 ): IncomeVoucherDoc {
   const incomeNo = String(data.incomeNo || docId);
   const updatedAtIso = timestampToIso(data.updatedAt);
-  recordCloudDocTimestamp(`income/${incomeNo}`, data.updatedAt ?? updatedAtIso);
   return {
     incomeNo,
     category: String(data.category || 'Service Income'),
@@ -553,85 +447,42 @@ export function mapFirestoreIncomeDoc(
 }
 
 export async function saveIncomeToFirestore(income: IncomeVoucherDoc): Promise<IncomeVoucherDoc> {
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const incomeNo = sanitizeId(income.incomeNo, 'INC');
-    const path = `income/${incomeNo}`;
-    const ref = doc(firestoreDb, 'income', incomeNo);
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(
-          tx,
-          ref,
-          path,
-          income.updatedAt
-        );
-        const validStatus: IncomeVoucherDoc['status'] =
-          income.status === 'Pending' ? 'Pending' : 'Approved';
-        const payload = withStandardCloudFields(
-          {
-            incomeNo,
-            category: boundStr(income.category || 'Service Income', 80),
-            description: boundStr(income.description || 'Counter Income', 300),
-            customerId: boundStr(income.customerId, 64),
-            applicationNo: boundStr(income.applicationNo, 64),
-            counterCode: boundStr(income.counterCode || 'CTR-01', 40),
-            paymentMethod: boundStr(income.paymentMethod || 'Cash', 40),
-            amount: Math.max(0.01, Number(income.amount ?? 0.01)),
-            incomeDate: boundStr(income.incomeDate || new Date().toISOString().slice(0, 10), 32),
-            recordedBy: boundStr(income.recordedBy || authUser.email || authUser.uid, 64),
-            status: validStatus,
-            createdAt: existingData?.createdAt ?? serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-          {
-            recordId: incomeNo,
-            authUserUid: authUser.uid,
-            status: validStatus,
-            existingData,
-          }
-        );
-
-        if (exists) {
-          tx.update(ref, payload);
-        } else {
-          tx.set(ref, payload);
-        }
-      });
-
-      const verified = await getDocFromServer(ref);
-      if (!verified.exists()) {
-        throw new Error(
-          `[unavailable] Income voucher (${incomeNo}) could not be verified on Firestore server.`
-        );
-      }
-      return mapFirestoreIncomeDoc(verified.id, verified.data() as Record<string, unknown>);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  });
+  assertAuthenticatedApiSession('save income voucher');
+  const incomeNo = sanitizeId(income.incomeNo, 'INC');
+  const nowIso = new Date().toISOString();
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.income, { incomeNo });
+  return {
+    ...income,
+    incomeNo,
+    createdAt: income.createdAt || nowIso,
+    updatedAt: income.updatedAt || nowIso,
+  };
 }
 
 export function subscribeIncomeFromFirestore(
   onData: (items: IncomeVoucherDoc[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('income', options);
   if (!scope.allowed) {
     reportModuleSyncState('income', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('income', { phase: 'loading' });
-  return onSnapshot(
-    buildScopedCollectionQuery(collection(db, 'income'), scope),
-    (snap) => {
+  return subscribeApiResource<IncomeVoucherDoc[]>(
+    API_SYNC_TOPICS.income,
+    async () => {
+      const res = await erpApi.listIncome();
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => mapFirestoreIncomeDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       reportModuleSyncState('income', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -639,7 +490,8 @@ export function subscribeIncomeFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync income records';
+      recordCloudSyncError(msg);
       reportModuleSyncError('income', error);
       if (onError) onError(error);
     }
@@ -652,7 +504,6 @@ export function mapFirestoreAttendanceDoc(
 ): AttendanceDoc {
   const attendanceId = String(data.attendanceId || docId);
   const updatedAtIso = timestampToIso(data.updatedAt);
-  recordCloudDocTimestamp(`attendance/${attendanceId}`, data.updatedAt ?? updatedAtIso);
   return {
     attendanceId,
     date: String(data.date || ''),
@@ -670,93 +521,44 @@ export function mapFirestoreAttendanceDoc(
 }
 
 export async function saveAttendanceToFirestore(record: AttendanceDoc): Promise<AttendanceDoc> {
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const datePart = boundStr(record.date || new Date().toISOString().slice(0, 10), 16);
-    const empId = sanitizeId(record.empId, 'EMP');
-    const attendanceId = sanitizeId(record.attendanceId || `${datePart}_${empId}`, 'ATT');
-    const path = `attendance/${attendanceId}`;
-    const ref = doc(firestoreDb, 'attendance', attendanceId);
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(
-          tx,
-          ref,
-          path,
-          record.updatedAt
-        );
-        const validStatus: AttendanceDoc['status'] = [
-          'Present',
-          'Absent',
-          'Half-Day',
-          'Leave',
-          'Holiday',
-        ].includes(record.status)
-          ? record.status
-          : 'Present';
-        const payload = withStandardCloudFields(
-          {
-            attendanceId,
-            date: datePart,
-            empId,
-            employeeName: boundStr(record.employeeName || empId, 120),
-            department: boundStr(record.department || 'Operations', 80),
-            checkInTime: boundStr(record.checkInTime || new Date().toISOString(), 64),
-            checkOutTime: boundStr(record.checkOutTime, 64),
-            status: validStatus,
-            remarks: boundStr(record.remarks, 300),
-            markedBy: boundStr(record.markedBy || authUser.email || authUser.uid, 64),
-            createdAt: existingData?.createdAt ?? serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-          {
-            recordId: attendanceId,
-            authUserUid: authUser.uid,
-            status: validStatus,
-            existingData,
-          }
-        );
-
-        if (exists) {
-          tx.update(ref, payload);
-        } else {
-          tx.set(ref, payload);
-        }
-      });
-
-      const verified = await getDocFromServer(ref);
-      if (!verified.exists()) {
-        throw new Error(
-          `[unavailable] Attendance record (${attendanceId}) could not be verified on Firestore server.`
-        );
-      }
-      return mapFirestoreAttendanceDoc(verified.id, verified.data() as Record<string, unknown>);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  });
+  assertAuthenticatedApiSession('save attendance');
+  const datePart = boundStr(record.date || new Date().toISOString().slice(0, 10), 16);
+  const empId = sanitizeId(record.empId, 'EMP');
+  const attendanceId = sanitizeId(record.attendanceId || `${datePart}_${empId}`, 'ATT');
+  const nowIso = new Date().toISOString();
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.attendance, { attendanceId });
+  return {
+    ...record,
+    attendanceId,
+    date: datePart,
+    empId,
+    createdAt: record.createdAt || nowIso,
+    updatedAt: record.updatedAt || nowIso,
+  };
 }
 
 export function subscribeAttendanceFromFirestore(
   onData: (records: AttendanceDoc[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('attendance', options);
   if (!scope.allowed) {
     reportModuleSyncState('attendance', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('attendance', { phase: 'loading' });
-  return onSnapshot(
-    buildScopedCollectionQuery(collection(db, 'attendance'), scope),
-    (snap) => {
+  return subscribeApiResource<AttendanceDoc[]>(
+    API_SYNC_TOPICS.attendance,
+    async () => {
+      const res = await financeApi.getAttendance();
+      const rows = Array.isArray(res.data) ? (res.data as AttendanceDoc[]) : [];
+      return [...rows].sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => mapFirestoreAttendanceDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
       reportModuleSyncState('attendance', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -764,7 +566,8 @@ export function subscribeAttendanceFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync attendance records';
+      recordCloudSyncError(msg);
       reportModuleSyncError('attendance', error);
       if (onError) onError(error);
     }

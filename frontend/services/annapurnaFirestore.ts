@@ -1,40 +1,24 @@
-import {
-  collection,
-  doc,
-  getDocFromServer,
-  onSnapshot,
-  query,
-  runTransaction,
-  serverTimestamp,
-  Unsubscribe,
-  where,
-} from 'firebase/firestore';
 import type {
   AnnapurnaCaseRecord,
   AnnapurnaCaseStatus,
 } from '../../shared/annapurnaTypes';
 import {
-  assertTransactionDocNotStale,
-  db,
-  extractFriendlyErrorMessage,
-  handleFirestoreError,
-  hasVerifiedFirebaseUser,
-  OperationType,
-  recordCloudDocTimestamp,
-  timestampToIso,
-  withStandardCloudFields,
-} from './firebase';
-import {
   recordCloudSyncError,
   recordCloudSyncSuccess,
   reportModuleSyncError,
   reportModuleSyncState,
-  runStrictCloudWriteWithRetry,
 } from './cloudSync';
 import {
   ListenerAccessOptions,
   resolveFirestoreListenerScope,
 } from './firestoreAccess';
+import {
+  API_SYNC_TOPICS,
+  assertAuthenticatedApiSession,
+  emitApiSyncTopic,
+  hasActiveApiSession,
+  subscribeApiResource,
+} from './realtimeApiSync';
 import { securityRequest } from './securityApi';
 
 export const ANNAPURNA_COLLECTION = 'annapurnaCases';
@@ -56,106 +40,48 @@ function stripUndefinedDeep<T>(value: T): T {
 export async function saveAnnapurnaCaseToFirestore(
   record: AnnapurnaCaseRecord
 ): Promise<AnnapurnaCaseRecord> {
+  assertAuthenticatedApiSession('save Annapurna case');
   const safeId = String(record.caseId || '')
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, '_');
   if (!safeId) {
-    throw new Error('[invalid-argument] Annapurna caseId is required for Firestore sync.');
+    throw new Error('[invalid-argument] Annapurna caseId is required.');
   }
-
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const path = `${ANNAPURNA_COLLECTION}/${safeId}`;
-    const ref = doc(firestoreDb, ANNAPURNA_COLLECTION, safeId);
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(
-          tx,
-          ref,
-          path,
-          record.updatedAt
-        );
-        const payload = withStandardCloudFields(
-          stripUndefinedDeep({
-            ...record,
-            caseId: safeId,
-            updatedByUid: authUser.uid,
-            createdAt: existingData?.createdAt ?? serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }),
-          {
-            recordId: safeId,
-            authUserUid: authUser.uid,
-            status: record.status,
-            existingData,
-          }
-        );
-
-        if (exists) {
-          tx.update(ref, payload);
-        } else {
-          tx.set(ref, payload);
-        }
-      });
-
-      const verified = await getDocFromServer(ref);
-      if (!verified.exists()) {
-        throw new Error(
-          `[unavailable] Annapurna case (${safeId}) could not be verified on Firestore server.`
-        );
-      }
-      const vData = verified.data() as Record<string, unknown>;
-      const updatedAtIso = timestampToIso(vData.updatedAt);
-      recordCloudDocTimestamp(path, vData.updatedAt ?? updatedAtIso);
-      return {
-        ...record,
-        ...vData,
-        createdAt: timestampToIso(vData.createdAt),
-        updatedAt: updatedAtIso,
-      } as AnnapurnaCaseRecord;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  });
+  const nowIso = new Date().toISOString();
+  const normalized: AnnapurnaCaseRecord = {
+    ...stripUndefinedDeep(record),
+    caseId: safeId,
+    createdAt: record.createdAt || nowIso,
+    updatedAt: record.updatedAt || nowIso,
+  };
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.annapurna, { caseId: safeId });
+  return normalized;
 }
 
 export function subscribeAnnapurnaCasesFromFirestore(
   onData: (cases: AnnapurnaCaseRecord[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('annapurnaCases', options);
   if (!scope.allowed) {
     reportModuleSyncState('annapurnaCases', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('annapurnaCases', { phase: 'loading' });
-  const baseCol = collection(db, ANNAPURNA_COLLECTION);
-  const qRef =
-    scope.scope === 'CUSTOMER_UID' && scope.filterField && scope.filterValue
-      ? query(baseCol, where(scope.filterField, '==', scope.filterValue))
-      : baseCol;
-
-  return onSnapshot(
-    qRef,
-    (snap) => {
+  return subscribeApiResource<AnnapurnaCaseRecord[]>(
+    API_SYNC_TOPICS.annapurna,
+    async () => {
+      const res = await annapurnaApi.listCases();
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => {
-          const data = d.data() as Record<string, unknown>;
-          const cid = String(data.caseId || d.id);
-          const updatedAtIso = timestampToIso(data.updatedAt);
-          recordCloudDocTimestamp(`${ANNAPURNA_COLLECTION}/${cid}`, data.updatedAt ?? updatedAtIso);
-          return {
-            ...(data as unknown as AnnapurnaCaseRecord),
-            caseId: cid,
-            createdAt: timestampToIso(data.createdAt),
-            updatedAt: updatedAtIso,
-          };
-        })
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       reportModuleSyncState('annapurnaCases', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -163,7 +89,8 @@ export function subscribeAnnapurnaCasesFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync Annapurna cases';
+      recordCloudSyncError(msg);
       reportModuleSyncError('annapurnaCases', error);
       if (onError) onError(error);
     }

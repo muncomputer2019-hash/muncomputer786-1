@@ -1500,7 +1500,7 @@ export function registerPhase03Routes(
     }
   );
 
-  app.put('/api/master-settings/appearance', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/master-settings/appearance', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
     const theme = req.body?.theme === 'dark' ? 'dark' : 'light';
     p3.appearanceTheme = theme;
     return apiOk(res, { theme }, 'Appearance theme updated.');

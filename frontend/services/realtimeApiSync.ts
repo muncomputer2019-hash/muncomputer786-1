@@ -117,25 +117,26 @@ function ensureSharedEventSource(): void {
     closeSharedEventSource();
     return;
   }
-  const token = getAuthToken();
-  if (!token) {
+  const sessionActive = hasActiveApiSession();
+  if (!sessionActive) {
     closeSharedEventSource();
     return;
   }
+  const sessionKey = getAuthToken() || 'cookie-session';
   if (
     sharedEventSource &&
     sharedEventSource.readyState !== EventSource.CLOSED &&
-    sharedEventSourceToken === token
+    sharedEventSourceToken === sessionKey
   ) {
     return;
   }
 
   closeSharedEventSource();
   try {
-    const url = `/api/events/stream?token=${encodeURIComponent(token)}`;
+    const url = '/api/events/stream';
     const source = new EventSource(url, { withCredentials: true });
     sharedEventSource = source;
-    sharedEventSourceToken = token;
+    sharedEventSourceToken = sessionKey;
 
     source.addEventListener('open', () => {
       sseConsecutiveErrors = 0;
@@ -176,7 +177,7 @@ function retainSseConnection(
   topics: string[],
   onSignal: () => void
 ): () => void {
-  if (typeof window === 'undefined' || typeof EventSource === 'undefined' || !getAuthToken()) {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined' || !hasActiveApiSession()) {
     return () => {};
   }
   const sub: SseSubscriber = {
@@ -184,10 +185,11 @@ function retainSseConnection(
     handler: () => onSignal(),
   };
   sseSubscribers.add(sub);
+  const sessionKey = getAuthToken() || 'cookie-session';
   if (
     sharedEventSource &&
     sharedEventSource.readyState !== EventSource.CLOSED &&
-    sharedEventSourceToken === getAuthToken()
+    sharedEventSourceToken === sessionKey
   ) {
     bindSubscriberToSource(sharedEventSource, sub);
   } else {

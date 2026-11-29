@@ -1,32 +1,22 @@
-import { collection, doc, onSnapshot } from 'firebase/firestore';
 import {
   ErpServiceItem,
   ServiceCategoryItem,
   ServiceSubcategoryItem,
 } from '../modules/types';
-import {
-  db,
-  handleFirestoreError,
-  hasVerifiedFirebaseUser,
-  OperationType,
-} from './firebase';
-import {
-  CATALOG_SEED_DOC_ID,
-  CatalogSeedMeta,
-  computeContinuousServiceSerials,
-  mapFirestoreCategoryDoc,
-  mapFirestoreServiceDoc,
-  mapFirestoreSubcategoryDoc,
-  parseCatalogSeedMeta,
-  SERVICE_CATEGORIES_COLLECTION,
-  SERVICE_SUBCATEGORIES_COLLECTION,
-  SERVICES_COLLECTION,
-  SETTINGS_COLLECTION,
-} from './servicesFirestore';
+import { erpApi } from './erpApi';
 import {
   ListenerAccessOptions,
   resolveFirestoreListenerScope,
 } from './firestoreAccess';
+import {
+  API_SYNC_TOPICS,
+  hasActiveApiSession,
+  subscribeApiResource,
+} from './realtimeApiSync';
+import {
+  CatalogSeedMeta,
+  computeContinuousServiceSerials,
+} from './servicesFirestore';
 
 export interface ServicesRealtimeCallbacks {
   onCategories: (items: ServiceCategoryItem[]) => void;
@@ -38,13 +28,13 @@ export interface ServicesRealtimeCallbacks {
 }
 
 /**
- * Subscribes to live Firestore updates for serviceCategories, serviceSubcategories, services,
- * and catalogSeed tombstone metadata (team-only) when an active authenticated Firebase user is active.
+ * Subscribes to live backend updates for serviceCategories, serviceSubcategories, services,
+ * and catalogSeed tombstone metadata via authenticated API + SSE sync.
  */
 export function subscribeServicesModuleRealtime(
   callbacks: ServicesRealtimeCallbacks
 ): () => void {
-  if (!db || !hasVerifiedFirebaseUser()) {
+  if (!hasActiveApiSession()) {
     return () => {};
   }
 
@@ -55,72 +45,66 @@ export function subscribeServicesModuleRealtime(
     return () => {};
   }
 
-  const unsubCats = onSnapshot(
-    collection(db, SERVICE_CATEGORIES_COLLECTION),
-    (snapshot) => {
-      const items = snapshot.docs
-        .map((d) => mapFirestoreCategoryDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id);
-      callbacks.onCategories(items);
+  const unsubCats = subscribeApiResource<ServiceCategoryItem[]>(
+    API_SYNC_TOPICS.services,
+    async () => {
+      const res = await erpApi.listServiceCategories();
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort(
+        (a, b) => (a.displayOrder ?? a.id) - (b.displayOrder ?? b.id) || a.id - b.id
+      );
     },
-    (error) => {
-      if (callbacks.onError) {
-        callbacks.onError(error);
-      } else {
-        handleFirestoreError(error, OperationType.LIST, SERVICE_CATEGORIES_COLLECTION);
-      }
-    }
+    callbacks.onCategories,
+    callbacks.onError
   );
 
-  const unsubSubs = onSnapshot(
-    collection(db, SERVICE_SUBCATEGORIES_COLLECTION),
-    (snapshot) => {
-      const items = snapshot.docs
-        .map((d) => mapFirestoreSubcategoryDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => a.categoryId - b.categoryId || a.displayOrder - b.displayOrder || a.id - b.id);
-      callbacks.onSubcategories(items);
+  const unsubSubs = subscribeApiResource<ServiceSubcategoryItem[]>(
+    API_SYNC_TOPICS.services,
+    async () => {
+      const res = await erpApi.listServiceSubcategories();
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort(
+        (a, b) => a.categoryId - b.categoryId || a.displayOrder - b.displayOrder || a.id - b.id
+      );
     },
-    (error) => {
-      if (callbacks.onError) {
-        callbacks.onError(error);
-      } else {
-        handleFirestoreError(error, OperationType.LIST, SERVICE_SUBCATEGORIES_COLLECTION);
-      }
-    }
+    callbacks.onSubcategories,
+    callbacks.onError
   );
 
-  const unsubSvcs = onSnapshot(
-    collection(db, SERVICES_COLLECTION),
-    (snapshot) => {
-      const rawItems = snapshot.docs
-        .map((d) => mapFirestoreServiceDoc(d.id, d.data() as Record<string, unknown>))
-        .filter((s) => !s.deletedAt);
-      callbacks.onServices(computeContinuousServiceSerials(rawItems));
+  const unsubSvcs = subscribeApiResource<ErpServiceItem[]>(
+    API_SYNC_TOPICS.services,
+    async () => {
+      const res = await erpApi.listServices(false);
+      const rawItems = (Array.isArray(res.data) ? res.data : []).filter((s) => !s.deletedAt);
+      return computeContinuousServiceSerials(rawItems);
     },
-    (error) => {
-      if (callbacks.onError) {
-        callbacks.onError(error);
-      } else {
-        handleFirestoreError(error, OperationType.LIST, SERVICES_COLLECTION);
-      }
-    }
+    callbacks.onServices,
+    callbacks.onError
   );
 
   const seedScope = resolveFirestoreListenerScope('catalogSeed', callbacks.accessOptions);
   const unsubSeedMeta =
     callbacks.onCatalogSeedMeta && seedScope.allowed
-      ? onSnapshot(
-          doc(db, SETTINGS_COLLECTION, CATALOG_SEED_DOC_ID),
-          (snapshot) => {
-            callbacks.onCatalogSeedMeta?.(snapshot.exists() ? parseCatalogSeedMeta(snapshot.data()) : null);
+      ? subscribeApiResource<CatalogSeedMeta | null>(
+          API_SYNC_TOPICS.services,
+          async () => {
+            const res = await erpApi.getTombstones();
+            const t = res.data;
+            return {
+              seeded: true,
+              deletedServiceIds: Array.isArray(t?.deletedServiceIds) ? t.deletedServiceIds : [],
+              deletedServiceCodes: Array.isArray(t?.deletedServiceCodes) ? t.deletedServiceCodes : [],
+              deletedCategoryCodes: Array.isArray(t?.deletedCategoryCodes)
+                ? t.deletedCategoryCodes
+                : [],
+              deletedSubcategoryCodes: Array.isArray(t?.deletedSubcategoryCodes)
+                ? t.deletedSubcategoryCodes
+                : [],
+              updatedAtIso: new Date().toISOString(),
+            };
           },
-          (error) => {
-            if (callbacks.onError) {
-              callbacks.onError(error);
-            } else {
-              handleFirestoreError(error, OperationType.GET, `${SETTINGS_COLLECTION}/${CATALOG_SEED_DOC_ID}`);
-            }
-          }
+          (meta) => callbacks.onCatalogSeedMeta?.(meta),
+          callbacks.onError
         )
       : () => {};
 

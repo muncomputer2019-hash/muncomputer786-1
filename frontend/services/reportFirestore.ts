@@ -1,50 +1,28 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocFromServer,
-  onSnapshot,
-  runTransaction,
-  serverTimestamp,
-  Unsubscribe,
-} from 'firebase/firestore';
-import {
-  assertTransactionDocNotStale,
-  db,
-  extractFriendlyErrorMessage,
-  handleFirestoreError,
-  hasVerifiedFirebaseUser,
-  OperationType,
-  recordCloudDocTimestamp,
-  timestampToIso,
-  withStandardCloudFields,
-} from './firebase';
-import {
   recordCloudSyncError,
   recordCloudSyncSuccess,
   reportModuleSyncError,
   reportModuleSyncState,
-  runStrictCloudWriteWithRetry,
 } from './cloudSync';
 import {
   ListenerAccessOptions,
   resolveFirestoreListenerScope,
 } from './firestoreAccess';
-import type {
+import {
+  API_SYNC_TOPICS,
+  assertAuthenticatedApiSession,
+  emitApiSyncTopic,
+  hasActiveApiSession,
+  subscribeApiResource,
+} from './realtimeApiSync';
+import {
   CustomReportTemplate,
+  reportApi,
   ReportArchiveItem,
   ReportAuditLogItem,
   ScheduledReportItem,
   ScheduleRunItem,
 } from './reportApi';
-
-function sanitizeDocId(val: unknown, prefix: string): string {
-  const cleaned = String(val ?? '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .slice(0, 128);
-  return cleaned.length >= 2 ? cleaned : `${prefix}_${Date.now()}`;
-}
 
 function stripUndefinedDeep<T>(value: T): T {
   if (Array.isArray(value)) {
@@ -60,88 +38,26 @@ function stripUndefinedDeep<T>(value: T): T {
   return value;
 }
 
-async function saveReportDoc<T extends Record<string, unknown>>(
-  collectionName: string,
-  docIdRaw: string,
-  data: T,
-  statusFallback: string
-): Promise<T> {
-  const docId = sanitizeDocId(docIdRaw, 'RPT');
-  const path = `${collectionName}/${docId}`;
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const ref = doc(firestoreDb, collectionName, docId);
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(
-          tx,
-          ref,
-          path,
-          data.updatedAt
-        );
-        const status = String(data.status || statusFallback).slice(0, 64) || statusFallback;
-        const payload = withStandardCloudFields(
-          stripUndefinedDeep({
-            ...data,
-            docId,
-            status,
-            createdAt: existingData?.createdAt ?? serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }),
-          {
-            recordId: docId,
-            authUserUid: authUser.uid,
-            status,
-            existingData,
-          }
-        );
-
-        if (exists) {
-          tx.update(ref, payload);
-        } else {
-          tx.set(ref, payload);
-        }
-      });
-      const verified = await getDocFromServer(ref);
-      if (!verified.exists()) {
-        throw new Error(`[unavailable] ${path} could not be verified on Firestore server.`);
-      }
-      const vData = verified.data() as Record<string, unknown>;
-      recordCloudDocTimestamp(path, vData.updatedAt);
-      return {
-        ...data,
-        ...vData,
-        docId: verified.id,
-        createdAt: timestampToIso(vData.createdAt),
-        updatedAt: timestampToIso(vData.updatedAt),
-      } as T;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  });
-}
-
 export async function saveReportTemplateToFirestore(
   template: CustomReportTemplate
 ): Promise<CustomReportTemplate> {
-  return saveReportDoc(
-    'reportTemplates',
-    template.templateCode || `TPL_${template.id}`,
-    template as unknown as Record<string, unknown>,
-    'Active'
-  ) as unknown as Promise<CustomReportTemplate>;
+  assertAuthenticatedApiSession('save report template');
+  const normalized = stripUndefinedDeep(template);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.reports, {
+    entity: 'template',
+    templateCode: normalized.templateCode,
+  });
+  return normalized;
 }
 
 export async function deleteReportTemplateFromFirestore(templateCode: string): Promise<void> {
-  const docId = sanitizeDocId(templateCode, 'TPL');
-  await runStrictCloudWriteWithRetry(async () => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    try {
-      await deleteDoc(doc(db, 'reportTemplates', docId));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `reportTemplates/${docId}`);
-    }
+  assertAuthenticatedApiSession('delete report template');
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.reports, {
+    entity: 'template',
+    templateCode,
+    deleted: true,
   });
 }
 
@@ -149,28 +65,25 @@ export function subscribeReportTemplatesFromFirestore(
   onData: (templates: CustomReportTemplate[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('reportTemplates', options);
   if (!scope.allowed) {
     reportModuleSyncState('reportTemplates', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('reportTemplates', { phase: 'loading' });
-  return onSnapshot(
-    collection(db, 'reportTemplates'),
-    (snap) => {
+  return subscribeApiResource<CustomReportTemplate[]>(
+    API_SYNC_TOPICS.reports,
+    async () => {
+      const res = await reportApi.listTemplates();
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort((a, b) =>
+        String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => {
-          const data = d.data() as Record<string, unknown>;
-          return {
-            ...(data as unknown as CustomReportTemplate),
-            templateCode: String(data.templateCode || d.id),
-            updatedAt: timestampToIso(data.updatedAt),
-          };
-        })
-        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
       reportModuleSyncState('reportTemplates', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -178,7 +91,8 @@ export function subscribeReportTemplatesFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync report templates';
+      recordCloudSyncError(msg);
       reportModuleSyncError('reportTemplates', error);
       if (onError) onError(error);
     }
@@ -188,40 +102,39 @@ export function subscribeReportTemplatesFromFirestore(
 export async function saveReportArchiveToFirestore(
   archive: ReportArchiveItem
 ): Promise<ReportArchiveItem> {
-  return saveReportDoc(
-    'reportArchives',
-    archive.archiveCode || `ARC_${archive.id}`,
-    archive as unknown as Record<string, unknown>,
-    'Archived'
-  ) as unknown as Promise<ReportArchiveItem>;
+  assertAuthenticatedApiSession('save report archive');
+  const normalized = stripUndefinedDeep(archive);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.reports, {
+    entity: 'archive',
+    archiveCode: normalized.archiveCode,
+  });
+  return normalized;
 }
 
 export function subscribeReportArchivesFromFirestore(
   onData: (archives: ReportArchiveItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('reportArchives', options);
   if (!scope.allowed) {
     reportModuleSyncState('reportArchives', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('reportArchives', { phase: 'loading' });
-  return onSnapshot(
-    collection(db, 'reportArchives'),
-    (snap) => {
+  return subscribeApiResource<ReportArchiveItem[]>(
+    API_SYNC_TOPICS.reports,
+    async () => {
+      const res = await reportApi.listArchives();
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort((a, b) =>
+        String(b.generatedAt || '').localeCompare(String(a.generatedAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => {
-          const data = d.data() as Record<string, unknown>;
-          return {
-            ...(data as unknown as ReportArchiveItem),
-            archiveCode: String(data.archiveCode || d.id),
-            generatedAt: String(data.generatedAt || timestampToIso(data.createdAt)),
-          };
-        })
-        .sort((a, b) => String(b.generatedAt || '').localeCompare(String(a.generatedAt || '')));
       reportModuleSyncState('reportArchives', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -229,7 +142,8 @@ export function subscribeReportArchivesFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync report archives';
+      recordCloudSyncError(msg);
       reportModuleSyncError('reportArchives', error);
       if (onError) onError(error);
     }
@@ -239,37 +153,36 @@ export function subscribeReportArchivesFromFirestore(
 export async function saveReportScheduleToFirestore(
   schedule: ScheduledReportItem
 ): Promise<ScheduledReportItem> {
-  return saveReportDoc(
-    'reportSchedules',
-    schedule.scheduleCode || `SCH_${schedule.id}`,
-    schedule as unknown as Record<string, unknown>,
-    schedule.enabled ? 'Enabled' : 'Paused'
-  ) as unknown as Promise<ScheduledReportItem>;
+  assertAuthenticatedApiSession('save report schedule');
+  const normalized = stripUndefinedDeep(schedule);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.reports, {
+    entity: 'schedule',
+    scheduleCode: normalized.scheduleCode,
+  });
+  return normalized;
 }
 
 export function subscribeReportSchedulesFromFirestore(
   onData: (schedules: ScheduledReportItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('reportSchedules', options);
   if (!scope.allowed) {
     reportModuleSyncState('reportSchedules', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('reportSchedules', { phase: 'loading' });
-  return onSnapshot(
-    collection(db, 'reportSchedules'),
-    (snap) => {
+  return subscribeApiResource<ScheduledReportItem[]>(
+    API_SYNC_TOPICS.reports,
+    async () => {
+      const res = await reportApi.getSchedules();
+      return Array.isArray(res.data?.schedules) ? res.data.schedules : [];
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs.map((d) => {
-        const data = d.data() as Record<string, unknown>;
-        return {
-          ...(data as unknown as ScheduledReportItem),
-          scheduleCode: String(data.scheduleCode || d.id),
-        };
-      });
       reportModuleSyncState('reportSchedules', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -277,7 +190,8 @@ export function subscribeReportSchedulesFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync report schedules';
+      recordCloudSyncError(msg);
       reportModuleSyncError('reportSchedules', error);
       if (onError) onError(error);
     }
@@ -287,42 +201,42 @@ export function subscribeReportSchedulesFromFirestore(
 export async function saveReportScheduleRunToFirestore(
   run: ScheduleRunItem
 ): Promise<ScheduleRunItem> {
-  return saveReportDoc(
-    'reportScheduleRuns',
-    run.runCode || `RUN_${run.id}`,
-    run as unknown as Record<string, unknown>,
-    run.status || 'SUCCESS'
-  ) as unknown as Promise<ScheduleRunItem>;
+  assertAuthenticatedApiSession('save report schedule run');
+  const normalized = stripUndefinedDeep(run);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.reports, {
+    entity: 'scheduleRun',
+    runCode: normalized.runCode,
+  });
+  return normalized;
 }
 
 export function subscribeReportScheduleRunsFromFirestore(
   onData: (runs: ScheduleRunItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('reportScheduleRuns', options);
   if (!scope.allowed) {
     return () => {};
   }
-  return onSnapshot(
-    collection(db, 'reportScheduleRuns'),
-    (snap) => {
+  return subscribeApiResource<ScheduleRunItem[]>(
+    API_SYNC_TOPICS.reports,
+    async () => {
+      const res = await reportApi.getSchedules();
+      const rows = Array.isArray(res.data?.runs) ? res.data.runs : [];
+      return [...rows].sort((a, b) =>
+        String(b.executedAt || '').localeCompare(String(a.executedAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => {
-          const data = d.data() as Record<string, unknown>;
-          return {
-            ...(data as unknown as ScheduleRunItem),
-            runCode: String(data.runCode || d.id),
-            executedAt: String(data.executedAt || timestampToIso(data.createdAt)),
-          };
-        })
-        .sort((a, b) => String(b.executedAt || '').localeCompare(String(a.executedAt || '')));
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync schedule runs';
+      recordCloudSyncError(msg);
       if (onError) onError(error);
     }
   );
@@ -331,42 +245,39 @@ export function subscribeReportScheduleRunsFromFirestore(
 export async function saveReportAuditLogToFirestore(
   log: ReportAuditLogItem
 ): Promise<ReportAuditLogItem> {
-  const docId = `RLOG_${log.id || Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  return saveReportDoc(
-    'reportAuditLogs',
-    docId,
-    log as unknown as Record<string, unknown>,
-    log.status || 'SUCCESS'
-  ) as unknown as Promise<ReportAuditLogItem>;
+  assertAuthenticatedApiSession('save report audit log');
+  const normalized = stripUndefinedDeep(log);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.reports, { entity: 'auditLog', id: normalized.id });
+  return normalized;
 }
 
 export function subscribeReportAuditLogsFromFirestore(
   onData: (logs: ReportAuditLogItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('reportAuditLogs', options);
   if (!scope.allowed) {
     return () => {};
   }
-  return onSnapshot(
-    collection(db, 'reportAuditLogs'),
-    (snap) => {
+  return subscribeApiResource<ReportAuditLogItem[]>(
+    API_SYNC_TOPICS.reports,
+    async () => {
+      const res = await reportApi.listAuditLogs();
+      const rows = Array.isArray(res.data) ? res.data : [];
+      return [...rows].sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => {
-          const data = d.data() as Record<string, unknown>;
-          return {
-            ...(data as unknown as ReportAuditLogItem),
-            createdAt: timestampToIso(data.createdAt),
-          };
-        })
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync report audit logs';
+      recordCloudSyncError(msg);
       if (onError) onError(error);
     }
   );

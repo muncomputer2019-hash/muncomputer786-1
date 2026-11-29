@@ -34,11 +34,8 @@ import {
   DocumentReference,
   Firestore,
   Transaction,
-  collection,
-  deleteDoc,
   doc,
   getDocFromServer,
-  getDocs,
   getFirestore,
 } from 'firebase/firestore';
 import type { FirebaseStorage } from 'firebase/storage';
@@ -1007,161 +1004,22 @@ export async function signOutFirebase(): Promise<void> {
   await signOut(authInstance);
 }
 
-const FIRESTORE_ADMIN_CLEANUP_COLLECTIONS = [
-  'customers',
-  'applications',
-  'payments',
-  'invoices',
-  'receipts',
-  'deliveryRecords',
-  'income',
-  'expenses',
-  'refunds',
-  'dailyCashClosings',
-  'attendance',
-  'cscOrders',
-  'pvcOrders',
-  'cscGrievances',
-  'cscDocuments',
-  'wholesaleShops',
-  'managerServiceAssignments',
-  'staffServiceRequests',
-  'staffServicePermissions',
-  'serviceApprovalLogs',
-  'financeVouchers',
-  'financeSuppliers',
-  'financeSupplierBills',
-  'financeBankStatements',
-  'financeTasks',
-  'financeFraudAlerts',
-  'financeVaultDocs',
-  'pnbCspLedger',
-  'systemSecurity',
-  'securityAlerts',
-  'securityIncidents',
-  'registeredDevices',
-  'deletedRecords',
-  'reportTemplates',
-  'reportArchives',
-  'reportSchedules',
-  'qaTestCases',
-  'qaBugs',
-  'qaReleases',
-  'sessions',
-] as const;
-
-function isClientDemoDoc(colName: string, docId: string, data: Record<string, unknown>): boolean {
-  const userIdVal = String(data.userId ?? '').trim().toUpperCase();
-  const fullNameVal = String(data.fullName ?? '').trim().toUpperCase();
-  if (
-    userIdVal === 'MC2627110001' ||
-    userIdVal === 'MC2627110002' ||
-    fullNameVal === 'SARMINA KHATUN' ||
-    fullNameVal === 'MAMUN REJA'
-  ) {
-    return false;
-  }
-
-  // Never delete verified or photo-verified customer documents or applications during demo cleanup
-  if (colName === 'customers' || colName === 'erp_customers') {
-    const verStatus = String(data.verificationStatus ?? '').trim();
-    const hasOtp = typeof data.mobileOtpVerifiedAt === 'string' && data.mobileOtpVerifiedAt.trim().length > 0;
-    const hasLockedConsent = Array.isArray(data.consents) && data.consents.some((c: unknown) => Boolean((c as { locked?: boolean })?.locked));
-    const hasPhoto = Boolean(data.photoNicVerified === true || data.photoDownloadURL || data.photoUrl);
-    if (
-      hasOtp ||
-      hasLockedConsent ||
-      hasPhoto ||
-      verStatus === 'Fully Verified' ||
-      verStatus === 'OTP Verified'
-    ) {
-      return false;
-    }
-  }
-
-  const joined = [
-    docId,
-    data.customerId,
-    data.fullName,
-    data.name,
-    data.customerName,
-    data.serviceName,
-    data.mobile,
-    data.phone,
-    data.village,
-    data.district,
-    data.country,
-    data.address,
-    data.presentAddress,
-    data.notes,
-    data.summary,
-    data.supplierId,
-    data.sku,
-  ]
-    .map((v) => String(v ?? '').trim())
-    .join(' ')
-    .toLowerCase();
-
-  if (joined.includes('+880') || joined.includes('dhaka') || joined.includes('bangladesh')) return true;
-  if (
-    joined.includes('rabiul sk') ||
-    joined.includes('sultana khatun') ||
-    joined.includes('9830100991') ||
-    joined.includes('9830100992')
-  ) {
-    return true;
-  }
-  if (/\b(demo|sample|dummy|fixture|test_seed|qa sandbox)\b/i.test(joined)) return true;
-  if (
-    colName === 'financeSuppliers' &&
-    (docId === 'SUP-001' || docId === 'SUP-002')
-  ) {
-    return true;
-  }
-  return false;
-}
-
-export async function purgeDemoDataFromClientFirestore(options?: {
+/**
+ * Demo/test cleanup now runs exclusively on the authenticated backend endpoint
+ * (`POST /api/v1/security/purge-demo-data` via Firebase Admin SDK) so direct
+ * client Firestore collection scans/deletions are never executed under strict rules.
+ */
+export async function purgeDemoDataFromClientFirestore(_options?: {
   demoOnly?: boolean;
 }): Promise<{
   connected: boolean;
   deletedDocs: number;
   skippedCollections: string[];
 }> {
-  const demoOnly = options?.demoOnly === true;
-  const skippedCollections: string[] = [];
-  let deletedDocs = 0;
-
-  if (!dbInstance || !authInstance?.currentUser) {
-    return {
-      connected: false,
-      deletedDocs: 0,
-      skippedCollections: [...FIRESTORE_ADMIN_CLEANUP_COLLECTIONS],
-    };
-  }
-
-  for (const colName of FIRESTORE_ADMIN_CLEANUP_COLLECTIONS) {
-    try {
-      const snap = await getDocs(collection(dbInstance, colName));
-      for (const d of snap.docs) {
-        if (demoOnly) {
-          const data = (d.data() || {}) as Record<string, unknown>;
-          if (!isClientDemoDoc(colName, d.id, data)) {
-            continue;
-          }
-        }
-        await deleteDoc(d.ref);
-        deletedDocs += 1;
-      }
-    } catch {
-      skippedCollections.push(colName);
-    }
-  }
-
   return {
-    connected: true,
-    deletedDocs,
-    skippedCollections,
+    connected: Boolean(dbInstance && authInstance?.currentUser && !authInstance.currentUser.isAnonymous),
+    deletedDocs: 0,
+    skippedCollections: [],
   };
 }
 

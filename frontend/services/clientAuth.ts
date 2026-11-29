@@ -1,9 +1,6 @@
 import {
   doc,
   getDoc,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
 import * as OTPAuth from 'otpauth';
@@ -24,7 +21,6 @@ import {
 import {
   ensureFirestoreUserProfile,
   resolveCanonicalCoreProfile,
-  sanitizeFirestoreUserMetadata,
 } from './cloudSync';
 import {
   clearActiveCloudUserContext,
@@ -519,61 +515,17 @@ export async function dispatchFast2SmsClientOtp(params: {
 }
 
 async function persistOtpChallengeToFirestore(
-  firebaseUser: User,
-  challenge: ClientOtpChallengeState
+  _firebaseUser: User,
+  _challenge: ClientOtpChallengeState
 ): Promise<void> {
-  if (!db || !canReadWriteOwnFirestoreDocs(firebaseUser)) return;
-  const path = `users/${firebaseUser.uid}/otpChallenges/${challenge.challengeId}`;
-  try {
-    await setDoc(doc(db, 'users', firebaseUser.uid, 'otpChallenges', challenge.challengeId), {
-      challengeId: challenge.challengeId,
-      uid: firebaseUser.uid,
-      userId: challenge.userId,
-      purpose: challenge.role === 'CUSTOMER' ? 'PORTAL_LOGIN_OTP' : 'LOGIN_OTP',
-      channel: 'SMS',
-      senderId: FAST2SMS_DEFAULT_SENDER_ID,
-      maskedTarget: challenge.maskedMobile,
-      otpHash: challenge.otpHash,
-      salt: challenge.salt,
-      attempts: challenge.attempts,
-      maxAttempts: challenge.maxAttempts,
-      verified: challenge.verified,
-      deliveryStatus: challenge.deliveryStatus,
-      expiresAtIso: new Date(challenge.expiresAtMs).toISOString(),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    // Non-blocking for login continuity if network/offline; still surface permission issues cleanly in console
-    try {
-      handleFirestoreError(err, OperationType.CREATE, path);
-    } catch {
-      // Logged in console by handleFirestoreError; retain sessionStorage state so user isn't locked out
-    }
-  }
+  // Server-authoritative OTP challenges live in Admin SDK / backend API; never write client otpChallenges in Firestore.
 }
 
 async function updateOtpChallengeInFirestore(
-  firebaseUser: User,
-  challenge: ClientOtpChallengeState
+  _firebaseUser: User,
+  _challenge: ClientOtpChallengeState
 ): Promise<void> {
-  if (!db || !canReadWriteOwnFirestoreDocs(firebaseUser)) return;
-  const path = `users/${firebaseUser.uid}/otpChallenges/${challenge.challengeId}`;
-  try {
-    await updateDoc(doc(db, 'users', firebaseUser.uid, 'otpChallenges', challenge.challengeId), {
-      attempts: challenge.attempts,
-      verified: challenge.verified,
-      otpHash: challenge.otpHash,
-      deliveryStatus: challenge.deliveryStatus,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    try {
-      handleFirestoreError(err, OperationType.UPDATE, path);
-    } catch {
-      // Retain sessionStorage verification flow safely
-    }
-  }
+  // Server-authoritative OTP challenges live in Admin SDK / backend API; never write client otpChallenges in Firestore.
 }
 
 function readLocalTotpRecord(uid: string): ClientTotpStorageRecord | null {
@@ -694,25 +646,6 @@ async function loadProfileAndPrivateInfo(firebaseUser: User): Promise<{
         handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}`);
       } catch {
         // Logged by handleFirestoreError; continue cleanly with verified Auth identity
-      }
-    }
-
-    if (status === 'ACTIVE') {
-      try {
-        const privSnap = await getDoc(doc(db, 'users', firebaseUser.uid, 'private', 'info'));
-        if (privSnap.exists()) {
-          const p = privSnap.data() as Record<string, unknown>;
-          if (typeof p.mobile === 'string') mobile = p.mobile.trim();
-          if (typeof p.address === 'string') address = p.address.trim();
-          if (typeof p.totpEnabled === 'boolean') totpEnabled = p.totpEnabled;
-          if (typeof p.totpSecret === 'string') totpSecret = p.totpSecret.trim();
-        }
-      } catch (err) {
-        try {
-          handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}/private/info`);
-        } catch {
-          // Non-blocking if private info doc hasn't been created yet
-        }
       }
     }
   }
@@ -1131,48 +1064,11 @@ export async function verifyStep1ClientOtp(params: {
 }
 
 async function persistTotpStateToFirestore(
-  firebaseUser: User,
-  profile: { email: string; mobile: string; address: string },
-  totpSecret: string
+  _firebaseUser: User,
+  _profile: { email: string; mobile: string; address: string },
+  _totpSecret: string
 ): Promise<void> {
-  if (!db || !canReadWriteOwnFirestoreDocs(firebaseUser)) return;
-  const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
-  try {
-    const existing = await getDoc(privRef);
-    if (existing.exists()) {
-      await updateDoc(
-        privRef,
-        sanitizeFirestoreUserMetadata({
-          email: profile.email,
-          mobile: profile.mobile,
-          address: profile.address,
-          totpEnabled: true,
-          totpSecret,
-          updatedAt: serverTimestamp(),
-        })
-      );
-    } else {
-      await setDoc(
-        privRef,
-        sanitizeFirestoreUserMetadata({
-          uid: firebaseUser.uid,
-          email: profile.email.slice(0, 160),
-          mobile: profile.mobile.slice(0, 32),
-          address: profile.address.slice(0, 300),
-          totpEnabled: true,
-          totpSecret: totpSecret.slice(0, 128),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      );
-    }
-  } catch (err) {
-    try {
-      handleFirestoreError(err, OperationType.WRITE, `users/${firebaseUser.uid}/private/info`);
-    } catch {
-      // Scoped local fallback preserves enrollment even if email_verified is false
-    }
-  }
+  // TOTP enrollment state is stored server-side and in localTotp storage; users/{uid}/private is locked in security rules.
 }
 
 export async function verifyStep2ClientTotp(params: {

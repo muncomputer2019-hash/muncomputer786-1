@@ -385,7 +385,6 @@ export async function seedCoreUserProfilesToFirestore(
   if (!canonical) return;
 
   const userRef = doc(db, 'users', firebaseUser.uid);
-  const privRef = doc(db, 'users', firebaseUser.uid, 'private', 'info');
   const existing = await getDoc(userRef).catch(() => null);
 
   if (!existing || !existing.exists()) {
@@ -439,17 +438,6 @@ export async function seedCoreUserProfilesToFirestore(
       ).catch(() => {});
     }
   }
-
-  const existingPriv = await getDoc(privRef).catch(() => null);
-  const privatePayload = sanitizeFirestoreUserMetadata({
-    uid: firebaseUser.uid,
-    email: canonical.email.slice(0, 160),
-    mobile: canonical.mobile.slice(0, 32),
-    address: canonical.address.slice(0, 300),
-    ...(existingPriv?.exists() ? {} : { createdAt: serverTimestamp() }),
-    updatedAt: serverTimestamp(),
-  });
-  await setDoc(privRef, privatePayload, { merge: true }).catch(() => {});
 }
 
 export async function ensureFirestoreUserProfile(

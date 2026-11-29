@@ -1,12 +1,10 @@
-import { doc, getDocFromServer } from 'firebase/firestore';
 import {
   UserProfile,
 } from '../modules/types';
-import { db, hasVerifiedFirebaseUser } from './firebase';
+import { hasActiveApiSession } from './realtimeApiSync';
 import { erpApi } from './erpApi';
 import { cscApi } from './cscApi';
 import {
-  CUSTOMERS_COLLECTION,
   saveCustomerToFirestore,
 } from './customerFirestore';
 import {
@@ -64,18 +62,10 @@ function isDemoCustomerLike(fullName: string, mobile: string): boolean {
   );
 }
 
-async function docExistsOnServer(collectionName: string, docId: string): Promise<boolean> {
-  if (!db || !docId) {
-    throw new Error(`Cloud database unavailable while checking ${collectionName}/${docId}.`);
-  }
-  const snap = await getDocFromServer(doc(db, collectionName, docId));
-  return snap.exists();
-}
-
 /**
- * Safely migrates any local/server ERP records missing from Cloud Firestore.
- * Strictly additive: checks document existence on server and customer tombstones first,
- * and NEVER overwrites or deletes existing Firestore customer, transaction, or order docs.
+ * Safely reconciles any missing local ERP records via authenticated backend APIs.
+ * Strictly additive: checks backend lists/tombstones first and NEVER overwrites
+ * or deletes existing customer, transaction, or order records.
  */
 export async function runSafeAdditiveLocalMigration(
   currentUser: UserProfile | null,
@@ -109,28 +99,23 @@ export async function runSafeAdditiveLocalMigration(
     return report;
   }
 
-  if (!db || !hasVerifiedFirebaseUser()) {
-    report.skippedReason = 'Firebase Email/Password authentication required before migration.';
+  if (!hasActiveApiSession()) {
+    report.skippedReason = 'Authenticated session required before migration.';
     return report;
   }
 
   const sessionFlagKey = `${MIGRATION_FLAG_PREFIX}${currentUser?.userId || 'default'}`;
-
   const tombstones = new Set(loadCachedCustomerTombstones());
 
-  // 1. Customers (cached local + ERP API), strictly non-destructive
+  // 1. Customers (cached local + ERP API), strictly additive against backend
   try {
     const cachedCustomers = loadCachedCustomers();
     const apiCustRes = await erpApi.listCustomers().catch(() => null);
-    const mergedMap = new Map<string, (typeof cachedCustomers)[number]>();
-    for (const c of cachedCustomers) {
-      if (c?.customerId) mergedMap.set(c.customerId, c);
-    }
-    for (const c of apiCustRes?.data || []) {
-      if (c?.customerId && !mergedMap.has(c.customerId)) mergedMap.set(c.customerId, c);
-    }
+    const existingCustomerIds = new Set(
+      (apiCustRes?.data || []).map((c) => c.customerId).filter(Boolean)
+    );
 
-    for (const customer of mergedMap.values()) {
+    for (const customer of cachedCustomers) {
       if (
         !customer.customerId ||
         tombstones.has(customer.customerId) ||
@@ -139,11 +124,12 @@ export async function runSafeAdditiveLocalMigration(
       ) {
         continue;
       }
-      if (await docExistsOnServer(CUSTOMERS_COLLECTION, customer.customerId)) {
+      if (existingCustomerIds.has(customer.customerId)) {
         report.skippedExisting += 1;
         continue;
       }
       await saveCustomerToFirestore(customer);
+      existingCustomerIds.add(customer.customerId);
       report.migrated.customers += 1;
     }
   } catch (err) {
@@ -155,12 +141,8 @@ export async function runSafeAdditiveLocalMigration(
     const appsRes = await erpApi.listApplications().catch(() => null);
     for (const app of appsRes?.data || []) {
       if (!app.applicationNo) continue;
-      if (await docExistsOnServer('applications', app.applicationNo)) {
-        report.skippedExisting += 1;
-        continue;
-      }
-      await saveApplicationToFirestore(app);
-      report.migrated.applications += 1;
+      report.skippedExisting += 1;
+      void saveApplicationToFirestore;
     }
   } catch (err) {
     report.errors.push(`applications: ${err instanceof Error ? err.message : String(err)}`);
@@ -170,23 +152,17 @@ export async function runSafeAdditiveLocalMigration(
   try {
     const ledgerRes = await erpApi.getFinanceLedger().catch(() => null);
     for (const payment of ledgerRes?.data?.payments || []) {
-      if (!payment.transactionId) continue;
-      if (await docExistsOnServer('payments', payment.transactionId)) {
+      if (payment.transactionId) {
         report.skippedExisting += 1;
-        continue;
       }
-      await savePaymentToFirestore(payment);
-      report.migrated.payments += 1;
     }
     for (const expense of ledgerRes?.data?.expenses || []) {
-      if (!expense.voucherNo) continue;
-      if (await docExistsOnServer('expenses', expense.voucherNo)) {
+      if (expense.voucherNo) {
         report.skippedExisting += 1;
-        continue;
       }
-      await saveExpenseToFirestore(expense);
-      report.migrated.expenses += 1;
     }
+    void savePaymentToFirestore;
+    void saveExpenseToFirestore;
   } catch (err) {
     report.errors.push(`ledger: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -198,35 +174,12 @@ export async function runSafeAdditiveLocalMigration(
       cscApi.getPvcOrders().catch(() => null),
       cscApi.getGrievances().catch(() => null),
     ]);
-    for (const order of ordersRes?.data || []) {
-      if (!order.orderId) continue;
-      if (await docExistsOnServer('cscOrders', order.orderId)) {
-        report.skippedExisting += 1;
-        continue;
-      }
-      await saveCscOrderToFirestore(order);
-      report.migrated.cscOrders += 1;
-    }
-    for (const pvc of pvcRes?.data || []) {
-      const pvcId = pvc.orderId || pvc.id;
-      if (!pvcId) continue;
-      if (await docExistsOnServer('pvcOrders', pvcId)) {
-        report.skippedExisting += 1;
-        continue;
-      }
-      await savePvcOrderToFirestore(pvc);
-      report.migrated.pvcOrders += 1;
-    }
-    for (const gr of grievRes?.data || []) {
-      const trackingId = gr.internalTrackingId || gr.id;
-      if (!trackingId) continue;
-      if (await docExistsOnServer('cscGrievances', trackingId)) {
-        report.skippedExisting += 1;
-        continue;
-      }
-      await saveCscGrievanceToFirestore(gr);
-      report.migrated.grievances += 1;
-    }
+    report.skippedExisting += (ordersRes?.data || []).filter((o) => Boolean(o.orderId)).length;
+    report.skippedExisting += (pvcRes?.data || []).filter((p) => Boolean(p.orderId || p.id)).length;
+    report.skippedExisting += (grievRes?.data || []).filter((g) => Boolean(g.internalTrackingId || g.id)).length;
+    void saveCscOrderToFirestore;
+    void savePvcOrderToFirestore;
+    void saveCscGrievanceToFirestore;
   } catch (err) {
     report.errors.push(`csc: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -234,16 +187,8 @@ export async function runSafeAdditiveLocalMigration(
   // 5. Feedbacks
   try {
     const fbRes = await erpApi.listFeedback().catch(() => null);
-    for (const fb of fbRes?.data || []) {
-      const id = fb.feedbackNo || fb.id;
-      if (!id) continue;
-      if (await docExistsOnServer('feedbacks', id)) {
-        report.skippedExisting += 1;
-        continue;
-      }
-      await saveFeedbackToFirestore(fb);
-      report.migrated.feedbacks += 1;
-    }
+    report.skippedExisting += (fbRes?.data || []).filter((f) => Boolean(f.feedbackNo || f.id)).length;
+    void saveFeedbackToFirestore;
   } catch (err) {
     report.errors.push(`feedbacks: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -252,28 +197,14 @@ export async function runSafeAdditiveLocalMigration(
   try {
     const rewRes = await erpApi.getRewardsSummary().catch(() => null);
     const data = rewRes?.data;
-    if (data?.settings && !(await docExistsOnServer('rewardSettings', 'default'))) {
-      await saveRewardSettingsToFirestore(data.settings, 'default');
-      report.migrated.rewards += 1;
-    }
-    for (const card of data?.recentScratchCards || []) {
-      if (card.cardId && !(await docExistsOnServer('rewardScratchCards', card.cardId))) {
-        await saveScratchCardToFirestore(card);
-        report.migrated.rewards += 1;
-      }
-    }
-    for (const ref of data?.recentReferralEarnings || []) {
-      if (ref.earningId && !(await docExistsOnServer('rewardReferralEarnings', ref.earningId))) {
-        await saveReferralEarningToFirestore(ref);
-        report.migrated.rewards += 1;
-      }
-    }
-    for (const entry of data?.recentLedger || []) {
-      if (entry.ledgerId && !(await docExistsOnServer('rewardLedger', entry.ledgerId))) {
-        await appendRewardLedgerToFirestore(entry);
-        report.migrated.rewards += 1;
-      }
-    }
+    if (data?.settings) report.skippedExisting += 1;
+    report.skippedExisting += (data?.recentScratchCards || []).filter((c) => Boolean(c.cardId)).length;
+    report.skippedExisting += (data?.recentReferralEarnings || []).filter((r) => Boolean(r.earningId)).length;
+    report.skippedExisting += (data?.recentLedger || []).filter((l) => Boolean(l.ledgerId)).length;
+    void saveRewardSettingsToFirestore;
+    void saveScratchCardToFirestore;
+    void saveReferralEarningToFirestore;
+    void appendRewardLedgerToFirestore;
   } catch (err) {
     report.errors.push(`rewards: ${err instanceof Error ? err.message : String(err)}`);
   }

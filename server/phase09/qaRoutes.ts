@@ -172,6 +172,16 @@ export function registerQaRoutes(
     return next();
   };
 
+  const requireInternalTeam = (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const actor = req.authUser;
+    if (!actor) return apiFail(res, 'Authentication required.', 401);
+    if (actor.role === 'CUSTOMER') {
+      auditQa(actor, req, 'QA_CUSTOMER_FORBIDDEN', req.path, null, { blocked: true }, 'BLOCKED');
+      return apiFail(res, 'Forbidden: External customer accounts cannot access internal QA tools.', 403);
+    }
+    return next();
+  };
+
   // ---------------------------------------------------------------------------
   // 1. QA Executive Dashboard Overview & Environments
   // ---------------------------------------------------------------------------
@@ -349,7 +359,7 @@ export function registerQaRoutes(
     });
   });
 
-  router.post('/bugs', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.post('/bugs', requireAuth, requireInternalTeam, (req: AuthedRequest, res: Response) => {
     const actor = req.authUser!;
     const title = String(req.body.title || '').trim();
     const description = String(req.body.description || '').trim();
@@ -385,7 +395,7 @@ export function registerQaRoutes(
     return apiOk(res, bug, `Bug ${bug.bugCode} logged (${bug.priority}).`, 201);
   });
 
-  router.patch('/bugs/:bugCode', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.patch('/bugs/:bugCode', requireAuth, requireInternalTeam, (req: AuthedRequest, res: Response) => {
     const actor = req.authUser!;
     const before = qaStore.bugs.find((b) => b.bugCode === req.params.bugCode);
     if (!before) return apiFail(res, 'Bug report not found.', 404);
@@ -495,7 +505,7 @@ export function registerQaRoutes(
     return apiOk(res, qaStore.browserMatrix);
   });
 
-  router.patch('/browser-matrix/:matrixCode', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.patch('/browser-matrix/:matrixCode', requireAuth, requireInternalTeam, (req: AuthedRequest, res: Response) => {
     const actor = req.authUser!;
     const item = qaStore.browserMatrix.find((b) => b.matrixCode === req.params.matrixCode);
     if (!item) return apiFail(res, 'Browser compatibility record not found.', 404);
@@ -566,7 +576,7 @@ export function registerQaRoutes(
     return apiOk(res, qaStore.uatSessions);
   });
 
-  router.post('/uat', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.post('/uat', requireAuth, requireInternalTeam, (req: AuthedRequest, res: Response) => {
     const actor = req.authUser!;
     const workflowName = String(req.body.workflowName || '').trim();
     const feedback = String(req.body.feedback || '').trim();
@@ -621,7 +631,7 @@ export function registerQaRoutes(
     return apiOk(res, uat, `UAT ${uat.uatCode} reviewed as ${uat.acceptanceStatus}.`);
   });
 
-  router.post('/attachments', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.post('/attachments', requireAuth, requireInternalTeam, (req: AuthedRequest, res: Response) => {
     const actor = req.authUser!;
     const fileName = String(req.body.fileName || '').trim();
     const entityCode = String(req.body.entityCode || '').trim();

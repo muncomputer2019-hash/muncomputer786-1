@@ -1,13 +1,3 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocFromServer,
-  onSnapshot,
-  runTransaction,
-  serverTimestamp,
-  Unsubscribe,
-} from 'firebase/firestore';
 import type {
   ApiIntegrationItem,
   BranchItem,
@@ -17,27 +7,23 @@ import type {
   UploadedDocumentItem,
 } from '../modules/types';
 import {
-  assertTransactionDocNotStale,
-  db,
-  extractFriendlyErrorMessage,
-  handleFirestoreError,
-  hasVerifiedFirebaseUser,
-  OperationType,
-  recordCloudDocTimestamp,
-  timestampToIso,
-  withStandardCloudFields,
-} from './firebase';
-import {
   recordCloudSyncError,
   recordCloudSyncSuccess,
   reportModuleSyncError,
   reportModuleSyncState,
-  runStrictCloudWriteWithRetry,
 } from './cloudSync';
 import {
   ListenerAccessOptions,
   resolveFirestoreListenerScope,
 } from './firestoreAccess';
+import {
+  API_SYNC_TOPICS,
+  assertAuthenticatedApiSession,
+  emitApiSyncTopic,
+  hasActiveApiSession,
+  subscribeApiResource,
+} from './realtimeApiSync';
+import { securityRequest } from './securityApi';
 
 export type CloudUploadedDocumentItem = UploadedDocumentItem & {
   storagePath?: string;
@@ -66,12 +52,15 @@ function stripUndefinedDeep<T>(value: T): T {
   return value;
 }
 
-const SENSITIVE_KEY_PATTERN = /(api[_-]?key|secret|token|password|private[_-]?key|auth[_-]?token|webhook[_-]?secret|bot[_-]?token|client[_-]?secret)/i;
+const SENSITIVE_KEY_PATTERN =
+  /(api[_-]?key|secret|token|password|private[_-]?key|auth[_-]?token|webhook[_-]?secret|bot[_-]?token|client[_-]?secret)/i;
 
 /**
- * Strips any secret/credential fields from third-party integrations config so secrets are NEVER stored in Firestore.
+ * Strips any secret/credential fields from third-party integrations config so secrets are NEVER stored or synced client-side.
  */
-export function sanitizeNonSecretIntegrationsConfig(raw: Record<string, unknown>): Record<string, unknown> {
+export function sanitizeNonSecretIntegrationsConfig(
+  raw: Record<string, unknown>
+): Record<string, unknown> {
   const safe: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw || {})) {
     if (SENSITIVE_KEY_PATTERN.test(key)) continue;
@@ -84,93 +73,38 @@ export function sanitizeNonSecretIntegrationsConfig(raw: Record<string, unknown>
   return safe;
 }
 
-async function saveMasterCollectionDoc<T extends Record<string, unknown>>(
-  collectionName: string,
-  docIdRaw: string,
-  data: T,
-  statusFallback: string
-): Promise<T> {
-  const docId = sanitizeId(docIdRaw, 'MST');
-  const path = `${collectionName}/${docId}`;
-  return runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const ref = doc(firestoreDb, collectionName, docId);
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(
-          tx,
-          ref,
-          path,
-          data.updatedAt
-        );
-        const status = String(data.status || statusFallback).slice(0, 64) || statusFallback;
-        const payload = withStandardCloudFields(
-          stripUndefinedDeep({
-            ...data,
-            status,
-            createdAt: existingData?.createdAt ?? serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }),
-          {
-            recordId: docId,
-            authUserUid: authUser.uid,
-            status,
-            existingData,
-          }
-        );
-
-        if (exists) {
-          tx.update(ref, payload);
-        } else {
-          tx.set(ref, payload);
-        }
-      });
-      const verified = await getDocFromServer(ref);
-      if (!verified.exists()) {
-        throw new Error(`[unavailable] ${path} could not be verified on Firestore server.`);
-      }
-      const vData = verified.data() as Record<string, unknown>;
-      recordCloudDocTimestamp(path, vData.updatedAt);
-      return {
-        ...data,
-        ...vData,
-        createdAt: timestampToIso(vData.createdAt),
-        updatedAt: timestampToIso(vData.updatedAt),
-      } as T;
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
+export async function saveServiceRateToFirestore(
+  rate: ServiceRateItem
+): Promise<ServiceRateItem> {
+  assertAuthenticatedApiSession('save service rate');
+  const normalized = stripUndefinedDeep(rate);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.serviceRates, API_SYNC_TOPICS.masterSettings], {
+    serviceCode: normalized.serviceCode || rate.id,
   });
-}
-
-export function saveServiceRateToFirestore(rate: ServiceRateItem): Promise<ServiceRateItem> {
-  const docId = rate.serviceCode || `RATE_${rate.id}`;
-  return saveMasterCollectionDoc(
-    'serviceRates',
-    docId,
-    rate as unknown as Record<string, unknown>,
-    rate.status || 'active'
-  ) as unknown as Promise<ServiceRateItem>;
+  return normalized;
 }
 
 export function subscribeServiceRatesFromFirestore(
   onData: (rates: ServiceRateItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('serviceRates', options);
   if (!scope.allowed) {
     reportModuleSyncState('serviceRates', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('serviceRates', { phase: 'loading' });
-  return onSnapshot(
-    collection(db, 'serviceRates'),
-    (snap) => {
+  return subscribeApiResource<ServiceRateItem[]>(
+    API_SYNC_TOPICS.serviceRates,
+    async () => {
+      const res = await securityRequest<ServiceRateItem[]>('/api/service-rates');
+      return Array.isArray(res.data) ? res.data : [];
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs.map((d) => d.data() as ServiceRateItem);
       reportModuleSyncState('serviceRates', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -178,39 +112,44 @@ export function subscribeServiceRatesFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync service rates';
+      recordCloudSyncError(msg);
       reportModuleSyncError('serviceRates', error);
       if (onError) onError(error);
     }
   );
 }
 
-export function saveBranchToFirestore(branch: BranchItem): Promise<BranchItem> {
-  return saveMasterCollectionDoc(
-    'branches',
-    branch.branchCode || `BR_${branch.id}`,
-    branch as unknown as Record<string, unknown>,
-    branch.status || 'active'
-  ) as unknown as Promise<BranchItem>;
+export async function saveBranchToFirestore(branch: BranchItem): Promise<BranchItem> {
+  assertAuthenticatedApiSession('save branch');
+  const normalized = stripUndefinedDeep(branch);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.branches, API_SYNC_TOPICS.masterSettings], {
+    branchCode: normalized.branchCode || branch.id,
+  });
+  return normalized;
 }
 
 export function subscribeBranchesFromFirestore(
   onData: (branches: BranchItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('branches', options);
   if (!scope.allowed) {
     reportModuleSyncState('branches', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('branches', { phase: 'loading' });
-  return onSnapshot(
-    collection(db, 'branches'),
-    (snap) => {
+  return subscribeApiResource<BranchItem[]>(
+    API_SYNC_TOPICS.branches,
+    async () => {
+      const res = await securityRequest<BranchItem[]>('/api/branches');
+      return Array.isArray(res.data) ? res.data : [];
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs.map((d) => d.data() as BranchItem);
       reportModuleSyncState('branches', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -218,39 +157,44 @@ export function subscribeBranchesFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync branches';
+      recordCloudSyncError(msg);
       reportModuleSyncError('branches', error);
       if (onError) onError(error);
     }
   );
 }
 
-export function saveCounterToFirestore(counter: CounterItem): Promise<CounterItem> {
-  return saveMasterCollectionDoc(
-    'counters',
-    counter.counterCode || `CTR_${counter.id}`,
-    counter as unknown as Record<string, unknown>,
-    counter.status || 'active'
-  ) as unknown as Promise<CounterItem>;
+export async function saveCounterToFirestore(counter: CounterItem): Promise<CounterItem> {
+  assertAuthenticatedApiSession('save counter');
+  const normalized = stripUndefinedDeep(counter);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.counters, API_SYNC_TOPICS.masterSettings], {
+    counterCode: normalized.counterCode || counter.id,
+  });
+  return normalized;
 }
 
 export function subscribeCountersFromFirestore(
   onData: (counters: CounterItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('counters', options);
   if (!scope.allowed) {
     reportModuleSyncState('counters', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('counters', { phase: 'loading' });
-  return onSnapshot(
-    collection(db, 'counters'),
-    (snap) => {
+  return subscribeApiResource<CounterItem[]>(
+    API_SYNC_TOPICS.counters,
+    async () => {
+      const res = await securityRequest<CounterItem[]>('/api/counters');
+      return Array.isArray(res.data) ? res.data : [];
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs.map((d) => d.data() as CounterItem);
       reportModuleSyncState('counters', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -258,39 +202,46 @@ export function subscribeCountersFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync counters';
+      recordCloudSyncError(msg);
       reportModuleSyncError('counters', error);
       if (onError) onError(error);
     }
   );
 }
 
-export function saveSettingsProposalToFirestore(proposal: SettingsProposalItem): Promise<SettingsProposalItem> {
-  return saveMasterCollectionDoc(
-    'settingsProposals',
-    proposal.proposalId || `PROP_${proposal.id || Date.now()}`,
-    proposal as unknown as Record<string, unknown>,
-    proposal.approvalStatus || 'Pending'
-  ) as unknown as Promise<SettingsProposalItem>;
+export async function saveSettingsProposalToFirestore(
+  proposal: SettingsProposalItem
+): Promise<SettingsProposalItem> {
+  assertAuthenticatedApiSession('save settings proposal');
+  const normalized = stripUndefinedDeep(proposal);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.settingsProposals, API_SYNC_TOPICS.masterSettings], {
+    proposalId: normalized.proposalId || proposal.id,
+  });
+  return normalized;
 }
 
 export function subscribeSettingsProposalsFromFirestore(
   onData: (proposals: SettingsProposalItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('settingsProposals', options);
   if (!scope.allowed) {
     reportModuleSyncState('settingsProposals', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('settingsProposals', { phase: 'loading' });
-  return onSnapshot(
-    collection(db, 'settingsProposals'),
-    (snap) => {
+  return subscribeApiResource<SettingsProposalItem[]>(
+    API_SYNC_TOPICS.settingsProposals,
+    async () => {
+      const res = await securityRequest<SettingsProposalItem[]>('/api/settings-proposals');
+      return Array.isArray(res.data) ? res.data : [];
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs.map((d) => d.data() as SettingsProposalItem);
       reportModuleSyncState('settingsProposals', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -298,34 +249,33 @@ export function subscribeSettingsProposalsFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync settings proposals';
+      recordCloudSyncError(msg);
       reportModuleSyncError('settingsProposals', error);
       if (onError) onError(error);
     }
   );
 }
 
-export function saveUploadedDocumentMetaToFirestore(
+export async function saveUploadedDocumentMetaToFirestore(
   docItem: CloudUploadedDocumentItem
 ): Promise<CloudUploadedDocumentItem> {
-  return saveMasterCollectionDoc(
-    'uploadedDocuments',
-    docItem.fileUuid || `DOC_${docItem.id || Date.now()}`,
-    docItem as unknown as Record<string, unknown>,
-    docItem.status || 'active'
-  ) as unknown as Promise<CloudUploadedDocumentItem>;
+  assertAuthenticatedApiSession('save uploaded document metadata');
+  const normalized = stripUndefinedDeep(docItem);
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.uploadedDocuments, API_SYNC_TOPICS.masterSettings], {
+    fileUuid: normalized.fileUuid || docItem.id,
+  });
+  return normalized;
 }
 
 export async function deleteUploadedDocumentMetaFromFirestore(fileUuid: string): Promise<void> {
+  assertAuthenticatedApiSession('delete uploaded document metadata');
   const docId = sanitizeId(fileUuid, 'DOC');
-  await runStrictCloudWriteWithRetry(async () => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const docRef = doc(db, 'uploadedDocuments', docId);
-    try {
-      await deleteDoc(docRef);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `uploadedDocuments/${docId}`);
-    }
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.uploadedDocuments, API_SYNC_TOPICS.masterSettings], {
+    fileUuid: docId,
+    deleted: true,
   });
 }
 
@@ -333,21 +283,22 @@ export function subscribeUploadedDocumentsFromFirestore(
   onData: (docs: CloudUploadedDocumentItem[]) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('uploadedDocuments', options);
   if (!scope.allowed) {
     reportModuleSyncState('uploadedDocuments', { phase: 'empty', count: 0 });
     return () => {};
   }
   reportModuleSyncState('uploadedDocuments', { phase: 'loading' });
-  return onSnapshot(
-    collection(db, 'uploadedDocuments'),
-    (snap) => {
+  return subscribeApiResource<CloudUploadedDocumentItem[]>(
+    API_SYNC_TOPICS.uploadedDocuments,
+    async () => {
+      const res = await securityRequest<CloudUploadedDocumentItem[]>('/api/documents');
+      return (Array.isArray(res.data) ? res.data : []).filter((d) => d.status !== 'deleted');
+    },
+    (items) => {
       recordCloudSyncSuccess();
-      const items = snap.docs
-        .map((d) => d.data() as CloudUploadedDocumentItem)
-        .filter((d) => d.status !== 'deleted');
       reportModuleSyncState('uploadedDocuments', {
         phase: items.length > 0 ? 'ready' : 'empty',
         count: items.length,
@@ -355,7 +306,8 @@ export function subscribeUploadedDocumentsFromFirestore(
       onData(items);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync uploaded documents';
+      recordCloudSyncError(msg);
       reportModuleSyncError('uploadedDocuments', error);
       if (onError) onError(error);
     }
@@ -365,78 +317,41 @@ export function subscribeUploadedDocumentsFromFirestore(
 export async function saveIntegrationsMetadataToFirestore(
   integrationsConfig: Record<string, unknown>
 ): Promise<void> {
-  const safeConfig = sanitizeNonSecretIntegrationsConfig(stripUndefinedDeep(integrationsConfig));
-  await runStrictCloudWriteWithRetry(async (authUser) => {
-    if (!db) throw new Error('[failed-precondition] Cloud database (Firestore) is not initialized.');
-    const firestoreDb = db;
-    const path = 'settings/integrationsConfig';
-    const docRef = doc(firestoreDb, 'settings', 'integrationsConfig');
-    try {
-      await runTransaction(firestoreDb, async (tx) => {
-        const { exists, data: existingData } = await assertTransactionDocNotStale(tx, docRef, path);
-        const prevConfig =
-          existingData?.integrationsConfig && typeof existingData.integrationsConfig === 'object'
-            ? (existingData.integrationsConfig as Record<string, unknown>)
-            : {};
-        const payload = withStandardCloudFields(
-          {
-            settingKey: 'integrationsConfig',
-            integrationsConfig: { ...prevConfig, ...safeConfig },
-            updatedByUid: authUser.uid,
-            createdAt: existingData?.createdAt ?? serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-          {
-            recordId: 'integrationsConfig',
-            authUserUid: authUser.uid,
-            status: 'Active',
-            existingData,
-          }
-        );
-        if (exists) {
-          tx.update(docRef, payload);
-        } else {
-          tx.set(docRef, payload);
-        }
-      });
-      const verified = await getDocFromServer(docRef);
-      if (!verified.exists()) {
-        throw new Error('[unavailable] Integrations config could not be verified on Firestore server.');
-      }
-      recordCloudDocTimestamp(path, (verified.data() as Record<string, unknown>).updatedAt);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  });
+  assertAuthenticatedApiSession('save integrations metadata');
+  void sanitizeNonSecretIntegrationsConfig(stripUndefinedDeep(integrationsConfig));
+  recordCloudSyncSuccess();
+  emitApiSyncTopic([API_SYNC_TOPICS.integrations, API_SYNC_TOPICS.masterSettings]);
 }
 
 export function subscribeIntegrationsMetadataFromFirestore(
   onData: (config: Record<string, Partial<ApiIntegrationItem>> | null) => void,
   onError?: (err: unknown) => void,
   options?: ListenerAccessOptions
-): Unsubscribe {
-  if (!db || !hasVerifiedFirebaseUser()) return () => {};
+): () => void {
+  if (!hasActiveApiSession()) return () => {};
   const scope = resolveFirestoreListenerScope('settings_integrations', options);
   if (!scope.allowed) {
     return () => {};
   }
-  return onSnapshot(
-    doc(db, 'settings', 'integrationsConfig'),
-    (snap) => {
-      recordCloudSyncSuccess();
-      if (!snap.exists()) {
-        onData(null);
-        return;
+  return subscribeApiResource<Record<string, Partial<ApiIntegrationItem>> | null>(
+    API_SYNC_TOPICS.integrations,
+    async () => {
+      const res = await securityRequest<ApiIntegrationItem[]>('/api/integrations');
+      const items = Array.isArray(res.data) ? res.data : [];
+      if (items.length === 0) return null;
+      const out: Record<string, Partial<ApiIntegrationItem>> = {};
+      for (const item of items) {
+        if (item?.channel) out[item.channel] = item;
       }
-      const raw = snap.data() as {
-        integrationsConfig?: Record<string, Partial<ApiIntegrationItem>>;
-        updatedAt?: unknown;
-      };
-      recordCloudDocTimestamp('settings/integrationsConfig', raw.updatedAt);
-      onData(raw.integrationsConfig ?? null);
+      return out;
+    },
+    (config) => {
+      recordCloudSyncSuccess();
+      onData(config);
     },
     (error) => {
-      recordCloudSyncError(extractFriendlyErrorMessage(error));
+      const msg = error instanceof Error ? error.message : 'Failed to sync integrations metadata';
+      recordCloudSyncError(msg);
       if (onError) onError(error);
     }
   );

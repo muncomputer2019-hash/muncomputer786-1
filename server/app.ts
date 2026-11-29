@@ -48,6 +48,7 @@ import {
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
   type VerifiedFirestoreUserProfile,
+  verifyActiveSessionInFirebase,
   verifyFirebaseIdToken,
 } from './firebaseAdminDb.js';
 import {
@@ -678,14 +679,14 @@ export function createApp(
         sealedMcp = parsed.mcp;
         sealedPca = parsed.pca;
         if (!session) {
-          const resolvedRole: RoleName | undefined =
-            parsed.role && VALID_ROLES.includes(parsed.role)
+          const storeUser = parsed.u ? store.findUserByUserId(parsed.u) : undefined;
+          const resolvedRole: RoleName | undefined = storeUser
+            ? storeUser.role
+            : parsed.role && VALID_ROLES.includes(parsed.role)
               ? parsed.role
               : parsed.r && VALID_ROLES.includes(parsed.r as RoleName)
                 ? (parsed.r as RoleName)
-                : parsed.u
-                  ? store.findUserByUserId(parsed.u)?.role
-                  : undefined;
+                : undefined;
           if (
             parsed.sid &&
             parsed.u &&
@@ -780,6 +781,31 @@ export function createApp(
       }
     }
 
+    // Invalidate tokens issued prior to the user's latest password change/reset across all instances
+    const userPwdChangedMs = Date.parse(user.passwordChangedAt || '');
+    const sealedPwdChangedMs = sealedPca ? Date.parse(sealedPca) : NaN;
+    const sessionCreatedMs = Date.parse(session.createdAt || '');
+    const invalidatedBySealedPca =
+      Boolean(sealedPca) &&
+      Boolean(user.passwordChangedAt) &&
+      sealedPca !== user.passwordChangedAt &&
+      Number.isFinite(userPwdChangedMs) &&
+      (!Number.isFinite(sealedPwdChangedMs) || userPwdChangedMs > sealedPwdChangedMs);
+    const invalidatedByCreatedAt =
+      !sealedPca &&
+      Number.isFinite(userPwdChangedMs) &&
+      Number.isFinite(sessionCreatedMs) &&
+      userPwdChangedMs > sessionCreatedMs + 1000;
+    if (invalidatedBySealedPca || invalidatedByCreatedAt) {
+      session.status = 'REVOKED';
+      store.revokedTokenHashes.add(tokenHash);
+      store.revokedTokenHashes.add(session.tokenHash);
+      return { ok: false, status: 401, message: 'Session invalidated after password change.' };
+    }
+
+    // Always bind session role to authoritative backend user role (never trust stale token role)
+    session.role = user.role;
+
     return { ok: true, user, session };
   };
 
@@ -855,13 +881,55 @@ export function createApp(
   };
 
   // Authentication & Session Expiration Middleware
-  const requireAuth = (req: AuthedRequest, res: Response, next: NextFunction) => {
+  const remoteSessionCheckAt = new Map<string, number>();
+  const requireAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
     const resolved = resolveSessionFromRequest(req);
     if (!resolved.ok) {
       return apiError(res, resolved.message, resolved.status);
     }
 
-    const { user, session, source, cookies } = resolved;
+    const { user, session, rawToken, source, cookies } = resolved;
+
+    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+      const reqPath = (req.originalUrl || req.path || '').split('?')[0];
+      const forceRemoteCheck =
+        reqPath.startsWith('/api/auth/') ||
+        reqPath.startsWith('/api/users') ||
+        reqPath.startsWith('/api/v1/security');
+      const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
+      if (forceRemoteCheck || Date.now() - lastChecked > 3000) {
+        try {
+          const remote = await verifyActiveSessionInFirebase(session.tokenHash, user.userId);
+          remoteSessionCheckAt.set(session.tokenHash, Date.now());
+          if (remote.checked) {
+            if (!remote.valid) {
+              session.status = 'REVOKED';
+              store.revokedTokenHashes.add(session.tokenHash);
+              store.revokedTokenHashes.add(sha256(rawToken));
+              return apiError(res, remote.reason || 'Session has been invalidated.', 401);
+            }
+            if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
+              user.role = remote.remoteRole;
+              session.role = remote.remoteRole;
+            }
+            if (remote.remotePasswordChangedAt) {
+              const rMs = Date.parse(remote.remotePasswordChangedAt);
+              const lMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
+              if (Number.isFinite(rMs) && (!Number.isFinite(lMs) || rMs > lMs)) {
+                user.passwordChangedAt = remote.remotePasswordChangedAt;
+                const recheck = evaluateSessionToken(req, rawToken);
+                if (!recheck.ok) {
+                  return apiError(res, recheck.message, recheck.status);
+                }
+              }
+            }
+          }
+        } catch (err) {
+          logSafeFirestoreSyncError('Remote Session Verification', err);
+          return apiError(res, 'Unable to verify active session state with Firestore.', 503);
+        }
+      }
+    }
 
     // CSRF Protection for state-changing requests authenticated solely via cookies
     if (

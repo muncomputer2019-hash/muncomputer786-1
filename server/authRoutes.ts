@@ -1009,7 +1009,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           providerConfigured: smsResult.providerConfigured,
           deliveryStatus: nextChallenge.otpDeliveryStatus,
           deliveryDetail: smsResult.detail,
-          ...(smsResult.sandboxMode ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}),
+          ...(smsResult.sandboxMode && isSandboxOtpAllowed()
+            ? { sandboxOtpPreview: smsResult.sandboxOtpPreview }
+            : {}),
         },
         'Step 2 CAPTCHA verified. Enter the Fast2SMS OTP sent to your registered mobile.'
       );
@@ -1157,7 +1159,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             providerConfigured: smsResult.providerConfigured,
             deliveryStatus: updatedChallenge.otpDeliveryStatus,
             deliveryDetail: smsResult.detail,
-            ...(smsResult.sandboxMode ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}),
+            ...(smsResult.sandboxMode && isSandboxOtpAllowed()
+              ? { sandboxOtpPreview: smsResult.sandboxOtpPreview }
+              : {}),
           },
           'New SMS OTP dispatched.'
         );
@@ -1330,7 +1334,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           deliveryDetail: smsResult.detail,
           resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1000),
           providerConfigured: smsResult.providerConfigured,
-          ...(smsResult.sandboxMode ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}),
+          ...(smsResult.sandboxMode && isSandboxOtpAllowed()
+            ? { sandboxOtpPreview: smsResult.sandboxOtpPreview }
+            : {}),
         },
         'New OTP dispatched.'
       );
@@ -2073,7 +2079,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           expiresInSeconds: Math.floor(store.otpTtlMs / 1000),
           resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1000),
           providerConfigured: smsRes.providerConfigured,
-          ...(smsRes.sandboxMode ? { sandboxOtpPreview: smsRes.sandboxOtpPreview } : {}),
+          ...(smsRes.sandboxMode && isSandboxOtpAllowed()
+            ? { sandboxOtpPreview: smsRes.sandboxOtpPreview }
+            : {}),
         },
         'Mobile verification OTP dispatched.'
       );
@@ -2191,7 +2199,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           totpRequired: Boolean(user.totpEnabled && user.totpSecretEncrypted),
           expiresInSeconds: Math.floor(store.otpTtlMs / 1000),
           providerConfigured: smsRes.providerConfigured,
-          ...(smsRes.sandboxMode ? { sandboxOtpPreview: smsRes.sandboxOtpPreview } : {}),
+          ...(smsRes.sandboxMode && isSandboxOtpAllowed()
+            ? { sandboxOtpPreview: smsRes.sandboxOtpPreview }
+            : {}),
         },
         'Password reset OTP dispatched.'
       );
@@ -2506,6 +2516,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const nowSec = Math.floor(Date.now() / 1000);
       if (!decoded || typeof decoded.authTime !== 'number' || nowSec - decoded.authTime > 600) {
         return apiError(res, 'Verified recent Firebase authentication token is required.', 401);
+      }
+      if (!decoded.emailVerified) {
+        return apiError(res, 'Verified email Firebase token is required to sync password reset.', 403);
       }
 
       const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);

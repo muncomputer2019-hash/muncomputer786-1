@@ -350,11 +350,19 @@ export const AddUserPage: React.FC<AddUserPageProps> = ({
         actorUserId: currentUser.userId,
       });
 
-      onShowToast(
-        'success',
-        'User Account Created',
-        `Saved in Cloud Firestore with User ID ${created.userId}.`
-      );
+      if (created.status === 'PENDING') {
+        onShowToast(
+          'success',
+          'Registration Request Submitted',
+          `Submitted ${created.userId} (${created.fullName}) to Master Admin Approval Management.`
+        );
+      } else {
+        onShowToast(
+          'success',
+          'User Account Created',
+          `Provisioned User ID ${created.userId} (${created.fullName}).`
+        );
+      }
       onNavigate('users');
     } catch (err) {
       const msg = extractFriendlyErrorMessage(err, 'Unable to create user in Cloud Firestore.');

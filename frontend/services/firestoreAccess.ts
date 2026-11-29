@@ -1,4 +1,3 @@
-import { CollectionReference, DocumentData, Query, query, where } from 'firebase/firestore';
 import type { AccountStatus, RoleName } from '../modules/types';
 
 export interface ActiveCloudUserContext {
@@ -395,13 +394,10 @@ export function resolveFirestoreListenerScope(
   };
 }
 
-export function buildScopedCollectionQuery<T = DocumentData>(
-  colRef: CollectionReference<T>,
-  scope: ListenerScopeResult
-): Query<T> | CollectionReference<T> {
-  if (scope.filterField && scope.filterValue) {
-    return query(colRef, where(scope.filterField, '==', scope.filterValue));
-  }
+export function buildScopedCollectionQuery<T>(
+  colRef: T,
+  _scope: ListenerScopeResult
+): T {
   return colRef;
 }
 
