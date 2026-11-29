@@ -1152,7 +1152,7 @@ export function registerFinanceRoutes(
           if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
             throw new FirestorePersistenceError(
               `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`,
-              409,
+              400,
               'DUPLICATE_PAYROLL_RUN'
             );
           }

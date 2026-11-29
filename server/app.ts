@@ -408,12 +408,23 @@ export function createApp(
       const isWriteMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
       const isSystemRoute = req.path.startsWith('/api/system/');
       const isPurgeRoute = req.path === '/api/v1/security/purge-demo-data';
+      const isAuthOrIdentityRoute =
+        req.path.startsWith('/api/auth/') ||
+        req.path.startsWith('/api/users') ||
+        req.path.startsWith('/api/roles') ||
+        req.path.startsWith('/api/permissions') ||
+        req.path.startsWith('/api/registration-requests') ||
+        req.path.startsWith('/api/sessions') ||
+        req.path.startsWith('/api/departments') ||
+        req.path.startsWith('/api/service-permissions/') ||
+        req.path.startsWith('/api/notifications/security/');
       const domains = isPurgeRoute ? [] : resolveDomainsForApiPath(req.method, req.path);
       const isSecurityMutation = isWriteMethod && !isPurgeRoute && domains.includes('security');
       const isRuntimeMutation =
         isWriteMethod &&
         !isSystemRoute &&
         !isPurgeRoute &&
+        !isAuthOrIdentityRoute &&
         domains.some((d) => d !== 'security');
       const shouldCommitFirestore =
         domains.length > 0 && isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();

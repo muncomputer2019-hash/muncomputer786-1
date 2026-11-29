@@ -143,24 +143,6 @@ export class DocumentSequenceGenerator {
       }
     }
   }
-
-  public restoreState(state?: { counters?: Record<string, number>; issued?: string[] }): void {
-    if (!state) return;
-    this.counters.clear();
-    if (state.counters && typeof state.counters === 'object') {
-      for (const [k, v] of Object.entries(state.counters)) {
-        if (typeof v === 'number' && Number.isFinite(v)) {
-          this.counters.set(k, v);
-        }
-      }
-    }
-    this.issued.clear();
-    if (Array.isArray(state.issued)) {
-      for (const code of state.issued) {
-        if (typeof code === 'string' && code) this.issued.add(code);
-      }
-    }
-  }
 }
 
 export class Phase03Store {

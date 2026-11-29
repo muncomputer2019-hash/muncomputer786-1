@@ -2764,7 +2764,7 @@ export function registerErpRoutes(
             const idSet = new Set(createdIds);
             erp.customers = erp.customers.filter((c) => !idSet.has(c.customerId));
           }
-          p3.docSequence.hydrateState(prevDocSeqState);
+          p3.docSequence.restoreState(prevDocSeqState);
           throw err;
         }
       },
@@ -4945,7 +4945,7 @@ export function registerErpRoutes(
       if (erp.notifications.length > prevNotificationsLen) {
         erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
       }
-      p3.docSequence.hydrateState(prevDocSeqState);
+      p3.docSequence.restoreState(prevDocSeqState);
       throw err;
     }
   }));
@@ -5989,7 +5989,7 @@ export function registerErpRoutes(
         Object.assign(foundExisting, prevExisting);
       }
       Object.assign(application, prevApp);
-      p3.docSequence.hydrateState(prevDocSeqState);
+      p3.docSequence.restoreState(prevDocSeqState);
       throw err;
     }
   }));
@@ -6473,7 +6473,7 @@ export function registerErpRoutes(
       if (erp.notifications.length > prevNotificationsLen) {
         erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
       }
-      p3.docSequence.hydrateState(prevDocSeqState);
+      p3.docSequence.restoreState(prevDocSeqState);
       throw err;
     }
   }));
@@ -6937,7 +6937,7 @@ export function registerErpRoutes(
       }
       erp.scratchCards = prevScratchCards;
       erp.rewardLedger = prevRewardLedger;
-      p3.docSequence.hydrateState(prevDocSeqState);
+      p3.docSequence.restoreState(prevDocSeqState);
       throw err;
     }
   }));
@@ -7115,7 +7115,7 @@ export function registerErpRoutes(
       }
       erp.scratchCards = prevScratchCards;
       erp.rewardLedger = prevRewardLedger;
-      p3.docSequence.hydrateState(prevDocSeqState);
+      p3.docSequence.restoreState(prevDocSeqState);
       throw err;
     }
   }));
