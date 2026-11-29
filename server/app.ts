@@ -135,6 +135,17 @@ export interface CreateAppOptions {
     uid: string,
     idToken: string
   ) => Promise<VerifiedFirestoreUserProfile | null>;
+  verifyRemoteSession?: (
+    tokenHash: string,
+    userId: string
+  ) => Promise<{
+    checked: boolean;
+    valid: boolean;
+    reason?: string;
+    remoteRole?: ServerUser['role'];
+    remoteStatus?: ServerUser['status'];
+    remotePasswordChangedAt?: string;
+  }>;
 }
 
 const SESSION_COOKIE = 'mun_session';
@@ -890,16 +901,19 @@ export function createApp(
 
     const { user, session, rawToken, source, cookies } = resolved;
 
-    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+    if (options.verifyRemoteSession || (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator())) {
       const reqPath = (req.originalUrl || req.path || '').split('?')[0];
       const forceRemoteCheck =
         reqPath.startsWith('/api/auth/') ||
         reqPath.startsWith('/api/users') ||
         reqPath.startsWith('/api/v1/security');
       const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
-      if (forceRemoteCheck || Date.now() - lastChecked > 3000) {
+      if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3000) {
         try {
-          const remote = await verifyActiveSessionInFirebase(session.tokenHash, user.userId);
+          const remote = await (options.verifyRemoteSession ?? verifyActiveSessionInFirebase)(
+            session.tokenHash,
+            user.userId
+          );
           remoteSessionCheckAt.set(session.tokenHash, Date.now());
           if (remote.checked) {
             if (!remote.valid) {
@@ -1264,8 +1278,17 @@ export function createApp(
 
   app.post('/api/system/runtime-snapshot/restore', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role === 'CUSTOMER') {
-      return apiError(res, 'Forbidden: Customer role cannot restore workspace runtime snapshot.', 403);
+    if (
+      !store.isMasterAdminUser(actor) &&
+      actor.role !== 'ADMIN' &&
+      actor.role !== 'MANAGER' &&
+      !store.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return apiError(
+        res,
+        'Forbidden: Master Admin, Admin, Manager, or settings.EDIT permission required to restore runtime snapshot.',
+        403
+      );
     }
     const body = (req.body ?? {}) as {
       snapshot?: PersistedRuntimeState;
@@ -1375,6 +1398,7 @@ export function createApp(
     getRuntimeMeta,
     verifyFirebaseToken: options.verifyFirebaseToken ?? verifyFirebaseIdToken,
     fetchFirestoreUserDoc: options.fetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken,
+    verifyRemoteSession: options.verifyRemoteSession ?? verifyActiveSessionInFirebase,
   });
 
 
@@ -1452,7 +1476,7 @@ export function createApp(
       } = req.body ?? {};
 
       const targetRole = String(role ?? 'STAFF').toUpperCase() as RoleName;
-      if (!['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR', 'CUSTOMER'].includes(targetRole)) {
+      if (!['ADMIN', 'MANAGER', 'STAFF', 'EMPLOYEE', 'AUDITOR', 'CUSTOMER'].includes(targetRole)) {
         return apiError(res, 'Invalid target role.', 422);
       }
 
@@ -3212,7 +3236,10 @@ export function createApp(
   // ==========================================================================
   // PHASE 02 FINAL MASTER: DEPARTMENTS, 3-TIER SERVICE PERMISSIONS & NOTIFICATIONS
   // ==========================================================================
-  app.get('/api/departments', requireAuth, (_req, res) => {
+  app.get('/api/departments', requireAuth, (req: AuthedRequest, res) => {
+    if (req.authUser!.role === 'CUSTOMER') {
+      return apiError(res, 'Forbidden: Department directory is restricted to internal staff.', 403);
+    }
     return apiSuccess(res, store.departments);
   });
 
@@ -3241,6 +3268,7 @@ export function createApp(
       updatedAt: now,
     };
     store.departments.push(dept);
+    persistSecurityState();
     return apiSuccess(res, dept, `Department ${dept.code} created.`, 201);
   });
 

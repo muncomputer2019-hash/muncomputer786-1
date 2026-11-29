@@ -374,6 +374,20 @@ export function registerPhase03Routes(
   );
 
   app.post('/api/document-sequences/next', requireAuth, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canAllocateSequence =
+      actor.status === 'ACTIVE' &&
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.isMasterAdminUser(actor) ||
+        securityStore.hasPermission(actor, 'applications', 'ADD') ||
+        securityStore.hasPermission(actor, 'receipts', 'ADD') ||
+        securityStore.hasPermission(actor, 'invoices', 'ADD') ||
+        securityStore.hasPermission(actor, 'appointments', 'ADD') ||
+        securityStore.hasPermission(actor, 'settings', 'EDIT'));
+    if (!canAllocateSequence) {
+      logUnauthorized(actor, req);
+      return apiFail(res, 'Forbidden: missing document creation or settings permission to allocate sequences.', 403);
+    }
     const docType = String(req.body?.docType ?? 'RECEIPT').toUpperCase() as DocumentType;
     if (!['RECEIPT', 'INVOICE', 'APPLICATION', 'APPOINTMENT'].includes(docType)) {
       return apiFail(res, 'Invalid document type.', 422);
@@ -831,7 +845,12 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 8. BRANCHES, COUNTERS & DAILY CASH CLOSING
   // ==========================================================================
-  app.get('/api/branches', requireAuth, (_req: AuthedRequest, res) => {
+  app.get('/api/branches', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (actor.status !== 'ACTIVE' || actor.role === 'CUSTOMER') {
+      logUnauthorized(actor, req);
+      return apiFail(res, 'Forbidden: branch configuration is restricted to internal staff.', 403);
+    }
     return apiOk(res, p3.branches);
   });
 

@@ -59,6 +59,42 @@ jobs:
           path: dist/
           retention-days: 14
 
+  stage-04b-firestore-rules-emulator:
+    name: Phase 12 — Firestore Security Rules Emulator Verification (DRAFT_firestore.rules)
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: test
+      TZ: Asia/Kolkata
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup OpenJDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies (@firebase/rules-unit-testing & tsx)
+        run: npm ci
+
+      - name: Install Firebase CLI (firebase-tools)
+        run: npm install -g firebase-tools
+
+      - name: Lint Active & Draft Firestore Rules
+        run: npx eslint firestore.rules DRAFT_firestore.rules
+
+      - name: Run Firestore Rules Emulator Suite (Offline Demo Project Only)
+        run: |
+          firebase emulators:exec --only firestore --project demo-mun-erp "npx tsx --test tests/firestore.rules.emulator.test.ts"
+
+
   stage-06-08-staging-regression-smoke:
     name: Stages 6–8 — Regression Gate, Isolated Staging Deploy & Post-Deploy Smoke Test
     needs: stage-01-05-quality-security-tests-build

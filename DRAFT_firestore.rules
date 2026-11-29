@@ -60,7 +60,9 @@ service cloud.firestore {
     }
 
     function isEmailVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true;
     }
 
     function authEmailLower() {
@@ -70,8 +72,7 @@ service cloud.firestore {
     }
 
     function hasUserDoc() {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
     function userData() {
@@ -121,32 +122,30 @@ service cloud.firestore {
         (!('email' in userData()) || !(userData().email is string) || userData().email.lower() != 'mamunreja482@gmail.com');
     }
 
-    // Active verified account check (used ONLY for self-scoped /pref_{uid}, self profile update, and self notifications)
+    // Active signed-in user with ACTIVE /users/{uid} doc (used in non-Master-Admin fallback branches)
+    function isActiveUserDoc() {
+      return isSignedIn() && hasUserDoc() && userData().status == 'ACTIVE';
+    }
+
+    // Active verified account check (includes Master Admin even prior to /users doc creation)
     function isActiveSignedInUser() {
-      return isMasterAdmin() ||
-        (isSignedIn() && hasUserDoc() && userData().status == 'ACTIVE');
+      return isMasterAdmin() || isActiveUserDoc();
     }
 
     function hasNoSecretFields(data) {
-      return !('apiKey' in data) &&
-        !('privateKey' in data) &&
-        !('secret' in data) &&
-        !('credentialsSecret' in data) &&
-        !('serviceAccountJson' in data) &&
-        !('accessToken' in data) &&
-        !('password' in data) &&
-        !('plaintextPassword' in data) &&
+      return !data.keys().hasAny([
+        'apiKey', 'privateKey', 'secret', 'credentialsSecret',
+        'serviceAccountJson', 'accessToken', 'password', 'plaintextPassword',
+        'passwordAlgo', 'totpSecret', 'otpHash'
+      ]) &&
         !('passwordHash' in data) &&
-        !('passwordAlgo' in data) &&
-        !('totpSecret' in data) &&
         !('totpSecretEncrypted' in data) &&
         !('recoveryCodeHashes' in data) &&
-        !('lastTotpStepUsed' in data) &&
-        !('otpHash' in data);
+        !('lastTotpStepUsed' in data);
     }
 
     function isProtectedMasterAdminData(data) {
-      return ('isMasterAdmin' in data && data.isMasterAdmin == true) ||
+      return data.get('isMasterAdmin', false) == true ||
         data.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
         data.userId == 'MC2627110001' ||
         ('email' in data && data.email is string && data.email.lower() == 'sarminakhatun482@gmail.com');
@@ -163,6 +162,14 @@ service cloud.firestore {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
 
+    function isOptStr(data, key, maxLen) {
+      return data.get(key, '') is string && data.get(key, '').size() <= maxLen;
+    }
+
+    function isOptBool(data, key) {
+      return data.get(key, false) is bool;
+    }
+
     function isValidAdminMarker(data) {
       return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'userId', 'email', 'role', 'isMasterAdmin', 'grantedBy', 'createdAt', 'updatedAt']) &&
@@ -171,7 +178,7 @@ service cloud.firestore {
         isBoundedString(data.email, 5, 160) &&
         data.role == 'ADMIN' &&
         (!('userId' in data) || isBoundedString(data.userId, 3, 40)) &&
-        (!('isMasterAdmin' in data) || data.isMasterAdmin is bool) &&
+        isOptBool(data, 'isMasterAdmin') &&
         (!('grantedBy' in data) || isBoundedString(data.grantedBy, 3, 64)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -199,29 +206,29 @@ service cloud.firestore {
         isValidId(data.uid) &&
         isBoundedString(data.userId, 3, 40) &&
         isBoundedString(data.fullName, 1, 120) &&
-        data.role in ['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR', 'CUSTOMER'] &&
+        data.role in ['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR', 'EMPLOYEE', 'CUSTOMER'] &&
         data.status in ['PENDING', 'ACTIVE', 'SUSPENDED', 'DEACTIVATED', 'REJECTED'] &&
         isBoundedString(data.branch, 1, 120) &&
-        (!('designation' in data) || isBoundedString(data.designation, 0, 120)) &&
-        (!('departmentCode' in data) || isBoundedString(data.departmentCode, 0, 40)) &&
-        (!('joiningDate' in data) || isBoundedString(data.joiningDate, 0, 32)) &&
-        (!('profilePhotoUrl' in data) || isBoundedString(data.profilePhotoUrl, 0, 500)) &&
-        (!('mobile' in data) || isBoundedString(data.mobile, 0, 32)) &&
-        (!('email' in data) || isBoundedString(data.email, 0, 160)) &&
-        (!('address' in data) || isBoundedString(data.address, 0, 300)) &&
-        (!('emergencyContact' in data) || isBoundedString(data.emergencyContact, 0, 32)) &&
-        (!('aadhaarMasked' in data) || isBoundedString(data.aadhaarMasked, 0, 32)) &&
-        (!('hasAadhaar' in data) || data.hasAadhaar is bool) &&
-        (!('isMasterAdmin' in data) || data.isMasterAdmin is bool) &&
-        (!('isFirstLogin' in data) || data.isFirstLogin is bool) &&
-        (!('passwordChanged' in data) || data.passwordChanged is bool) &&
-        (!('mustChangePassword' in data) || data.mustChangePassword is bool) &&
-        (!('passwordChangedAt' in data) || isBoundedString(data.passwordChangedAt, 0, 64)) &&
-        (!('isLocked' in data) || data.isLocked is bool) &&
+        isOptStr(data, 'designation', 120) &&
+        isOptStr(data, 'departmentCode', 40) &&
+        isOptStr(data, 'joiningDate', 32) &&
+        isOptStr(data, 'profilePhotoUrl', 500) &&
+        isOptStr(data, 'mobile', 32) &&
+        isOptStr(data, 'email', 160) &&
+        isOptStr(data, 'address', 300) &&
+        isOptStr(data, 'emergencyContact', 32) &&
+        isOptStr(data, 'aadhaarMasked', 32) &&
+        isOptBool(data, 'hasAadhaar') &&
+        isOptBool(data, 'isMasterAdmin') &&
+        isOptBool(data, 'isFirstLogin') &&
+        isOptBool(data, 'passwordChanged') &&
+        isOptBool(data, 'mustChangePassword') &&
+        isOptStr(data, 'passwordChangedAt', 64) &&
+        isOptBool(data, 'isLocked') &&
         (!('failedLoginAttempts' in data) || (data.failedLoginAttempts is number && data.failedLoginAttempts >= 0)) &&
-        (!('createdBy' in data) || isBoundedString(data.createdBy, 0, 64)) &&
+        isOptStr(data, 'createdBy', 64) &&
         (!('createdByUid' in data) || isValidId(data.createdByUid)) &&
-        (!('lastLoginAt' in data) || isBoundedString(data.lastLoginAt, 0, 64)) &&
+        isOptStr(data, 'lastLoginAt', 64) &&
         data.mobileVerified is bool &&
         data.emailVerified is bool &&
         data.createdAt is timestamp &&
@@ -318,8 +325,7 @@ service cloud.firestore {
             isPinnedCoreManager() &&
             incoming().role == 'MANAGER' &&
             incoming().status == 'ACTIVE' &&
-            incoming().userId == 'MC2627110002' &&
-            (!('isMasterAdmin' in incoming()) || incoming().isMasterAdmin == false)
+            incoming().userId == 'MC2627110002'
           )
         );
       allow update: if isValidId(userId) &&
@@ -345,9 +351,9 @@ service cloud.firestore {
           isMasterAdmin() ||
           (
             isOwner(userId) &&
-            isActiveSignedInUser() &&
+            existing().status == 'ACTIVE' &&
             incoming().role == existing().role &&
-            incoming().status == existing().status &&
+            incoming().status == 'ACTIVE' &&
             (!('isMasterAdmin' in existing()) || incoming().isMasterAdmin == existing().isMasterAdmin) &&
             (!('email' in existing()) || incoming().email == existing().email) &&
             (!('mobile' in existing()) || incoming().mobile == existing().mobile) &&
@@ -374,31 +380,37 @@ service cloud.firestore {
     // 4. Scoped User UI Preferences & Master Admin Settings (/settings)
     // =========================================================================
     match /settings/{settingDocId} {
-      allow get: if isValidId(settingDocId) && (
-        isMasterAdmin() ||
-        (isActiveSignedInUser() && settingDocId == ('pref_' + request.auth.uid))
-      );
-      allow list: if isMasterAdmin();
+      allow get: if isValidId(settingDocId) &&
+        settingDocId != 'integrationsConfig' && (
+          isMasterAdmin() ||
+          (isActiveUserDoc() && settingDocId == ('pref_' + request.auth.uid))
+        );
+      allow list: if isMasterAdmin() &&
+        settingDocId != 'integrationsConfig' &&
+        'settingKey' in existing() &&
+        existing().settingKey != 'integrationsConfig';
       allow create: if isValidId(settingDocId) &&
+        settingDocId != 'integrationsConfig' &&
         isValidSettingsDoc(incoming()) &&
         incoming().settingKey == settingDocId &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          (isMasterAdmin() && settingDocId != 'integrationsConfig') ||
-          (isActiveSignedInUser() && settingDocId == ('pref_' + request.auth.uid) &&
+          isMasterAdmin() ||
+          (isActiveUserDoc() && settingDocId == ('pref_' + request.auth.uid) &&
             incoming().keys().hasOnly(['settingKey', 'userLanguage', 'appearanceTheme', 'updatedByUid', 'createdAt', 'updatedAt']))
         );
       allow update: if isValidId(settingDocId) &&
+        settingDocId != 'integrationsConfig' &&
         isValidSettingsDoc(incoming()) &&
         incoming().settingKey == existing().settingKey &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time &&
         (
-          (isMasterAdmin() && settingDocId != 'integrationsConfig') ||
-          (isActiveSignedInUser() && settingDocId == ('pref_' + request.auth.uid) &&
+          isMasterAdmin() ||
+          (isActiveUserDoc() && settingDocId == ('pref_' + request.auth.uid) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['userLanguage', 'appearanceTheme', 'updatedByUid', 'updatedAt']))
         );
       allow delete: if isValidId(settingDocId) &&
@@ -415,13 +427,13 @@ service cloud.firestore {
       allow get: if isValidId(notificationId) && (
         isMasterAdmin() ||
         (
-          isActiveSignedInUser() &&
+          isActiveUserDoc() &&
           'recipientUid' in existing() &&
           existing().recipientUid == request.auth.uid
         )
       );
       allow list: if isMasterAdmin() || (
-        isActiveSignedInUser() &&
+        isActiveUserDoc() &&
         'recipientUid' in existing() &&
         existing().recipientUid == request.auth.uid
       );
@@ -481,6 +493,7 @@ service cloud.firestore {
     match /invoices/{invoiceNo} { allow read, write: if false; }
     match /receipts/{receiptNo} { allow read, write: if false; }
     match /income/{incomeNo} { allow read, write: if false; }
+    match /incomeVouchers/{incomeNo} { allow read, write: if false; }
     match /employees/{empId} { allow read, write: if false; }
     match /payrollRuns/{runId} { allow read, write: if false; }
     match /attendance/{attendanceId} { allow read, write: if false; }
@@ -541,6 +554,7 @@ service cloud.firestore {
     match /counters/{counterCode} { allow read, write: if false; }
     match /uploadedDocuments/{docId} { allow read, write: if false; }
     match /deliveryRecords/{deliveryId} { allow read, write: if false; }
+    match /deliveries/{deliveryId} { allow read, write: if false; }
     match /feedbacks/{feedbackId} { allow read, write: if false; }
     match /appointments/{appointmentId} { allow read, write: if false; }
     match /cscCustomCategories/{catId} { allow read, write: if false; }

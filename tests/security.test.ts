@@ -1568,12 +1568,28 @@ test('25. Production serverless api/index handles prototype getter req.body, Buf
 
 test('26. Serverless api/index cold-start fast CAPTCHA issues valid signed cap1 challenge verified by full server', async () => {
   const originalEnv = { ...process.env };
+  const realFetch = globalThis.fetch;
   const prevApp = (globalThis as Record<string, unknown>).__munApp;
   const prevStore = (globalThis as Record<string, unknown>).__munStore;
   (globalThis as Record<string, unknown>).__munApp = undefined;
   (globalThis as Record<string, unknown>).__munStore = undefined;
   process.env.NODE_ENV = 'production';
   process.env.VERCEL = '1';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  process.env.FAST2SMS_API_KEY = 'mock-live-fast2sms-key-test26';
+  process.env.FAST2SMS_TEMPLATE_ID = '232252';
+  process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith('https://www.fast2sms.com/')) {
+      return new Response(
+        JSON.stringify({ return: true, request_id: 'req-live-sec26' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
 
   const { default: serverlessHandler } = await import('../api/index.js');
   const server = http.createServer((req, res) => {
@@ -1627,10 +1643,15 @@ test('26. Serverless api/index cold-start fast CAPTCHA issues valid signed cap1 
       }),
     });
     assert.equal(verifyRes.status, 200);
-    const verifyJson = (await verifyRes.json()) as { success: boolean; data?: { nextStep?: string } };
+    const verifyJson = (await verifyRes.json()) as {
+      success: boolean;
+      data?: { nextStep?: string; sandboxOtpPreview?: unknown };
+    };
     assert.equal(verifyJson.success, true);
     assert.equal(verifyJson.data?.nextStep, 'SMS_OTP');
+    assert.equal(verifyJson.data?.sandboxOtpPreview, undefined);
   } finally {
+    globalThis.fetch = realFetch;
     process.env = originalEnv;
     (globalThis as Record<string, unknown>).__munApp = prevApp;
     (globalThis as Record<string, unknown>).__munStore = prevStore;

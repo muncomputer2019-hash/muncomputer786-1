@@ -37,6 +37,7 @@ import {
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
   type VerifiedFirestoreUserProfile,
+  verifyActiveSessionInFirebase,
   verifyFirebaseIdToken,
 } from './firebaseAdminDb.js';
 import {
@@ -123,6 +124,17 @@ export interface AuthRoutesDeps {
     uid: string,
     idToken: string
   ) => Promise<VerifiedFirestoreUserProfile | null>;
+  verifyRemoteSession?: (
+    tokenHash: string,
+    userId: string
+  ) => Promise<{
+    checked: boolean;
+    valid: boolean;
+    reason?: string;
+    remoteRole?: ServerUser['role'];
+    remoteStatus?: ServerUser['status'];
+    remotePasswordChangedAt?: string;
+  }>;
 }
 
 const CHALLENGE_TTL_MS = 15 * 60_000;
@@ -196,9 +208,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     getRuntimeMeta,
     verifyFirebaseToken: customVerifyFirebaseToken,
     fetchFirestoreUserDoc: customFetchFirestoreUserDoc,
+    verifyRemoteSession: customVerifyRemoteSession,
   } = deps;
   const verifyFbToken = customVerifyFirebaseToken ?? verifyFirebaseIdToken;
   const fetchFsUserDoc = customFetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken;
+  const verifyRemoteSess = customVerifyRemoteSession ?? verifyActiveSessionInFirebase;
 
   const respondWithAuthServerError = (
     req: Request,
@@ -3163,37 +3177,72 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   // Non-failing bootstrap probe for initial SPA hydration (never emits 401 on unauthenticated boot)
-  app.get('/api/auth/session-status', (req, res) => {
+  app.get('/api/auth/session-status', async (req, res) => {
     try {
       const runtimeMeta = getRuntimeMeta?.();
+      const unauthenticatedPayload = () => ({
+        authenticated: false,
+        user: null,
+        permissions: {},
+        csrfToken: null,
+        accessToken: null,
+        session: null,
+        ...(runtimeMeta
+          ? {
+              runtimeBootId: runtimeMeta.bootId,
+              runtimeRevision: runtimeMeta.revision,
+              runtimeCold: runtimeMeta.cold,
+              runtimePurgedAt: runtimeMeta.purgedAt,
+            }
+          : {}),
+      });
+
       const resolved = resolveSessionFromRequest(req);
       if (!resolved.ok) {
         if (resolved.hasCookieToken) {
           clearSessionCookies(res);
         }
-        return apiSuccess(
-          res,
-          {
-            authenticated: false,
-            user: null,
-            permissions: {},
-            csrfToken: null,
-            accessToken: null,
-            session: null,
-            ...(runtimeMeta
-              ? {
-                  runtimeBootId: runtimeMeta.bootId,
-                  runtimeRevision: runtimeMeta.revision,
-                  runtimeCold: runtimeMeta.cold,
-                  runtimePurgedAt: runtimeMeta.purgedAt,
-                }
-              : {}),
-          },
-          'No active session.'
-        );
+        return apiSuccess(res, unauthenticatedPayload(), 'No active session.');
       }
 
       const { user, session, rawToken, cookies } = resolved;
+
+      try {
+        const remote = await verifyRemoteSess(session.tokenHash, user.userId);
+        if (remote.checked) {
+          let invalidated = !remote.valid;
+          let invalidReason = remote.reason || 'Session has been invalidated.';
+          if (!invalidated && remote.remotePasswordChangedAt) {
+            const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
+            const localPwdMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
+            const sessCreatedMs = Date.parse(session.createdAt || '');
+            if (Number.isFinite(remotePwdMs) && (!Number.isFinite(localPwdMs) || remotePwdMs > localPwdMs)) {
+              user.passwordChangedAt = remote.remotePasswordChangedAt;
+            }
+            if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1000) {
+              invalidated = true;
+              invalidReason = 'Session invalidated after password change.';
+            }
+          }
+          if (invalidated) {
+            session.status = 'REVOKED';
+            store.revokedTokenHashes.add(session.tokenHash);
+            store.revokedTokenHashes.add(sha256(rawToken));
+            if (resolved.source === 'cookie' || cookies['mun_session']) {
+              clearSessionCookies(res);
+            }
+            return apiSuccess(res, unauthenticatedPayload(), invalidReason);
+          }
+          if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
+            user.role = remote.remoteRole;
+            session.role = remote.remoteRole;
+          }
+        }
+      } catch (remoteErr) {
+        logSafeFirestoreSyncError('session-status remote verification', remoteErr);
+        return apiError(res, 'Unable to verify active session state with Firestore.', 503);
+      }
+
       session.lastActiveAt = new Date().toISOString();
       const csrfToken = cookies['mun_csrf'] ? decodeURIComponent(cookies['mun_csrf']) : null;
 

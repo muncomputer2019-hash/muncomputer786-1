@@ -687,3 +687,195 @@ test('Phase 12 Role Matrix (Master Admin, Secondary Admin, Manager, Staff): Dyna
     fs.rmSync(h.tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('Phase 12 Part 2.2 Backend RBAC & Remote Session Hardening: Auditor/Employee/Customer blocks, CSC perms, strong portal password, and session-status revocation', async () => {
+  const h = createIsolatedHarness();
+  let remoteValid = true;
+  let remotePasswordChangedAt: string | undefined;
+
+  const remoteAuthApp = createApp(h.store, {
+    enableRateLimit: false,
+    enableReportScheduler: false,
+    enableBackupScheduler: false,
+    phase03Store: h.phase03Store,
+    erpStore: h.erpStore,
+    financeStore: h.financeStore,
+    reportStore: h.reportStore,
+    phase08Store: h.phase08Store,
+    verifyRemoteSession: async () => ({
+      checked: true,
+      valid: remoteValid,
+      reason: remoteValid ? undefined : 'Session revoked on peer instance.',
+      remotePasswordChangedAt,
+    }),
+  });
+  const server = http.createServer(remoteAuthApp);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const master = await performFourLayerLogin(baseUrl, h.store, 'MC2627110001', '8101352105');
+
+    const staffCreated = await createTestUser(baseUrl, master.cookies, {
+      role: 'STAFF',
+      password: 'StaffSec@2026#9',
+    });
+    const auditorCreated = await createTestUser(baseUrl, master.cookies, {
+      role: 'AUDITOR',
+      password: 'AuditorSec@2026#9',
+    });
+    const custCreated = await createTestUser(baseUrl, master.cookies, {
+      role: 'CUSTOMER',
+      password: 'CustSec@2026#9',
+    });
+    const empRes = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/users',
+      {
+        fullName: 'Phase12 EMPLOYEE',
+        role: 'EMPLOYEE',
+        mobile: '+919831000103',
+        email: 'phase12.employee.103@muncomputer.local',
+        address: 'Domkal Service Desk, Murshidabad',
+        departmentCode: 'DEPT-CSC',
+        password: 'EmpSec@2026#9',
+        confirmPassword: 'EmpSec@2026#9',
+      },
+      master.cookies
+    );
+    assert.equal(empRes.status, 201, `Failed to create EMPLOYEE: ${empRes.text}`);
+
+    const staff = await performFourLayerLogin(baseUrl, h.store, staffCreated.userId, staffCreated.password);
+    const auditor = await performFourLayerLogin(baseUrl, h.store, auditorCreated.userId, auditorCreated.password);
+    const emp = await performFourLayerLogin(baseUrl, h.store, empRes.json.data.user.userId, 'EmpSec@2026#9');
+    const cust = await performFourLayerLogin(baseUrl, h.store, custCreated.userId, custCreated.password);
+
+    // 1. POST /api/erp/customers/sync: AUDITOR & CUSTOMER denied (403); STAFF allowed (200)
+    const auditorSync = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/erp/customers/sync',
+      { customers: [{ customerId: 'MCC-2026-9901', fullName: 'Audit Blocked', mobile: '9831999001' }] },
+      auditor.cookies
+    );
+    assert.equal(auditorSync.status, 403);
+
+    const custSync = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/erp/customers/sync',
+      { customers: [{ customerId: 'MCC-2026-9902', fullName: 'Cust Blocked', mobile: '9831999002' }] },
+      cust.cookies
+    );
+    assert.equal(custSync.status, 403);
+
+    const staffSync = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/erp/customers/sync',
+      { customers: [{ customerId: 'MCC-2026-9903', fullName: 'Staff Allowed', mobile: '9831999003' }] },
+      staff.cookies
+    );
+    assert.equal(staffSync.status, 200);
+
+    // 2. POST /api/erp/services/audit-log: CUSTOMER & AUDITOR denied (403)
+    const custAudit = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/erp/services/audit-log',
+      { summary: 'Injected audit' },
+      cust.cookies
+    );
+    assert.equal(custAudit.status, 403);
+
+    const auditorAudit = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/erp/services/audit-log',
+      { summary: 'Auditor injected audit' },
+      auditor.cookies
+    );
+    assert.equal(auditorAudit.status, 403);
+
+    // 3. POST /api/document-sequences/next & GET /api/branches & GET /api/departments
+    const custSeq = await reqApi(baseUrl, 'POST', '/api/document-sequences/next', { docType: 'RECEIPT' }, cust.cookies);
+    assert.equal(custSeq.status, 403);
+    const auditorSeq = await reqApi(baseUrl, 'POST', '/api/document-sequences/next', { docType: 'RECEIPT' }, auditor.cookies);
+    assert.equal(auditorSeq.status, 403);
+    const staffSeq = await reqApi(baseUrl, 'POST', '/api/document-sequences/next', { docType: 'RECEIPT' }, staff.cookies);
+    assert.equal(staffSeq.status, 200);
+
+    const custBranches = await reqApi(baseUrl, 'GET', '/api/branches', undefined, cust.cookies);
+    assert.equal(custBranches.status, 403);
+    const custDepts = await reqApi(baseUrl, 'GET', '/api/departments', undefined, cust.cookies);
+    assert.equal(custDepts.status, 403);
+
+    // 4. POST /api/system/runtime-snapshot/restore: STAFF denied (403)
+    const staffSnap = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/system/runtime-snapshot/restore',
+      { snapshot: { version: 1, erp: {} } },
+      staff.cookies
+    );
+    assert.equal(staffSnap.status, 403);
+
+    // 5. CSC / PVC endpoint hardening & weak portal password rejection
+    const staffPvcReports = await reqApi(baseUrl, 'GET', '/api/csc/pvc/reports', undefined, staff.cookies);
+    assert.equal(staffPvcReports.status, 403);
+    const empCscOrders = await reqApi(baseUrl, 'GET', '/api/csc/orders', undefined, emp.cookies);
+    assert.equal(empCscOrders.status, 403);
+    const empShopUpdate = await reqApi(
+      baseUrl,
+      'PUT',
+      '/api/csc/pvc/shops/SHOP-ANY',
+      { shopName: 'Tamper' },
+      emp.cookies
+    );
+    assert.equal(empShopUpdate.status, 403);
+
+    const cscCust = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/csc/customers',
+      { fullName: 'Portal Policy Test', mobile: '9831888777', village: 'Domkal', address: 'Domkal' },
+      master.cookies
+    );
+    assert.equal(cscCust.status, 201);
+    const weakPortal = await reqApi(
+      baseUrl,
+      'POST',
+      `/api/csc/customers/${cscCust.json.data.customerId}/portal-account`,
+      { password: 'password123' },
+      master.cookies
+    );
+    assert.equal(weakPortal.status, 422);
+
+    // 6. Cross-instance /api/auth/session-status remote Firebase revocation
+    const activeStatus = await reqApi(baseUrl, 'GET', '/api/auth/session-status', undefined, staff.cookies);
+    assert.equal(activeStatus.status, 200);
+    assert.equal(activeStatus.json.data.authenticated, true);
+
+    remoteValid = false;
+    const revokedStatus = await reqApi(baseUrl, 'GET', '/api/auth/session-status', undefined, staff.cookies);
+    assert.equal(revokedStatus.status, 200);
+    assert.equal(revokedStatus.json.data.authenticated, false);
+
+    // Also verify subsequent authenticated API call is blocked after remote revocation
+    const afterRevokeCall = await reqApi(baseUrl, 'GET', '/api/branches', undefined, staff.cookies);
+    assert.equal(afterRevokeCall.status, 401);
+
+    // And password-change timestamp invalidation across instances
+    remoteValid = true;
+    remotePasswordChangedAt = new Date(Date.now() + 60_000).toISOString();
+    const auditorStatusAfterPwdChange = await reqApi(baseUrl, 'GET', '/api/auth/session-status', undefined, auditor.cookies);
+    assert.equal(auditorStatusAfterPwdChange.status, 200);
+    assert.equal(auditorStatusAfterPwdChange.json.data.authenticated, false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => h.server.close(() => resolve()));
+    fs.rmSync(h.tmpRoot, { recursive: true, force: true });
+  }
+});
+

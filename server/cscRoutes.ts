@@ -20,7 +20,12 @@ import {
   reverseRewardsForInvoice,
   validateAndBindReferralForNewCustomer,
 } from './rewardsService.js';
-import { FirestorePersistenceError } from './firebaseAdminDb.js';
+import {
+  assertRequiredAdminFirestoreWrite,
+  FirestorePersistenceError,
+  syncUserRecordToFirebase,
+} from './firebaseAdminDb.js';
+import { validateStrongPassword } from '../shared/passwordPolicy.js';
 import { commitRecordRevision, executeIdempotentMutation, withOperationLock } from './firestoreRepo.js';
 
 interface AuthedRequest extends Request {
@@ -297,8 +302,13 @@ export function registerCscRoutes(
 
   app.get('/api/csc/dashboard-kpis', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role === 'CUSTOMER') {
-      return fail(res, 'Forbidden: Admin/Operator dashboard KPIs are not available to customers.', 403);
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!hasOperatorPerm(actor, 'csc.reportView') &&
+        !hasOperatorPerm(actor, 'csc.orderCreate') &&
+        !securityStore.hasPermission(actor, 'reports', 'VIEW'))
+    ) {
+      return fail(res, 'Forbidden: Admin/Operator dashboard KPIs are not available for this account.', 403);
     }
     const fromDate = typeof req.query.fromDate === 'string' ? req.query.fromDate : undefined;
     const toDate = typeof req.query.toDate === 'string' ? req.query.toDate : undefined;
@@ -488,7 +498,14 @@ export function registerCscRoutes(
 
   app.get('/api/csc/rate-history', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!hasOperatorPerm(actor, 'csc.orderCreate') &&
+        !canEditRates(actor) &&
+        !securityStore.hasPermission(actor, 'services', 'VIEW'))
+    ) {
+      return fail(res, 'Forbidden.', 403);
+    }
     const serviceId = typeof req.query.serviceId === 'string' ? req.query.serviceId : '';
     const rows = serviceId
       ? cscStore.rateHistory.filter((h) => h.serviceId === serviceId)
@@ -527,7 +544,15 @@ export function registerCscRoutes(
   });
 
   app.get('/api/csc/pvc/slabs', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+        !canEditRates(actor) &&
+        !securityStore.hasPermission(actor, 'services', 'VIEW'))
+    ) {
+      return fail(res, 'Forbidden.', 403);
+    }
     const mode = typeof req.query.mode === 'string' ? req.query.mode.toUpperCase() : '';
     const slabs =
       mode === 'INDIVIDUAL' || mode === 'WHOLESALE'
@@ -575,12 +600,23 @@ export function registerCscRoutes(
   });
 
   app.get('/api/csc/pvc/rate-history', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+        !canEditRates(actor) &&
+        !securityStore.hasPermission(actor, 'services', 'VIEW'))
+    ) {
+      return fail(res, 'Forbidden.', 403);
+    }
     return ok(res, cscStore.pvcRateHistory);
   });
 
   app.post('/api/csc/pvc/quote', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    const actor = req.authUser!;
+    if (!hasOperatorPerm(actor, 'csc.pvcOrderEntry') && !canEditRates(actor)) {
+      return fail(res, 'Forbidden: missing csc.pvcOrderEntry permission.', 403);
+    }
     try {
       const mode = req.body?.mode === 'WHOLESALE' ? 'WHOLESALE' : 'INDIVIDUAL';
       const items = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -601,7 +637,15 @@ export function registerCscRoutes(
   });
 
   app.get('/api/csc/pvc/shops', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+        !canEditRates(actor) &&
+        !hasOperatorPerm(actor, 'csc.reportView'))
+    ) {
+      return fail(res, 'Forbidden: missing wholesale shop view permission.', 403);
+    }
     return ok(res, cscStore.wholesaleShops);
   });
 
@@ -625,7 +669,9 @@ export function registerCscRoutes(
 
   app.put('/api/csc/pvc/shops/:id', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    if (!hasOperatorPerm(actor, 'csc.pvcOrderEntry') && !canEditRates(actor)) {
+      return fail(res, 'Forbidden: missing csc.pvcOrderEntry or rate edit permission.', 403);
+    }
     const body = req.body ?? {};
     const touchesRateOrApproval =
       body.customRatePerCard !== undefined || body.approvalStatus !== undefined;
@@ -648,7 +694,15 @@ export function registerCscRoutes(
   });
 
   app.get('/api/csc/pvc/shops/:id/profile', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+        !canEditRates(actor) &&
+        !hasOperatorPerm(actor, 'csc.reportView'))
+    ) {
+      return fail(res, 'Forbidden.', 403);
+    }
     try {
       return ok(res, cscStore.getWholesaleShopProfile(req.params.id));
     } catch (err) {
@@ -657,12 +711,28 @@ export function registerCscRoutes(
   });
 
   app.get('/api/csc/pvc/customers/profiles', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+        !hasOperatorPerm(actor, 'csc.customerSearch') &&
+        !hasOperatorPerm(actor, 'csc.reportView'))
+    ) {
+      return fail(res, 'Forbidden.', 403);
+    }
     return ok(res, cscStore.getPvcCustomerProfiles());
   });
 
   app.get('/api/csc/pvc/reports', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser!.role === 'CUSTOMER') return fail(res, 'Forbidden.', 403);
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!hasOperatorPerm(actor, 'csc.reportView') &&
+        !securityStore.hasReportPermission(actor, 'report.view') &&
+        !securityStore.hasPermission(actor, 'reports', 'VIEW'))
+    ) {
+      return fail(res, 'Forbidden: missing report view permission.', 403);
+    }
     const reportKey = (typeof req.query.reportKey === 'string'
       ? req.query.reportKey
       : 'daily-summary') as import('../shared/cscTypes.js').PvcReportKey;
@@ -682,6 +752,13 @@ export function registerCscRoutes(
           (o) => o.customerId === cust?.customerId || (actor.mobile && o.mobile === actor.mobile)
         )
       );
+    }
+    if (
+      !hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+      !hasOperatorPerm(actor, 'csc.receiptPrint') &&
+      !hasOperatorPerm(actor, 'csc.reportView')
+    ) {
+      return fail(res, 'Forbidden: missing PVC order view permission.', 403);
     }
     return ok(res, cscStore.pvcOrders);
   });
@@ -744,6 +821,12 @@ export function registerCscRoutes(
         ) {
           return fail(res, 'Forbidden: customers can only view their own PVC invoices.', 403);
         }
+      } else if (
+        !hasOperatorPerm(actor, 'csc.pvcOrderEntry') &&
+        !hasOperatorPerm(actor, 'csc.receiptPrint') &&
+        !hasOperatorPerm(actor, 'csc.reportView')
+      ) {
+        return fail(res, 'Forbidden: missing PVC invoice print/view permission.', 403);
       }
       return ok(res, payload, 'PVC A4 Invoice prepared.');
     } catch (err) {
@@ -814,7 +897,7 @@ export function registerCscRoutes(
       const cust = resolveCustomerForPortal(actor);
       return ok(res, cust ? [cust] : []);
     }
-    if (!hasOperatorPerm(actor, 'csc.customerSearch') && !securityStore.hasPermission(actor, 'customers', 'VIEW')) {
+    if (!hasOperatorPerm(actor, 'csc.customerSearch') && !hasOperatorPerm(actor, 'csc.customerReg') && !hasOperatorPerm(actor, 'csc.reportView')) {
       return fail(res, 'Forbidden: missing customer search permission.', 403);
     }
     return ok(res, cscStore.customers);
@@ -908,8 +991,9 @@ export function registerCscRoutes(
     const cust = cscStore.customers.find((c) => c.customerId === req.params.customerId);
     if (!cust) return fail(res, 'Customer not found.', 404);
     const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    if (password.length < 8) {
-      return fail(res, 'Portal password must be at least 8 characters.', 422);
+    const pwdErr = validateStrongPassword(password);
+    if (pwdErr) {
+      return fail(res, pwdErr, 422);
     }
     const existing = securityStore.users.find((u) => u.mobile === cust.mobile || u.userId === cust.portalUid);
     if (existing) {
@@ -917,6 +1001,8 @@ export function registerCscRoutes(
     }
     const uid = await securityStore.sequenceService.allocateNext('CUSTOMER');
     const now = new Date().toISOString();
+    const prevPortalUid = cust.portalUid;
+    const prevUpdatedAt = cust.updatedAt;
     const portalUser: ServerUser = {
       id: securityStore.users.length + 1,
       userId: uid,
@@ -942,7 +1028,20 @@ export function registerCscRoutes(
     securityStore.users.unshift(portalUser);
     cust.portalUid = uid;
     cust.updatedAt = now;
+    try {
+      await assertRequiredAdminFirestoreWrite(`auth_users/${portalUser.userId}`, () =>
+        syncUserRecordToFirebase(portalUser)
+      );
+    } catch (err) {
+      const idx = securityStore.users.findIndex((u) => u.userId === portalUser.userId);
+      if (idx !== -1) securityStore.users.splice(idx, 1);
+      cust.portalUid = prevPortalUid;
+      cust.updatedAt = prevUpdatedAt;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail(res, err instanceof Error ? err.message : 'Unable to persist customer portal user to Cloud Firestore.', status);
+    }
     persistSecurityState?.();
+    onPersistRuntime?.();
     if (phase03Store && portalUser.mobile) {
       void sendFast2SmsTemplateMessage({
         mobile: portalUser.mobile,
@@ -970,6 +1069,15 @@ export function registerCscRoutes(
           (o) => o.customerId === cust?.customerId || (actor.mobile && o.mobile === actor.mobile)
         )
       );
+    }
+    if (
+      !hasOperatorPerm(actor, 'csc.orderCreate') &&
+      !hasOperatorPerm(actor, 'csc.appEntry') &&
+      !hasOperatorPerm(actor, 'csc.statusUpdate') &&
+      !hasOperatorPerm(actor, 'csc.receiptPrint') &&
+      !hasOperatorPerm(actor, 'csc.reportView')
+    ) {
+      return fail(res, 'Forbidden: missing CSC order view permission.', 403);
     }
     const moduleTag = typeof req.query.moduleTag === 'string' ? req.query.moduleTag : '';
     const status = typeof req.query.status === 'string' ? req.query.status : '';
@@ -1264,6 +1372,9 @@ export function registerCscRoutes(
         cscStore.documents.filter((d) => cust && d.customerId === cust.customerId)
       );
     }
+    if (!hasOperatorPerm(actor, 'csc.docUpload') && !hasOperatorPerm(actor, 'csc.reportView')) {
+      return fail(res, 'Forbidden: missing document view permission.', 403);
+    }
     const customerId = typeof req.query.customerId === 'string' ? req.query.customerId : '';
     const orderId = typeof req.query.orderId === 'string' ? req.query.orderId : '';
     let list = cscStore.documents;
@@ -1328,6 +1439,13 @@ export function registerCscRoutes(
           (g) => g.customerId === cust?.customerId || (actor.mobile && g.mobile === actor.mobile)
         )
       );
+    }
+    if (
+      !hasOperatorPerm(actor, 'csc.appEntry') &&
+      !hasOperatorPerm(actor, 'csc.statusUpdate') &&
+      !hasOperatorPerm(actor, 'csc.reportView')
+    ) {
+      return fail(res, 'Forbidden: missing grievance view permission.', 403);
     }
     return ok(res, cscStore.grievances);
   });
@@ -1402,6 +1520,13 @@ export function registerCscRoutes(
         res,
         all.filter((r) => r.customerId === cust?.customerId || (actor.mobile && r.mobile === actor.mobile))
       );
+    }
+    if (
+      !hasOperatorPerm(actor, 'csc.receiptPrint') &&
+      !hasOperatorPerm(actor, 'csc.paymentEntry') &&
+      !hasOperatorPerm(actor, 'csc.reportView')
+    ) {
+      return fail(res, 'Forbidden: missing receipt view permission.', 403);
     }
     return ok(res, all);
   });

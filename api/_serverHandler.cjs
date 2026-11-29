@@ -37983,11 +37983,6 @@ function logSafeFirestoreSyncError(context, err) {
   );
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
-function trackFirestoreSync(context, promise) {
-  void promise.catch((err) => {
-    logSafeFirestoreSyncError(context, err);
-  });
-}
 var FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8e3;
 async function assertRequiredAdminFirestoreWrite(context, writeFn) {
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
@@ -38342,6 +38337,29 @@ async function removeAuthChallengeFromFirebase(challengeId) {
     throw formatAdminFirestoreError(`auth_challenges delete ${safeId}`, err);
   }
 }
+async function syncOtpChallengeToFirebase(challenge) {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("otp challenge write");
+  const safeId = sanitizeKey(challenge.id);
+  const payload = Object.fromEntries(
+    Object.entries(challenge).filter(([, value]) => value !== void 0)
+  );
+  try {
+    await firestore.collection("otp_challenges").doc(safeId).set(payload, { merge: true });
+  } catch (err) {
+    throw formatAdminFirestoreError(`otp_challenges/${safeId}`, err);
+  }
+}
+async function removeOtpChallengeFromFirebase(challengeId) {
+  if (isTestRuntimeWithoutEmulator()) return;
+  const firestore = await requireAdminFirestore("otp challenge delete");
+  const safeId = sanitizeKey(challengeId);
+  try {
+    await firestore.collection("otp_challenges").doc(safeId).delete();
+  } catch (err) {
+    throw formatAdminFirestoreError(`otp_challenges delete ${safeId}`, err);
+  }
+}
 async function syncSecurityLogToFirebase(log) {
   if (isTestRuntimeWithoutEmulator()) return;
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
@@ -38353,29 +38371,39 @@ async function syncSecurityLogToFirebase(log) {
     console.warn("[Firestore security log sync error]", err instanceof Error ? err.message : String(err));
   }
 }
-var hydrationPromise = null;
-async function hydrateAuthStateFromFirebase(target) {
+var authHydrationPromises = /* @__PURE__ */ new WeakMap();
+var hydratedAuthTargets = /* @__PURE__ */ new WeakSet();
+async function hydrateAuthStateFromFirebase(target, opts) {
   if (isTestRuntimeWithoutEmulator()) return;
-  if (hydrationPromise) return hydrationPromise;
+  const existingPromise = authHydrationPromises.get(target.users);
+  if (existingPromise) return existingPromise;
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) return;
-  hydrationPromise = (async () => {
+  const timeoutMs = Math.max(4500, Number(opts?.timeoutMs ?? 15e3));
+  const promise = (async () => {
     try {
-      const withTimeout3 = (p, label) => Promise.race([
-        p,
+      const readAll = Promise.all([
+        firestore.collection("auth_users").get(),
+        firestore.collection("auth_sessions").get(),
+        firestore.collection("auth_challenges").get(),
+        target.otpChallenges ? firestore.collection("otp_challenges").get() : Promise.resolve(null)
+      ]);
+      const [uSnap, sSnap, cSnap, oSnap] = await Promise.race([
+        readAll,
         new Promise(
-          (_, reject) => setTimeout(() => reject(new Error(`Firestore ${label} read timed out`)), 4500)
+          (_, reject) => setTimeout(
+            () => reject(
+              new FirestorePersistenceError(
+                `Firestore auth hydration timed out after ${timeoutMs}ms.`,
+                503,
+                "FIRESTORE_HYDRATION_TIMEOUT"
+              )
+            ),
+            timeoutMs
+          )
         )
       ]);
-      const [uSnap, sSnap, cSnap] = await withTimeout3(
-        Promise.all([
-          firestore.collection("auth_users").get(),
-          firestore.collection("auth_sessions").where("status", "==", "ACTIVE").get(),
-          firestore.collection("auth_challenges").get()
-        ]),
-        "auth state"
-      );
       const rawUsers = {};
       uSnap.forEach((d) => {
         rawUsers[d.id] = d.data();
@@ -38449,6 +38477,20 @@ async function hydrateAuthStateFromFirebase(target) {
           if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
             existing.firebaseUid = rec.firebaseUid;
           }
+          if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
+          if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
+          if (typeof rec.failedLoginAttempts === "number") {
+            existing.failedLoginAttempts = rec.failedLoginAttempts;
+          }
+          if (rec.lockedUntil !== void 0) {
+            existing.lockedUntil = rec.lockedUntil ?? null;
+          }
+          if (rec.customPermissions && typeof rec.customPermissions === "object") {
+            existing.customPermissions = rec.customPermissions;
+          }
+          if (typeof rec.customRoleCode === "string") {
+            existing.customRoleCode = rec.customRoleCode || void 0;
+          }
           if (upperId === "MC2627110001") {
             existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
             existing.role = "ADMIN";
@@ -38512,8 +38554,12 @@ async function hydrateAuthStateFromFirebase(target) {
       }
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
-        if (sess?.tokenHash && sess.status === "ACTIVE" && Number(sess.expiresAt) > now) {
+        if (!sess?.tokenHash) continue;
+        if (sess.status === "ACTIVE" && Number(sess.expiresAt) > now && !target.revokedTokenHashes?.has(sess.tokenHash)) {
           target.sessions.set(sess.tokenHash, sess);
+        } else {
+          target.sessions.delete(sess.tokenHash);
+          target.revokedTokenHashes?.add(sess.tokenHash);
         }
       }
       for (const ch of Object.values(rawChallenges)) {
@@ -38521,13 +38567,70 @@ async function hydrateAuthStateFromFirebase(target) {
           target.authChallenges.set(ch.id, ch);
         }
       }
+      if (oSnap && target.otpChallenges) {
+        oSnap.forEach((d) => {
+          const ch = d.data();
+          if (ch?.id && Number(ch.expiresAt) > now) {
+            target.otpChallenges.set(ch.id, ch);
+          }
+        });
+      }
+      hydratedAuthTargets.add(target.users);
     } catch (err) {
-      hydrationPromise = null;
+      authHydrationPromises.delete(target.users);
+      hydratedAuthTargets.delete(target.users);
+      if (err instanceof FirestorePersistenceError) {
+        throw err;
+      }
       const formatted = formatAdminFirestoreError("auth hydration", err);
       console.error("[Firestore Auth Hydration Error]", formatted.message);
+      throw new FirestorePersistenceError(formatted.message, 503, "FIRESTORE_HYDRATION_FAILED");
     }
   })();
-  return hydrationPromise;
+  authHydrationPromises.set(target.users, promise);
+  return promise;
+}
+async function verifyActiveSessionInFirebase(tokenHash, userId) {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return { checked: false, valid: true };
+  }
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) {
+    return { checked: false, valid: true };
+  }
+  const safeTokenKey = sanitizeKey(tokenHash);
+  const safeUserKey = sanitizeKey(userId.toUpperCase());
+  const [sessSnap, userSnap] = await Promise.all([
+    firestore.collection("auth_sessions").doc(safeTokenKey).get(),
+    firestore.collection("auth_users").doc(safeUserKey).get()
+  ]);
+  if (sessSnap.exists) {
+    const sess = sessSnap.data();
+    if (sess.status !== "ACTIVE" || typeof sess.expiresAt === "number" && sess.expiresAt <= Date.now()) {
+      return { checked: true, valid: false, reason: "Session has been invalidated." };
+    }
+  }
+  if (userSnap.exists) {
+    const u = userSnap.data();
+    if (u.status && u.status !== "ACTIVE") {
+      return {
+        checked: true,
+        valid: false,
+        reason: "User account is not active.",
+        remoteRole: u.role,
+        remoteStatus: u.status
+      };
+    }
+    return {
+      checked: true,
+      valid: true,
+      remoteRole: u.role,
+      remoteStatus: u.status,
+      remotePasswordChangedAt: u.passwordChangedAt
+    };
+  }
+  return { checked: true, valid: true };
 }
 function isAdminDemoDoc(docId, data) {
   const verStatus = String(data.verificationStatus ?? "").trim();
@@ -39730,7 +39833,7 @@ var SecurityStore = class {
   }
   hasPermission(user, moduleKey, permission) {
     if (user.status !== "ACTIVE") return false;
-    if (user.role === "ADMIN" || this.isMasterAdminUser(user)) {
+    if (this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -39738,7 +39841,7 @@ var SecurityStore = class {
   }
   hasReportPermission(user, permissionKey) {
     if (user.status !== "ACTIVE") return false;
-    if (user.role === "ADMIN" || this.isMasterAdminUser(user)) {
+    if (this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -41647,10 +41750,15 @@ function resolveFast2SmsConfig(runtime, purpose) {
 function isFast2SmsConfigured(runtime) {
   return Boolean(resolveFast2SmsConfig(runtime).apiKey);
 }
+function isProductionRuntime() {
+  return process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production";
+}
 function isSandboxOtpAllowed() {
+  if (isProductionRuntime()) return false;
   return process.env.ALLOW_SANDBOX_OTP !== "false";
 }
 function isProviderErrorSandboxFallbackAllowed() {
+  if (isProductionRuntime()) return false;
   return process.env.ALLOW_SANDBOX_OTP === "true";
 }
 function getFast2SmsTimeoutMs() {
@@ -42242,10 +42350,12 @@ function registerAuthRoutes(deps) {
     persistRuntimeState,
     getRuntimeMeta,
     verifyFirebaseToken: customVerifyFirebaseToken,
-    fetchFirestoreUserDoc: customFetchFirestoreUserDoc
+    fetchFirestoreUserDoc: customFetchFirestoreUserDoc,
+    verifyRemoteSession: customVerifyRemoteSession
   } = deps;
   const verifyFbToken = customVerifyFirebaseToken ?? verifyFirebaseIdToken;
   const fetchFsUserDoc = customFetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken;
+  const verifyRemoteSess = customVerifyRemoteSession ?? verifyActiveSessionInFirebase;
   const respondWithAuthServerError = (req, res, context, fallbackMessage, err) => {
     const errorName = err instanceof Error ? err.name : "UnknownError";
     const errorCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
@@ -42266,7 +42376,7 @@ function registerAuthRoutes(deps) {
     const sealed = Buffer.from(encryptSensitiveField(JSON.stringify(payload))).toString("base64url");
     return `${prefix}.${sealed}`;
   };
-  const loadValidChallenge = (challengeId, expectedStage, req, res) => {
+  const loadValidChallenge = async (challengeId, expectedStage, req, res) => {
     const id = String(challengeId || "").trim();
     if (!id) {
       apiError2(res, "Authentication challenge ID is required.", 422);
@@ -42323,7 +42433,9 @@ function registerAuthRoutes(deps) {
     }
     if (challenge.expiresAt <= Date.now()) {
       store.authChallenges.delete(id);
-      trackFirestoreSync(`auth_challenges delete ${id}`, removeAuthChallengeFromFirebase(id));
+      await removeAuthChallengeFromFirebase(id).catch((err) => {
+        logSafeFirestoreSyncError(`auth_challenges delete ${id}`, err);
+      });
       apiError2(res, "Authentication challenge timed out. Restart login from Step 1.", 401);
       return null;
     }
@@ -42543,6 +42655,7 @@ function registerAuthRoutes(deps) {
       const staleDefaultRejectedByFirebase = Boolean(
         isSeededLocal && firebaseAuthRejected === true && !firebaseFreshVerified
       );
+      const prevUserBeforeStep1 = structuredClone(user);
       if (staleDefaultRejectedByFirebase || !localPasswordMatches && !firebaseFreshVerified) {
         const currentFailed = typeof user.failedLoginAttempts === "number" && Number.isFinite(user.failedLoginAttempts) ? user.failedLoginAttempts : 0;
         user.failedLoginAttempts = currentFailed + 1;
@@ -42583,14 +42696,28 @@ function registerAuthRoutes(deps) {
             });
           }
         }
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `auth_users/${user.userId} failed-attempt`,
+            () => syncUserRecordToFirebase(user)
+          );
+        } catch (err) {
+          Object.assign(user, prevUserBeforeStep1);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError2(
+            res,
+            err instanceof Error ? err.message : "Unable to persist login security state to Cloud Firestore.",
+            status
+          );
+        }
         persistSecurityState?.();
-        trackFirestoreSync(`auth_users/${user.userId}`, syncUserRecordToFirebase(user));
         return apiError2(
           res,
           shouldLock ? "Account temporarily locked after repeated failed attempts." : "Invalid User ID or password.",
           shouldLock ? 423 : 401
         );
       }
+      const prevPwdHistory = [...phase08Store.passwordHistory.get(user.userId) ?? []];
       user.failedLoginAttempts = 0;
       user.lockedUntil = null;
       if (firebaseFreshVerified && decodedFb) {
@@ -42632,8 +42759,6 @@ function registerAuthRoutes(deps) {
           console.error("[Auth Step 1 Rehash Warning]", rehashErr);
         }
       }
-      persistSecurityState?.();
-      trackFirestoreSync(`auth_users/${user.userId}`, syncUserRecordToFirebase(user));
       const now = Date.now();
       const userAgentHash = sha256(getDeviceInfo2(req));
       const sealedStep1 = Buffer.from(
@@ -42664,7 +42789,27 @@ function registerAuthRoutes(deps) {
         expiresAt: now + CHALLENGE_TTL_MS
       };
       store.authChallenges.set(challengeId, challenge);
-      trackFirestoreSync(`auth_challenges/${challengeId}`, syncAuthChallengeToFirebase(challenge));
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `login-credentials ${user.userId}`,
+          () => Promise.all([syncUserRecordToFirebase(user), syncAuthChallengeToFirebase(challenge)])
+        );
+      } catch (err) {
+        Object.assign(user, prevUserBeforeStep1);
+        if (prevPwdHistory.length > 0) {
+          phase08Store.passwordHistory.set(user.userId, prevPwdHistory);
+        } else {
+          phase08Store.passwordHistory.delete(user.userId);
+        }
+        store.authChallenges.delete(challengeId);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist authentication challenge to Cloud Firestore.",
+          status
+        );
+      }
+      persistSecurityState?.();
       const captchaCfg = getCaptchaConfig();
       const svgChallenge = issueSvgCaptcha(store);
       return apiSuccess2(
@@ -42697,7 +42842,7 @@ function registerAuthRoutes(deps) {
   app.post("/api/auth/verify-captcha", authRateLimiter, async (req, res) => {
     try {
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
-      const challenge = loadValidChallenge(challengeId, "CAPTCHA", req, res);
+      const challenge = await loadValidChallenge(challengeId, "CAPTCHA", req, res);
       if (!challenge) return;
       const user = store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
@@ -42835,9 +42980,24 @@ function registerAuthRoutes(deps) {
         or: challenge.otpResendAvailableAt,
         ds: challenge.otpDeliveryStatus
       });
+      const prevChallengeSnap = structuredClone(challenge);
       const nextChallenge = { ...challenge, id: ch2Id };
       store.authChallenges.set(ch2Id, nextChallenge);
-      trackFirestoreSync(`auth_challenges/${ch2Id}`, syncAuthChallengeToFirebase(nextChallenge));
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_challenges/${ch2Id}`,
+          () => syncAuthChallengeToFirebase(nextChallenge)
+        );
+      } catch (err) {
+        store.authChallenges.delete(ch2Id);
+        Object.assign(challenge, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist OTP challenge to Cloud Firestore.",
+          status
+        );
+      }
       phase08Store.recordOtpLog({
         challengeId: ch2Id,
         userId: user.userId,
@@ -42872,7 +43032,7 @@ function registerAuthRoutes(deps) {
           providerConfigured: smsResult.providerConfigured,
           deliveryStatus: nextChallenge.otpDeliveryStatus,
           deliveryDetail: smsResult.detail,
-          ...smsResult.sandboxMode ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}
+          ...smsResult.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}
         },
         "Step 2 CAPTCHA verified. Enter the Fast2SMS OTP sent to your registered mobile."
       );
@@ -42892,7 +43052,7 @@ function registerAuthRoutes(deps) {
       const rawId = String(challengeId ?? "");
       const isLoginChallenge = store.authChallenges.has(rawId) || rawId.startsWith("ch2.");
       if (isLoginChallenge) {
-        const authChallenge = loadValidChallenge(rawId, "SMS_OTP", req, res);
+        const authChallenge = await loadValidChallenge(rawId, "SMS_OTP", req, res);
         if (!authChallenge) return;
         if (authChallenge.otpResendAvailableAt && authChallenge.otpResendAvailableAt > Date.now()) {
           const waitSec = Math.ceil((authChallenge.otpResendAvailableAt - Date.now()) / 1e3);
@@ -42926,15 +43086,18 @@ function registerAuthRoutes(deps) {
         if (!smsResult2.sent) {
           return apiError2(res, smsResult2.detail || "Fast2SMS failed to resend OTP.", 502);
         }
+        const prevChallengeSnap = structuredClone(authChallenge);
+        const prevRevokedHash = sha256(`ch2-used:${authChallenge.id}`);
+        const prevHadRevoked = store.revokedTokenHashes.has(prevRevokedHash);
+        const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
         const otpSentAt = Date.now();
         recentSends2.push(otpSentAt);
         phase08Store.otpResendWindows.set(user.userId, recentSends2);
         if (store.otpResendCooldownMs > 0) {
           store.otpStep1Cooldowns.set(user.userId, otpSentAt + store.otpResendCooldownMs);
         }
-        store.revokedTokenHashes.add(sha256(`ch2-used:${authChallenge.id}`));
+        store.revokedTokenHashes.add(prevRevokedHash);
         store.authChallenges.delete(authChallenge.id);
-        trackFirestoreSync(`auth_challenges delete ${authChallenge.id}`, removeAuthChallengeFromFirebase(authChallenge.id));
         const now2 = otpSentAt;
         const otpSaltId = authChallenge.otpSaltId || authChallenge.id;
         authChallenge.otpSaltId = otpSaltId;
@@ -42960,7 +43123,30 @@ function registerAuthRoutes(deps) {
         });
         const updatedChallenge = { ...authChallenge, id: updatedCh2Id };
         store.authChallenges.set(updatedCh2Id, updatedChallenge);
-        trackFirestoreSync(`auth_challenges/${updatedCh2Id}`, syncAuthChallengeToFirebase(updatedChallenge));
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `auth_challenges resend ${updatedCh2Id}`,
+            () => Promise.all([
+              removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+              syncAuthChallengeToFirebase(updatedChallenge)
+            ])
+          );
+        } catch (err) {
+          store.authChallenges.delete(updatedCh2Id);
+          store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+          if (!prevHadRevoked) store.revokedTokenHashes.delete(prevRevokedHash);
+          if (prevCooldown !== void 0) {
+            store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+          } else {
+            store.otpStep1Cooldowns.delete(user.userId);
+          }
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError2(
+            res,
+            err instanceof Error ? err.message : "Unable to persist resent OTP challenge to Cloud Firestore.",
+            status
+          );
+        }
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: "OTP_SENT",
@@ -42979,7 +43165,7 @@ function registerAuthRoutes(deps) {
             providerConfigured: smsResult2.providerConfigured,
             deliveryStatus: updatedChallenge.otpDeliveryStatus,
             deliveryDetail: smsResult2.detail,
-            ...smsResult2.sandboxMode ? { sandboxOtpPreview: smsResult2.sandboxOtpPreview } : {}
+            ...smsResult2.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsResult2.sandboxOtpPreview } : {}
           },
           "New SMS OTP dispatched."
         );
@@ -43046,6 +43232,9 @@ function registerAuthRoutes(deps) {
       phase08Store.otpResendWindows.set(windowKey, recentSends);
       const now = Date.now();
       let nextChallengeId = existing.id;
+      const prevExistingSnap = structuredClone(existing);
+      const fpUsedHash = sha256(`fp-used:${existing.id}`);
+      const prevHadFpUsed = store.revokedTokenHashes.has(fpUsedHash);
       if (existing.purpose === "PASSWORD_RESET" && existing.id.startsWith("fp1.")) {
         const otpSaltKey = generateToken(16);
         const expiresAt = now + store.otpTtlMs;
@@ -43064,9 +43253,7 @@ function registerAuthRoutes(deps) {
           )
         ).toString("base64url");
         nextChallengeId = `fp1.${sealedReset}`;
-        store.revokedTokenHashes.add(sha256(`fp-used:${existing.id}`));
-        store.otpChallenges.delete(existing.id);
-        store.otpChallenges.set(nextChallengeId, {
+        const rotatedRecord = {
           ...existing,
           id: nextChallengeId,
           otpHash: nextHash,
@@ -43074,7 +43261,29 @@ function registerAuthRoutes(deps) {
           expiresAt,
           resendAvailableAt,
           channel: channel ? String(channel).toUpperCase() : existing.channel || "SMS"
-        });
+        };
+        store.revokedTokenHashes.add(fpUsedHash);
+        store.otpChallenges.delete(existing.id);
+        store.otpChallenges.set(nextChallengeId, rotatedRecord);
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `otp_challenges resend ${nextChallengeId}`,
+            () => Promise.all([
+              removeOtpChallengeFromFirebase(prevExistingSnap.id),
+              syncOtpChallengeToFirebase(rotatedRecord)
+            ])
+          );
+        } catch (err) {
+          store.otpChallenges.delete(nextChallengeId);
+          store.otpChallenges.set(prevExistingSnap.id, prevExistingSnap);
+          if (!prevHadFpUsed) store.revokedTokenHashes.delete(fpUsedHash);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError2(
+            res,
+            err instanceof Error ? err.message : "Unable to persist resent OTP challenge to Cloud Firestore.",
+            status
+          );
+        }
         persistSecurityState?.();
       } else {
         existing.otpHash = hmacOtp(newOtp, existing.id);
@@ -43082,6 +43291,20 @@ function registerAuthRoutes(deps) {
         existing.expiresAt = now + store.otpTtlMs;
         existing.resendAvailableAt = now + store.otpResendCooldownMs;
         existing.channel = channel ? String(channel).toUpperCase() : existing.channel || "SMS";
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `otp_challenges/${existing.id}`,
+            () => syncOtpChallengeToFirebase(existing)
+          );
+        } catch (err) {
+          Object.assign(existing, prevExistingSnap);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError2(
+            res,
+            err instanceof Error ? err.message : "Unable to persist resent OTP challenge to Cloud Firestore.",
+            status
+          );
+        }
       }
       store.addSecurityLog({
         actorUserId: existing.userId ?? existing.target,
@@ -43101,7 +43324,7 @@ function registerAuthRoutes(deps) {
           deliveryDetail: smsResult.detail,
           resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1e3),
           providerConfigured: smsResult.providerConfigured,
-          ...smsResult.sandboxMode ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}
+          ...smsResult.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}
         },
         "New OTP dispatched."
       );
@@ -43120,7 +43343,7 @@ function registerAuthRoutes(deps) {
   app.post("/api/auth/verify-sms-otp", authRateLimiter, async (req, res) => {
     try {
       const { challengeId, otp } = req.body ?? {};
-      const challenge = loadValidChallenge(challengeId, "SMS_OTP", req, res);
+      const challenge = await loadValidChallenge(challengeId, "SMS_OTP", req, res);
       if (!challenge) return;
       const cleanOtp = String(otp || "").replace(/\s+/g, "");
       if (!/^\d{6}$/.test(cleanOtp)) {
@@ -43138,6 +43361,7 @@ function registerAuthRoutes(deps) {
         if (otpLog) otpLog.outcome = "LOCKED";
         return apiError2(res, "Maximum OTP verification attempts exceeded.", 429);
       }
+      const prevChallengeSnap = structuredClone(challenge);
       challenge.otpAttempts += 1;
       if (otpLog) otpLog.attemptsUsed = challenge.otpAttempts;
       const expectedHash = challenge.otpHash || "";
@@ -43145,6 +43369,20 @@ function registerAuthRoutes(deps) {
       if (!verifyTimingSafeHex(candidateHash, expectedHash)) {
         if (otpLog) {
           otpLog.outcome = challenge.otpAttempts >= challenge.otpMaxAttempts ? "LOCKED" : "FAILED";
+        }
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `auth_challenges/${challenge.id}`,
+            () => syncAuthChallengeToFirebase(challenge)
+          );
+        } catch (err) {
+          Object.assign(challenge, prevChallengeSnap);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError2(
+            res,
+            err instanceof Error ? err.message : "Unable to persist OTP attempt state to Cloud Firestore.",
+            status
+          );
         }
         store.addSecurityLog({
           actorUserId: challenge.userId,
@@ -43154,7 +43392,6 @@ function registerAuthRoutes(deps) {
           deviceInfo: getDeviceInfo2(req),
           summary: `Step 3 SMS OTP failed (${challenge.otpAttempts}/${challenge.otpMaxAttempts}).`
         });
-        trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
         return apiError2(
           res,
           `Invalid SMS OTP. ${Math.max(0, challenge.otpMaxAttempts - challenge.otpAttempts)} attempt(s) remaining.`,
@@ -43165,27 +43402,22 @@ function registerAuthRoutes(deps) {
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
+      const prevUserSnap = structuredClone(user);
+      const ch2UsedHash = sha256(`ch2-used:${challenge.id}`);
+      const prevHadCh2Used = store.revokedTokenHashes.has(ch2UsedHash);
       challenge.otpVerifiedAt = Date.now();
       challenge.otpHash = void 0;
       challenge.stage = "TOTP";
-      store.revokedTokenHashes.add(sha256(`ch2-used:${challenge.id}`));
+      store.revokedTokenHashes.add(ch2UsedHash);
       store.authChallenges.delete(challenge.id);
-      trackFirestoreSync(`auth_challenges delete ${challenge.id}`, removeAuthChallengeFromFirebase(challenge.id));
       if (otpLog) {
         otpLog.outcome = "VERIFIED";
         otpLog.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
       }
-      store.addSecurityLog({
-        actorUserId: user.userId,
-        eventType: "OTP_VERIFIED",
-        result: "SUCCESS",
-        ipAddress: getClientIp7(req),
-        deviceInfo: getDeviceInfo2(req),
-        summary: "Step 3 Fast2SMS OTP verified; advancing to Step 4 Google Authenticator."
-      });
       let requiresSetup = !(user.totpEnabled && user.totpSecretEncrypted);
       let qrCodeDataUrl;
       let manualSecret;
+      let userSecretProvisioned = false;
       if (requiresSetup) {
         let base32Secret = "";
         if (user.totpSecretEncrypted && !user.totpEnabled) {
@@ -43199,8 +43431,7 @@ function registerAuthRoutes(deps) {
           base32Secret = new Secret({ size: 20 }).base32;
           user.totpSecretEncrypted = encryptTotpSecret(base32Secret);
           user.totpEnabled = false;
-          persistSecurityState?.();
-          trackFirestoreSync(`users ${user.userId}`, syncUserRecordToFirebase(user));
+          userSecretProvisioned = true;
         }
         const totp = createTotpInstance(user, base32Secret);
         const otpauthUri = totp.toString();
@@ -43226,7 +43457,38 @@ function registerAuthRoutes(deps) {
       });
       const totpChallenge = { ...challenge, id: ch3Id };
       store.authChallenges.set(ch3Id, totpChallenge);
-      trackFirestoreSync(`auth_challenges ${totpChallenge.id}`, syncAuthChallengeToFirebase(totpChallenge));
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `verify-sms-otp ${ch3Id}`,
+          () => Promise.all([
+            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+            syncAuthChallengeToFirebase(totpChallenge),
+            userSecretProvisioned ? syncUserRecordToFirebase(user) : Promise.resolve()
+          ])
+        );
+      } catch (err) {
+        store.authChallenges.delete(ch3Id);
+        store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        if (!prevHadCh2Used) store.revokedTokenHashes.delete(ch2UsedHash);
+        Object.assign(user, prevUserSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist OTP verification state to Cloud Firestore.",
+          status
+        );
+      }
+      if (userSecretProvisioned) {
+        persistSecurityState?.();
+      }
+      store.addSecurityLog({
+        actorUserId: user.userId,
+        eventType: "OTP_VERIFIED",
+        result: "SUCCESS",
+        ipAddress: getClientIp7(req),
+        deviceInfo: getDeviceInfo2(req),
+        summary: "Step 3 Fast2SMS OTP verified; advancing to Step 4 Google Authenticator."
+      });
       return apiSuccess2(
         res,
         {
@@ -43250,10 +43512,10 @@ function registerAuthRoutes(deps) {
       );
     }
   });
-  app.post("/api/auth/verify-totp", authRateLimiter, (req, res) => {
+  app.post("/api/auth/verify-totp", authRateLimiter, async (req, res) => {
     try {
       const { challengeId, code, recoveryCode } = req.body ?? {};
-      const challenge = loadValidChallenge(challengeId, "TOTP", req, res);
+      const challenge = await loadValidChallenge(challengeId, "TOTP", req, res);
       if (!challenge) return;
       if (!challenge.captchaVerifiedAt || !challenge.otpVerifiedAt) {
         return apiError2(res, "Mandatory Step 2/Step 3 verification missing.", 403);
@@ -43274,11 +43536,14 @@ function registerAuthRoutes(deps) {
       if (!cleanCode && !cleanRecovery) {
         return apiError2(res, "Enter a 6-digit Google Authenticator code or recovery code.", 422);
       }
+      const prevChallengeSnap = structuredClone(challenge);
+      const prevUserSnap = structuredClone(user);
       challenge.totpAttempts += 1;
       let verifiedByRecovery = false;
       let newlyGeneratedRecoveryCodes;
       if (cleanRecovery) {
         if (!user.totpEnabled || !user.recoveryCodeHashes?.length) {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError2(res, "Recovery codes are not available for this account.", 400);
         }
         const candidateHash = hashRecoveryCode(cleanRecovery);
@@ -43286,6 +43551,20 @@ function registerAuthRoutes(deps) {
           (h) => verifyTimingSafeHex(candidateHash, h)
         );
         if (matchIdx === -1) {
+          try {
+            await assertRequiredAdminFirestoreWrite(
+              `auth_challenges/${challenge.id}`,
+              () => syncAuthChallengeToFirebase(challenge)
+            );
+          } catch (err) {
+            Object.assign(challenge, prevChallengeSnap);
+            const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+            return apiError2(
+              res,
+              err instanceof Error ? err.message : "Unable to persist TOTP attempt state to Cloud Firestore.",
+              status
+            );
+          }
           store.addSecurityLog({
             actorUserId: user.userId,
             eventType: "TOTP_FAILED",
@@ -43294,7 +43573,6 @@ function registerAuthRoutes(deps) {
             deviceInfo: getDeviceInfo2(req),
             summary: `Invalid TOTP recovery code (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`
           });
-          trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
           return apiError2(
             res,
             `Invalid recovery code. ${Math.max(0, challenge.totpMaxAttempts - challenge.totpAttempts)} attempt(s) remaining.`,
@@ -43303,30 +43581,39 @@ function registerAuthRoutes(deps) {
         }
         user.recoveryCodeHashes.splice(matchIdx, 1);
         verifiedByRecovery = true;
-        store.addSecurityLog({
-          actorUserId: user.userId,
-          eventType: "RECOVERY_USED",
-          result: "SUCCESS",
-          ipAddress: getClientIp7(req),
-          deviceInfo: getDeviceInfo2(req),
-          summary: `Single-use recovery code verified during login (${user.recoveryCodeHashes.length} remaining).`
-        });
       } else {
         if (!/^\d{6}$/.test(cleanCode)) {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError2(res, "Enter a valid 6-digit Google Authenticator code.", 422);
         }
         if (!user.totpSecretEncrypted) {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError2(res, "Authenticator secret not provisioned for this challenge.", 400);
         }
         let base32Secret = "";
         try {
           base32Secret = decryptTotpSecret(user.totpSecretEncrypted);
         } catch {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError2(res, "Unable to decrypt authenticator secret.", 500);
         }
         const totp = createTotpInstance(user, base32Secret);
         const delta = totp.validate({ token: cleanCode, window: 1 });
         if (delta === null) {
+          try {
+            await assertRequiredAdminFirestoreWrite(
+              `auth_challenges/${challenge.id}`,
+              () => syncAuthChallengeToFirebase(challenge)
+            );
+          } catch (err) {
+            Object.assign(challenge, prevChallengeSnap);
+            const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+            return apiError2(
+              res,
+              err instanceof Error ? err.message : "Unable to persist TOTP attempt state to Cloud Firestore.",
+              status
+            );
+          }
           store.addSecurityLog({
             actorUserId: user.userId,
             eventType: "TOTP_FAILED",
@@ -43335,7 +43622,6 @@ function registerAuthRoutes(deps) {
             deviceInfo: getDeviceInfo2(req),
             summary: `Step 4 Google Authenticator code failed (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`
           });
-          trackFirestoreSync(`auth_challenges ${challenge.id}`, syncAuthChallengeToFirebase(challenge));
           return apiError2(
             res,
             `Invalid 6-digit Google Authenticator code. ${Math.max(0, challenge.totpMaxAttempts - challenge.totpAttempts)} attempt(s) remaining.`,
@@ -43344,6 +43630,7 @@ function registerAuthRoutes(deps) {
         }
         const currentStep = Math.floor(Date.now() / 3e4) + delta;
         if (user.totpEnabled && typeof user.lastTotpStepUsed === "number" && currentStep <= user.lastTotpStepUsed) {
+          challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError2(
             res,
             "This Google Authenticator code has already been used. Wait for the next 30-second code.",
@@ -43357,23 +43644,7 @@ function registerAuthRoutes(deps) {
           const plainRecoveryCodes = generateRecoveryCodes(8);
           user.recoveryCodeHashes = plainRecoveryCodes.map((rc) => hashRecoveryCode(rc));
           newlyGeneratedRecoveryCodes = plainRecoveryCodes;
-          store.addSecurityLog({
-            actorUserId: user.userId,
-            eventType: "TOTP_ENROLLED",
-            result: "SUCCESS",
-            ipAddress: getClientIp7(req),
-            deviceInfo: getDeviceInfo2(req),
-            summary: `Google Authenticator enrolled and 8 hashed recovery codes issued for ${user.userId}.`
-          });
         }
-        store.addSecurityLog({
-          actorUserId: user.userId,
-          eventType: "TOTP_VERIFIED",
-          result: "SUCCESS",
-          ipAddress: getClientIp7(req),
-          deviceInfo: getDeviceInfo2(req),
-          summary: `Step 4 Google Authenticator verified for ${user.userId}.`
-        });
       }
       const devMeta = parsePrivacyDeviceMetadata(
         req.headers["user-agent"],
@@ -43389,18 +43660,27 @@ function registerAuthRoutes(deps) {
         trustIfFirst: true
       });
       if (device.verificationStatus === "REVOKED" || device.verificationStatus === "SUSPICIOUS") {
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
         return apiError2(
           res,
           `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Admin to restore device access.`,
           403
         );
       }
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
+      const ch3UsedHash = sha256(`ch3-used:${challenge.id}`);
+      const prevHadCh3Used = store.revokedTokenHashes.has(ch3UsedHash);
+      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
+      const evictedSessions = [];
       const activeUserSessions = Array.from(store.sessions.values()).filter((s2) => s2.userId === user.userId && s2.status === "ACTIVE" && s2.expiresAt > Date.now()).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
       while (activeUserSessions.length >= phase08Store.settings.maxConcurrentSessions) {
         const oldest = activeUserSessions.shift();
         if (oldest) {
           oldest.status = "REVOKED";
-          trackFirestoreSync(`sessions ${oldest.id}`, syncSessionRecordToFirebase(oldest));
+          evictedSessions.push(oldest);
         }
       }
       const sessionId = generateToken(12);
@@ -43441,13 +43721,63 @@ function registerAuthRoutes(deps) {
         expiresAt
       };
       store.sessions.set(session.tokenHash, session);
-      store.revokedTokenHashes.add(sha256(`ch3-used:${challenge.id}`));
+      store.revokedTokenHashes.add(ch3UsedHash);
       store.otpStep1Cooldowns.delete(user.userId);
       store.authChallenges.delete(challenge.id);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `verify-totp session ${session.id}`,
+          () => Promise.all([
+            syncUserRecordToFirebase(user),
+            syncSessionRecordToFirebase(session),
+            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+            ...evictedSessions.map((s2) => syncSessionRecordToFirebase(s2))
+          ])
+        );
+      } catch (err) {
+        Object.assign(user, prevUserSnap);
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
+        if (!prevHadCh3Used) store.revokedTokenHashes.delete(ch3UsedHash);
+        if (prevCooldown !== void 0) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+        store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist authenticated session to Cloud Firestore.",
+          status
+        );
+      }
+      if (verifiedByRecovery) {
+        store.addSecurityLog({
+          actorUserId: user.userId,
+          eventType: "RECOVERY_USED",
+          result: "SUCCESS",
+          ipAddress: getClientIp7(req),
+          deviceInfo: getDeviceInfo2(req),
+          summary: `Single-use recovery code verified during login (${user.recoveryCodeHashes?.length ?? 0} remaining).`
+        });
+      } else {
+        if (newlyGeneratedRecoveryCodes) {
+          store.addSecurityLog({
+            actorUserId: user.userId,
+            eventType: "TOTP_ENROLLED",
+            result: "SUCCESS",
+            ipAddress: getClientIp7(req),
+            deviceInfo: getDeviceInfo2(req),
+            summary: `Google Authenticator enrolled and 8 hashed recovery codes issued for ${user.userId}.`
+          });
+        }
+        store.addSecurityLog({
+          actorUserId: user.userId,
+          eventType: "TOTP_VERIFIED",
+          result: "SUCCESS",
+          ipAddress: getClientIp7(req),
+          deviceInfo: getDeviceInfo2(req),
+          summary: `Step 4 Google Authenticator verified for ${user.userId}.`
+        });
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${user.userId}`, syncUserRecordToFirebase(user));
-      trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
-      trackFirestoreSync(`auth_challenges delete ${challenge.id}`, removeAuthChallengeFromFirebase(challenge.id));
       setSessionCookies(res, rawToken, csrfToken, ttl);
       store.addSecurityLog({
         actorUserId: user.userId,
@@ -43520,7 +43850,7 @@ function registerAuthRoutes(deps) {
       );
     }
   });
-  app.post("/api/auth/verify-otp", authRateLimiter, (req, res) => {
+  app.post("/api/auth/verify-otp", authRateLimiter, async (req, res) => {
     const { challengeId, otp } = req.body ?? {};
     if (!challengeId || !otp) {
       return apiError2(res, "Challenge ID and verification code are required.", 422);
@@ -43545,9 +43875,24 @@ function registerAuthRoutes(deps) {
     if (challenge.attempts >= challenge.maxAttempts) {
       return apiError2(res, "Maximum verification attempts exceeded.", 429);
     }
+    const prevChallengeSnap = structuredClone(challenge);
     challenge.attempts += 1;
     const expected = hmacOtp(String(otp).trim(), challenge.id);
     if (!verifyTimingSafeHex(expected, challenge.otpHash)) {
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `otp_challenges/${challenge.id}`,
+          () => syncOtpChallengeToFirebase(challenge)
+        );
+      } catch (err) {
+        Object.assign(challenge, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist OTP attempt state to Cloud Firestore.",
+          status
+        );
+      }
       return apiError2(
         res,
         `Invalid OTP. ${challenge.maxAttempts - challenge.attempts} attempt(s) remaining.`,
@@ -43555,6 +43900,42 @@ function registerAuthRoutes(deps) {
       );
     }
     challenge.verified = true;
+    if (challenge.purpose === "SENSITIVE_ACTION") {
+      store.otpChallenges.delete(challenge.id);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `otp_challenges delete ${challenge.id}`,
+          () => removeOtpChallengeFromFirebase(challenge.id)
+        );
+      } catch (err) {
+        store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist OTP verification to Cloud Firestore.",
+          status
+        );
+      }
+      return apiSuccess2(
+        res,
+        { verified: true, purpose: "SENSITIVE_ACTION" },
+        "Sensitive action step-up OTP verified."
+      );
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `otp_challenges/${challenge.id}`,
+        () => syncOtpChallengeToFirebase(challenge)
+      );
+    } catch (err) {
+      Object.assign(challenge, prevChallengeSnap);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist OTP verification to Cloud Firestore.",
+        status
+      );
+    }
     if (challenge.purpose === "MOBILE_VERIFICATION") {
       return apiSuccess2(
         res,
@@ -43563,14 +43944,6 @@ function registerAuthRoutes(deps) {
           verificationToken: challenge.id
         },
         "Mobile number verified via OTP."
-      );
-    }
-    if (challenge.purpose === "SENSITIVE_ACTION") {
-      store.otpChallenges.delete(challenge.id);
-      return apiSuccess2(
-        res,
-        { verified: true, purpose: "SENSITIVE_ACTION" },
-        "Sensitive action step-up OTP verified."
       );
     }
     return apiSuccess2(res, { verified: true }, "OTP verified.");
@@ -43595,7 +43968,7 @@ function registerAuthRoutes(deps) {
       if (!smsRes.sent) {
         return apiError2(res, smsRes.detail || "Failed to dispatch Fast2SMS OTP.", 502);
       }
-      store.otpChallenges.set(challengeId, {
+      const otpRecord = {
         id: challengeId,
         target: String(mobile).trim(),
         purpose: "MOBILE_VERIFICATION",
@@ -43605,7 +43978,22 @@ function registerAuthRoutes(deps) {
         resendAvailableAt: now + store.otpResendCooldownMs,
         expiresAt: now + store.otpTtlMs,
         verified: false
-      });
+      };
+      store.otpChallenges.set(challengeId, otpRecord);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `otp_challenges/${challengeId}`,
+          () => syncOtpChallengeToFirebase(otpRecord)
+        );
+      } catch (err) {
+        store.otpChallenges.delete(challengeId);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist mobile OTP challenge to Cloud Firestore.",
+          status
+        );
+      }
       return apiSuccess2(
         res,
         {
@@ -43613,7 +44001,7 @@ function registerAuthRoutes(deps) {
           expiresInSeconds: Math.floor(store.otpTtlMs / 1e3),
           resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1e3),
           providerConfigured: smsRes.providerConfigured,
-          ...smsRes.sandboxMode ? { sandboxOtpPreview: smsRes.sandboxOtpPreview } : {}
+          ...smsRes.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsRes.sandboxOtpPreview } : {}
         },
         "Mobile verification OTP dispatched."
       );
@@ -43674,7 +44062,7 @@ function registerAuthRoutes(deps) {
         )
       ).toString("base64url");
       const challengeId = `fp1.${sealedReset}`;
-      store.otpChallenges.set(challengeId, {
+      const resetOtpRecord = {
         id: challengeId,
         target: cleanMobile,
         purpose: "PASSWORD_RESET",
@@ -43685,7 +44073,22 @@ function registerAuthRoutes(deps) {
         expiresAt,
         verified: false,
         userId: user.userId
-      });
+      };
+      store.otpChallenges.set(challengeId, resetOtpRecord);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `otp_challenges/${challengeId}`,
+          () => syncOtpChallengeToFirebase(resetOtpRecord)
+        );
+      } catch (err) {
+        store.otpChallenges.delete(challengeId);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist password reset OTP challenge to Cloud Firestore.",
+          status
+        );
+      }
       store.addSecurityLog({
         actorUserId: user.userId,
         eventType: "OTP_SENT",
@@ -43704,7 +44107,7 @@ function registerAuthRoutes(deps) {
           totpRequired: Boolean(user.totpEnabled && user.totpSecretEncrypted),
           expiresInSeconds: Math.floor(store.otpTtlMs / 1e3),
           providerConfigured: smsRes.providerConfigured,
-          ...smsRes.sandboxMode ? { sandboxOtpPreview: smsRes.sandboxOtpPreview } : {}
+          ...smsRes.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsRes.sandboxOtpPreview } : {}
         },
         "Password reset OTP dispatched."
       );
@@ -43855,6 +44258,14 @@ function registerAuthRoutes(deps) {
           { newPassword: ["Choose a password not previously used."] }
         );
       }
+      const prevUserSnap = structuredClone(user);
+      const prevChallengeSnap = structuredClone(challenge);
+      const prevHistory = [...phase08Store.passwordHistory.get(user.userId) ?? []];
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
+      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
       const nextHash = hashPassword(cleanNewPassword);
       user.passwordHash = nextHash;
       user.passwordAlgo = "bcrypt-12";
@@ -43870,13 +44281,39 @@ function registerAuthRoutes(deps) {
       store.otpChallenges.delete(challenge.id);
       store.revokedTokenHashes.add(sha256(`fp-used:${challenge.id}`));
       store.otpStep1Cooldowns.delete(user.userId);
+      const revokedSessionsToSync = [];
       for (const [tokenHashKey, session] of store.sessions.entries()) {
         if (session.userId === user.userId && session.status === "ACTIVE") {
           session.status = "REVOKED";
           store.revokedTokenHashes.add(tokenHashKey);
           if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+          revokedSessionsToSync.push(session);
         }
+      }
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `reset-password ${user.userId}`,
+          () => Promise.all([
+            syncUserRecordToFirebase(user),
+            removeOtpChallengeFromFirebase(prevChallengeSnap.id),
+            ...revokedSessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
+          ])
+        );
+      } catch (err) {
+        Object.assign(user, prevUserSnap);
+        store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        phase08Store.passwordHistory.set(user.userId, prevHistory);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
+        if (prevCooldown !== void 0) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist password reset to Cloud Firestore.",
+          status
+        );
       }
       store.saveSnapshot();
       store.addSecurityLog({
@@ -43908,10 +44345,6 @@ function registerAuthRoutes(deps) {
       });
       persistSecurityState?.();
       persistRuntimeState?.();
-      await Promise.race([
-        Promise.allSettled([syncUserRecordToFirebase(user)]),
-        new Promise((resolve) => setTimeout(resolve, 4500))
-      ]);
       void sendFast2SmsTemplateMessage({
         mobile: user.mobile,
         purpose: "PASSWORD_CHANGED",
@@ -43959,12 +44392,22 @@ function registerAuthRoutes(deps) {
       if (!decoded || typeof decoded.authTime !== "number" || nowSec - decoded.authTime > 600) {
         return apiError2(res, "Verified recent Firebase authentication token is required.", 401);
       }
+      if (!decoded.emailVerified) {
+        return apiError2(res, "Verified email Firebase token is required to sync password reset.", 403);
+      }
       const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
       const resetEmailLower = (decoded.email || "").trim().toLowerCase();
       const user = (resetEmailLower === CORE_MANAGER_EMAIL && decoded.emailVerified ? store.findUserByUserId("MC2627110002") : void 0) || (resetEmailLower === CORE_ADMIN_EMAIL && decoded.emailVerified ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) || (resetEmailLower ? store.findUserByIdentifier(resetEmailLower) : void 0) || (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : void 0);
       if (!user) {
         return apiSuccess2(res, { synced: false }, "Firebase password reset recorded.");
       }
+      const prevUserSnap = structuredClone(user);
+      const prevHistory = [...phase08Store.passwordHistory.get(user.userId) ?? []];
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
+      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
       const nextHash = hashPassword(cleanNew);
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       user.passwordHash = nextHash;
@@ -43984,13 +44427,37 @@ function registerAuthRoutes(deps) {
       user.updatedAt = nowIso;
       phase08Store.pushPasswordHistory(user.userId, nextHash);
       store.otpStep1Cooldowns.delete(user.userId);
+      const revokedSessionsToSync = [];
       for (const [tokenHashKey, session] of store.sessions.entries()) {
         if (session.userId === user.userId && session.status === "ACTIVE") {
           session.status = "REVOKED";
           store.revokedTokenHashes.add(tokenHashKey);
           if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+          revokedSessionsToSync.push(session);
         }
+      }
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `sync-firebase-password-reset ${user.userId}`,
+          () => Promise.all([
+            syncUserRecordToFirebase(user),
+            ...revokedSessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
+          ])
+        );
+      } catch (err) {
+        Object.assign(user, prevUserSnap);
+        phase08Store.passwordHistory.set(user.userId, prevHistory);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
+        if (prevCooldown !== void 0) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist Firebase password reset sync to Cloud Firestore.",
+          status
+        );
       }
       store.addSecurityLog({
         actorUserId: user.userId,
@@ -44009,10 +44476,6 @@ function registerAuthRoutes(deps) {
       });
       persistSecurityState?.();
       persistRuntimeState?.();
-      await Promise.race([
-        Promise.allSettled([syncUserRecordToFirebase(user)]),
-        new Promise((resolve) => setTimeout(resolve, 4500))
-      ]);
       if (user.mobile) {
         void sendFast2SmsTemplateMessage({
           mobile: user.mobile,
@@ -44056,11 +44519,25 @@ function registerAuthRoutes(deps) {
       const actor = req.authUser;
       const newSecret = new Secret({ size: 20 });
       const base32Secret = newSecret.base32;
+      const prevActorSnap = structuredClone(actor);
       actor.totpSecretEncrypted = encryptTotpSecret(base32Secret);
       actor.totpEnabled = false;
       actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${actor.userId} totp-setup`,
+          () => syncUserRecordToFirebase(actor)
+        );
+      } catch (err) {
+        Object.assign(actor, prevActorSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist authenticator setup to Cloud Firestore.",
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
       const totp = createTotpInstance(actor, base32Secret);
       const qrCodeDataUrl = await import_qrcode.default.toDataURL(totp.toString(), { width: 220, margin: 1 });
       return apiSuccess2(res, {
@@ -44076,7 +44553,7 @@ function registerAuthRoutes(deps) {
       }
     }
   });
-  const handleConfirmTotpSetup = (req, res) => {
+  const handleConfirmTotpSetup = async (req, res) => {
     const actor = req.authUser;
     const { secret, code } = req.body ?? {};
     const cleanCode = String(code || "").trim();
@@ -44094,6 +44571,7 @@ function registerAuthRoutes(deps) {
     if (!base32Secret) {
       return apiError2(res, "No pending TOTP setup key found. Request /api/auth/totp/setup first.", 400);
     }
+    const prevActorSnap = structuredClone(actor);
     try {
       const totp = createTotpInstance(actor, base32Secret);
       const delta = totp.validate({ token: cleanCode, window: 1 });
@@ -44107,8 +44585,21 @@ function registerAuthRoutes(deps) {
       actor.lastTotpStepUsed = Math.floor(Date.now() / 3e4) + delta;
       actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
       actor.updatedAt = actor.totpEnrolledAt;
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${actor.userId} totp-confirm`,
+          () => syncUserRecordToFirebase(actor)
+        );
+      } catch (err) {
+        Object.assign(actor, prevActorSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist authenticator confirmation to Cloud Firestore.",
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "TOTP_ENROLLED",
@@ -44132,7 +44623,7 @@ function registerAuthRoutes(deps) {
   };
   app.post("/api/auth/totp/confirm-setup", requireAuth, handleConfirmTotpSetup);
   app.post("/api/auth/totp/enable", requireAuth, handleConfirmTotpSetup);
-  app.post("/api/auth/totp/verify-code", requireAuth, (req, res) => {
+  app.post("/api/auth/totp/verify-code", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const { code } = req.body ?? {};
     const cleanCode = String(code || "").trim();
@@ -44142,6 +44633,7 @@ function registerAuthRoutes(deps) {
     if (!actor.totpEnabled || !actor.totpSecretEncrypted) {
       return apiError2(res, "Google Authenticator is not yet linked to this account.", 400);
     }
+    const prevActorSnap = structuredClone(actor);
     try {
       const base32Secret = decryptTotpSecret(actor.totpSecretEncrypted);
       const totp = createTotpInstance(actor, base32Secret);
@@ -44159,14 +44651,27 @@ function registerAuthRoutes(deps) {
       }
       actor.lastTotpStepUsed = currentStep;
       actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${actor.userId} totp-verify`,
+          () => syncUserRecordToFirebase(actor)
+        );
+      } catch (err) {
+        Object.assign(actor, prevActorSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist authenticator step to Cloud Firestore.",
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
       return apiSuccess2(res, { verified: true }, "Google Authenticator code verified.");
     } catch {
       return apiError2(res, "Unable to verify Google Authenticator code.", 500);
     }
   });
-  app.post("/api/auth/totp/disable", requireAuth, (req, res) => {
+  app.post("/api/auth/totp/disable", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!store.isMasterAdminUser(actor)) {
       return apiError2(
@@ -44175,14 +44680,28 @@ function registerAuthRoutes(deps) {
         403
       );
     }
+    const prevActorSnap = structuredClone(actor);
     actor.totpSecretEncrypted = void 0;
     actor.totpEnabled = false;
     actor.totpEnrolledAt = void 0;
     actor.lastTotpStepUsed = void 0;
     actor.recoveryCodeHashes = void 0;
     actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `auth_users/${actor.userId} totp-disable`,
+        () => syncUserRecordToFirebase(actor)
+      );
+    } catch (err) {
+      Object.assign(actor, prevActorSnap);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist authenticator reset to Cloud Firestore.",
+        status
+      );
+    }
     persistSecurityState?.();
-    trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
     store.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "AUTHENTICATOR_RESET",
@@ -44193,7 +44712,7 @@ function registerAuthRoutes(deps) {
     });
     return apiSuccess2(res, { totpEnabled: false }, "Google Authenticator reset.");
   });
-  app.post("/api/auth/recovery-codes/regenerate", requireAuth, (req, res) => {
+  app.post("/api/auth/recovery-codes/regenerate", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!actor.totpEnabled || !actor.totpSecretEncrypted) {
       return apiError2(res, "Enroll Google Authenticator before generating recovery codes.", 400);
@@ -44206,11 +44725,25 @@ function registerAuthRoutes(deps) {
         return apiError2(res, "Invalid 6-digit Google Authenticator code.", 401);
       }
     }
+    const prevActorSnap = structuredClone(actor);
     const recoveryCodes = generateRecoveryCodes(8);
     actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
     actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `auth_users/${actor.userId} recovery-regenerate`,
+        () => syncUserRecordToFirebase(actor)
+      );
+    } catch (err) {
+      Object.assign(actor, prevActorSnap);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist recovery codes to Cloud Firestore.",
+        status
+      );
+    }
     persistSecurityState?.();
-    trackFirestoreSync(`users ${actor.userId}`, syncUserRecordToFirebase(actor));
     store.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "TOTP_ENROLLED",
@@ -44231,7 +44764,7 @@ function registerAuthRoutes(deps) {
   app.post(
     "/api/auth/admin/reset-authenticator/:userId",
     requireAuth,
-    (req, res) => {
+    async (req, res) => {
       const actor = req.authUser;
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
         return apiError2(res, "Forbidden: Missing users.MANAGE permission to reset another user authenticator.", 403);
@@ -44243,6 +44776,11 @@ function registerAuthRoutes(deps) {
       if ((target.role === "ADMIN" || store.isMasterAdminUser(target)) && !store.isMasterAdminUser(actor)) {
         return apiError2(res, "Only Master Admin can reset an Admin authenticator.", 403);
       }
+      const prevTargetSnap = structuredClone(target);
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnap = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
       target.totpSecretEncrypted = void 0;
       target.totpEnabled = false;
       target.totpEnrolledAt = void 0;
@@ -44250,17 +44788,38 @@ function registerAuthRoutes(deps) {
       target.recoveryCodeHashes = void 0;
       target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       let revokedCount = 0;
+      const sessionsToSync = [];
       for (const [tokenHashKey, s2] of store.sessions.entries()) {
         if (s2.userId === target.userId && s2.status === "ACTIVE") {
           s2.status = "REVOKED";
           store.revokedTokenHashes.add(tokenHashKey);
           if (s2.tokenHash) store.revokedTokenHashes.add(s2.tokenHash);
           revokedCount += 1;
-          trackFirestoreSync(`sessions ${s2.id}`, syncSessionRecordToFirebase(s2));
+          sessionsToSync.push(s2);
         }
       }
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `admin/reset-authenticator ${target.userId}`,
+          () => Promise.all([
+            syncUserRecordToFirebase(target),
+            ...sessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
+          ])
+        );
+      } catch (err) {
+        Object.assign(target, prevTargetSnap);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist authenticator reset to Cloud Firestore.",
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`users ${target.userId}`, syncUserRecordToFirebase(target));
       store.addSecurityLog({
         actorUserId: actor.userId,
         targetUserId: target.userId,
@@ -44277,7 +44836,7 @@ function registerAuthRoutes(deps) {
       );
     }
   );
-  app.post("/api/auth/reauthenticate", requireAuth, (req, res) => {
+  app.post("/api/auth/reauthenticate", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const currentSession = req.authSession;
     const { password } = req.body ?? {};
@@ -44293,6 +44852,10 @@ function registerAuthRoutes(deps) {
       });
       return apiError2(res, "Re-authentication failed: invalid password.", 401);
     }
+    const prevRevoked = new Set(store.revokedTokenHashes);
+    const prevSessionsSnap = new Map(
+      Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+    );
     const nowMs = Date.now();
     const remainingTtlMs = Math.max(1e3, currentSession.maxAllowedExpiresAt - nowMs);
     const rotatedSessionId = generateToken(12);
@@ -44315,7 +44878,6 @@ function registerAuthRoutes(deps) {
     currentSession.status = "REVOKED";
     store.revokedTokenHashes.add(currentSession.tokenHash);
     store.sessions.delete(currentSession.tokenHash);
-    trackFirestoreSync(`sessions ${currentSession.id}`, syncSessionRecordToFirebase(currentSession));
     const rotatedSession = {
       ...currentSession,
       status: "ACTIVE",
@@ -44326,8 +44888,27 @@ function registerAuthRoutes(deps) {
       reauthenticatedUntil
     };
     store.sessions.set(rotatedSession.tokenHash, rotatedSession);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `reauthenticate ${rotatedSession.id}`,
+        () => Promise.all([
+          syncSessionRecordToFirebase(currentSession),
+          syncSessionRecordToFirebase(rotatedSession)
+        ])
+      );
+    } catch (err) {
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      store.sessions.clear();
+      prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist rotated session to Cloud Firestore.",
+        status
+      );
+    }
     persistSecurityState?.();
-    trackFirestoreSync(`sessions ${rotatedSession.id}`, syncSessionRecordToFirebase(rotatedSession));
     setSessionCookies(res, rotatedRawToken, rotatedCsrf, remainingTtlMs);
     store.addSecurityLog({
       actorUserId: actor.userId,
@@ -44355,9 +44936,12 @@ function registerAuthRoutes(deps) {
       "Re-authentication confirmed and session token rotated."
     );
   });
-  app.post("/api/auth/logout", requireAuth, (req, res) => {
+  app.post("/api/auth/logout", requireAuth, async (req, res) => {
     const session = req.authSession;
     const user = req.authUser;
+    const prevStatus = session.status;
+    const prevRevoked = new Set(store.revokedTokenHashes);
+    const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
     session.status = "REVOKED";
     for (const [tokenHashKey, s2] of store.sessions.entries()) {
       if (s2.id === session.id) {
@@ -44367,7 +44951,23 @@ function registerAuthRoutes(deps) {
     if (session.tokenHash) {
       store.revokedTokenHashes.add(session.tokenHash);
     }
-    trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `auth_sessions/${session.id} logout`,
+        () => syncSessionRecordToFirebase(session)
+      );
+    } catch (err) {
+      session.status = prevStatus;
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      if (prevCooldown !== void 0) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist session logout to Cloud Firestore.",
+        status
+      );
+    }
     clearSessionCookies(res);
     store.otpStep1Cooldowns.delete(user.userId);
     store.addSecurityLog({
@@ -44381,34 +44981,66 @@ function registerAuthRoutes(deps) {
     persistSecurityState?.();
     return apiSuccess2(res, { loggedOut: true }, "Session invalidated.");
   });
-  app.get("/api/auth/session-status", (req, res) => {
+  app.get("/api/auth/session-status", async (req, res) => {
     try {
       const runtimeMeta = getRuntimeMeta?.();
+      const unauthenticatedPayload = () => ({
+        authenticated: false,
+        user: null,
+        permissions: {},
+        csrfToken: null,
+        accessToken: null,
+        session: null,
+        ...runtimeMeta ? {
+          runtimeBootId: runtimeMeta.bootId,
+          runtimeRevision: runtimeMeta.revision,
+          runtimeCold: runtimeMeta.cold,
+          runtimePurgedAt: runtimeMeta.purgedAt
+        } : {}
+      });
       const resolved = resolveSessionFromRequest(req);
       if (!resolved.ok) {
         if (resolved.hasCookieToken) {
           clearSessionCookies(res);
         }
-        return apiSuccess2(
-          res,
-          {
-            authenticated: false,
-            user: null,
-            permissions: {},
-            csrfToken: null,
-            accessToken: null,
-            session: null,
-            ...runtimeMeta ? {
-              runtimeBootId: runtimeMeta.bootId,
-              runtimeRevision: runtimeMeta.revision,
-              runtimeCold: runtimeMeta.cold,
-              runtimePurgedAt: runtimeMeta.purgedAt
-            } : {}
-          },
-          "No active session."
-        );
+        return apiSuccess2(res, unauthenticatedPayload(), "No active session.");
       }
       const { user, session, rawToken, cookies } = resolved;
+      try {
+        const remote = await verifyRemoteSess(session.tokenHash, user.userId);
+        if (remote.checked) {
+          let invalidated = !remote.valid;
+          let invalidReason = remote.reason || "Session has been invalidated.";
+          if (!invalidated && remote.remotePasswordChangedAt) {
+            const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
+            const localPwdMs = Date.parse(user.passwordChangedAt || "1970-01-01T00:00:00.000Z");
+            const sessCreatedMs = Date.parse(session.createdAt || "");
+            if (Number.isFinite(remotePwdMs) && (!Number.isFinite(localPwdMs) || remotePwdMs > localPwdMs)) {
+              user.passwordChangedAt = remote.remotePasswordChangedAt;
+            }
+            if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1e3) {
+              invalidated = true;
+              invalidReason = "Session invalidated after password change.";
+            }
+          }
+          if (invalidated) {
+            session.status = "REVOKED";
+            store.revokedTokenHashes.add(session.tokenHash);
+            store.revokedTokenHashes.add(sha256(rawToken));
+            if (resolved.source === "cookie" || cookies["mun_session"]) {
+              clearSessionCookies(res);
+            }
+            return apiSuccess2(res, unauthenticatedPayload(), invalidReason);
+          }
+          if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
+            user.role = remote.remoteRole;
+            session.role = remote.remoteRole;
+          }
+        }
+      } catch (remoteErr) {
+        logSafeFirestoreSyncError("session-status remote verification", remoteErr);
+        return apiError2(res, "Unable to verify active session state with Firestore.", 503);
+      }
       session.lastActiveAt = (/* @__PURE__ */ new Date()).toISOString();
       const csrfToken = cookies["mun_csrf"] ? decodeURIComponent(cookies["mun_csrf"]) : null;
       return apiSuccess2(res, {
@@ -44635,8 +45267,24 @@ function registerAuthRoutes(deps) {
         expiresAt
       };
       store.sessions.set(session.tokenHash, session);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_sessions/${session.id}`,
+          () => Promise.all([
+            syncUserRecordToFirebase(user),
+            syncSessionRecordToFirebase(session)
+          ])
+        );
+      } catch (err) {
+        store.sessions.delete(session.tokenHash);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist Firebase bridge session to Cloud Firestore.",
+          status
+        );
+      }
       persistSecurityState?.();
-      trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
       setSessionCookies(res, rawToken, csrfToken, ttl);
       return apiSuccess2(
         res,
@@ -44738,6 +45386,15 @@ function registerAuthRoutes(deps) {
         runtimeConfig: smsCfg
       });
       const delivered = Boolean(smsResult.sent && !smsResult.sandboxMode);
+      store.addSecurityLog({
+        actorUserId: matchedUser?.userId || decoded.uid,
+        eventType: "OTP_SENT",
+        result: delivered ? "SUCCESS" : "FAILURE",
+        ipAddress: getClientIp7(req),
+        deviceInfo: getDeviceInfo2(req),
+        summary: `Protected SMS OTP relay (${normalizedPurpose}) ${delivered ? "delivered" : "fallback"} for mobile suffix ${cleanMobile.slice(-4)}.`
+      });
+      persistSecurityState?.();
       return apiSuccess2(
         res,
         {
@@ -44799,7 +45456,7 @@ function registerAuthRoutes(deps) {
     })).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return apiSuccess2(res, list);
   });
-  app.post("/api/auth/sessions/:id/revoke", requireAuth, (req, res) => {
+  app.post("/api/auth/sessions/:id/revoke", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const targetSession = Array.from(store.sessions.values()).find(
       (s2) => s2.id === req.params.id
@@ -44809,10 +45466,27 @@ function registerAuthRoutes(deps) {
     if (!canRevokeAnySession && targetSession.userId !== actor.userId) {
       return apiError2(res, "Forbidden: cannot revoke another user session.", 403);
     }
+    const prevStatus = targetSession.status;
+    const prevRevoked = new Set(store.revokedTokenHashes);
     targetSession.status = "REVOKED";
     store.revokedTokenHashes.add(targetSession.tokenHash);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `auth_sessions/${targetSession.id} revoke`,
+        () => syncSessionRecordToFirebase(targetSession)
+      );
+    } catch (err) {
+      targetSession.status = prevStatus;
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist session revocation to Cloud Firestore.",
+        status
+      );
+    }
     persistSecurityState?.();
-    trackFirestoreSync(`auth_sessions/${targetSession.id}`, syncSessionRecordToFirebase(targetSession));
     if (targetSession.id === req.authSession.id) {
       clearSessionCookies(res);
     }
@@ -44845,9 +45519,176 @@ function registerAuthRoutes(deps) {
 // server/firestoreRepo.ts
 var import_node_crypto5 = __toESM(require("node:crypto"), 1);
 var MAX_FIRESTORE_DOC_BYTES = 9e5;
+var SHARD_TARGET_BYTES = 36e4;
+var BLOB_SHARD_LIMIT = 4e5;
 var MAX_BATCH_OPS = 400;
+function splitStringChunks(serialized, maxBytes = BLOB_SHARD_LIMIT) {
+  if (!serialized) return [];
+  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) return [serialized];
+  const chunks = [];
+  let cursor = 0;
+  while (cursor < serialized.length) {
+    let end = Math.min(serialized.length, cursor + maxBytes);
+    while (end > cursor + 1 && Buffer.byteLength(serialized.slice(cursor, end), "utf8") > maxBytes) {
+      end -= Math.max(1, Math.floor((end - cursor) / 8));
+    }
+    chunks.push(serialized.slice(cursor, end));
+    cursor = end;
+  }
+  return chunks;
+}
+function pushShardedBundleOps(ops, opts) {
+  const inlineFields = {};
+  const shardRefs = {};
+  for (const [key, val] of Object.entries(opts.bundle)) {
+    if (val === void 0) continue;
+    const valBytes = Buffer.byteLength(JSON.stringify(val) ?? "null", "utf8");
+    if (Array.isArray(val)) {
+      const shardIds = [];
+      let currentChunk = [];
+      let currentBytes = 2;
+      const flushChunk = () => {
+        const idx = shardIds.length;
+        const shardId = `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`;
+        shardIds.push(shardId);
+        ops.push({
+          collection: opts.shardCollection,
+          id: shardId,
+          data: {
+            manifestId: opts.manifestId,
+            sectionKey: key,
+            kind: "array",
+            chunkIndex: idx,
+            items: currentChunk
+          }
+        });
+        currentChunk = [];
+        currentBytes = 2;
+      };
+      for (const item of val) {
+        const itemJson = JSON.stringify(item) ?? "null";
+        const itemBytes = Buffer.byteLength(itemJson, "utf8") + 2;
+        if (currentChunk.length > 0 && currentBytes + itemBytes > SHARD_TARGET_BYTES) {
+          flushChunk();
+        }
+        if (itemBytes > SHARD_TARGET_BYTES) {
+          currentChunk.push(item);
+          flushChunk();
+        } else {
+          currentChunk.push(item);
+          currentBytes += itemBytes;
+        }
+      }
+      if (currentChunk.length > 0 || shardIds.length === 0) {
+        flushChunk();
+      }
+      shardRefs[key] = { type: "array", shardIds, count: val.length };
+    } else if (val && typeof val === "object" && valBytes > 24e3) {
+      const serialized = JSON.stringify(val);
+      const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
+      const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`);
+      chunks.forEach((chunkData, idx) => {
+        ops.push({
+          collection: opts.shardCollection,
+          id: shardIds[idx],
+          data: {
+            manifestId: opts.manifestId,
+            sectionKey: key,
+            kind: "json",
+            chunkIndex: idx,
+            chunkCount: chunks.length,
+            chunkData
+          }
+        });
+      });
+      shardRefs[key] = { type: "object", shardIds };
+    } else {
+      inlineFields[key] = val;
+    }
+  }
+  ops.push({
+    collection: opts.manifestCollection,
+    id: opts.manifestId,
+    data: {
+      manifestId: opts.manifestId,
+      sharded: true,
+      shardCollection: opts.shardCollection,
+      inlineFields,
+      shardRefs,
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    }
+  });
+}
+function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
+  const base = legacyDoc ? { ...legacyDoc } : {};
+  if (!manifestDoc || manifestDoc.sharded !== true) {
+    return manifestDoc ? { ...base, ...manifestDoc } : base;
+  }
+  const shardById = new Map(
+    shardDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
+  const inline = manifestDoc.inlineFields ?? {};
+  for (const [k, v] of Object.entries(inline)) {
+    base[k] = v;
+  }
+  const shardRefs = manifestDoc.shardRefs ?? {};
+  for (const [key, ref] of Object.entries(shardRefs)) {
+    const ids = Array.isArray(ref?.shardIds) ? ref.shardIds : [];
+    if (ids.length === 0) continue;
+    if (ref.type === "array") {
+      const merged = [];
+      for (const sid of ids) {
+        const sData = shardById.get(sanitizeKey(sid));
+        if (sData && Array.isArray(sData.items)) {
+          merged.push(...sData.items);
+        }
+      }
+      base[key] = merged;
+    } else if (ref.type === "object") {
+      const parts = [];
+      let complete = true;
+      for (const sid of ids) {
+        const sData = shardById.get(sanitizeKey(sid));
+        if (!sData || typeof sData.chunkData !== "string") {
+          complete = false;
+          break;
+        }
+        parts.push(sData.chunkData);
+      }
+      if (complete && parts.length > 0) {
+        try {
+          base[key] = JSON.parse(parts.join(""));
+        } catch {
+        }
+      }
+    }
+  }
+  return base;
+}
 var committedDocHashes = /* @__PURE__ */ new WeakMap();
 var committedCollectionIds = /* @__PURE__ */ new WeakMap();
+var hydratedAnchors = /* @__PURE__ */ new WeakSet();
+var activeOperationLocks = /* @__PURE__ */ new Map();
+async function withOperationLock(lockKey, fn) {
+  const cleanLock = sanitizeKey(lockKey || "global");
+  const prev = activeOperationLocks.get(cleanLock) ?? Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate, () => gate);
+  activeOperationLocks.set(cleanLock, chained);
+  await prev.catch(() => {
+  });
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (activeOperationLocks.get(cleanLock) === chained) {
+      activeOperationLocks.delete(cleanLock);
+    }
+  }
+}
 function getHashMap(anchor) {
   let map = committedDocHashes.get(anchor);
   if (!map) {
@@ -44872,6 +45713,14 @@ function recordCommittedId(colIdMap, collection, cleanId) {
   }
   set.add(cleanId);
 }
+function markDocCommitted(anchor, collection, rawId, data) {
+  const cleanId = sanitizeKey(rawId);
+  if (!cleanId) return;
+  const hashMap = getHashMap(anchor);
+  const colIdMap = getCollectionIdMap(anchor);
+  hashMap.set(makeDocKey(collection, cleanId), stableHash(stripUndefinedDeep(data)));
+  recordCommittedId(colIdMap, collection, cleanId);
+}
 function stableHash(value) {
   const json = JSON.stringify(value) ?? "";
   return import_node_crypto5.default.createHash("sha1").update(json).digest("hex");
@@ -44889,6 +45738,73 @@ function assertDocWithinLimit(collection, docId, payload) {
     );
   }
 }
+async function upsertEntityWithRevision(collection, rawId, payload, opts) {
+  const cleanId = sanitizeKey(String(rawId || "").trim());
+  if (!cleanId) {
+    throw new FirestorePersistenceError(`Missing document ID for ${collection}.`, 400, "INVALID_DOC_ID");
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const cleanPayload = stripUndefinedDeep({
+    ...payload,
+    updatedAt: typeof payload.updatedAt === "string" && payload.updatedAt ? payload.updatedAt : now
+  });
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    const existingRev = Number(cleanPayload._rev || 0);
+    if (opts?.expectedRev !== void 0 && existingRev > 0 && existingRev !== opts.expectedRev) {
+      throw new FirestorePersistenceError(
+        `Concurrency conflict on ${collection}/${cleanId}: expected revision ${opts.expectedRev}, current revision is ${existingRev}.`,
+        409,
+        "REVISION_CONFLICT"
+      );
+    }
+    const nextRev = typeof opts?.expectedRev === "number" ? opts.expectedRev + 1 : Math.max(1, existingRev + 1);
+    return {
+      ...cleanPayload,
+      _rev: nextRev,
+      updatedAt: String(cleanPayload.updatedAt)
+    };
+  }
+  const firestore = await requireAdminFirestore(`${collection}/${cleanId}`);
+  let committedRev = 1;
+  await assertRequiredAdminFirestoreWrite(`${collection}/${cleanId}`, async () => {
+    await firestore.runTransaction(async (tx) => {
+      const ref = firestore.collection(collection).doc(cleanId);
+      const snap = await tx.get(ref);
+      const existingData = snap.exists ? snap.data() : void 0;
+      const currentRev = Number(existingData?._rev || 0);
+      if (opts?.expectedRev !== void 0 && snap.exists && currentRev !== opts.expectedRev) {
+        throw new FirestorePersistenceError(
+          `Concurrency conflict on ${collection}/${cleanId}: expected revision ${opts.expectedRev}, current revision is ${currentRev}.`,
+          409,
+          "REVISION_CONFLICT"
+        );
+      }
+      if (opts?.strictRevision && !snap.exists && opts.expectedRev && opts.expectedRev > 0) {
+        throw new FirestorePersistenceError(
+          `Concurrency conflict on ${collection}/${cleanId}: record no longer exists.`,
+          409,
+          "REVISION_CONFLICT"
+        );
+      }
+      committedRev = currentRev + 1;
+      const toWrite = stripUndefinedDeep({
+        ...cleanPayload,
+        _rev: committedRev,
+        createdAt: existingData?.createdAt || cleanPayload.createdAt || now,
+        updatedAt: now,
+        ...opts?.actorUserId ? { updatedBy: opts.actorUserId } : {}
+      });
+      assertDocWithinLimit(collection, cleanId, toWrite);
+      tx.set(ref, toWrite, { merge: true });
+    });
+  });
+  return {
+    ...cleanPayload,
+    _rev: committedRev,
+    updatedAt: now
+  };
+}
+var IN_PROGRESS_STALE_MS = 12e4;
 async function flushOpsInBatches(firestore, ops, context) {
   if (ops.length === 0) return;
   for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
@@ -45382,10 +46298,11 @@ function buildDomainOps(domain, stores) {
     );
     collectArrayDocs(ops, "payrollRuns", fin.payrollRuns, (p) => String(p.runId || p.runCode || p.id));
     collectArrayDocs(ops, "products", fin.products, (p) => String(p.sku || p.id));
-    ops.push({
-      collection: "financeAccounts",
-      id: "FIN_CONFIG_BUNDLE",
-      data: {
+    pushShardedBundleOps(ops, {
+      manifestCollection: "financeConfig",
+      manifestId: "FIN_CONFIG_BUNDLE",
+      shardCollection: "financeConfigChunks",
+      bundle: {
         entities: fin.entities,
         fiscalYears: fin.fiscalYears,
         cashCounters: fin.cashCounters,
@@ -45429,11 +46346,46 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(ops, "reportTemplates", rep.templates, (t) => String(t.templateCode || t.id));
     collectArrayDocs(ops, "reportArchives", rep.archives, (a) => String(a.archiveCode || a.id));
     for (const [k, v] of Object.entries(repSnap.encryptedArchiveBlobs)) {
-      ops.push({
-        collection: "reportArchiveBlobs",
-        id: k,
-        data: { storageFileName: k, encryptedBlob: v, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
-      });
+      const totalBytes = Buffer.byteLength(v, "utf8");
+      if (totalBytes <= BLOB_SHARD_LIMIT) {
+        ops.push({
+          collection: "reportArchiveBlobs",
+          id: k,
+          data: { storageFileName: k, encryptedBlob: v, sharded: false, totalBytes, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      } else {
+        const safeParent = sanitizeKey(k);
+        const chunks = splitStringChunks(v, BLOB_SHARD_LIMIT);
+        const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, "0")}`);
+        chunks.forEach((chunkData, idx) => {
+          ops.push({
+            collection: "reportArchiveBlobChunks",
+            id: chunkIds[idx],
+            data: {
+              parentId: safeParent,
+              storageFileName: k,
+              chunkIndex: idx,
+              chunkCount: chunks.length,
+              chunkData,
+              updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+            }
+          });
+        });
+        ops.push({
+          collection: "reportArchiveBlobs",
+          id: k,
+          data: {
+            storageFileName: k,
+            encryptedBlob: null,
+            sharded: true,
+            chunkCollection: "reportArchiveBlobChunks",
+            chunkCount: chunks.length,
+            chunkIds,
+            totalBytes,
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          }
+        });
+      }
     }
     collectArrayDocs(ops, "reportSchedules", rep.schedules, (s2) => String(s2.scheduleCode || s2.id));
     collectArrayDocs(
@@ -45491,16 +46443,52 @@ function buildDomainOps(domain, stores) {
       (r) => String(r.restoreCode)
     );
     for (const [k, v] of p8Snap.encryptedBackupPayloads) {
-      ops.push({
-        collection: "phase08_backup_bundles",
-        id: k,
-        data: { backupCode: k, serializedBundle: v, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
-      });
+      const totalBytes = Buffer.byteLength(v, "utf8");
+      if (totalBytes <= BLOB_SHARD_LIMIT) {
+        ops.push({
+          collection: "phase08_backup_bundles",
+          id: k,
+          data: { backupCode: k, serializedBundle: v, sharded: false, totalBytes, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      } else {
+        const safeParent = sanitizeKey(k);
+        const chunks = splitStringChunks(v, BLOB_SHARD_LIMIT);
+        const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, "0")}`);
+        chunks.forEach((chunkData, idx) => {
+          ops.push({
+            collection: "phase08_backup_bundle_chunks",
+            id: chunkIds[idx],
+            data: {
+              parentId: safeParent,
+              backupCode: k,
+              chunkIndex: idx,
+              chunkCount: chunks.length,
+              chunkData,
+              updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+            }
+          });
+        });
+        ops.push({
+          collection: "phase08_backup_bundles",
+          id: k,
+          data: {
+            backupCode: k,
+            serializedBundle: null,
+            sharded: true,
+            chunkCollection: "phase08_backup_bundle_chunks",
+            chunkCount: chunks.length,
+            chunkIds,
+            totalBytes,
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          }
+        });
+      }
     }
-    ops.push({
-      collection: "systemSecurity",
-      id: "phase08CoreConfig",
-      data: {
+    pushShardedBundleOps(ops, {
+      manifestCollection: "systemSecurityConfig",
+      manifestId: "phase08CoreConfig",
+      shardCollection: "systemSecurityChunks",
+      bundle: {
         settings: p8Snap.settings,
         keyRing: p8Snap.keyRing,
         otpLogs: p8Snap.otpLogs.slice(0, 300),
@@ -45540,10 +46528,11 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(ops, "qaBackupDrills", qa.backupDrills, (d) => String(d.drillCode));
     collectArrayDocs(ops, "qaUatSessions", qa.uatSessions, (u) => String(u.uatCode));
     collectArrayDocs(ops, "qaReleases", qa.releaseHistory, (r) => String(r.releaseCode));
-    ops.push({
-      collection: "qaRegistry",
-      id: "qaRegistryState",
-      data: {
+    pushShardedBundleOps(ops, {
+      manifestCollection: "qaRegistryShards",
+      manifestId: "qaRegistryState",
+      shardCollection: "qaRegistryShards",
+      bundle: {
         environments: qaSnap.environments,
         suites: qaSnap.suites,
         results: qaSnap.results.slice(0, 300),
@@ -45623,22 +46612,25 @@ async function commitDomainToFirestore(domain, stores, opts) {
       changedOps.push(op.delete ? op : { ...op, data: cleanData });
     }
   }
+  const isHydrated = hydratedAnchors.has(stores);
   const activeDomains = domain === "all" ? Object.keys(DOMAIN_SYNCED_COLLECTIONS) : [domain];
   const deletedKeys = [];
-  for (const dom of activeDomains) {
-    for (const col of DOMAIN_SYNCED_COLLECTIONS[dom] ?? []) {
-      const prevSet = colIdMap.get(col);
-      if (!prevSet) continue;
-      const curSet = currentIdsByCol.get(col) ?? /* @__PURE__ */ new Set();
-      for (const prevId of prevSet) {
-        if (!curSet.has(prevId)) {
-          changedOps.push({ collection: col, id: prevId, delete: true });
-          deletedKeys.push({ col, id: prevId, key: makeDocKey(col, prevId) });
+  if (isHydrated) {
+    for (const dom of activeDomains) {
+      for (const col of DOMAIN_SYNCED_COLLECTIONS[dom] ?? []) {
+        const prevSet = colIdMap.get(col);
+        if (!prevSet) continue;
+        const curSet = currentIdsByCol.get(col) ?? /* @__PURE__ */ new Set();
+        for (const prevId of prevSet) {
+          if (!curSet.has(prevId)) {
+            changedOps.push({ collection: col, id: prevId, delete: true });
+            deletedKeys.push({ col, id: prevId, key: makeDocKey(col, prevId) });
+          }
         }
       }
     }
   }
-  if (domain === "all" || domain === "erp") {
+  if (isHydrated && (domain === "all" || domain === "erp")) {
     const prevCusts = colIdMap.get("erp_customers");
     const curCusts = currentIdsByCol.get("erp_customers") ?? /* @__PURE__ */ new Set();
     if (prevCusts) {
@@ -45650,7 +46642,7 @@ async function commitDomainToFirestore(domain, stores, opts) {
       }
     }
   }
-  if (domain === "all" || domain === "csc") {
+  if (isHydrated && (domain === "all" || domain === "csc")) {
     const prevSlabs = colIdMap.get("pvcSlabs");
     const curSlabs = currentIdsByCol.get("pvcSlabs") ?? /* @__PURE__ */ new Set();
     if (prevSlabs) {
@@ -45662,7 +46654,7 @@ async function commitDomainToFirestore(domain, stores, opts) {
       }
     }
   }
-  if (domain === "all" || domain === "finance") {
+  if (isHydrated && (domain === "all" || domain === "finance")) {
     const prevAccts = colIdMap.get("financeAccounts");
     const curAccts = currentIdsByCol.get("financeAccounts") ?? /* @__PURE__ */ new Set();
     if (prevAccts) {
@@ -45716,19 +46708,24 @@ async function hydrateAllStoresFromFirestore(stores) {
   if (!firestore) return false;
   const hashMap = getHashMap(stores);
   const colIdMap = getCollectionIdMap(stores);
+  const stagedHashes = /* @__PURE__ */ new Map();
+  const stagedColIds = /* @__PURE__ */ new Map();
   let hydratedAny = false;
+  const failedCols = [];
   const loadCol = async (col) => {
     try {
       const docs = await readCollectionDocs(firestore, col);
       for (const d of docs) {
         const cleanId = sanitizeKey(d.id);
-        hashMap.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
-        recordCommittedId(colIdMap, col, cleanId);
+        stagedHashes.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+        recordCommittedId(stagedColIds, col, cleanId);
       }
       if (docs.length > 0) hydratedAny = true;
       return docs;
     } catch (err) {
-      console.warn(`[FirestoreRepo Hydrate Warning] ${col}:`, formatAdminFirestoreError(col, err).message);
+      const formatted = formatAdminFirestoreError(col, err);
+      console.error(`[FirestoreRepo Hydrate Error] ${col}:`, formatted.message);
+      failedCols.push({ col, message: formatted.message });
       return [];
     }
   };
@@ -45779,6 +46776,8 @@ async function hydrateAllStoresFromFirestore(stores) {
     cscDocsDocs,
     annapurnaDocs,
     finAcctsDocs,
+    finConfigDocs,
+    finConfigChunkDocs,
     finVouchersDocs,
     finPeriodsDocs,
     pnbCspDocs,
@@ -45796,6 +46795,7 @@ async function hydrateAllStoresFromFirestore(stores) {
     repTemplatesDocs,
     repArchivesDocs,
     repBlobsDocs,
+    repBlobChunksDocs,
     repSchedDocs,
     repRunsDocs,
     repAuditDocs,
@@ -45807,7 +46807,10 @@ async function hydrateAllStoresFromFirestore(stores) {
     sysBackupsDocs,
     sysRestoreDocs,
     p8BundlesDocs,
+    p8BundleChunksDocs,
     sysSecurityDocs,
+    sysSecurityConfigDocs,
+    sysSecurityChunkDocs,
     qaCasesDocs,
     qaExecDocs,
     qaBugsDocs,
@@ -45815,7 +46818,8 @@ async function hydrateAllStoresFromFirestore(stores) {
     qaDrillDocs,
     qaUatDocs,
     qaRelDocs,
-    qaRegDocs
+    qaRegDocs,
+    qaRegShardDocs
   ] = await Promise.all([
     loadCol("departments"),
     loadCol("managerServiceAssignments"),
@@ -45863,6 +46867,8 @@ async function hydrateAllStoresFromFirestore(stores) {
     loadCol("cscDocuments"),
     loadCol("annapurnaCases"),
     loadCol("financeAccounts"),
+    loadCol("financeConfig"),
+    loadCol("financeConfigChunks"),
     loadCol("financeVouchers"),
     loadCol("financePeriods"),
     loadCol("pnbCspLedger"),
@@ -45880,6 +46886,7 @@ async function hydrateAllStoresFromFirestore(stores) {
     loadCol("reportTemplates"),
     loadCol("reportArchives"),
     loadCol("reportArchiveBlobs"),
+    loadCol("reportArchiveBlobChunks"),
     loadCol("reportSchedules"),
     loadCol("reportScheduleRuns"),
     loadCol("reportAuditLogs"),
@@ -45891,7 +46898,10 @@ async function hydrateAllStoresFromFirestore(stores) {
     loadCol("systemBackups"),
     loadCol("systemRestoreHistory"),
     loadCol("phase08_backup_bundles"),
+    loadCol("phase08_backup_bundle_chunks"),
     loadCol("systemSecurity"),
+    loadCol("systemSecurityConfig"),
+    loadCol("systemSecurityChunks"),
     loadCol("qaTestCases"),
     loadCol("qaExecutions"),
     loadCol("qaBugs"),
@@ -45899,8 +46909,23 @@ async function hydrateAllStoresFromFirestore(stores) {
     loadCol("qaBackupDrills"),
     loadCol("qaUatSessions"),
     loadCol("qaReleases"),
-    loadCol("qaRegistry")
+    loadCol("qaRegistry"),
+    loadCol("qaRegistryShards")
   ]);
+  if (failedCols.length > 0) {
+    throw new FirestorePersistenceError(
+      `Firestore cold-start hydration aborted due to read failures on ${failedCols.length} collection(s) (${failedCols.slice(0, 5).map((f) => f.col).join(", ")}): ${failedCols[0].message}`,
+      503,
+      "FIRESTORE_HYDRATION_FAILED"
+    );
+  }
+  for (const [k, h] of stagedHashes.entries()) {
+    hashMap.set(k, h);
+  }
+  for (const [col, ids] of stagedColIds.entries()) {
+    colIdMap.set(col, ids);
+  }
+  hydratedAnchors.add(stores);
   const masterMap = new Map(masterSettingsDocs.map((d) => [d.id, d.data]));
   const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
   if (departments.length > 0) {
@@ -46076,7 +47101,9 @@ async function hydrateAllStoresFromFirestore(stores) {
       caseCounter: Number(annSeq?.caseCounter || annapurnaDocs.length)
     });
   }
-  const finConfig = finAcctsDocs.find((d) => d.id === "FIN_CONFIG_BUNDLE")?.data ?? {};
+  const legacyFinConfig = finAcctsDocs.find((d) => d.id === "FIN_CONFIG_BUNDLE")?.data;
+  const finConfigManifest = finConfigDocs.find((d) => d.id === "FIN_CONFIG_BUNDLE")?.data;
+  const finConfig = reconstructShardedBundle(legacyFinConfig, finConfigManifest, finConfigChunkDocs);
   const finCoaDocs = finAcctsDocs.filter((d) => d.id !== "FIN_CONFIG_BUNDLE");
   const finSeq = seqMap.get("financeSequences") ?? {};
   stores.financeStore.hydrateSnapshot({
@@ -46108,10 +47135,29 @@ async function hydrateAllStoresFromFirestore(stores) {
     ...finSeq.seqCounters ? { seqCounters: finSeq.seqCounters } : {}
   });
   const repSeq = seqMap.get("reportSequences") ?? {};
+  const repBlobChunkMap = new Map(
+    repBlobChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
   const repBlobMap = {};
   for (const b of repBlobsDocs) {
     const fname = String(b.data.storageFileName || b.id);
-    if (typeof b.data.encryptedBlob === "string") repBlobMap[fname] = b.data.encryptedBlob;
+    if (typeof b.data.encryptedBlob === "string" && b.data.encryptedBlob) {
+      repBlobMap[fname] = b.data.encryptedBlob;
+    } else if (b.data.sharded === true && Array.isArray(b.data.chunkIds)) {
+      const parts = [];
+      let complete = true;
+      for (const cid of b.data.chunkIds) {
+        const c = repBlobChunkMap.get(sanitizeKey(cid));
+        if (!c || typeof c.chunkData !== "string") {
+          complete = false;
+          break;
+        }
+        parts.push(c.chunkData);
+      }
+      if (complete && parts.length > 0) {
+        repBlobMap[fname] = parts.join("");
+      }
+    }
   }
   stores.reportStore.hydrateSnapshot({
     ...repTemplatesDocs.length > 0 ? { templates: repTemplatesDocs.map((d) => d.data) } : {},
@@ -46119,9 +47165,36 @@ async function hydrateAllStoresFromFirestore(stores) {
     ...Object.keys(repBlobMap).length > 0 ? { encryptedArchiveBlobs: repBlobMap } : {},
     ...repSchedDocs.length > 0 ? { schedules: repSchedDocs.map((d) => d.data) } : {},
     ...repRunsDocs.length > 0 ? { scheduleRuns: repRunsDocs.map((d) => d.data) } : {},
+    ...repAuditDocs.length > 0 ? { auditLogs: repAuditDocs.map((d) => d.data) } : {},
     ...typeof repSeq === "object" && repSeq ? repSeq : {}
   });
-  const p8Core = sysSecurityDocs.find((d) => d.id === "phase08CoreConfig")?.data ?? {};
+  const legacyP8Core = sysSecurityDocs.find((d) => d.id === "phase08CoreConfig")?.data;
+  const p8CoreManifest = sysSecurityConfigDocs.find((d) => d.id === "phase08CoreConfig")?.data;
+  const p8Core = reconstructShardedBundle(legacyP8Core, p8CoreManifest, sysSecurityChunkDocs);
+  const p8ChunkMap = new Map(
+    p8BundleChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
+  const p8Payloads = [];
+  for (const d of p8BundlesDocs) {
+    const code = String(d.data.backupCode || d.id);
+    if (typeof d.data.serializedBundle === "string" && d.data.serializedBundle) {
+      p8Payloads.push([code, d.data.serializedBundle]);
+    } else if (d.data.sharded === true && Array.isArray(d.data.chunkIds)) {
+      const parts = [];
+      let complete = true;
+      for (const cid of d.data.chunkIds) {
+        const c = p8ChunkMap.get(sanitizeKey(cid));
+        if (!c || typeof c.chunkData !== "string") {
+          complete = false;
+          break;
+        }
+        parts.push(c.chunkData);
+      }
+      if (complete && parts.length > 0) {
+        p8Payloads.push([code, parts.join("")]);
+      }
+    }
+  }
   stores.phase08Store.hydrateSnapshot({
     ...p8Core,
     ...auditLogsDocs.length > 0 ? { tamperAuditLogs: auditLogsDocs.map((d) => d.data) } : {},
@@ -46138,11 +47211,11 @@ async function hydrateAllStoresFromFirestore(stores) {
       backupHistory: sysBackupsDocs.filter((d) => String(d.id).startsWith("BAK-")).map((d) => d.data)
     } : {},
     ...sysRestoreDocs.length > 0 ? { restoreHistory: sysRestoreDocs.map((d) => d.data) } : {},
-    ...p8BundlesDocs.length > 0 ? {
-      encryptedBackupPayloads: p8BundlesDocs.filter((d) => typeof d.data.serializedBundle === "string").map((d) => [String(d.data.backupCode || d.id), String(d.data.serializedBundle)])
-    } : {}
+    ...p8Payloads.length > 0 ? { encryptedBackupPayloads: p8Payloads } : {}
   });
-  const qaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data ?? {};
+  const legacyQaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data;
+  const qaRegManifest = qaRegShardDocs.find((d) => d.id === "qaRegistryState")?.data;
+  const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
   stores.qaStore.hydrateSnapshot({
     ...qaReg,
     ...qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data) } : {},
@@ -46197,7 +47270,7 @@ function restoreDomainSnapshots(stores, snap) {
     stores.phase03Store.hydrateIntegrationsSnapshot(snap.phase03Integrations);
   }
   if (snap.phase03DocSequence) {
-    stores.phase03Store.docSequence.hydrateState(snap.phase03DocSequence);
+    stores.phase03Store.docSequence.restoreState(snap.phase03DocSequence);
   }
   if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp);
   if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc);
@@ -46208,7 +47281,6 @@ function restoreDomainSnapshots(stores, snap) {
   if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa);
 }
 var READ_ONLY_POST_PATHS = /* @__PURE__ */ new Set([
-  "/api/auth/login-credentials",
   "/api/auth/login",
   "/api/finance/customer-portal/lookup",
   "/api/erp/applications/check-duplicate",
@@ -46239,7 +47311,7 @@ function resolveDomainsForApiPath(method, reqPath) {
     return ["security", "phase08"];
   }
   if (clean.startsWith("/api/auth/")) {
-    if (clean === "/api/auth/logout" || clean === "/api/auth/firebase-session" || clean.startsWith("/api/auth/sessions") || clean.startsWith("/api/auth/totp") || clean.startsWith("/api/auth/verify-") || clean.startsWith("/api/auth/password-reset")) {
+    if (clean === "/api/auth/logout" || clean === "/api/auth/firebase-session" || clean === "/api/auth/login-credentials" || clean === "/api/auth/forgot-password" || clean === "/api/auth/reset-password" || clean === "/api/auth/sync-firebase-password-reset" || clean === "/api/auth/send-otp" || clean === "/api/auth/resend-otp" || clean === "/api/auth/reauthenticate" || clean.startsWith("/api/auth/mobile-otp") || clean.startsWith("/api/auth/sms/") || clean.startsWith("/api/auth/sessions") || clean.startsWith("/api/auth/totp") || clean.startsWith("/api/auth/verify-") || clean.startsWith("/api/auth/password-reset")) {
       return ["security", "phase08"];
     }
     return [];
@@ -46252,6 +47324,9 @@ function resolveDomainsForApiPath(method, reqPath) {
   }
   if (clean.startsWith("/api/erp/")) {
     return ["erp", "phase08"];
+  }
+  if (clean.startsWith("/api/csc/reports/")) {
+    return ["reports", "csc", "erp", "phase08"];
   }
   if (clean.startsWith("/api/csc/")) {
     return ["csc", "erp", "phase08"];
@@ -46314,6 +47389,163 @@ function resolveSseTopicsForDomains(domains) {
     else topics.add(d);
   }
   return Array.from(topics);
+}
+var inMemIdempotencyCache = /* @__PURE__ */ new WeakMap();
+function extractIdempotencyKey(req) {
+  const raw = req.headers["idempotency-key"] ?? req.headers["x-idempotency-key"] ?? (req.body && typeof req.body === "object" ? req.body.idempotencyKey : void 0);
+  return typeof raw === "string" ? raw.trim() : "";
+}
+function extractExpectedRevision(req) {
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const raw = body.expectedRev ?? body._rev ?? req.headers["if-match"];
+  if (raw === void 0 || raw === null || raw === "") return void 0;
+  const cleaned = String(raw).replace(/^W\//i, "").replace(/["']/g, "").trim();
+  if (!cleaned) return void 0;
+  const num = Number(cleaned);
+  return Number.isFinite(num) && num >= 0 ? num : void 0;
+}
+async function commitRecordRevision(opts) {
+  const explicitRev = extractExpectedRevision(opts.req);
+  const recordRev = typeof opts.record._rev === "number" && Number.isFinite(opts.record._rev) && opts.record._rev > 0 ? opts.record._rev : void 0;
+  if (explicitRev !== void 0 && recordRev !== void 0 && explicitRev !== recordRev) {
+    throw new FirestorePersistenceError(
+      `Concurrency conflict on ${opts.collection}/${opts.docId}: expected revision ${explicitRev}, current revision is ${recordRev}.`,
+      409,
+      "REVISION_CONFLICT"
+    );
+  }
+  const expectedRev = explicitRev !== void 0 ? explicitRev : opts.requireExpectedIfExisting !== false ? recordRev : void 0;
+  const saved = await withOperationLock(
+    `rev:${opts.collection}:${opts.docId}`,
+    () => upsertEntityWithRevision(opts.collection, opts.docId, opts.record, {
+      expectedRev,
+      actorUserId: opts.actorUserId,
+      strictRevision: expectedRev !== void 0
+    })
+  );
+  Object.assign(opts.record, { _rev: saved._rev, updatedAt: saved.updatedAt });
+  const bundle = opts.req.app?.locals?.storeBundle;
+  if (bundle) {
+    markDocCommitted(bundle, opts.collection, opts.docId, opts.record);
+  }
+  return saved;
+}
+async function executeIdempotentMutation(opts) {
+  const rawKey2 = extractIdempotencyKey(opts.req) || (opts.fallbackIdempotencyKey ? opts.fallbackIdempotencyKey.trim() : "");
+  const executeUnlocked = async () => {
+    if (!rawKey2) {
+      const result2 = await opts.run();
+      return { duplicate: false, result: result2 };
+    }
+    const cleanKey = sanitizeKey(`${opts.scope}__${rawKey2}`);
+    if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+      const anchor = opts.req.app ?? opts.req;
+      let map = inMemIdempotencyCache.get(anchor);
+      if (!map) {
+        map = /* @__PURE__ */ new Map();
+        inMemIdempotencyCache.set(anchor, map);
+      }
+      const existing = map.get(cleanKey);
+      if (existing) {
+        if (existing.status === "COMMITTED" && existing.result !== void 0) {
+          return { duplicate: true, result: structuredClone(existing.result) };
+        }
+        if (existing.status === "IN_PROGRESS" && Date.now() - existing.updatedAtMs < IN_PROGRESS_STALE_MS) {
+          throw new FirestorePersistenceError(
+            `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
+            409,
+            "DUPLICATE_IDEMPOTENT_REQUEST"
+          );
+        }
+      }
+      map.set(cleanKey, { status: "IN_PROGRESS", updatedAtMs: Date.now() });
+      try {
+        const result2 = await opts.run();
+        map.set(cleanKey, {
+          status: "COMMITTED",
+          result: structuredClone(result2),
+          updatedAtMs: Date.now()
+        });
+        return { duplicate: false, result: result2 };
+      } catch (err) {
+        map.delete(cleanKey);
+        throw err;
+      }
+    }
+    const firestore = await requireAdminFirestore(`idempotencyKeys/${cleanKey}`);
+    const ref = firestore.collection("idempotencyKeys").doc(cleanKey);
+    let existingResult = null;
+    await assertRequiredAdminFirestoreWrite(`idempotencyKeys/check/${cleanKey}`, async () => {
+      await firestore.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists) {
+          const data = snap.data();
+          if (data?.status === "COMMITTED" && data.resultSnapshot !== void 0) {
+            existingResult = data.resultSnapshot;
+            return;
+          }
+          const updatedMs = data?.updatedAt ? Date.parse(data.updatedAt) : NaN;
+          const isStale = Number.isFinite(updatedMs) && Date.now() - updatedMs >= IN_PROGRESS_STALE_MS;
+          if (data?.status === "IN_PROGRESS" && !isStale) {
+            throw new FirestorePersistenceError(
+              `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
+              409,
+              "DUPLICATE_IDEMPOTENT_REQUEST"
+            );
+          }
+        }
+        tx.set(ref, {
+          key: cleanKey,
+          scope: opts.scope,
+          actorUserId: opts.actorUserId,
+          status: "IN_PROGRESS",
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      });
+    });
+    if (existingResult !== null) {
+      return { duplicate: true, result: existingResult };
+    }
+    let result;
+    try {
+      result = await opts.run();
+    } catch (err) {
+      await ref.delete().catch(() => {
+      });
+      throw err;
+    }
+    const commitHook = async () => {
+      await assertRequiredAdminFirestoreWrite(
+        `idempotencyKeys/commit/${cleanKey}`,
+        () => ref.set(
+          stripUndefinedDeep({
+            key: cleanKey,
+            scope: opts.scope,
+            actorUserId: opts.actorUserId,
+            status: "COMMITTED",
+            resultSnapshot: result,
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          }),
+          { merge: true }
+        )
+      );
+    };
+    const rollbackHook = async () => {
+      await ref.delete().catch(() => {
+      });
+    };
+    const locals = opts.res.locals;
+    locals.onFirestoreCommit = locals.onFirestoreCommit ?? [];
+    locals.onFirestoreCommit.push(commitHook);
+    locals.onFirestoreRollback = locals.onFirestoreRollback ?? [];
+    locals.onFirestoreRollback.push(rollbackHook);
+    return { duplicate: false, result };
+  };
+  if (opts.lockKey) {
+    return withOperationLock(opts.lockKey, executeUnlocked);
+  }
+  return executeUnlocked();
 }
 
 // server/phase03Store.ts
@@ -46394,6 +47626,23 @@ var DocumentSequenceGenerator = class {
         }
       }
     }
+    if (Array.isArray(state.issued)) {
+      for (const code of state.issued) {
+        if (typeof code === "string" && code) this.issued.add(code);
+      }
+    }
+  }
+  restoreState(state) {
+    if (!state) return;
+    this.counters.clear();
+    if (state.counters && typeof state.counters === "object") {
+      for (const [k, v] of Object.entries(state.counters)) {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          this.counters.set(k, v);
+        }
+      }
+    }
+    this.issued.clear();
     if (Array.isArray(state.issued)) {
       for (const code of state.issued) {
         if (typeof code === "string" && code) this.issued.add(code);
@@ -47302,7 +48551,12 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiOk(res, p3.companyProfile, "Company Profile saved.");
     }
   );
-  app.get("/api/service-rates", requireAuth, (_req, res) => {
+  app.get("/api/service-rates", requireAuth, (req, res) => {
+    const user = req.authUser;
+    if (user.status !== "ACTIVE" || user.role === "CUSTOMER" || !securityStore.hasPermission(user, "services", "VIEW") && !securityStore.hasPermission(user, "settings", "VIEW")) {
+      logUnauthorized(user, req);
+      return apiFail(res, "Forbidden: insufficient permissions to view internal service rates.", 403);
+    }
     return apiOk(res, {
       rates: p3.serviceRates,
       completedSnapshots: p3.completedRateSnapshots
@@ -47422,6 +48676,12 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     }
   );
   app.post("/api/document-sequences/next", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    const canAllocateSequence = actor.status === "ACTIVE" && actor.role !== "CUSTOMER" && (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "applications", "ADD") || securityStore.hasPermission(actor, "receipts", "ADD") || securityStore.hasPermission(actor, "invoices", "ADD") || securityStore.hasPermission(actor, "appointments", "ADD") || securityStore.hasPermission(actor, "settings", "EDIT"));
+    if (!canAllocateSequence) {
+      logUnauthorized(actor, req);
+      return apiFail(res, "Forbidden: missing document creation or settings permission to allocate sequences.", 403);
+    }
     const docType = String(req.body?.docType ?? "RECEIPT").toUpperCase();
     if (!["RECEIPT", "INVOICE", "APPLICATION", "APPOINTMENT"].includes(docType)) {
       return apiFail(res, "Invalid document type.", 422);
@@ -47806,7 +49066,12 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiOk(res, { restored: true, backupCode: record.backupCode }, "Backup verified and restored.");
     }
   );
-  app.get("/api/branches", requireAuth, (_req, res) => {
+  app.get("/api/branches", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (actor.status !== "ACTIVE" || actor.role === "CUSTOMER") {
+      logUnauthorized(actor, req);
+      return apiFail(res, "Forbidden: branch configuration is restricted to internal staff.", 403);
+    }
     return apiOk(res, p3.branches);
   });
   app.post("/api/branches", requireAuth, requireAdmin, async (req, res) => {
@@ -47949,7 +49214,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     );
     return apiOk(res, filtered);
   });
-  app.post("/api/daily-cash", requireAuth, (req, res) => {
+  app.post("/api/daily-cash", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!securityStore.hasPermission(actor, "daily_cash", "ADD")) {
       return apiFail(res, "Forbidden: Missing daily_cash.ADD permission.", 403);
@@ -47973,58 +49238,103 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       );
     }
     const requiresAdminApproval = diff !== 0 && !securityStore.hasPermission(actor, "daily_cash", "APPROVE");
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const record = {
-      id: p3.dailyCashClosings.length + 1,
-      closingCode: p3.nextClosingCode(),
-      branchId: 1,
-      counterCode: sanitizeText(String(counterCode || "CTR-01")),
-      closingDate: sanitizeText(String(closingDate || "16/11/2026")),
-      openingCash: open,
-      cashReceived: received,
-      cashExpenses: expenses,
-      expectedCash: expected,
-      actualCashCount: actual,
-      cashDifference: diff,
-      differenceReason: sanitizeText(String(differenceReason || "Balanced")),
-      submittedBy: actor.userId,
-      approvedBy: requiresAdminApproval ? null : actor.userId,
-      approvalStatus: requiresAdminApproval ? "Pending Admin Approval" : "Approved",
-      createdAt: now,
-      correctionAudit: [
-        {
-          action: diff === 0 ? "SUBMITTED_BALANCED" : "SUBMITTED_WITH_DIFFERENCE",
-          actor: actor.userId,
-          note: diff === 0 ? `Expected \u20B9${expected}, Counted \u20B9${actual}` : `Difference \u20B9${diff}: ${sanitizeText(String(differenceReason))}`,
-          at: now
+    const prevClosingsSnap = structuredClone(p3.dailyCashClosings);
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "phase03:daily-cash:create",
+        actorUserId: actor.userId,
+        run: async () => {
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const record = {
+            id: p3.dailyCashClosings.length + 1,
+            closingCode: p3.nextClosingCode(),
+            branchId: 1,
+            counterCode: sanitizeText(String(counterCode || "CTR-01")),
+            closingDate: sanitizeText(String(closingDate || "16/11/2026")),
+            openingCash: open,
+            cashReceived: received,
+            cashExpenses: expenses,
+            expectedCash: expected,
+            actualCashCount: actual,
+            cashDifference: diff,
+            differenceReason: sanitizeText(String(differenceReason || "Balanced")),
+            submittedBy: actor.userId,
+            approvedBy: requiresAdminApproval ? null : actor.userId,
+            approvalStatus: requiresAdminApproval ? "Pending Admin Approval" : "Approved",
+            createdAt: now,
+            correctionAudit: [
+              {
+                action: diff === 0 ? "SUBMITTED_BALANCED" : "SUBMITTED_WITH_DIFFERENCE",
+                actor: actor.userId,
+                note: diff === 0 ? `Expected \u20B9${expected}, Counted \u20B9${actual}` : `Difference \u20B9${diff}: ${sanitizeText(String(differenceReason))}`,
+                at: now
+              }
+            ]
+          };
+          p3.dailyCashClosings.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: "dailyCashClosings",
+            docId: record.closingCode,
+            record,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return record;
         }
-      ]
-    };
-    p3.dailyCashClosings.unshift(record);
-    return apiOk(
-      res,
-      record,
-      requiresAdminApproval ? "Daily cash closing recorded; cash difference requires approval." : "Daily cash closing recorded and approved.",
-      201
-    );
+      });
+      if (duplicate) {
+        return apiOk(res, result, `Daily cash closing ${result.closingCode} already recorded (idempotent replay).`, 200);
+      }
+      return apiOk(
+        res,
+        result,
+        requiresAdminApproval ? "Daily cash closing recorded; cash difference requires approval." : "Daily cash closing recorded and approved.",
+        201
+      );
+    } catch (err) {
+      p3.dailyCashClosings = prevClosingsSnap;
+      if (err instanceof FirestorePersistenceError) {
+        return apiFail(res, err.message, err.statusCode);
+      }
+      return apiFail(res, err instanceof Error ? err.message : "Failed to record daily cash closing.", 503);
+    }
   });
   app.post(
     "/api/daily-cash/:code/approve",
     requireAuth,
     requireDailyCashApprove,
-    (req, res) => {
+    async (req, res) => {
       const actor = req.authUser;
       const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
       if (!record) return apiFail(res, "Closing record not found.", 404);
-      record.approvalStatus = "Approved";
-      record.approvedBy = actor.userId;
-      record.correctionAudit.push({
-        action: "ADMIN_APPROVED_VARIANCE",
-        actor: actor.userId,
-        note: sanitizeText(String(req.body?.note || "Variance approved by Admin")),
-        at: (/* @__PURE__ */ new Date()).toISOString()
-      });
-      return apiOk(res, record, `Closing ${record.closingCode} approved.`);
+      const prevSnap = structuredClone(record);
+      try {
+        record.approvalStatus = "Approved";
+        record.approvedBy = actor.userId;
+        record.correctionAudit.push({
+          action: "ADMIN_APPROVED_VARIANCE",
+          actor: actor.userId,
+          note: sanitizeText(String(req.body?.note || "Variance approved by Admin")),
+          at: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        await commitRecordRevision({
+          req,
+          collection: "dailyCashClosings",
+          docId: record.closingCode,
+          record,
+          actorUserId: actor.userId
+        });
+        return apiOk(res, record, `Closing ${record.closingCode} approved.`);
+      } catch (err) {
+        Object.assign(record, prevSnap);
+        if (err instanceof FirestorePersistenceError) {
+          return apiFail(res, err.message, err.statusCode);
+        }
+        return apiFail(res, err instanceof Error ? err.message : "Failed to approve daily cash closing.", 503);
+      }
     }
   );
   app.get("/api/integrations", requireAuth, requireMasterAdmin, (_req, res) => {
@@ -48251,11 +49561,20 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     persistSecurityState?.();
     return apiOk(res, item, `${item.channel} configuration validated.`);
   });
-  app.get("/api/documents", requireAuth, (_req, res) => {
+  app.get("/api/documents", requireAuth, (req, res) => {
+    const user = req.authUser;
+    if (user.status !== "ACTIVE" || user.role === "CUSTOMER" || !securityStore.hasPermission(user, "documents", "VIEW") && !securityStore.hasPermission(user, "settings", "VIEW")) {
+      logUnauthorized(user, req);
+      return apiFail(res, "Forbidden: Missing documents.VIEW permission.", 403);
+    }
     return apiOk(res, p3.uploadedDocuments.filter((d) => d.status === "active"));
   });
   app.post("/api/documents/validate-upload", requireAuth, (req, res) => {
     const actor = req.authUser;
+    if (actor.status !== "ACTIVE" || actor.role === "CUSTOMER" || !securityStore.hasPermission(actor, "documents", "ADD") && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      logUnauthorized(actor, req);
+      return apiFail(res, "Forbidden: Missing documents.ADD permission.", 403);
+    }
     const { originalName, mimeType, fileSizeBytes, category } = req.body ?? {};
     const allowedMimes = ["application/pdf", "image/jpeg", "image/png"];
     const maxBytes = 10 * 1024 * 1024;
@@ -48335,7 +49654,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiOk(res, p3.reportSettings, "Report & Export settings saved.");
     }
   );
-  app.put("/api/master-settings/appearance", requireAuth, (req, res) => {
+  app.put("/api/master-settings/appearance", requireAuth, requireAdmin, (req, res) => {
     const theme = req.body?.theme === "dark" ? "dark" : "light";
     p3.appearanceTheme = theme;
     return apiOk(res, { theme }, "Appearance theme updated.");
@@ -48425,6 +49744,21 @@ function calculateDiscountedBilling(input) {
 
 // server/rewardsService.ts
 var import_node_crypto8 = __toESM(require("node:crypto"), 1);
+var pendingExpiryWrites = /* @__PURE__ */ new WeakMap();
+async function flushPendingRewardExpiryWrites(erp) {
+  const bucket = pendingExpiryWrites.get(erp);
+  if (!bucket || bucket.cards.size === 0 && bucket.ledgers.size === 0) return;
+  const cards = Array.from(bucket.cards.values());
+  const ledgers = Array.from(bucket.ledgers.values());
+  bucket.cards.clear();
+  bucket.ledgers.clear();
+  await assertRequiredAdminFirestoreWrite("rewards/expiry_flush", async () => {
+    await Promise.all([
+      ...cards.map((c) => syncScratchCardToFirebase(c)),
+      ...ledgers.map((l) => syncRewardLedgerEntryToFirebase(l))
+    ]);
+  });
+}
 function round2(n) {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
 }
@@ -48583,13 +49917,15 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
     } else if (card.outcome === "CONSOLATION") {
       card.redemptionStatus = "NONE";
     }
-    trackFirestoreSync(
-      `reward card expiry ${card.cardId}`,
-      Promise.all([
-        syncScratchCardToFirebase(card),
-        createdExpiryLedger ? syncRewardLedgerEntryToFirebase(createdExpiryLedger) : Promise.resolve()
-      ])
-    );
+    let bucket = pendingExpiryWrites.get(erp);
+    if (!bucket) {
+      bucket = { cards: /* @__PURE__ */ new Map(), ledgers: /* @__PURE__ */ new Map() };
+      pendingExpiryWrites.set(erp, bucket);
+    }
+    bucket.cards.set(card.cardId, card);
+    if (createdExpiryLedger) {
+      bucket.ledgers.set(createdExpiryLedger.ledgerId, createdExpiryLedger);
+    }
   }
   return expiredCount;
 }
@@ -48829,6 +50165,7 @@ async function redeemRewardsForInvoice(erp, params) {
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     expireDueScratchCardsForCustomer(erp, params.customerId, nowIso, params.actorUserId);
+    await flushPendingRewardExpiryWrites(erp);
     const ownerUid = resolveCustomerFirebaseUid(erp, params.customerId);
     const targetScratch = round2(Math.max(0, params.scratchDiscountAmount));
     const targetReferral = round2(Math.max(0, params.referralDiscountAmount));
@@ -49090,6 +50427,8 @@ async function revealScratchCard(erp, cardId, actorUserId) {
     }
     if (Date.parse(card.expiresAt) <= Date.parse(nowIso)) {
       expireDueScratchCardsForCustomer(erp, card.customerId, nowIso, actorUserId);
+      await flushPendingRewardExpiryWrites(erp).catch(() => {
+      });
       throw new Error("This scratch card has expired and can no longer be scratched.");
     }
     if (card.status === "SCRATCHED") {
@@ -49929,24 +51268,28 @@ function isSafeRemoteHttpsUrl(val) {
 function round22(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
-function withTimeout(promise, timeoutMs, label = "ERP operation") {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error(`${label} timed out after ${timeoutMs}ms.`));
-      }, timeoutMs);
-    })
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
+var HttpValidationError = class extends Error {
+  constructor(message2, statusCode = 422) {
+    super(message2);
+    this.statusCode = statusCode;
+  }
+};
 function safeAsyncHandler(handler2) {
   return (req, res) => {
     Promise.resolve(handler2(req, res)).catch((err) => {
       console.error(`[ERP Async Route Error] ${req.method} ${req.originalUrl}`, err);
       if (!res.headersSent) {
+        if (err instanceof FirestorePersistenceError) {
+          return res.status(err.statusCode).json({
+            success: false,
+            message: err.message,
+            data: { code: err.code },
+            meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+          });
+        }
+        if (err instanceof HttpValidationError) {
+          return fail(res, err.message, err.statusCode);
+        }
         const msg = err instanceof Error && err.message ? err.message : "Internal server error while processing ERP request.";
         fail(res, msg, 500);
       }
@@ -50002,7 +51345,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     next();
   });
-  const dispatchPaymentReceivedNotifications = (params) => {
+  const dispatchPaymentReceivedNotifications = async (params) => {
     const {
       customer,
       applicationNo,
@@ -50024,7 +51367,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         messagePreview: `Receipt ${receiptNo} issued for \u20B9${amount} (${paymentMethod}) against ${applicationNo}.`,
         actorUserId
       });
-      trackFirestoreSync("notifications/payment", syncNotificationToFirebase(dispatch));
+      await assertRequiredAdminFirestoreWrite(
+        "notifications/payment",
+        () => syncNotificationToFirebase(dispatch)
+      );
     }
     if (verificationStatus === "Confirmed" && (customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted || customer.consents.find((c) => c.category === "PAYMENT_REMINDER_CONSENT")?.granted) && customer.mobile) {
       void sendFast2SmsTemplateMessage({
@@ -50256,15 +51602,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       const fsDb = getFirebaseAdminFirestore();
       if (fsDb) {
         const safeKey = rawId.replace(/[.#$/[\]]/g, "_");
-        const [pubDoc, erpDoc, tombDoc] = await withTimeout(
-          Promise.all([
-            fsDb.collection("customers").doc(safeKey).get(),
-            fsDb.collection("erp_customers").doc(safeKey).get(),
-            fsDb.collection("erp_customer_tombstones").doc(safeKey).get()
-          ]),
-          4500,
-          "Public customer verification lookup"
-        );
+        const [pubDoc, erpDoc, tombDoc] = await Promise.all([
+          fsDb.collection("customers").doc(safeKey).get(),
+          fsDb.collection("erp_customers").doc(safeKey).get(),
+          fsDb.collection("erp_customer_tombstones").doc(safeKey).get()
+        ]);
         if (tombDoc.exists) {
           isTombstonedInFs = true;
         }
@@ -50276,11 +51618,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           candidates.push({ customerId: erpDoc.id, ...erpDoc.data() });
         }
         if (candidates.length === 0) {
-          const qSnap = await withTimeout(
-            fsDb.collection("customers").where("customerId", "==", rawId).limit(1).get(),
-            4500,
-            "Public customer verification query"
-          );
+          const qSnap = await fsDb.collection("customers").where("customerId", "==", rawId).limit(1).get();
           if (!qSnap.empty) {
             candidates.push({ customerId: qSnap.docs[0].id, ...qSnap.docs[0].data() });
           }
@@ -50571,161 +51909,196 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Customer validation failed.", 422, errors);
     }
     const normMob = normalizePhone(mobile);
-    const dupMob = erp.customers.find(
-      (c) => !c.deletedAt && normalizePhone(c.mobile) === normMob
-    );
-    const dupAadhaar = aadhaarLast4 ? erp.customers.find((c) => {
-      if (c.deletedAt || !c.aadhaarEncrypted) return false;
-      try {
-        return decryptSensitiveField(c.aadhaarEncrypted) === rawAadhaar;
-      } catch {
-        return false;
-      }
-    }) : void 0;
-    if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
-      return fail(
-        res,
-        `Potential duplicate customer detected (${dupMob ? dupMob.customerId + " matches mobile" : dupAadhaar.customerId + " matches Aadhaar"}). Provide authorized override reason to create anyway.`,
-        409
-      );
-    }
-    if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && !securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.isMasterAdminUser(actor)) {
-      return fail(
-        res,
-        "Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.",
-        403
-      );
-    }
-    const requestedReservedId = typeof b.reservedCustomerId === "string" ? b.reservedCustomerId.trim() : "";
-    const isWellFormedCustomerId = /^MCC-\d{4}-\d{2}-\d{6}$/.test(requestedReservedId);
-    let customerId;
-    if (requestedReservedId && (reservedCustomerIds.has(requestedReservedId) || isWellFormedCustomerId) && !erp.customers.some((c) => c.customerId === requestedReservedId)) {
-      reservedCustomerIds.delete(requestedReservedId);
-      customerId = requestedReservedId;
-      const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(customerId);
-      if (seqMatch) {
-        p3.docSequence.seed("CUSTOMER", "MCC", seqMatch[1], Number(seqMatch[2]));
-      }
-    } else {
-      customerId = await p3.docSequence.allocateNext("CUSTOMER", "MCC");
-    }
-    const referenceNo = sanitizeText(
-      String(b.referenceNo || `MCR-${customerId.replace(/^MCC-/, "")}`)
-    ).slice(0, 64);
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const presentAddress = sanitizeText(String(b.presentAddress ?? `${village}, ${b.district || "Murshidabad"}`));
-    const sameAsPresent = b.sameAsPresent !== false;
-    const permanentAddress = sameAsPresent ? presentAddress : sanitizeText(String(b.permanentAddress ?? presentAddress));
-    const hasExplicitConsents = Array.isArray(b.consents);
-    const requestedConsents = hasExplicitConsents ? b.consents : [];
-    const consents = DEFAULT_CONSENT_DEFINITIONS.map((def) => {
-      const matched = requestedConsents.find((rc) => rc?.category === def.category);
-      const granted = hasExplicitConsents ? Boolean(matched?.granted) : true;
-      return {
-        category: def.category,
-        label: def.label,
-        granted,
-        recordedAt: granted ? now : null,
-        recordedBy: actor.userId,
-        verificationMethod: granted ? matched?.verificationMethod || "Digital Signature" : "Not Set"
-      };
-    });
-    const allowedSegments = ["Regular", "General", "VIP", "Individual", "Corporate", "Government"];
-    const resolvedSegment = allowedSegments.includes(String(b.segment)) ? String(b.segment) : "Regular";
-    const normalizedWa = rawWhatsapp ? validateCustomerMobileValue(rawWhatsapp).normalized : mobile;
     const rawReferralCode = String(
       b.referredByCode ?? b.referralCodeUsed ?? b.referredBy ?? ""
     ).trim();
-    const referralCheck = validateAndBindReferralForNewCustomer({
-      erp,
-      referredByCode: rawReferralCode,
-      mobile,
-      email: sanitizeText(String(b.email ?? "")),
-      aadhaarLast4,
-      candidateCustomerId: requestedReservedId || void 0
-    });
-    if (!referralCheck.valid) {
-      return fail(res, referralCheck.error || "Invalid referral code.", 422, {
-        referredByCode: [referralCheck.error || "Invalid referral code."]
+    const requestedReservedId = typeof b.reservedCustomerId === "string" ? b.reservedCustomerId.trim() : "";
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevCustomersLen = erp.customers.length;
+    let allocatedReserved = false;
+    let allocatedCustomerId = "";
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "erp:customers:create",
+        actorUserId: actor.userId,
+        lockKey: "erp:customers:create",
+        run: async () => {
+          const dupMob = erp.customers.find(
+            (c) => !c.deletedAt && normalizePhone(c.mobile) === normMob
+          );
+          const dupAadhaar = aadhaarLast4 ? erp.customers.find((c) => {
+            if (c.deletedAt || !c.aadhaarEncrypted) return false;
+            try {
+              return decryptSensitiveField(c.aadhaarEncrypted) === rawAadhaar;
+            } catch {
+              return false;
+            }
+          }) : void 0;
+          if ((dupMob || dupAadhaar) && !b.overrideDuplicateReason) {
+            throw new HttpValidationError(
+              `Potential duplicate customer detected (${dupMob ? dupMob.customerId + " matches mobile" : dupAadhaar.customerId + " matches Aadhaar"}). Provide authorized override reason to create anyway.`,
+              409
+            );
+          }
+          if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && !securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.isMasterAdminUser(actor)) {
+            throw new HttpValidationError(
+              "Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.",
+              403
+            );
+          }
+          const referralCheck = validateAndBindReferralForNewCustomer({
+            erp,
+            referredByCode: rawReferralCode,
+            mobile,
+            email: sanitizeText(String(b.email ?? "")),
+            aadhaarLast4,
+            candidateCustomerId: requestedReservedId || void 0
+          });
+          if (!referralCheck.valid) {
+            throw new HttpValidationError(referralCheck.error || "Invalid referral code.", 422);
+          }
+          const isWellFormedCustomerId = /^MCC-\d{4}-\d{2}-\d{6}$/.test(requestedReservedId);
+          let customerId;
+          if (requestedReservedId && (reservedCustomerIds.has(requestedReservedId) || isWellFormedCustomerId) && !erp.customers.some((c) => c.customerId === requestedReservedId)) {
+            reservedCustomerIds.delete(requestedReservedId);
+            allocatedReserved = true;
+            customerId = requestedReservedId;
+            const seqMatch = /^MCC-(\d{4}-\d{2})-(\d{6})$/.exec(customerId);
+            if (seqMatch) {
+              p3.docSequence.seed("CUSTOMER", "MCC", seqMatch[1], Number(seqMatch[2]));
+            }
+          } else {
+            customerId = await p3.docSequence.allocateNext("CUSTOMER", "MCC");
+          }
+          allocatedCustomerId = customerId;
+          const referenceNo = sanitizeText(
+            String(b.referenceNo || `MCR-${customerId.replace(/^MCC-/, "")}`)
+          ).slice(0, 64);
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const presentAddress = sanitizeText(String(b.presentAddress ?? `${village}, ${b.district || "Murshidabad"}`));
+          const sameAsPresent = b.sameAsPresent !== false;
+          const permanentAddress = sameAsPresent ? presentAddress : sanitizeText(String(b.permanentAddress ?? presentAddress));
+          const hasExplicitConsents = Array.isArray(b.consents);
+          const requestedConsents = hasExplicitConsents ? b.consents : [];
+          const consents = DEFAULT_CONSENT_DEFINITIONS.map((def) => {
+            const matched = requestedConsents.find((rc) => rc?.category === def.category);
+            const granted = hasExplicitConsents ? Boolean(matched?.granted) : true;
+            return {
+              category: def.category,
+              label: def.label,
+              granted,
+              recordedAt: granted ? now : null,
+              recordedBy: actor.userId,
+              verificationMethod: granted ? matched?.verificationMethod || "Digital Signature" : "Not Set"
+            };
+          });
+          const allowedSegments = ["Regular", "General", "VIP", "Individual", "Corporate", "Government"];
+          const resolvedSegment = allowedSegments.includes(String(b.segment)) ? String(b.segment) : "Regular";
+          const normalizedWa = rawWhatsapp ? validateCustomerMobileValue(rawWhatsapp).normalized : mobile;
+          const newCustomer = {
+            id: erp.nextNumericId("customer"),
+            customerId,
+            referenceNo,
+            fullName,
+            fatherOrHusbandName: sanitizeText(String(b.fatherOrHusbandName ?? "")),
+            dob: sanitizeText(String(b.dob ?? "")),
+            gender: ["Male", "Female", "Other"].includes(String(b.gender)) ? b.gender : "Male",
+            mobile,
+            whatsapp: normalizedWa || mobile,
+            email: sanitizeText(String(b.email ?? "")),
+            aadhaarEncrypted,
+            aadhaarLast4,
+            panNumber: rawPan || void 0,
+            voterId: b.voterId ? sanitizeText(String(b.voterId).toUpperCase()) : void 0,
+            village,
+            postOffice: sanitizeText(String(b.postOffice ?? "")),
+            policeStation: sanitizeText(String(b.policeStation ?? "")),
+            district: sanitizeText(String(b.district ?? "Murshidabad")),
+            country: sanitizeText(String(b.country ?? "India")) || "India",
+            pinCode: rawPin,
+            presentAddress,
+            permanentAddress,
+            sameAsPresent,
+            photoStoragePath: rawPhotoStoragePath || void 0,
+            photoDownloadURL: rawPhotoUrl || void 0,
+            photoUrl: rawPhotoUrl || void 0,
+            photoNicVerified: Boolean(b.photoNicVerified ?? Boolean(rawPhotoUrl)),
+            photoNicVerifiedAt: typeof b.photoNicVerifiedAt === "string" && b.photoNicVerifiedAt.trim() ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64) : rawPhotoUrl || b.photoNicVerified ? now : null,
+            photoNicVerifiedBy: typeof b.photoNicVerifiedBy === "string" && b.photoNicVerifiedBy.trim() ? sanitizeText(String(b.photoNicVerifiedBy)).slice(0, 64) : rawPhotoUrl || b.photoNicVerified ? actor.userId : null,
+            segment: resolvedSegment,
+            crmTag: resolvedSegment === "VIP" ? "VIP" : "New",
+            status: "Active",
+            verificationStatus: consents.every((c) => c.category === "PROMOTIONAL_CONSENT" || c.granted) ? "Consent Verified" : "Unverified",
+            mobileOtpVerifiedAt: null,
+            consents,
+            consentHistory: [],
+            contactHistory: [],
+            notesAndFollowUps: [],
+            statusHistory: [],
+            referralCode: generateCustomerReferralCode(customerId),
+            referredByCustomerId: referralCheck.referrer?.customerId ?? null,
+            referralCodeUsed: referralCheck.referralCodeUsed ?? null,
+            referredAt: referralCheck.referrer ? now : null,
+            referralLocked: Boolean(referralCheck.referrer),
+            isArchived: false,
+            deletedAt: null,
+            createdBy: actor.userId,
+            createdAt: now,
+            updatedAt: now
+          };
+          erp.customers.unshift(newCustomer);
+          await commitRecordRevision({
+            req,
+            collection: "erp_customers",
+            docId: newCustomer.customerId,
+            record: newCustomer,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await assertRequiredAdminFirestoreWrite(
+            "erp_customers/create",
+            () => syncErpCustomerToFirebase(newCustomer)
+          );
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: b.overrideDuplicateReason ? "CREATE_CUSTOMER_DUPLICATE_OVERRIDE" : "CREATE_CUSTOMER",
+            newValue: newCustomer.customerId,
+            reason: b.overrideDuplicateReason ? sanitizeText(String(b.overrideDuplicateReason)) : "Customer registered",
+            ipAddress: getIp(req)
+          });
+          const sanitizedNew = erp.sanitizePublicCustomer(newCustomer);
+          return {
+            customerId: newCustomer.customerId,
+            payload: {
+              ...sanitizedNew,
+              name: sanitizedNew.fullName,
+              pan: sanitizedNew.panNumber ?? "",
+              aadhaar: sanitizedNew.aadhaarMasked ?? "",
+              totalBusiness: 0,
+              isArchived: false
+            }
+          };
+        }
       });
+      if (duplicate) {
+        return ok(res, result.payload, `Customer ${result.customerId} already registered (idempotent replay).`, 200);
+      }
+      return ok(res, result.payload, `Customer ${result.customerId} registered.`, 201);
+    } catch (err) {
+      if (erp.customers.length > prevCustomersLen && allocatedCustomerId) {
+        erp.customers = erp.customers.filter((c) => c.customerId !== allocatedCustomerId);
+      }
+      if (allocatedReserved && requestedReservedId) {
+        reservedCustomerIds.add(requestedReservedId);
+      }
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
     }
-    const newCustomer = {
-      id: erp.nextNumericId("customer"),
-      customerId,
-      referenceNo,
-      fullName,
-      fatherOrHusbandName: sanitizeText(String(b.fatherOrHusbandName ?? "")),
-      dob: sanitizeText(String(b.dob ?? "")),
-      gender: ["Male", "Female", "Other"].includes(String(b.gender)) ? b.gender : "Male",
-      mobile,
-      whatsapp: normalizedWa || mobile,
-      email: sanitizeText(String(b.email ?? "")),
-      aadhaarEncrypted,
-      aadhaarLast4,
-      panNumber: rawPan || void 0,
-      voterId: b.voterId ? sanitizeText(String(b.voterId).toUpperCase()) : void 0,
-      village,
-      postOffice: sanitizeText(String(b.postOffice ?? "")),
-      policeStation: sanitizeText(String(b.policeStation ?? "")),
-      district: sanitizeText(String(b.district ?? "Murshidabad")),
-      country: sanitizeText(String(b.country ?? "India")) || "India",
-      pinCode: rawPin,
-      presentAddress,
-      permanentAddress,
-      sameAsPresent,
-      photoStoragePath: rawPhotoStoragePath || void 0,
-      photoDownloadURL: rawPhotoUrl || void 0,
-      photoUrl: rawPhotoUrl || void 0,
-      photoNicVerified: Boolean(b.photoNicVerified ?? Boolean(rawPhotoUrl)),
-      photoNicVerifiedAt: typeof b.photoNicVerifiedAt === "string" && b.photoNicVerifiedAt.trim() ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64) : rawPhotoUrl || b.photoNicVerified ? now : null,
-      photoNicVerifiedBy: typeof b.photoNicVerifiedBy === "string" && b.photoNicVerifiedBy.trim() ? sanitizeText(String(b.photoNicVerifiedBy)).slice(0, 64) : rawPhotoUrl || b.photoNicVerified ? actor.userId : null,
-      segment: resolvedSegment,
-      crmTag: resolvedSegment === "VIP" ? "VIP" : "New",
-      status: "Active",
-      verificationStatus: consents.every((c) => c.category === "PROMOTIONAL_CONSENT" || c.granted) ? "Consent Verified" : "Unverified",
-      mobileOtpVerifiedAt: null,
-      consents,
-      consentHistory: [],
-      contactHistory: [],
-      notesAndFollowUps: [],
-      statusHistory: [],
-      referralCode: generateCustomerReferralCode(customerId),
-      referredByCustomerId: referralCheck.referrer?.customerId ?? null,
-      referralCodeUsed: referralCheck.referralCodeUsed ?? null,
-      referredAt: referralCheck.referrer ? now : null,
-      referralLocked: Boolean(referralCheck.referrer),
-      isArchived: false,
-      deletedAt: null,
-      createdBy: actor.userId,
-      createdAt: now,
-      updatedAt: now
-    };
-    erp.customers.unshift(newCustomer);
-    trackFirestoreSync("erp_customers/create", syncErpCustomerToFirebase(newCustomer));
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: b.overrideDuplicateReason ? "CREATE_CUSTOMER_DUPLICATE_OVERRIDE" : "CREATE_CUSTOMER",
-      newValue: newCustomer.customerId,
-      reason: b.overrideDuplicateReason ? sanitizeText(String(b.overrideDuplicateReason)) : "Customer registered",
-      ipAddress: getIp(req)
-    });
-    const sanitizedNew = erp.sanitizePublicCustomer(newCustomer);
-    return ok(
-      res,
-      {
-        ...sanitizedNew,
-        name: sanitizedNew.fullName,
-        pan: sanitizedNew.panNumber ?? "",
-        aadhaar: sanitizedNew.aadhaarMasked ?? "",
-        totalBusiness: 0,
-        isArchived: false
-      },
-      `Customer ${customerId} registered.`,
-      201
-    );
   }));
-  app.put("/api/erp/customers/:customerId", requireAuth, (req, res) => {
+  app.put("/api/erp/customers/:customerId", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
@@ -50763,118 +52136,136 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (Object.keys(errors).length > 0) {
       return fail(res, "Customer validation failed.", 422, errors);
     }
-    if (typeof b.mobile === "string" && b.mobile.trim()) {
-      const nextMob = sanitizeText(b.mobile.trim());
-      if (nextMob !== customer.mobile) {
-        customer.contactHistory.unshift({
-          id: customer.contactHistory.length + 1,
-          field: "mobile",
-          oldValue: customer.mobile,
-          newValue: nextMob,
-          verifiedByOtp: false,
-          adminOverrideReason: "Updated via Edit Profile form by " + actor.role,
-          changedBy: actor.userId,
-          changedAt: (/* @__PURE__ */ new Date()).toISOString()
-        });
-        customer.mobile = nextMob;
+    return withOperationLock(`erp:customers:update:${customer.customerId}`, async () => {
+      const prevCustomerSnap = structuredClone(customer);
+      if (typeof b.mobile === "string" && b.mobile.trim()) {
+        const nextMob = sanitizeText(b.mobile.trim());
+        if (nextMob !== customer.mobile) {
+          customer.contactHistory.unshift({
+            id: customer.contactHistory.length + 1,
+            field: "mobile",
+            oldValue: customer.mobile,
+            newValue: nextMob,
+            verifiedByOtp: false,
+            adminOverrideReason: "Updated via Edit Profile form by " + actor.role,
+            changedBy: actor.userId,
+            changedAt: (/* @__PURE__ */ new Date()).toISOString()
+          });
+          customer.mobile = nextMob;
+        }
       }
-    }
-    if (typeof b.whatsapp === "string") {
-      const nextWa = sanitizeText(b.whatsapp.trim());
-      if (nextWa && nextWa !== customer.whatsapp) {
-        customer.contactHistory.unshift({
-          id: customer.contactHistory.length + 1,
-          field: "whatsapp",
-          oldValue: customer.whatsapp,
-          newValue: nextWa,
-          verifiedByOtp: false,
-          adminOverrideReason: "Updated via Edit Profile form by " + actor.role,
-          changedBy: actor.userId,
-          changedAt: (/* @__PURE__ */ new Date()).toISOString()
-        });
-        customer.whatsapp = nextWa;
+      if (typeof b.whatsapp === "string") {
+        const nextWa = sanitizeText(b.whatsapp.trim());
+        if (nextWa && nextWa !== customer.whatsapp) {
+          customer.contactHistory.unshift({
+            id: customer.contactHistory.length + 1,
+            field: "whatsapp",
+            oldValue: customer.whatsapp,
+            newValue: nextWa,
+            verifiedByOtp: false,
+            adminOverrideReason: "Updated via Edit Profile form by " + actor.role,
+            changedBy: actor.userId,
+            changedAt: (/* @__PURE__ */ new Date()).toISOString()
+          });
+          customer.whatsapp = nextWa;
+        }
       }
-    }
-    if (typeof b.fullName === "string" && b.fullName.trim().length >= 2) {
-      customer.fullName = sanitizeText(b.fullName);
-    }
-    if (typeof b.fatherOrHusbandName === "string") {
-      customer.fatherOrHusbandName = sanitizeText(b.fatherOrHusbandName);
-    }
-    if (typeof b.dob === "string") customer.dob = sanitizeText(b.dob);
-    if (["Male", "Female", "Other"].includes(String(b.gender))) customer.gender = b.gender;
-    if (typeof b.email === "string") customer.email = sanitizeText(b.email);
-    if (typeof b.village === "string" && b.village.trim()) customer.village = sanitizeText(b.village);
-    if (typeof b.postOffice === "string") customer.postOffice = sanitizeText(b.postOffice);
-    if (typeof b.policeStation === "string") customer.policeStation = sanitizeText(b.policeStation);
-    if (typeof b.district === "string") customer.district = sanitizeText(b.district);
-    if (typeof b.country === "string") customer.country = sanitizeText(b.country) || "India";
-    if (typeof b.pinCode === "string") customer.pinCode = sanitizeText(b.pinCode.trim());
-    if (typeof b.presentAddress === "string") customer.presentAddress = sanitizeText(b.presentAddress);
-    if (typeof b.sameAsPresent === "boolean") customer.sameAsPresent = b.sameAsPresent;
-    if (typeof b.permanentAddress === "string") {
-      customer.permanentAddress = customer.sameAsPresent ? customer.presentAddress : sanitizeText(b.permanentAddress);
-    }
-    if (typeof b.panNumber === "string" || typeof b.pan === "string") {
-      const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? "").toUpperCase());
-      customer.panNumber = nextPan || void 0;
-    }
-    if (typeof b.photoStoragePath === "string") {
-      const nextPath = sanitizeText(b.photoStoragePath).slice(0, 300);
-      if (nextPath) {
-        customer.photoStoragePath = nextPath;
-      } else if (b.clearPhoto === true) {
-        customer.photoStoragePath = void 0;
+      if (typeof b.fullName === "string" && b.fullName.trim().length >= 2) {
+        customer.fullName = sanitizeText(b.fullName);
       }
-    }
-    if (nextPhotoUrl !== void 0) {
-      if (nextPhotoUrl) {
-        customer.photoDownloadURL = nextPhotoUrl;
-        customer.photoUrl = nextPhotoUrl;
+      if (typeof b.fatherOrHusbandName === "string") {
+        customer.fatherOrHusbandName = sanitizeText(b.fatherOrHusbandName);
+      }
+      if (typeof b.dob === "string") customer.dob = sanitizeText(b.dob);
+      if (["Male", "Female", "Other"].includes(String(b.gender))) customer.gender = b.gender;
+      if (typeof b.email === "string") customer.email = sanitizeText(b.email);
+      if (typeof b.village === "string" && b.village.trim()) customer.village = sanitizeText(b.village);
+      if (typeof b.postOffice === "string") customer.postOffice = sanitizeText(b.postOffice);
+      if (typeof b.policeStation === "string") customer.policeStation = sanitizeText(b.policeStation);
+      if (typeof b.district === "string") customer.district = sanitizeText(b.district);
+      if (typeof b.country === "string") customer.country = sanitizeText(b.country) || "India";
+      if (typeof b.pinCode === "string") customer.pinCode = sanitizeText(b.pinCode.trim());
+      if (typeof b.presentAddress === "string") customer.presentAddress = sanitizeText(b.presentAddress);
+      if (typeof b.sameAsPresent === "boolean") customer.sameAsPresent = b.sameAsPresent;
+      if (typeof b.permanentAddress === "string") {
+        customer.permanentAddress = customer.sameAsPresent ? customer.presentAddress : sanitizeText(b.permanentAddress);
+      }
+      if (typeof b.panNumber === "string" || typeof b.pan === "string") {
+        const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? "").toUpperCase());
+        customer.panNumber = nextPan || void 0;
+      }
+      if (typeof b.photoStoragePath === "string") {
+        const nextPath = sanitizeText(b.photoStoragePath).slice(0, 300);
+        if (nextPath) {
+          customer.photoStoragePath = nextPath;
+        } else if (b.clearPhoto === true) {
+          customer.photoStoragePath = void 0;
+        }
+      }
+      if (nextPhotoUrl !== void 0) {
+        if (nextPhotoUrl) {
+          customer.photoDownloadURL = nextPhotoUrl;
+          customer.photoUrl = nextPhotoUrl;
+          customer.photoNicVerified = true;
+          customer.photoNicVerifiedAt = typeof b.photoNicVerifiedAt === "string" && b.photoNicVerifiedAt.trim() ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64) : (/* @__PURE__ */ new Date()).toISOString();
+          customer.photoNicVerifiedBy = typeof b.photoNicVerifiedBy === "string" && b.photoNicVerifiedBy.trim() ? sanitizeText(String(b.photoNicVerifiedBy)).slice(0, 64) : actor.userId;
+        } else if (b.clearPhoto === true) {
+          customer.photoDownloadURL = void 0;
+          customer.photoUrl = void 0;
+        }
+      }
+      if (b.photoNicVerified === true) {
         customer.photoNicVerified = true;
-        customer.photoNicVerifiedAt = typeof b.photoNicVerifiedAt === "string" && b.photoNicVerifiedAt.trim() ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64) : (/* @__PURE__ */ new Date()).toISOString();
-        customer.photoNicVerifiedBy = typeof b.photoNicVerifiedBy === "string" && b.photoNicVerifiedBy.trim() ? sanitizeText(String(b.photoNicVerifiedBy)).slice(0, 64) : actor.userId;
-      } else if (b.clearPhoto === true) {
-        customer.photoDownloadURL = void 0;
-        customer.photoUrl = void 0;
+        customer.photoNicVerifiedAt = customer.photoNicVerifiedAt || (typeof b.photoNicVerifiedAt === "string" && b.photoNicVerifiedAt.trim() ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64) : (/* @__PURE__ */ new Date()).toISOString());
+        customer.photoNicVerifiedBy = customer.photoNicVerifiedBy || actor.userId;
+      } else if (b.photoNicVerified === false && b.clearPhoto === true && !customer.photoDownloadURL && !customer.photoUrl) {
+        customer.photoNicVerified = false;
+        customer.photoNicVerifiedAt = null;
+        customer.photoNicVerifiedBy = null;
       }
-    }
-    if (b.photoNicVerified === true) {
-      customer.photoNicVerified = true;
-      customer.photoNicVerifiedAt = customer.photoNicVerifiedAt || (typeof b.photoNicVerifiedAt === "string" && b.photoNicVerifiedAt.trim() ? sanitizeText(String(b.photoNicVerifiedAt)).slice(0, 64) : (/* @__PURE__ */ new Date()).toISOString());
-      customer.photoNicVerifiedBy = customer.photoNicVerifiedBy || actor.userId;
-    } else if (b.photoNicVerified === false && b.clearPhoto === true && !customer.photoDownloadURL && !customer.photoUrl) {
-      customer.photoNicVerified = false;
-      customer.photoNicVerifiedAt = null;
-      customer.photoNicVerifiedBy = null;
-    }
-    if (["Regular", "General", "VIP", "Individual", "Corporate", "Government"].includes(String(b.segment))) {
-      customer.segment = b.segment;
-      if (b.segment === "VIP") customer.crmTag = "VIP";
-    }
-    if (typeof b.crmTag === "string") customer.crmTag = b.crmTag;
-    if (["Active", "Inactive", "Blocked"].includes(String(b.status)) && b.status !== customer.status) {
-      customer.statusHistory.unshift({
-        previousStatus: customer.status,
-        newStatus: b.status,
-        changedBy: actor.userId,
-        reason: sanitizeText(String(b.statusReason ?? "Status updated by operator")),
-        changedAt: (/* @__PURE__ */ new Date()).toISOString()
+      if (["Regular", "General", "VIP", "Individual", "Corporate", "Government"].includes(String(b.segment))) {
+        customer.segment = b.segment;
+        if (b.segment === "VIP") customer.crmTag = "VIP";
+      }
+      if (typeof b.crmTag === "string") customer.crmTag = b.crmTag;
+      if (["Active", "Inactive", "Blocked"].includes(String(b.status)) && b.status !== customer.status) {
+        customer.statusHistory.unshift({
+          previousStatus: customer.status,
+          newStatus: b.status,
+          changedBy: actor.userId,
+          reason: sanitizeText(String(b.statusReason ?? "Status updated by operator")),
+          changedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        customer.status = b.status;
+      }
+      customer.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      try {
+        await commitRecordRevision({
+          req,
+          collection: "erp_customers",
+          docId: customer.customerId,
+          record: customer,
+          actorUserId: actor.userId
+        });
+        await assertRequiredAdminFirestoreWrite(
+          "erp_customers/update",
+          () => syncErpCustomerToFirebase(customer)
+        );
+      } catch (err) {
+        Object.assign(customer, prevCustomerSnap);
+        throw err;
+      }
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "UPDATE_CUSTOMER",
+        newValue: customer.customerId,
+        ipAddress: getIp(req)
       });
-      customer.status = b.status;
-    }
-    customer.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    void syncErpCustomerToFirebase(customer);
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "UPDATE_CUSTOMER",
-      newValue: customer.customerId,
-      ipAddress: getIp(req)
+      return ok(res, erp.sanitizePublicCustomer(customer), "Customer profile updated.");
     });
-    return ok(res, erp.sanitizePublicCustomer(customer), "Customer profile updated.");
-  });
-  app.post("/api/erp/customers/:customerId/verify-mobile", requireAuth, (req, res) => {
+  }));
+  app.post("/api/erp/customers/:customerId/verify-mobile", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
@@ -50894,6 +52285,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         422
       );
     }
+    const prevCustomerSnap = structuredClone(customer);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     if (newMobile && normalizePhone(newMobile) !== normalizePhone(customer.mobile)) {
       customer.contactHistory.unshift({
@@ -50939,7 +52331,22 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       customer.consentHistory = lockedCustomer.consentHistory;
     }
     customer.updatedAt = now;
-    void syncErpCustomerToFirebase(customer);
+    try {
+      await commitRecordRevision({
+        req,
+        collection: "erp_customers",
+        docId: customer.customerId,
+        record: customer,
+        actorUserId: actor.userId
+      });
+      await assertRequiredAdminFirestoreWrite(
+        "erp_customers/verify_mobile",
+        () => syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -50949,8 +52356,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       ipAddress: getIp(req)
     });
     return ok(res, erp.sanitizePublicCustomer(customer), "Customer contact verification recorded.");
-  });
-  app.put("/api/erp/customers/:customerId/consents", requireAuth, (req, res) => {
+  }));
+  app.put("/api/erp/customers/:customerId/consents", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
@@ -50963,7 +52370,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       customer.mobileOtpVerifiedAt = locked.mobileOtpVerifiedAt;
       customer.consents = locked.consents;
       customer.consentHistory = locked.consentHistory;
-      void syncErpCustomerToFirebase(customer);
+      await assertRequiredAdminFirestoreWrite(
+        "erp_customers/consent_lock",
+        () => syncErpCustomerToFirebase(customer)
+      );
       return fail(
         res,
         "Customer OTP verification & all 7 consents are permanently verified and locked. Locked consents cannot be revoked or modified.",
@@ -50974,6 +52384,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!Array.isArray(updates) || updates.length === 0) {
       return fail(res, "Consent updates array is required.", 422);
     }
+    const prevCustomerSnap = structuredClone(customer);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const method = [
       "Digital Signature",
@@ -51023,7 +52434,22 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       customer.verificationStatus = "Consent Verified";
     }
     customer.updatedAt = now;
-    void syncErpCustomerToFirebase(customer);
+    try {
+      await commitRecordRevision({
+        req,
+        collection: "erp_customers",
+        docId: customer.customerId,
+        record: customer,
+        actorUserId: actor.userId
+      });
+      await assertRequiredAdminFirestoreWrite(
+        "erp_customers/consents",
+        () => syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -51033,8 +52459,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       ipAddress: getIp(req)
     });
     return ok(res, erp.sanitizePublicCustomer(customer), "Customer consent preferences saved.");
-  });
-  app.post("/api/erp/customers/:customerId/notes", requireAuth, (req, res) => {
+  }));
+  app.post("/api/erp/customers/:customerId/notes", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
@@ -51043,6 +52469,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!text || String(text).trim().length < 2) {
       return fail(res, "Note text is required.", 422);
     }
+    const prevCustomerSnap = structuredClone(customer);
     customer.notesAndFollowUps.unshift({
       id: customer.notesAndFollowUps.length + 1,
       type: type === "FOLLOW_UP" ? "FOLLOW_UP" : "INTERNAL_NOTE",
@@ -51054,9 +52481,24 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     });
     customer.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    void syncErpCustomerToFirebase(customer);
+    try {
+      await commitRecordRevision({
+        req,
+        collection: "erp_customers",
+        docId: customer.customerId,
+        record: customer,
+        actorUserId: actor.userId
+      });
+      await assertRequiredAdminFirestoreWrite(
+        "erp_customers/notes",
+        () => syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
     return ok(res, erp.sanitizePublicCustomer(customer), "Customer CRM note added.", 201);
-  });
+  }));
   app.get("/api/erp/customers/:customerId/aadhaar", requireAuth, (req, res) => {
     const actor = req.authUser;
     if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "MANAGE")) {
@@ -51080,16 +52522,32 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       aadhaarFormatted: `${plain.slice(0, 4)}-${plain.slice(4, 8)}-${plain.slice(8, 12)}`
     });
   });
-  app.post("/api/erp/customers/:customerId/soft-delete", requireAuth, (req, res) => {
+  app.post("/api/erp/customers/:customerId/soft-delete", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "DELETE");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
+    const prevCustomerSnap = structuredClone(customer);
     customer.isArchived = true;
     customer.deletedAt = (/* @__PURE__ */ new Date()).toISOString();
     customer.deletedBy = actor.userId;
     customer.updatedAt = customer.deletedAt;
-    void syncErpCustomerToFirebase(customer);
+    try {
+      await commitRecordRevision({
+        req,
+        collection: "erp_customers",
+        docId: customer.customerId,
+        record: customer,
+        actorUserId: actor.userId
+      });
+      await assertRequiredAdminFirestoreWrite(
+        "erp_customers/soft_delete",
+        () => syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -51099,20 +52557,36 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       ipAddress: getIp(req)
     });
     return ok(res, { archived: true, customerId: customer.customerId }, "Customer archived (soft deleted).");
-  });
-  app.post("/api/erp/customers/:customerId/restore", requireAuth, (req, res) => {
+  }));
+  app.post("/api/erp/customers/:customerId/restore", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "DELETE");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
+    const prevCustomerSnap = structuredClone(customer);
     customer.isArchived = false;
     customer.deletedAt = null;
     customer.deletedBy = null;
     customer.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    void syncErpCustomerToFirebase(customer);
+    try {
+      await commitRecordRevision({
+        req,
+        collection: "erp_customers",
+        docId: customer.customerId,
+        record: customer,
+        actorUserId: actor.userId
+      });
+      await assertRequiredAdminFirestoreWrite(
+        "erp_customers/restore",
+        () => syncErpCustomerToFirebase(customer)
+      );
+    } catch (err) {
+      Object.assign(customer, prevCustomerSnap);
+      throw err;
+    }
     return ok(res, erp.sanitizePublicCustomer(customer), "Customer restored from archive.");
-  });
-  app.delete("/api/erp/customers/:customerId", requireAuth, (req, res) => {
+  }));
+  app.delete("/api/erp/customers/:customerId", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "DELETE");
     if (!actor) return;
     if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "MANAGE")) {
@@ -51135,10 +52609,23 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       );
     }
     const removed = erp.customers.splice(idx, 1)[0];
+    const prevApps = erp.applications;
+    const prevDocs = erp.documents;
     erp.deletedCustomerIds.add(removed.customerId);
-    void deleteErpCustomerFromFirebaseAdmin(removed.customerId);
     erp.applications = erp.applications.filter((a) => a.customerId !== removed.customerId);
     erp.documents = erp.documents.filter((d) => d.customerId !== removed.customerId);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "erp_customers/delete",
+        () => deleteErpCustomerFromFirebaseAdmin(removed.customerId)
+      );
+    } catch (err) {
+      erp.customers.splice(idx, 0, removed);
+      erp.deletedCustomerIds.delete(removed.customerId);
+      erp.applications = prevApps;
+      erp.documents = prevDocs;
+      throw err;
+    }
     erp.addActivity({
       actorUserId: actor.userId,
       actorRole: actor.role,
@@ -51160,349 +52647,407 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       { deleted: true, customerId: removed.customerId },
       `Customer ${removed.customerId} deleted permanently.`
     );
-  });
+  }));
   app.get("/api/erp/tombstones", requireAuth, (req, res) => {
     const actor = req.authUser;
     const canView = securityStore.hasPermission(actor, "services", "VIEW") || securityStore.hasPermission(actor, "customers", "VIEW");
     if (!canView) return fail(res, "Forbidden.", 403);
     return ok(res, erp.getTombstones());
   });
-  app.post("/api/erp/customers/sync", requireAuth, (req, res) => {
-    const actor = checkPerm(req, res, "customers", "VIEW");
-    if (!actor) return;
-    const rawList = Array.isArray(req.body?.customers) ? req.body.customers.slice(0, 500) : [];
-    const canEditExisting = securityStore.hasPermission(actor, "customers", "EDIT");
-    const skippedTombstonedIds = [];
-    const syncedRecords = [];
-    const allowedSegments = /* @__PURE__ */ new Set(["Regular", "General", "VIP", "Individual", "Corporate", "Government"]);
-    const allowedStatuses = /* @__PURE__ */ new Set(["Active", "Inactive", "Blocked"]);
-    const allowedGenders = /* @__PURE__ */ new Set(["Male", "Female", "Other"]);
-    for (const item of rawList) {
-      if (!item || typeof item !== "object") continue;
-      const raw = item;
-      const customerId = sanitizeText(String(raw.customerId ?? "")).slice(0, 64);
-      if (!/^[A-Za-z0-9_-]{4,64}$/.test(customerId)) continue;
-      const allowUntombstone = raw.allowUntombstone === true && (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "customers", "EDIT"));
-      if (erp.deletedCustomerIds.has(customerId)) {
-        if (allowUntombstone) {
-          erp.deletedCustomerIds.delete(customerId);
-        } else {
-          skippedTombstonedIds.push(customerId);
-          continue;
-        }
-      }
-      const fullName = sanitizeText(String(raw.fullName ?? raw.name ?? "")).slice(0, 120);
-      const mobileCheck = validateCustomerMobileValue(raw.mobile);
-      if (fullName.length < 2 || !mobileCheck.valid) continue;
-      const existing = erp.customers.find((c) => c.customerId === customerId);
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const rawPin = raw.pinCode ? String(raw.pinCode).trim() : "";
-      const safePin = /^\d{6}$/.test(rawPin) ? rawPin : "";
-      const rawPan = raw.panNumber ?? raw.pan ? sanitizeText(String(raw.panNumber ?? raw.pan).toUpperCase()) : "";
-      const safePan = /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan) ? rawPan : void 0;
-      const rawMasked = String(raw.aadhaarMasked ?? raw.aadhaar ?? "").trim();
-      const maskedMatch = /(\d{4})$/.exec(rawMasked.replace(/\D/g, ""));
-      const aadhaarLast4 = maskedMatch ? maskedMatch[1] : void 0;
-      const rawPhotoUrl = String(raw.photoDownloadURL ?? raw.photoUrl ?? "").trim();
-      const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhotoUrl) ? rawPhotoUrl : void 0;
-      const safePhotoPath = raw.photoStoragePath ? sanitizeText(String(raw.photoStoragePath)).slice(0, 300) : void 0;
-      const deletedAt = typeof raw.deletedAt === "string" && raw.deletedAt.trim().length > 0 ? raw.deletedAt.trim() : null;
-      const isArchived = Boolean(raw.isArchived || deletedAt);
-      const segment = allowedSegments.has(String(raw.segment)) ? String(raw.segment) : "Regular";
-      const rawStatusLower = String(raw.status ?? "").trim().toLowerCase();
-      const status = rawStatusLower === "inactive" ? "Inactive" : rawStatusLower === "blocked" ? "Blocked" : "Active";
-      const gender = allowedGenders.has(String(raw.gender)) ? String(raw.gender) : "Male";
-      const rawConsents = Array.isArray(raw.consents) ? raw.consents : [];
-      const consents = DEFAULT_CONSENT_DEFINITIONS.map((def) => {
-        const matched = rawConsents.find(
-          (rc) => rc && typeof rc === "object" && rc.category === def.category
-        );
-        const granted = matched ? Boolean(matched.granted) : true;
-        return {
-          category: def.category,
-          label: def.label,
-          granted,
-          recordedAt: matched?.recordedAt ?? (granted ? now : null),
-          recordedBy: matched?.recordedBy || actor.userId,
-          verificationMethod: [
-            "Digital Signature",
-            "Printed Signed Form",
-            "OTP Confirmed",
-            "OTP Verified + Digital Signature",
-            "Not Set"
-          ].includes(String(matched?.verificationMethod)) ? matched.verificationMethod : granted ? "Digital Signature" : "Not Set",
-          ...matched?.locked ? { locked: true, lockedAt: matched.lockedAt ?? matched.recordedAt ?? now } : {}
-        };
+  app.post("/api/erp/customers/sync", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = req.authUser;
+    const canSyncCustomers = actor.role !== "CUSTOMER" && (securityStore.hasPermission(actor, "customers", "ADD") || securityStore.hasPermission(actor, "customers", "EDIT"));
+    if (!canSyncCustomers) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "UNAUTHORIZED_ACCESS",
+        result: "BLOCKED",
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        summary: `Blocked ${actor.role} ${actor.userId} from syncing customers without ADD/EDIT permission.`
       });
-      const referenceNo = sanitizeText(
-        String(raw.referenceNo || `MCR-${customerId.replace(/^MCC-/, "")}`)
-      ).slice(0, 64);
-      if (!existing) {
-        const village = sanitizeText(String(raw.village ?? "Local Area")).slice(0, 120) || "Local Area";
-        const district = sanitizeText(String(raw.district ?? "Murshidabad")).slice(0, 120) || "Murshidabad";
-        const presentAddress = sanitizeText(String(raw.presentAddress ?? `${village}, ${district}`)).slice(0, 300);
-        const sameAsPresent = raw.sameAsPresent !== false;
-        const permanentAddress = sameAsPresent ? presentAddress : sanitizeText(String(raw.permanentAddress ?? presentAddress)).slice(0, 300);
-        const waCheck = raw.whatsapp ? validateCustomerMobileValue(raw.whatsapp) : null;
-        const rawCrmTag = sanitizeText(String(raw.crmTag || (segment === "VIP" ? "VIP" : "New")));
-        const crmTag = [
-          "New",
-          "Regular",
-          "VIP",
-          "Active",
-          "Inactive",
-          "Follow-up Required",
-          "Pending Payment",
-          "Service Completed"
-        ].includes(rawCrmTag) ? rawCrmTag : segment === "VIP" ? "VIP" : "New";
-        const rawVerificationStatus = sanitizeText(
-          String(raw.verificationStatus || "Consent Verified")
-        );
-        const mappedVerificationStatus = rawVerificationStatus === "OTP Verified" ? "Fully Verified" : rawVerificationStatus;
-        const verificationStatus = [
-          "Unverified",
-          "Mobile Verified",
-          "Consent Verified",
-          "Fully Verified",
-          "Verification Expired",
-          "Re-verification Required"
-        ].includes(mappedVerificationStatus) ? mappedVerificationStatus : "Consent Verified";
-        const baseRestoredCustomer = {
-          id: erp.nextNumericId("customer"),
-          customerId,
-          referenceNo,
-          fullName,
-          fatherOrHusbandName: sanitizeText(String(raw.fatherOrHusbandName ?? "")).slice(0, 120),
-          dob: sanitizeText(String(raw.dob ?? "")).slice(0, 32),
-          gender,
-          mobile: mobileCheck.normalized,
-          whatsapp: waCheck?.valid ? waCheck.normalized : mobileCheck.normalized,
-          email: sanitizeText(String(raw.email ?? "")).slice(0, 160),
-          aadhaarLast4,
-          panNumber: safePan,
-          voterId: raw.voterId ? sanitizeText(String(raw.voterId).toUpperCase()).slice(0, 32) : void 0,
-          village,
-          postOffice: sanitizeText(String(raw.postOffice ?? "")).slice(0, 120),
-          policeStation: sanitizeText(String(raw.policeStation ?? "")).slice(0, 120),
-          district,
-          pinCode: safePin,
-          presentAddress,
-          permanentAddress,
-          sameAsPresent,
-          photoStoragePath: safePhotoPath,
-          photoDownloadURL: safePhotoUrl,
-          photoUrl: safePhotoUrl,
-          photoNicVerified: typeof raw.photoNicVerified === "boolean" ? raw.photoNicVerified : Boolean(safePhotoUrl),
-          photoNicVerifiedAt: typeof raw.photoNicVerifiedAt === "string" && raw.photoNicVerifiedAt.trim() ? raw.photoNicVerifiedAt.trim() : safePhotoUrl ? typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now : null,
-          photoNicVerifiedBy: typeof raw.photoNicVerifiedBy === "string" && raw.photoNicVerifiedBy.trim() ? raw.photoNicVerifiedBy.trim() : safePhotoUrl ? sanitizeText(String(raw.createdBy || actor.userId)).slice(0, 64) : null,
-          mergedIntoCustomerId: typeof raw.mergedIntoCustomerId === "string" && raw.mergedIntoCustomerId.trim() ? raw.mergedIntoCustomerId.trim() : null,
-          mergedAt: typeof raw.mergedAt === "string" && raw.mergedAt.trim() ? raw.mergedAt.trim() : null,
-          mergedFromCustomerIds: Array.isArray(raw.mergedFromCustomerIds) ? raw.mergedFromCustomerIds.map((x) => String(x)).filter(Boolean) : [],
-          segment,
-          crmTag,
-          status,
-          verificationStatus,
-          mobileOtpVerifiedAt: typeof raw.mobileOtpVerifiedAt === "string" && raw.mobileOtpVerifiedAt.trim().length > 0 ? raw.mobileOtpVerifiedAt : null,
-          consents,
-          consentHistory: Array.isArray(raw.consentHistory) ? raw.consentHistory.slice(0, 100) : [],
-          contactHistory: Array.isArray(raw.contactHistory) ? raw.contactHistory.slice(0, 50) : [],
-          notesAndFollowUps: Array.isArray(raw.notesAndFollowUps) ? raw.notesAndFollowUps.slice(0, 100) : [],
-          statusHistory: Array.isArray(raw.statusHistory) ? raw.statusHistory.slice(0, 50) : [],
-          isArchived,
-          deletedAt,
-          deletedBy: typeof raw.deletedBy === "string" ? raw.deletedBy : null,
-          createdBy: sanitizeText(String(raw.createdBy || actor.userId)).slice(0, 64),
-          createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : now,
-          updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now
-        };
-        const restoredCustomer = isCustomerOtpConsentLocked(baseRestoredCustomer) ? applyPermanentOtpConsentLockToCustomer(baseRestoredCustomer, {
-          actorUserId: baseRestoredCustomer.createdBy
-        }) : baseRestoredCustomer;
-        erp.customers.unshift(restoredCustomer);
-        erp.seedCustomerSequenceFromId(customerId);
-        syncedRecords.push(restoredCustomer);
-        void syncErpCustomerToFirebase(restoredCustomer);
-      } else if (canEditExisting) {
-        const incomingTime = Date.parse(String(raw.updatedAt || raw.createdAt || "")) || 0;
-        const existingTime = Date.parse(existing.updatedAt || existing.createdAt || "") || 0;
-        const existingLocked = isCustomerOtpConsentLocked(existing);
-        const incomingLocked = isCustomerOtpConsentLocked({
-          verificationStatus: String(raw.verificationStatus || ""),
-          mobileOtpVerifiedAt: typeof raw.mobileOtpVerifiedAt === "string" ? raw.mobileOtpVerifiedAt : null,
-          consents
-        });
-        let changed = false;
-        if (incomingTime > existingTime) {
-          existing.fullName = fullName;
-          existing.referenceNo = existing.referenceNo || referenceNo;
-          if (safePhotoPath && !existing.photoStoragePath) existing.photoStoragePath = safePhotoPath;
-          if (safePhotoUrl && !existing.photoDownloadURL) {
-            existing.photoDownloadURL = safePhotoUrl;
-            existing.photoUrl = safePhotoUrl;
+      return fail(res, "Forbidden: customers.ADD or customers.EDIT permission required to sync customers.", 403);
+    }
+    return withOperationLock("erp:customers:sync", async () => {
+      const rawList = Array.isArray(req.body?.customers) ? req.body.customers.slice(0, 500) : [];
+      const canEditExisting = securityStore.hasPermission(actor, "customers", "EDIT");
+      const prevCustomersSnap = structuredClone(erp.customers);
+      const prevDeletedIds = new Set(erp.deletedCustomerIds);
+      const skippedTombstonedIds = [];
+      const syncedRecords = [];
+      const allowedSegments = /* @__PURE__ */ new Set(["Regular", "General", "VIP", "Individual", "Corporate", "Government"]);
+      const allowedStatuses = /* @__PURE__ */ new Set(["Active", "Inactive", "Blocked"]);
+      const allowedGenders = /* @__PURE__ */ new Set(["Male", "Female", "Other"]);
+      for (const item of rawList) {
+        if (!item || typeof item !== "object") continue;
+        const raw = item;
+        const customerId = sanitizeText(String(raw.customerId ?? "")).slice(0, 64);
+        if (!/^[A-Za-z0-9_-]{4,64}$/.test(customerId)) continue;
+        const allowUntombstone = raw.allowUntombstone === true && (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "customers", "EDIT"));
+        if (erp.deletedCustomerIds.has(customerId)) {
+          if (allowUntombstone) {
+            erp.deletedCustomerIds.delete(customerId);
+          } else {
+            skippedTombstonedIds.push(customerId);
+            continue;
           }
-          existing.segment = segment;
-          existing.status = status;
-          existing.isArchived = isArchived;
-          existing.deletedAt = deletedAt;
-          existing.updatedAt = String(raw.updatedAt);
-          if (!existingLocked && !incomingLocked && rawConsents.length > 0) {
-            existing.consents = consents;
-            const privacyOk = existing.consents.find((c) => c.category === "DATA_PRIVACY_CONSENT")?.granted;
-            existing.verificationStatus = privacyOk ? "Consent Verified" : "Unverified";
-          }
-          changed = true;
         }
-        if (existingLocked || incomingLocked) {
-          const verifiedAt = existing.mobileOtpVerifiedAt || (typeof raw.mobileOtpVerifiedAt === "string" && raw.mobileOtpVerifiedAt.trim().length > 0 ? raw.mobileOtpVerifiedAt : void 0) || now;
-          const lockedCustomer = applyPermanentOtpConsentLockToCustomer(
-            {
-              ...existing,
-              mobileOtpVerifiedAt: verifiedAt,
-              consents: incomingLocked && !existingLocked ? consents : existing.consents,
-              consentHistory: Array.isArray(raw.consentHistory) && raw.consentHistory.length > existing.consentHistory.length ? raw.consentHistory.slice(0, 100) : existing.consentHistory,
-              contactHistory: Array.isArray(raw.contactHistory) && raw.contactHistory.length > existing.contactHistory.length ? raw.contactHistory.slice(0, 50) : existing.contactHistory
-            },
-            { actorUserId: actor.userId, verifiedAt }
+        const fullName = sanitizeText(String(raw.fullName ?? raw.name ?? "")).slice(0, 120);
+        const mobileCheck = validateCustomerMobileValue(raw.mobile);
+        if (fullName.length < 2 || !mobileCheck.valid) continue;
+        const existing = erp.customers.find((c) => c.customerId === customerId);
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        const rawPin = raw.pinCode ? String(raw.pinCode).trim() : "";
+        const safePin = /^\d{6}$/.test(rawPin) ? rawPin : "";
+        const rawPan = raw.panNumber ?? raw.pan ? sanitizeText(String(raw.panNumber ?? raw.pan).toUpperCase()) : "";
+        const safePan = /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(rawPan) ? rawPan : void 0;
+        const rawMasked = String(raw.aadhaarMasked ?? raw.aadhaar ?? "").trim();
+        const maskedMatch = /(\d{4})$/.exec(rawMasked.replace(/\D/g, ""));
+        const aadhaarLast4 = maskedMatch ? maskedMatch[1] : void 0;
+        const rawPhotoUrl = String(raw.photoDownloadURL ?? raw.photoUrl ?? "").trim();
+        const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhotoUrl) ? rawPhotoUrl : void 0;
+        const safePhotoPath = raw.photoStoragePath ? sanitizeText(String(raw.photoStoragePath)).slice(0, 300) : void 0;
+        const deletedAt = typeof raw.deletedAt === "string" && raw.deletedAt.trim().length > 0 ? raw.deletedAt.trim() : null;
+        const isArchived = Boolean(raw.isArchived || deletedAt);
+        const segment = allowedSegments.has(String(raw.segment)) ? String(raw.segment) : "Regular";
+        const rawStatusLower = String(raw.status ?? "").trim().toLowerCase();
+        const status = rawStatusLower === "inactive" ? "Inactive" : rawStatusLower === "blocked" ? "Blocked" : "Active";
+        const gender = allowedGenders.has(String(raw.gender)) ? String(raw.gender) : "Male";
+        const rawConsents = Array.isArray(raw.consents) ? raw.consents : [];
+        const consents = DEFAULT_CONSENT_DEFINITIONS.map((def) => {
+          const matched = rawConsents.find(
+            (rc) => rc && typeof rc === "object" && rc.category === def.category
           );
-          existing.mobileOtpVerifiedAt = lockedCustomer.mobileOtpVerifiedAt;
-          existing.verificationStatus = lockedCustomer.verificationStatus;
-          existing.consents = lockedCustomer.consents;
-          existing.consentHistory = lockedCustomer.consentHistory;
-          existing.contactHistory = lockedCustomer.contactHistory;
-          changed = true;
-        }
-        if (changed) {
-          syncedRecords.push(existing);
-          void syncErpCustomerToFirebase(existing);
+          const granted = matched ? Boolean(matched.granted) : true;
+          return {
+            category: def.category,
+            label: def.label,
+            granted,
+            recordedAt: matched?.recordedAt ?? (granted ? now : null),
+            recordedBy: matched?.recordedBy || actor.userId,
+            verificationMethod: [
+              "Digital Signature",
+              "Printed Signed Form",
+              "OTP Confirmed",
+              "OTP Verified + Digital Signature",
+              "Not Set"
+            ].includes(String(matched?.verificationMethod)) ? matched.verificationMethod : granted ? "Digital Signature" : "Not Set",
+            ...matched?.locked ? { locked: true, lockedAt: matched.lockedAt ?? matched.recordedAt ?? now } : {}
+          };
+        });
+        const referenceNo = sanitizeText(
+          String(raw.referenceNo || `MCR-${customerId.replace(/^MCC-/, "")}`)
+        ).slice(0, 64);
+        if (!existing) {
+          const village = sanitizeText(String(raw.village ?? "Local Area")).slice(0, 120) || "Local Area";
+          const district = sanitizeText(String(raw.district ?? "Murshidabad")).slice(0, 120) || "Murshidabad";
+          const presentAddress = sanitizeText(String(raw.presentAddress ?? `${village}, ${district}`)).slice(0, 300);
+          const sameAsPresent = raw.sameAsPresent !== false;
+          const permanentAddress = sameAsPresent ? presentAddress : sanitizeText(String(raw.permanentAddress ?? presentAddress)).slice(0, 300);
+          const waCheck = raw.whatsapp ? validateCustomerMobileValue(raw.whatsapp) : null;
+          const rawCrmTag = sanitizeText(String(raw.crmTag || (segment === "VIP" ? "VIP" : "New")));
+          const crmTag = [
+            "New",
+            "Regular",
+            "VIP",
+            "Active",
+            "Inactive",
+            "Follow-up Required",
+            "Pending Payment",
+            "Service Completed"
+          ].includes(rawCrmTag) ? rawCrmTag : segment === "VIP" ? "VIP" : "New";
+          const rawVerificationStatus = sanitizeText(
+            String(raw.verificationStatus || "Consent Verified")
+          );
+          const mappedVerificationStatus = rawVerificationStatus === "OTP Verified" ? "Fully Verified" : rawVerificationStatus;
+          const verificationStatus = [
+            "Unverified",
+            "Mobile Verified",
+            "Consent Verified",
+            "Fully Verified",
+            "Verification Expired",
+            "Re-verification Required"
+          ].includes(mappedVerificationStatus) ? mappedVerificationStatus : "Consent Verified";
+          const baseRestoredCustomer = {
+            id: erp.nextNumericId("customer"),
+            customerId,
+            referenceNo,
+            fullName,
+            fatherOrHusbandName: sanitizeText(String(raw.fatherOrHusbandName ?? "")).slice(0, 120),
+            dob: sanitizeText(String(raw.dob ?? "")).slice(0, 32),
+            gender,
+            mobile: mobileCheck.normalized,
+            whatsapp: waCheck?.valid ? waCheck.normalized : mobileCheck.normalized,
+            email: sanitizeText(String(raw.email ?? "")).slice(0, 160),
+            aadhaarLast4,
+            panNumber: safePan,
+            voterId: raw.voterId ? sanitizeText(String(raw.voterId).toUpperCase()).slice(0, 32) : void 0,
+            village,
+            postOffice: sanitizeText(String(raw.postOffice ?? "")).slice(0, 120),
+            policeStation: sanitizeText(String(raw.policeStation ?? "")).slice(0, 120),
+            district,
+            pinCode: safePin,
+            presentAddress,
+            permanentAddress,
+            sameAsPresent,
+            photoStoragePath: safePhotoPath,
+            photoDownloadURL: safePhotoUrl,
+            photoUrl: safePhotoUrl,
+            photoNicVerified: typeof raw.photoNicVerified === "boolean" ? raw.photoNicVerified : Boolean(safePhotoUrl),
+            photoNicVerifiedAt: typeof raw.photoNicVerifiedAt === "string" && raw.photoNicVerifiedAt.trim() ? raw.photoNicVerifiedAt.trim() : safePhotoUrl ? typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now : null,
+            photoNicVerifiedBy: typeof raw.photoNicVerifiedBy === "string" && raw.photoNicVerifiedBy.trim() ? raw.photoNicVerifiedBy.trim() : safePhotoUrl ? sanitizeText(String(raw.createdBy || actor.userId)).slice(0, 64) : null,
+            mergedIntoCustomerId: typeof raw.mergedIntoCustomerId === "string" && raw.mergedIntoCustomerId.trim() ? raw.mergedIntoCustomerId.trim() : null,
+            mergedAt: typeof raw.mergedAt === "string" && raw.mergedAt.trim() ? raw.mergedAt.trim() : null,
+            mergedFromCustomerIds: Array.isArray(raw.mergedFromCustomerIds) ? raw.mergedFromCustomerIds.map((x) => String(x)).filter(Boolean) : [],
+            segment,
+            crmTag,
+            status,
+            verificationStatus,
+            mobileOtpVerifiedAt: typeof raw.mobileOtpVerifiedAt === "string" && raw.mobileOtpVerifiedAt.trim().length > 0 ? raw.mobileOtpVerifiedAt : null,
+            consents,
+            consentHistory: Array.isArray(raw.consentHistory) ? raw.consentHistory.slice(0, 100) : [],
+            contactHistory: Array.isArray(raw.contactHistory) ? raw.contactHistory.slice(0, 50) : [],
+            notesAndFollowUps: Array.isArray(raw.notesAndFollowUps) ? raw.notesAndFollowUps.slice(0, 100) : [],
+            statusHistory: Array.isArray(raw.statusHistory) ? raw.statusHistory.slice(0, 50) : [],
+            isArchived,
+            deletedAt,
+            deletedBy: typeof raw.deletedBy === "string" ? raw.deletedBy : null,
+            createdBy: sanitizeText(String(raw.createdBy || actor.userId)).slice(0, 64),
+            createdAt: typeof raw.createdAt === "string" && raw.createdAt ? raw.createdAt : now,
+            updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : now
+          };
+          const restoredCustomer = isCustomerOtpConsentLocked(baseRestoredCustomer) ? applyPermanentOtpConsentLockToCustomer(baseRestoredCustomer, {
+            actorUserId: baseRestoredCustomer.createdBy
+          }) : baseRestoredCustomer;
+          erp.customers.unshift(restoredCustomer);
+          erp.seedCustomerSequenceFromId(customerId);
+          syncedRecords.push(restoredCustomer);
+        } else if (canEditExisting) {
+          const incomingTime = Date.parse(String(raw.updatedAt || raw.createdAt || "")) || 0;
+          const existingTime = Date.parse(existing.updatedAt || existing.createdAt || "") || 0;
+          const existingLocked = isCustomerOtpConsentLocked(existing);
+          const incomingLocked = isCustomerOtpConsentLocked({
+            verificationStatus: String(raw.verificationStatus || ""),
+            mobileOtpVerifiedAt: typeof raw.mobileOtpVerifiedAt === "string" ? raw.mobileOtpVerifiedAt : null,
+            consents
+          });
+          let changed = false;
+          if (incomingTime > existingTime) {
+            existing.fullName = fullName;
+            existing.referenceNo = existing.referenceNo || referenceNo;
+            if (safePhotoPath && !existing.photoStoragePath) existing.photoStoragePath = safePhotoPath;
+            if (safePhotoUrl && !existing.photoDownloadURL) {
+              existing.photoDownloadURL = safePhotoUrl;
+              existing.photoUrl = safePhotoUrl;
+            }
+            existing.segment = segment;
+            existing.status = status;
+            existing.isArchived = isArchived;
+            existing.deletedAt = deletedAt;
+            existing.updatedAt = String(raw.updatedAt);
+            if (!existingLocked && !incomingLocked && rawConsents.length > 0) {
+              existing.consents = consents;
+              const privacyOk = existing.consents.find((c) => c.category === "DATA_PRIVACY_CONSENT")?.granted;
+              existing.verificationStatus = privacyOk ? "Consent Verified" : "Unverified";
+            }
+            changed = true;
+          }
+          if (existingLocked || incomingLocked) {
+            const verifiedAt = existing.mobileOtpVerifiedAt || (typeof raw.mobileOtpVerifiedAt === "string" && raw.mobileOtpVerifiedAt.trim().length > 0 ? raw.mobileOtpVerifiedAt : void 0) || now;
+            const lockedCustomer = applyPermanentOtpConsentLockToCustomer(
+              {
+                ...existing,
+                mobileOtpVerifiedAt: verifiedAt,
+                consents: incomingLocked && !existingLocked ? consents : existing.consents,
+                consentHistory: Array.isArray(raw.consentHistory) && raw.consentHistory.length > existing.consentHistory.length ? raw.consentHistory.slice(0, 100) : existing.consentHistory,
+                contactHistory: Array.isArray(raw.contactHistory) && raw.contactHistory.length > existing.contactHistory.length ? raw.contactHistory.slice(0, 50) : existing.contactHistory
+              },
+              { actorUserId: actor.userId, verifiedAt }
+            );
+            existing.mobileOtpVerifiedAt = lockedCustomer.mobileOtpVerifiedAt;
+            existing.verificationStatus = lockedCustomer.verificationStatus;
+            existing.consents = lockedCustomer.consents;
+            existing.consentHistory = lockedCustomer.consentHistory;
+            existing.contactHistory = lockedCustomer.contactHistory;
+            changed = true;
+          }
+          if (changed) {
+            syncedRecords.push(existing);
+          }
         }
       }
-    }
-    if (syncedRecords.length > 0) {
-      erp.customers.sort((a, b) => {
-        const aTime = Date.parse(a.createdAt || "") || 0;
-        const bTime = Date.parse(b.createdAt || "") || 0;
-        if (bTime !== aTime) return bTime - aTime;
-        return (b.id || 0) - (a.id || 0);
-      });
-    }
-    return ok(
-      res,
-      {
-        syncedCount: syncedRecords.length,
-        skippedTombstonedIds,
-        customers: syncedRecords.map((c) => erp.sanitizePublicCustomer(c))
-      },
-      `Synchronized ${syncedRecords.length} customer record(s).`
-    );
-  });
-  app.post("/api/erp/customers/recover-verified", requireAuth, (req, res) => {
+      try {
+        for (const rec of syncedRecords) {
+          await commitRecordRevision({
+            req,
+            collection: "erp_customers",
+            docId: rec.customerId,
+            record: rec,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await assertRequiredAdminFirestoreWrite(
+            "erp_customers/sync",
+            () => syncErpCustomerToFirebase(rec)
+          );
+        }
+      } catch (err) {
+        erp.customers = prevCustomersSnap;
+        erp.deletedCustomerIds = prevDeletedIds;
+        throw err;
+      }
+      if (syncedRecords.length > 0) {
+        erp.customers.sort((a, b) => {
+          const aTime = Date.parse(a.createdAt || "") || 0;
+          const bTime = Date.parse(b.createdAt || "") || 0;
+          if (bTime !== aTime) return bTime - aTime;
+          return (b.id || 0) - (a.id || 0);
+        });
+      }
+      return ok(
+        res,
+        {
+          syncedCount: syncedRecords.length,
+          skippedTombstonedIds,
+          customers: syncedRecords.map((c) => erp.sanitizePublicCustomer(c))
+        },
+        `Synchronized ${syncedRecords.length} customer record(s).`
+      );
+    });
+  }));
+  app.post("/api/erp/customers/recover-verified", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "VIEW");
     if (!actor) return;
     if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "EDIT")) {
       return fail(res, "Forbidden: Missing customers.EDIT permission to recover verified customer records.", 403);
     }
-    const requestedIds = Array.isArray(req.body?.customerIds) ? req.body.customerIds.map((id) => sanitizeText(String(id ?? "")).slice(0, 64)).filter((id) => /^[A-Za-z0-9_-]{4,64}$/.test(id)) : [];
-    let untombstonedCount = 0;
-    for (const cid of requestedIds) {
-      if (erp.deletedCustomerIds.delete(cid)) {
-        untombstonedCount += 1;
+    return withOperationLock("erp:customers:recover-verified", async () => {
+      const requestedIds = Array.isArray(req.body?.customerIds) ? req.body.customerIds.map((id) => sanitizeText(String(id ?? "")).slice(0, 64)).filter((id) => /^[A-Za-z0-9_-]{4,64}$/.test(id)) : [];
+      const prevCustomersSnap = structuredClone(erp.customers);
+      const prevDeletedIds = new Set(erp.deletedCustomerIds);
+      const touchedCustomers = [];
+      let untombstonedCount = 0;
+      for (const cid of requestedIds) {
+        if (erp.deletedCustomerIds.delete(cid)) {
+          untombstonedCount += 1;
+        }
       }
-    }
-    let unarchivedCount = 0;
-    for (const c of erp.customers) {
-      const isVerified = Boolean(c.mobileOtpVerifiedAt) || c.verificationStatus === "Fully Verified" || c.verificationStatus === "Consent Verified" || c.photoNicVerified === true;
-      if (isVerified && (c.isArchived || c.deletedAt) && requestedIds.includes(c.customerId)) {
-        c.isArchived = false;
-        c.deletedAt = null;
-        c.deletedBy = null;
-        c.status = c.status === "Blocked" ? "Blocked" : "Active";
-        c.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        unarchivedCount += 1;
-        void syncErpCustomerToFirebase(c);
+      let unarchivedCount = 0;
+      for (const c of erp.customers) {
+        const isVerified = Boolean(c.mobileOtpVerifiedAt) || c.verificationStatus === "Fully Verified" || c.verificationStatus === "Consent Verified" || c.photoNicVerified === true;
+        if (isVerified && (c.isArchived || c.deletedAt) && requestedIds.includes(c.customerId)) {
+          c.isArchived = false;
+          c.deletedAt = null;
+          c.deletedBy = null;
+          c.status = c.status === "Blocked" ? "Blocked" : "Active";
+          c.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          unarchivedCount += 1;
+          touchedCustomers.push(c);
+        }
       }
-    }
-    let reconstructedFromAppsCount = 0;
-    const knownIds = new Set(erp.customers.map((c) => c.customerId));
-    for (const appItem of erp.applications) {
-      if (appItem.archivedAt || !appItem.customerId || knownIds.has(appItem.customerId)) continue;
-      const snap = appItem.customerSnapshot;
-      if (!snap?.fullName || !snap?.mobile) continue;
-      const mobileCheck = validateCustomerMobileValue(snap.mobile);
-      if (!mobileCheck.valid) continue;
-      erp.deletedCustomerIds.delete(appItem.customerId);
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const restored = {
-        id: erp.nextNumericId("customer"),
-        customerId: appItem.customerId,
-        referenceNo: `MCR-${appItem.customerId.replace(/^MCC-/, "")}`,
-        fullName: sanitizeText(snap.fullName).slice(0, 120),
-        fatherOrHusbandName: sanitizeText(snap.fatherOrHusbandName || "").slice(0, 120),
-        dob: sanitizeText(snap.dob || "").slice(0, 32),
-        gender: snap.gender === "Female" || snap.gender === "Other" ? snap.gender : "Male",
-        mobile: mobileCheck.normalized,
-        whatsapp: mobileCheck.normalized,
-        email: "",
-        village: sanitizeText(snap.village || "Local Area").slice(0, 120) || "Local Area",
-        postOffice: "",
-        policeStation: "",
-        district: "Murshidabad",
-        pinCode: "",
-        presentAddress: sanitizeText(snap.presentAddress || snap.village || "").slice(0, 300),
-        permanentAddress: sanitizeText(snap.presentAddress || snap.village || "").slice(0, 300),
-        sameAsPresent: true,
-        segment: "Regular",
-        crmTag: "Active",
-        status: "Active",
-        verificationStatus: "Consent Verified",
-        mobileOtpVerifiedAt: null,
-        consents: DEFAULT_CONSENT_DEFINITIONS.map((def) => ({
-          category: def.category,
-          label: def.label,
-          granted: true,
-          recordedAt: appItem.createdAt || now,
-          recordedBy: actor.userId,
-          verificationMethod: "Digital Signature"
-        })),
-        consentHistory: [],
-        contactHistory: [],
-        notesAndFollowUps: [],
-        statusHistory: [],
-        isArchived: false,
-        deletedAt: null,
-        deletedBy: null,
-        createdBy: appItem.createdBy || actor.userId,
-        createdAt: appItem.createdAt || now,
-        updatedAt: now
-      };
-      erp.customers.unshift(restored);
-      erp.seedCustomerSequenceFromId(restored.customerId);
-      knownIds.add(restored.customerId);
-      reconstructedFromAppsCount += 1;
-      void syncErpCustomerToFirebase(restored);
-    }
-    if (untombstonedCount > 0 || unarchivedCount > 0 || reconstructedFromAppsCount > 0) {
-      erp.addActivity({
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-        action: "RECOVER_VERIFIED_CUSTOMERS",
-        newValue: `untombstoned=${untombstonedCount}, unarchived=${unarchivedCount}, reconstructed=${reconstructedFromAppsCount}`,
-        reason: "Authorized verified customer recovery",
-        ipAddress: getIp(req)
-      });
-    }
-    return ok(
-      res,
-      {
-        untombstonedCount,
-        unarchivedCount,
-        reconstructedFromAppsCount,
-        totalCustomers: erp.customers.filter((c) => !c.isArchived && !c.deletedAt).length,
-        customers: erp.customers.filter((c) => !c.isArchived && !c.deletedAt).map((c) => erp.sanitizePublicCustomer(c))
-      },
-      "Verified customer recovery completed."
-    );
-  });
-  app.post("/api/erp/customers/merge", requireAuth, (req, res) => {
+      let reconstructedFromAppsCount = 0;
+      const knownIds = new Set(erp.customers.map((c) => c.customerId));
+      for (const appItem of erp.applications) {
+        if (appItem.archivedAt || !appItem.customerId || knownIds.has(appItem.customerId)) continue;
+        const snap = appItem.customerSnapshot;
+        if (!snap?.fullName || !snap?.mobile) continue;
+        const mobileCheck = validateCustomerMobileValue(snap.mobile);
+        if (!mobileCheck.valid) continue;
+        erp.deletedCustomerIds.delete(appItem.customerId);
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        const restored = {
+          id: erp.nextNumericId("customer"),
+          customerId: appItem.customerId,
+          referenceNo: `MCR-${appItem.customerId.replace(/^MCC-/, "")}`,
+          fullName: sanitizeText(snap.fullName).slice(0, 120),
+          fatherOrHusbandName: sanitizeText(snap.fatherOrHusbandName || "").slice(0, 120),
+          dob: sanitizeText(snap.dob || "").slice(0, 32),
+          gender: snap.gender === "Female" || snap.gender === "Other" ? snap.gender : "Male",
+          mobile: mobileCheck.normalized,
+          whatsapp: mobileCheck.normalized,
+          email: "",
+          village: sanitizeText(snap.village || "Local Area").slice(0, 120) || "Local Area",
+          postOffice: "",
+          policeStation: "",
+          district: "Murshidabad",
+          pinCode: "",
+          presentAddress: sanitizeText(snap.presentAddress || snap.village || "").slice(0, 300),
+          permanentAddress: sanitizeText(snap.presentAddress || snap.village || "").slice(0, 300),
+          sameAsPresent: true,
+          segment: "Regular",
+          crmTag: "Active",
+          status: "Active",
+          verificationStatus: "Consent Verified",
+          mobileOtpVerifiedAt: null,
+          consents: DEFAULT_CONSENT_DEFINITIONS.map((def) => ({
+            category: def.category,
+            label: def.label,
+            granted: true,
+            recordedAt: appItem.createdAt || now,
+            recordedBy: actor.userId,
+            verificationMethod: "Digital Signature"
+          })),
+          consentHistory: [],
+          contactHistory: [],
+          notesAndFollowUps: [],
+          statusHistory: [],
+          isArchived: false,
+          deletedAt: null,
+          deletedBy: null,
+          createdBy: appItem.createdBy || actor.userId,
+          createdAt: appItem.createdAt || now,
+          updatedAt: now
+        };
+        erp.customers.unshift(restored);
+        erp.seedCustomerSequenceFromId(restored.customerId);
+        knownIds.add(restored.customerId);
+        reconstructedFromAppsCount += 1;
+        touchedCustomers.push(restored);
+      }
+      try {
+        for (const rec of touchedCustomers) {
+          await commitRecordRevision({
+            req,
+            collection: "erp_customers",
+            docId: rec.customerId,
+            record: rec,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await assertRequiredAdminFirestoreWrite(
+            "erp_customers/recover_verified",
+            () => syncErpCustomerToFirebase(rec)
+          );
+        }
+      } catch (err) {
+        erp.customers = prevCustomersSnap;
+        erp.deletedCustomerIds = prevDeletedIds;
+        throw err;
+      }
+      if (untombstonedCount > 0 || unarchivedCount > 0 || reconstructedFromAppsCount > 0) {
+        erp.addActivity({
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "RECOVER_VERIFIED_CUSTOMERS",
+          newValue: `untombstoned=${untombstonedCount}, unarchived=${unarchivedCount}, reconstructed=${reconstructedFromAppsCount}`,
+          reason: "Authorized verified customer recovery",
+          ipAddress: getIp(req)
+        });
+      }
+      return ok(
+        res,
+        {
+          untombstonedCount,
+          unarchivedCount,
+          reconstructedFromAppsCount,
+          totalCustomers: erp.customers.filter((c) => !c.isArchived && !c.deletedAt).length,
+          customers: erp.customers.filter((c) => !c.isArchived && !c.deletedAt).map((c) => erp.sanitizePublicCustomer(c))
+        },
+        "Verified customer recovery completed."
+      );
+    });
+  }));
+  app.post("/api/erp/customers/merge", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
     const {
@@ -51523,164 +53068,218 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         422
       );
     }
-    const primary = erp.customers.find(
-      (c) => c.customerId === primaryCustomerId && !c.deletedAt && !c.isArchived
-    );
-    if (!primary) {
-      return fail(res, "Primary registered customer must exist and not be archived.", 404);
-    }
-    const duplicates = uniqueDupIds.map((id) => erp.customers.find((c) => c.customerId === id && !c.deletedAt && !c.isArchived)).filter((c) => Boolean(c));
-    if (duplicates.length !== uniqueDupIds.length) {
-      return fail(res, "All selected duplicate customers must exist and not be archived.", 404);
-    }
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    if (resolvedFields && typeof resolvedFields === "object") {
-      const rf = resolvedFields;
-      if (typeof rf.fullName === "string" && rf.fullName.trim().length >= 2) {
-        primary.fullName = sanitizeText(rf.fullName);
-      }
-      if (typeof rf.mobile === "string" && rf.mobile.trim()) {
-        const mobCheck = validateCustomerMobileValue(rf.mobile.trim());
-        if (mobCheck.valid) primary.mobile = mobCheck.normalized;
-      }
-      if (typeof rf.whatsapp === "string" && rf.whatsapp.trim()) {
-        const waCheck = validateCustomerMobileValue(rf.whatsapp.trim());
-        if (waCheck.valid) primary.whatsapp = waCheck.normalized;
-      }
-      if (typeof rf.village === "string" && rf.village.trim()) {
-        primary.village = sanitizeText(rf.village);
-      }
-      if (typeof rf.presentAddress === "string" && rf.presentAddress.trim()) {
-        primary.presentAddress = sanitizeText(rf.presentAddress);
-        if (primary.sameAsPresent) primary.permanentAddress = primary.presentAddress;
-      }
-      if (typeof rf.pinCode === "string" && /^\d{6}$/.test(rf.pinCode.trim())) {
-        primary.pinCode = rf.pinCode.trim();
-      }
-      if (typeof rf.district === "string" && rf.district.trim()) {
-        primary.district = sanitizeText(rf.district);
-      }
-      if (["Regular", "General", "VIP", "Individual", "Corporate", "Government"].includes(
-        String(rf.segment)
-      )) {
-        primary.segment = rf.segment;
-      }
-      if (typeof rf.photoDownloadURL === "string" && isSafeRemoteHttpsUrl(rf.photoDownloadURL.trim())) {
-        primary.photoDownloadURL = rf.photoDownloadURL.trim();
-        primary.photoUrl = rf.photoDownloadURL.trim();
-      }
-      if (typeof rf.photoStoragePath === "string" && rf.photoStoragePath.trim()) {
-        primary.photoStoragePath = sanitizeText(rf.photoStoragePath.trim()).slice(0, 300);
-      }
-    }
-    for (const dup of duplicates) {
-      if (!primary.photoDownloadURL && dup.photoDownloadURL) {
-        primary.photoDownloadURL = dup.photoDownloadURL;
-        primary.photoUrl = dup.photoUrl || dup.photoDownloadURL;
-        primary.photoStoragePath = primary.photoStoragePath || dup.photoStoragePath;
-      }
-      if (dup.photoNicVerified && !primary.photoNicVerified) {
-        primary.photoNicVerified = true;
-        primary.photoNicVerifiedAt = dup.photoNicVerifiedAt || now;
-        primary.photoNicVerifiedBy = dup.photoNicVerifiedBy || actor.userId;
-      }
-    }
-    let movedApps = 0;
-    let movedPayments = 0;
-    let movedCscOrders = 0;
-    let movedPvcOrders = 0;
-    let movedGrievances = 0;
-    for (const duplicate of duplicates) {
-      for (const a of erp.applications) {
-        if (a.customerId === duplicate.customerId) {
-          a.customerId = primary.customerId;
-          a.customerSnapshot.customerId = primary.customerId;
-          a.customerSnapshot.fullName = primary.fullName;
-          a.customerSnapshot.mobile = primary.mobile;
-          movedApps += 1;
-        }
-      }
-      for (const p of erp.payments) {
-        if (p.customerId === duplicate.customerId) {
-          p.customerId = primary.customerId;
-          p.customerName = primary.fullName;
-          movedPayments += 1;
-        }
-      }
-      for (const d of erp.documents) {
-        if (d.customerId === duplicate.customerId) d.customerId = primary.customerId;
-      }
-      for (const r of erp.refunds) {
-        if (r.customerId === duplicate.customerId) r.customerId = primary.customerId;
-      }
-      for (const del of erp.deliveries) {
-        if (del.customerId === duplicate.customerId) del.customerId = primary.customerId;
-      }
-      if (cscStore) {
-        const cscCounts = cscStore.relinkCustomer(
-          duplicate.customerId,
-          primary.customerId,
-          primary.fullName
-        );
-        movedCscOrders += cscCounts.relinkedCscOrders;
-        movedPvcOrders += cscCounts.relinkedPvcOrders;
-        movedGrievances += cscCounts.relinkedGrievances;
-      }
-      if (duplicate.status !== "Inactive") {
-        duplicate.statusHistory.unshift({
-          previousStatus: duplicate.status,
-          newStatus: "Inactive",
-          changedBy: actor.userId,
-          reason: sanitizeText(String(reason ?? `Merged into ${primary.customerId}`)),
-          changedAt: now
-        });
-      }
-      duplicate.mergedIntoCustomerId = primary.customerId;
-      duplicate.mergedAt = now;
-      duplicate.status = "Inactive";
-      duplicate.isArchived = false;
-      duplicate.deletedAt = null;
-      duplicate.updatedAt = now;
-      void syncErpCustomerToFirebase(duplicate);
-    }
-    primary.mergedFromCustomerIds = Array.from(
-      /* @__PURE__ */ new Set([...primary.mergedFromCustomerIds ?? [], ...duplicates.map((d) => d.customerId)])
-    );
-    primary.updatedAt = now;
-    void syncErpCustomerToFirebase(primary);
-    const mergeReason = sanitizeText(
-      String(
-        reason ?? `Merged ${duplicates.map((d) => d.customerId).join(", ")} (${movedApps} app(s), ${movedPvcOrders} PVC order(s), ${movedCscOrders} order(s)) into ${primary.customerId}`
-      )
-    );
-    erp.addActivity({
+    const { duplicate: idempReplay, result: mergeResult } = await executeIdempotentMutation({
+      req,
+      res,
+      scope: `erp:customers:merge:${primaryCustomerId}`,
       actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "MERGE_CUSTOMERS",
-      previousValue: duplicates.map((d) => d.customerId).join(","),
-      newValue: primary.customerId,
-      reason: mergeReason,
-      ipAddress: getIp(req)
+      lockKey: `erp:customers:merge:${primaryCustomerId}`,
+      run: async () => {
+        const primary = erp.customers.find(
+          (c) => c.customerId === primaryCustomerId && !c.deletedAt && !c.isArchived
+        );
+        if (!primary) {
+          throw new HttpValidationError("Primary registered customer must exist and not be archived.", 404);
+        }
+        const duplicates = uniqueDupIds.map((id) => erp.customers.find((c) => c.customerId === id && !c.deletedAt && !c.isArchived)).filter((c) => Boolean(c));
+        if (duplicates.length !== uniqueDupIds.length) {
+          throw new HttpValidationError("All selected duplicate customers must exist and not be archived.", 404);
+        }
+        const prevPrimary = structuredClone(primary);
+        const prevDups = duplicates.map((d) => structuredClone(d));
+        const prevApps = structuredClone(erp.applications);
+        const prevPayments = structuredClone(erp.payments);
+        const prevDocs = structuredClone(erp.documents);
+        const prevRefunds = structuredClone(erp.refunds);
+        const prevDeliveries = structuredClone(erp.deliveries);
+        const prevCscSnap = cscStore ? structuredClone(cscStore.exportSnapshot()) : null;
+        try {
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          if (resolvedFields && typeof resolvedFields === "object") {
+            const rf = resolvedFields;
+            if (typeof rf.fullName === "string" && rf.fullName.trim().length >= 2) {
+              primary.fullName = sanitizeText(rf.fullName);
+            }
+            if (typeof rf.mobile === "string" && rf.mobile.trim()) {
+              const mobCheck = validateCustomerMobileValue(rf.mobile.trim());
+              if (mobCheck.valid) primary.mobile = mobCheck.normalized;
+            }
+            if (typeof rf.whatsapp === "string" && rf.whatsapp.trim()) {
+              const waCheck = validateCustomerMobileValue(rf.whatsapp.trim());
+              if (waCheck.valid) primary.whatsapp = waCheck.normalized;
+            }
+            if (typeof rf.village === "string" && rf.village.trim()) {
+              primary.village = sanitizeText(rf.village);
+            }
+            if (typeof rf.presentAddress === "string" && rf.presentAddress.trim()) {
+              primary.presentAddress = sanitizeText(rf.presentAddress);
+              if (primary.sameAsPresent) primary.permanentAddress = primary.presentAddress;
+            }
+            if (typeof rf.pinCode === "string" && /^\d{6}$/.test(rf.pinCode.trim())) {
+              primary.pinCode = rf.pinCode.trim();
+            }
+            if (typeof rf.district === "string" && rf.district.trim()) {
+              primary.district = sanitizeText(rf.district);
+            }
+            if (["Regular", "General", "VIP", "Individual", "Corporate", "Government"].includes(
+              String(rf.segment)
+            )) {
+              primary.segment = rf.segment;
+            }
+            if (typeof rf.photoDownloadURL === "string" && isSafeRemoteHttpsUrl(rf.photoDownloadURL.trim())) {
+              primary.photoDownloadURL = rf.photoDownloadURL.trim();
+              primary.photoUrl = rf.photoDownloadURL.trim();
+            }
+            if (typeof rf.photoStoragePath === "string" && rf.photoStoragePath.trim()) {
+              primary.photoStoragePath = sanitizeText(rf.photoStoragePath.trim()).slice(0, 300);
+            }
+          }
+          for (const dup of duplicates) {
+            if (!primary.photoDownloadURL && dup.photoDownloadURL) {
+              primary.photoDownloadURL = dup.photoDownloadURL;
+              primary.photoUrl = dup.photoUrl || dup.photoDownloadURL;
+              primary.photoStoragePath = primary.photoStoragePath || dup.photoStoragePath;
+            }
+            if (dup.photoNicVerified && !primary.photoNicVerified) {
+              primary.photoNicVerified = true;
+              primary.photoNicVerifiedAt = dup.photoNicVerifiedAt || now;
+              primary.photoNicVerifiedBy = dup.photoNicVerifiedBy || actor.userId;
+            }
+          }
+          let movedApps = 0;
+          let movedPayments = 0;
+          let movedCscOrders = 0;
+          let movedPvcOrders = 0;
+          let movedGrievances = 0;
+          for (const duplicate of duplicates) {
+            for (const a of erp.applications) {
+              if (a.customerId === duplicate.customerId) {
+                a.customerId = primary.customerId;
+                a.customerSnapshot.customerId = primary.customerId;
+                a.customerSnapshot.fullName = primary.fullName;
+                a.customerSnapshot.mobile = primary.mobile;
+                movedApps += 1;
+              }
+            }
+            for (const p of erp.payments) {
+              if (p.customerId === duplicate.customerId) {
+                p.customerId = primary.customerId;
+                p.customerName = primary.fullName;
+                movedPayments += 1;
+              }
+            }
+            for (const d of erp.documents) {
+              if (d.customerId === duplicate.customerId) d.customerId = primary.customerId;
+            }
+            for (const r of erp.refunds) {
+              if (r.customerId === duplicate.customerId) r.customerId = primary.customerId;
+            }
+            for (const del of erp.deliveries) {
+              if (del.customerId === duplicate.customerId) del.customerId = primary.customerId;
+            }
+            if (cscStore) {
+              const cscCounts = cscStore.relinkCustomer(
+                duplicate.customerId,
+                primary.customerId,
+                primary.fullName
+              );
+              movedCscOrders += cscCounts.relinkedCscOrders;
+              movedPvcOrders += cscCounts.relinkedPvcOrders;
+              movedGrievances += cscCounts.relinkedGrievances;
+            }
+            if (duplicate.status !== "Inactive") {
+              duplicate.statusHistory.unshift({
+                previousStatus: duplicate.status,
+                newStatus: "Inactive",
+                changedBy: actor.userId,
+                reason: sanitizeText(String(reason ?? `Merged into ${primary.customerId}`)),
+                changedAt: now
+              });
+            }
+            duplicate.mergedIntoCustomerId = primary.customerId;
+            duplicate.mergedAt = now;
+            duplicate.status = "Inactive";
+            duplicate.isArchived = false;
+            duplicate.deletedAt = null;
+            duplicate.updatedAt = now;
+            await commitRecordRevision({
+              req,
+              collection: "erp_customers",
+              docId: duplicate.customerId,
+              record: duplicate,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false
+            });
+            await assertRequiredAdminFirestoreWrite(
+              "erp_customers/merge_duplicate",
+              () => syncErpCustomerToFirebase(duplicate)
+            );
+          }
+          primary.mergedFromCustomerIds = Array.from(
+            /* @__PURE__ */ new Set([...primary.mergedFromCustomerIds ?? [], ...duplicates.map((d) => d.customerId)])
+          );
+          primary.updatedAt = now;
+          await commitRecordRevision({
+            req,
+            collection: "erp_customers",
+            docId: primary.customerId,
+            record: primary,
+            actorUserId: actor.userId
+          });
+          await assertRequiredAdminFirestoreWrite(
+            "erp_customers/merge_primary",
+            () => syncErpCustomerToFirebase(primary)
+          );
+          const mergeReason = sanitizeText(
+            String(
+              reason ?? `Merged ${duplicates.map((d) => d.customerId).join(", ")} (${movedApps} app(s), ${movedPvcOrders} PVC order(s), ${movedCscOrders} order(s)) into ${primary.customerId}`
+            )
+          );
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: "MERGE_CUSTOMERS",
+            previousValue: duplicates.map((d) => d.customerId).join(","),
+            newValue: primary.customerId,
+            reason: mergeReason,
+            ipAddress: getIp(req)
+          });
+          return {
+            primaryCustomer: erp.sanitizePublicCustomer(primary),
+            mergedDuplicates: duplicates.map((d) => erp.sanitizePublicCustomer(d)),
+            mergedDuplicateId: duplicates[0]?.customerId,
+            mergedDuplicateIds: duplicates.map((d) => d.customerId),
+            relinkedApplicationsCount: movedApps,
+            relinkedCounts: {
+              applications: movedApps,
+              payments: movedPayments,
+              pvcOrders: movedPvcOrders,
+              cscOrders: movedCscOrders,
+              grievances: movedGrievances
+            }
+          };
+        } catch (err) {
+          Object.assign(primary, prevPrimary);
+          duplicates.forEach((d, idx) => Object.assign(d, prevDups[idx]));
+          erp.applications = prevApps;
+          erp.payments = prevPayments;
+          erp.documents = prevDocs;
+          erp.refunds = prevRefunds;
+          erp.deliveries = prevDeliveries;
+          if (cscStore && prevCscSnap) cscStore.hydrateSnapshot(prevCscSnap);
+          throw err;
+        }
+      }
     });
+    if (idempReplay) {
+      return ok(res, mergeResult, `Merge into ${primaryCustomerId} already completed (idempotent replay).`, 200);
+    }
     return ok(
       res,
-      {
-        primaryCustomer: erp.sanitizePublicCustomer(primary),
-        mergedDuplicates: duplicates.map((d) => erp.sanitizePublicCustomer(d)),
-        mergedDuplicateId: duplicates[0]?.customerId,
-        mergedDuplicateIds: duplicates.map((d) => d.customerId),
-        relinkedApplicationsCount: movedApps,
-        relinkedCounts: {
-          applications: movedApps,
-          payments: movedPayments,
-          pvcOrders: movedPvcOrders,
-          cscOrders: movedCscOrders,
-          grievances: movedGrievances
-        }
-      },
-      `Merged ${duplicates.length} duplicate customer(s) into ${primary.customerId}.`
+      mergeResult,
+      `Merged ${mergeResult.mergedDuplicateIds.length} duplicate customer(s) into ${primaryCustomerId}.`
     );
-  });
+  }));
   app.post("/api/erp/customers/bulk-import", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "ADD");
     if (!actor) return;
@@ -51688,97 +53287,136 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!Array.isArray(rows) || rows.length === 0) {
       return fail(res, "Rows array is required for customer bulk import.", 422);
     }
-    const preview = [];
-    const createdIds = [];
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i] ?? {};
-      const fullName = sanitizeText(String(r.fullName ?? ""));
-      const mobile = sanitizeText(String(r.mobile ?? ""));
-      const village = sanitizeText(String(r.village ?? ""));
-      const norm = normalizePhone(mobile);
-      const rowErrors = [];
-      if (fullName.length < 2) rowErrors.push("Full Name missing");
-      if (norm.length < 10) rowErrors.push("Invalid 10-digit Mobile");
-      if (village.length < 2) rowErrors.push("Village missing");
-      if (norm.length >= 10 && erp.customers.some((c) => !c.deletedAt && normalizePhone(c.mobile) === norm)) {
-        rowErrors.push("Duplicate mobile already exists");
+    const { duplicate, result } = await executeIdempotentMutation({
+      req,
+      res,
+      scope: "erp:customers:bulk-import",
+      actorUserId: actor.userId,
+      lockKey: "erp:customers:create",
+      run: async () => {
+        const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+        const prevCustomersLen = erp.customers.length;
+        const preview = [];
+        const createdIds = [];
+        const createdRecords = [];
+        try {
+          for (let i = 0; i < rows.length; i++) {
+            const r = rows[i] ?? {};
+            const fullName = sanitizeText(String(r.fullName ?? ""));
+            const mobile = sanitizeText(String(r.mobile ?? ""));
+            const village = sanitizeText(String(r.village ?? ""));
+            const norm = normalizePhone(mobile);
+            const rowErrors = [];
+            if (fullName.length < 2) rowErrors.push("Full Name missing");
+            if (norm.length < 10) rowErrors.push("Invalid 10-digit Mobile");
+            if (village.length < 2) rowErrors.push("Village missing");
+            if (norm.length >= 10 && erp.customers.some((c) => !c.deletedAt && normalizePhone(c.mobile) === norm)) {
+              rowErrors.push("Duplicate mobile already exists");
+            }
+            preview.push({
+              rowNumber: i + 1,
+              fullName,
+              mobile,
+              village,
+              valid: rowErrors.length === 0,
+              errors: rowErrors
+            });
+            if (commit === true && rowErrors.length === 0) {
+              const customerId = await p3.docSequence.allocateNext("CUSTOMER", "MCC");
+              const referenceNo = `MCR-${customerId.replace(/^MCC-/, "")}`;
+              const now = (/* @__PURE__ */ new Date()).toISOString();
+              const bulkCustomer = {
+                id: erp.nextNumericId("customer"),
+                customerId,
+                referenceNo,
+                fullName,
+                fatherOrHusbandName: sanitizeText(String(r.fatherOrHusbandName ?? "")),
+                dob: sanitizeText(String(r.dob ?? "")),
+                gender: "Male",
+                mobile,
+                whatsapp: sanitizeText(String(r.whatsapp ?? mobile)),
+                email: sanitizeText(String(r.email ?? "")),
+                village,
+                postOffice: sanitizeText(String(r.postOffice ?? "")),
+                policeStation: sanitizeText(String(r.policeStation ?? "")),
+                district: sanitizeText(String(r.district ?? "Murshidabad")),
+                country: sanitizeText(String(r.country ?? "India")) || "India",
+                pinCode: sanitizeText(String(r.pinCode ?? "")),
+                presentAddress: `${village}, ${sanitizeText(String(r.district ?? "Murshidabad"))}`,
+                permanentAddress: `${village}, ${sanitizeText(String(r.district ?? "Murshidabad"))}`,
+                sameAsPresent: true,
+                segment: "Individual",
+                crmTag: "New",
+                status: "Active",
+                verificationStatus: "Unverified",
+                mobileOtpVerifiedAt: null,
+                consents: DEFAULT_CONSENT_DEFINITIONS.map((def) => ({
+                  category: def.category,
+                  label: def.label,
+                  granted: false,
+                  recordedAt: null,
+                  recordedBy: actor.userId,
+                  verificationMethod: "Not Set"
+                })),
+                consentHistory: [],
+                contactHistory: [],
+                notesAndFollowUps: [],
+                statusHistory: [],
+                referralCode: generateCustomerReferralCode(customerId),
+                referredByCustomerId: null,
+                referralCodeUsed: null,
+                referredAt: null,
+                referralLocked: false,
+                isArchived: false,
+                deletedAt: null,
+                createdBy: actor.userId,
+                createdAt: now,
+                updatedAt: now
+              };
+              erp.customers.unshift(bulkCustomer);
+              createdRecords.push(bulkCustomer);
+              createdIds.push(customerId);
+            }
+          }
+          for (const rec of createdRecords) {
+            await commitRecordRevision({
+              req,
+              collection: "erp_customers",
+              docId: rec.customerId,
+              record: rec,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false
+            });
+            await assertRequiredAdminFirestoreWrite(
+              "erp_customers/bulk_import",
+              () => syncErpCustomerToFirebase(rec)
+            );
+          }
+          return {
+            mode: commit === true ? "COMMITTED" : "PREVIEW",
+            totalRows: rows.length,
+            validCount: preview.filter((p) => p.valid).length,
+            invalidCount: preview.filter((p) => !p.valid).length,
+            createdIds,
+            preview
+          };
+        } catch (err) {
+          if (erp.customers.length > prevCustomersLen && createdIds.length > 0) {
+            const idSet = new Set(createdIds);
+            erp.customers = erp.customers.filter((c) => !idSet.has(c.customerId));
+          }
+          p3.docSequence.restoreState(prevDocSeqState);
+          throw err;
+        }
       }
-      preview.push({
-        rowNumber: i + 1,
-        fullName,
-        mobile,
-        village,
-        valid: rowErrors.length === 0,
-        errors: rowErrors
-      });
-      if (commit === true && rowErrors.length === 0) {
-        const customerId = await p3.docSequence.allocateNext("CUSTOMER", "MCC");
-        const referenceNo = `MCR-${customerId.replace(/^MCC-/, "")}`;
-        const now = (/* @__PURE__ */ new Date()).toISOString();
-        const bulkCustomer = {
-          id: erp.nextNumericId("customer"),
-          customerId,
-          referenceNo,
-          fullName,
-          fatherOrHusbandName: sanitizeText(String(r.fatherOrHusbandName ?? "")),
-          dob: sanitizeText(String(r.dob ?? "")),
-          gender: "Male",
-          mobile,
-          whatsapp: sanitizeText(String(r.whatsapp ?? mobile)),
-          email: sanitizeText(String(r.email ?? "")),
-          village,
-          postOffice: sanitizeText(String(r.postOffice ?? "")),
-          policeStation: sanitizeText(String(r.policeStation ?? "")),
-          district: sanitizeText(String(r.district ?? "Murshidabad")),
-          country: sanitizeText(String(r.country ?? "India")) || "India",
-          pinCode: sanitizeText(String(r.pinCode ?? "")),
-          presentAddress: `${village}, ${sanitizeText(String(r.district ?? "Murshidabad"))}`,
-          permanentAddress: `${village}, ${sanitizeText(String(r.district ?? "Murshidabad"))}`,
-          sameAsPresent: true,
-          segment: "Individual",
-          crmTag: "New",
-          status: "Active",
-          verificationStatus: "Unverified",
-          mobileOtpVerifiedAt: null,
-          consents: DEFAULT_CONSENT_DEFINITIONS.map((def) => ({
-            category: def.category,
-            label: def.label,
-            granted: false,
-            recordedAt: null,
-            recordedBy: actor.userId,
-            verificationMethod: "Not Set"
-          })),
-          consentHistory: [],
-          contactHistory: [],
-          notesAndFollowUps: [],
-          statusHistory: [],
-          referralCode: generateCustomerReferralCode(customerId),
-          referredByCustomerId: null,
-          referralCodeUsed: null,
-          referredAt: null,
-          referralLocked: false,
-          isArchived: false,
-          deletedAt: null,
-          createdBy: actor.userId,
-          createdAt: now,
-          updatedAt: now
-        };
-        erp.customers.unshift(bulkCustomer);
-        void syncErpCustomerToFirebase(bulkCustomer);
-        createdIds.push(customerId);
-      }
+    });
+    if (duplicate) {
+      return ok(res, result, `Bulk import already processed (idempotent replay).`, 200);
     }
     return ok(
       res,
-      {
-        mode: commit === true ? "COMMITTED" : "PREVIEW",
-        totalRows: rows.length,
-        validCount: preview.filter((p) => p.valid).length,
-        invalidCount: preview.filter((p) => !p.valid).length,
-        createdIds,
-        preview
-      },
-      commit === true ? `Imported ${createdIds.length} valid customer(s).` : "Bulk import validation preview ready."
+      result,
+      commit === true ? `Imported ${result.createdIds.length} valid customer(s).` : "Bulk import validation preview ready."
     );
   }));
   const parseNonNegativeAmount = (raw, fallback = 0) => {
@@ -51944,21 +53582,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (restoreDeleted) {
       const firestore = getFirebaseAdminFirestore();
       if (firestore) {
-        try {
-          const snap = await withTimeout(
-            firestore.collection("deleted_services").get(),
-            4500,
-            "Catalog deleted_services read"
-          );
-          if (!snap.empty) {
-            const batch = firestore.batch();
-            snap.forEach((d) => batch.delete(d.ref));
-            await withTimeout(batch.commit(), 4500, "Catalog deleted_services batch delete");
-          }
-        } catch (cleanupErr) {
-          console.warn(
-            "[Catalog Sync Warning] Failed to clear deleted_services:",
-            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+        const snap = await firestore.collection("deleted_services").get();
+        if (!snap.empty) {
+          const batch = firestore.batch();
+          snap.forEach((d) => batch.delete(d.ref));
+          await assertRequiredAdminFirestoreWrite(
+            "Catalog deleted_services batch delete",
+            () => batch.commit()
           );
         }
       }
@@ -52023,8 +53653,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     );
   });
   app.post("/api/erp/services/audit-log", requireAuth, (req, res) => {
-    const actor = checkPerm(req, res, "services", "VIEW");
-    if (!actor) return;
+    const actor = req.authUser;
+    const canWriteServiceAudit = actor.role !== "CUSTOMER" && (securityStore.hasPermission(actor, "services", "ADD") || securityStore.hasPermission(actor, "services", "EDIT") || securityStore.isMasterAdminUser(actor));
+    if (!canWriteServiceAudit) {
+      return fail(res, "Forbidden: services.ADD or services.EDIT permission required to record service catalog audits.", 403);
+    }
     const summary = sanitizeText(String(req.body?.summary || "Service catalog audit")).slice(0, 400);
     const rawEventType = sanitizeText(String(req.body?.eventType || "SERVICE_CATALOG_SYNCED")).slice(0, 80);
     const allowedServiceEvents = /* @__PURE__ */ new Set([
@@ -52729,7 +54362,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     });
     return ok(res, erp.withServiceSerial(svc), `Service ${svc.serviceCode} marked ${nextStatus}.`);
   });
-  app.delete("/api/erp/services/:serviceId", requireAuth, (req, res) => {
+  app.delete("/api/erp/services/:serviceId", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "services", "DELETE");
     if (!actor) return;
     const serviceId = decodeURIComponent(req.params.serviceId);
@@ -52752,12 +54385,25 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       );
     }
     const removed = erp.services.splice(idx, 1)[0];
+    const prevRateSnap = structuredClone(p3.serviceRates);
+    const prevOrder = erp.services.map((s2) => s2.displayOrder);
     erp.deletedServiceIds.add(removed.serviceId);
     erp.deletedServiceCodes.add(removed.serviceCode);
-    trackFirestoreSync(
-      "deleted_services/create",
-      syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode)
-    );
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "deleted_services/create",
+        () => syncDeletedServiceToFirebase(removed.serviceId, removed.serviceCode)
+      );
+    } catch (err) {
+      erp.services.splice(idx, 0, removed);
+      erp.deletedServiceIds.delete(removed.serviceId);
+      erp.deletedServiceCodes.delete(removed.serviceCode);
+      p3.serviceRates = prevRateSnap;
+      erp.services.forEach((s2, i) => {
+        if (prevOrder[i] !== void 0) s2.displayOrder = prevOrder[i];
+      });
+      throw err;
+    }
     const p3Idx = p3.serviceRates.findIndex((r) => r.serviceCode === removed.serviceCode || r.serviceName === removed.name);
     if (p3Idx !== -1) {
       p3.serviceRates.splice(p3Idx, 1);
@@ -52788,7 +54434,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       },
       `Service ${removed.serviceCode} deleted permanently.`
     );
-  });
+  }));
   app.post("/api/erp/services/:serviceId/form-versions", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "services", "EDIT");
     if (!actor) return;
@@ -52878,7 +54524,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, def, "Reference field configuration updated (historical values retained).");
   });
   app.get("/api/erp/dashboard-summary", requireAuth, (req, res) => {
-    const actor = req.authUser;
+    if (req.authUser?.role === "CUSTOMER" || req.authUser?.role === "EMPLOYEE") {
+      return fail(res, "Forbidden: dashboard summary is restricted to authorized center operators.", 403);
+    }
+    const actor = checkPerm(req, res, "dashboard", "VIEW");
+    if (!actor) return;
     const visibleApps = erp.applications.filter(
       (a) => !a.archivedAt && canAccessApplication(actor, a)
     );
@@ -53221,270 +54871,331 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     );
     const totalProfitAmount = round22(finalNetPayable - totalServiceCost);
     const combinedServiceName = serviceItemsSnapshot.map((item) => item.quantity > 1 ? `${item.name} \xD7 ${item.quantity}` : item.name).join(" + ");
-    const applicationNo = await p3.docSequence.allocateNext("APPLICATION", p3.globalConfig.prefixes.APPLICATION);
-    const fy = p3.docSequence.getCurrentFinancialYear();
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const expectedDays = Math.max(
-      ...resolvedItems.map(
-        (item) => item.service.sla.processingMode === "RANGE" ? item.service.sla.maxDays : item.service.sla.expectedDays
-      )
-    );
-    const expectedCompletionDate = addDaysIso(now, expectedDays);
-    const assignedStaffId = b.assignedStaffId ? sanitizeText(String(b.assignedStaffId)) : actor.userId;
-    const assignedCounterCode = b.assignedCounterCode ? sanitizeText(String(b.assignedCounterCode)) : "CTR-01";
-    const newApp = {
-      id: erp.nextNumericId("app"),
-      applicationNo,
-      financialYear: fy,
-      customerId: customer.customerId,
-      customerSnapshot: {
-        customerId: customer.customerId,
-        fullName: customer.fullName,
-        fatherOrHusbandName: customer.fatherOrHusbandName,
-        dob: customer.dob,
-        gender: customer.gender,
-        mobile: customer.mobile,
-        whatsapp: customer.whatsapp,
-        village: customer.village,
-        presentAddress: customer.presentAddress
-      },
-      serviceId: service.serviceId,
-      serviceSnapshot: {
-        serviceId: service.serviceId,
-        serviceCode: resolvedItems.length > 1 ? `${service.serviceCode} (+${resolvedItems.length - 1})` : service.serviceCode,
-        name: combinedServiceName,
-        categoryName: Array.from(new Set(resolvedItems.map((i) => i.service.categoryName))).join(", "),
-        appliedFormVersion: formVersion.versionNo,
-        formFieldsSnapshot: JSON.parse(JSON.stringify(formFields)),
-        requiredDocsSnapshot: JSON.parse(JSON.stringify(service.requiredDocuments)),
-        customerChargeSnapshot: totalCustomerCharge,
-        serviceCostSnapshot: totalServiceCost,
-        profitSnapshot: totalProfitAmount,
-        termsSnapshot: service.termsAndConditions,
-        serviceItems: serviceItemsSnapshot
-      },
-      subtotalAmount: grossBillAmount,
-      govtFeeAmount,
-      otherChargesAmount,
-      grossBillAmount,
-      manualDiscountAmount,
-      scratchDiscountAmount,
-      referralDiscountAmount,
-      totalRewardDiscountAmount,
-      rewardsConsentGranted: Boolean(
-        b.rewardsConsentGranted ?? b.applyRewards ?? totalRewardDiscountAmount > 0
-      ),
-      rewardsRedeemedApplied: false,
-      discountType: billing.discountType,
-      discountValue: billing.discountValue,
-      discountAmount: combinedDiscountAmount,
-      discountReason: discountReason || (totalRewardDiscountAmount > 0 ? `Rewards applied (Scratch \u20B9${scratchDiscountAmount}, Referral \u20B9${referralDiscountAmount})` : void 0),
-      formData: validation.cleaned,
-      status: mode,
-      assignedStaffId,
-      assignedCounterCode,
-      submissionDate: mode === "Submitted" ? now : null,
-      expectedCompletionDate,
-      actualCompletionDate: null,
-      slaPausedMinutes: 0,
-      mandatoryDocExceptionReason: null,
-      duplicateOverrideReason: b.duplicateOverrideReason ? sanitizeText(String(b.duplicateOverrideReason)) : null,
-      references: [],
-      statusHistory: [
-        {
-          id: erp.nextNumericId("statusEvt"),
-          previousStatus: null,
-          newStatus: mode,
-          changedBy: actor.userId,
-          changedByRole: actor.role,
-          remarks: mode === "Draft" ? "Saved as Draft application" : "Application formally submitted",
-          reason: "Initial creation",
-          changedAt: now
-        }
-      ],
-      assignmentHistory: [
-        {
-          id: erp.nextNumericId("assign"),
-          previousStaffId: null,
-          newStaffId: assignedStaffId,
-          previousCounterCode: null,
-          newCounterCode: assignedCounterCode,
-          assignedBy: actor.userId,
-          reason: "Initial application intake assignment",
-          assignedAt: now
-        }
-      ],
-      archivedAt: null,
-      archivedBy: null,
-      deletionProposalStatus: "None",
-      createdBy: actor.userId,
-      createdAt: now,
-      updatedAt: now
-    };
-    erp.applications.unshift(newApp);
-    for (const d of initialDocsInput) {
-      const mime = d.mimeType;
-      erp.documents.unshift({
-        id: erp.nextNumericId("doc"),
-        fileUuid: import_node_crypto9.default.randomUUID(),
-        applicationNo,
-        customerId: customer.customerId,
-        docKey: sanitizeText(String(d.docKey || "supporting_doc")),
-        category: sanitizeText(String(d.category || "Supporting Document")),
-        originalName: sanitizeText(String(d.originalName)),
-        mimeType: mime,
-        fileSizeBytes: Number(d.fileSizeBytes ?? d.sizeBytes ?? 0),
-        contentBase64: void 0,
-        storageUrl: typeof d.storageUrl === "string" && d.storageUrl.trim() ? sanitizeText(d.storageUrl.trim()).slice(0, 1e3) : void 0,
-        storagePath: typeof d.storagePath === "string" && d.storagePath.trim() ? sanitizeText(d.storagePath.trim()).slice(0, 300) : void 0,
-        verificationStatus: "Pending",
-        versionNo: 1,
-        uploadedBy: actor.userId,
-        uploadedAt: now,
-        deletedAt: null,
-        verificationHistory: [
-          {
-            status: "Pending",
-            actor: actor.userId,
-            reason: "Document metadata recorded during application creation",
-            at: now
-          }
-        ]
-      });
-    }
-    let initialPaymentTxnId = "";
-    let initialPaymentInvoiceNo;
-    let initialPaymentConfirmed = false;
-    if (b.initialPayment && Number(b.initialPayment.amount) > 0) {
-      const amt = round22(Math.min(finalNetPayable, Number(b.initialPayment.amount)));
-      if (Number.isFinite(amt) && amt > 0 && amt <= 1e7) {
-        const method = ["Cash", "UPI", "Card", "Bank Transfer", "Other"].includes(
-          String(b.initialPayment.paymentMethod)
-        ) ? b.initialPayment.paymentMethod : "Cash";
-        const receiptNo = await p3.docSequence.allocateNext("RECEIPT", p3.globalConfig.prefixes.RECEIPT);
-        const invoiceNo = amt >= finalNetPayable ? await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE) : void 0;
-        const initialPaymentRecord = {
-          id: erp.nextNumericId("payment"),
-          transactionId: `TXN-${Date.now().toString().slice(-8)}-${erp.payments.length + 1}`,
-          receiptNo,
-          invoiceNo,
-          applicationNo,
-          customerId: customer.customerId,
-          customerName: customer.fullName,
-          serviceId: service.serviceId,
-          serviceName: combinedServiceName,
-          counterCode: assignedCounterCode,
-          collectedBy: actor.userId,
-          paymentType: amt >= finalNetPayable ? "Full" : "Advance",
-          paymentMethod: method,
-          upiReference: b.initialPayment.upiReference ? sanitizeText(String(b.initialPayment.upiReference)) : void 0,
-          amount: amt,
-          verificationStatus: method === "UPI" ? "Pending Verification" : "Confirmed",
-          verifiedBy: method === "UPI" ? null : actor.userId,
-          verifiedAt: method === "UPI" ? null : now,
-          recordedAt: now,
-          notes: sanitizeText(String(b.initialPayment.notes ?? "Initial intake payment"))
-        };
-        erp.payments.unshift(initialPaymentRecord);
-        initialPaymentTxnId = initialPaymentRecord.transactionId;
-        initialPaymentInvoiceNo = invoiceNo;
-        initialPaymentConfirmed = initialPaymentRecord.verificationStatus === "Confirmed";
-        dispatchPaymentReceivedNotifications({
-          customer,
-          applicationNo,
-          receiptNo: initialPaymentRecord.receiptNo,
-          amount: initialPaymentRecord.amount,
-          paymentMethod: initialPaymentRecord.paymentMethod,
-          verificationStatus: initialPaymentRecord.verificationStatus,
-          actorUserId: actor.userId,
-          includeDashboard: true
-        });
-      }
-    }
-    if (initialPaymentConfirmed || finalNetPayable === 0 && totalRewardDiscountAmount > 0 && mode === "Submitted") {
-      const zeroInv = !initialPaymentInvoiceNo && finalNetPayable === 0 ? await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE) : initialPaymentInvoiceNo;
-      await resolveApplicationPaymentAndRewardsHooks({
-        erp,
-        application: newApp,
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevAppsLen = erp.applications.length;
+    const prevDocsLen = erp.documents.length;
+    const prevPaymentsLen = erp.payments.length;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevNotificationsLen = erp.notifications.length;
+    let createdAppNo = "";
+    let createdPaymentTxnId = "";
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "erp:applications:create",
         actorUserId: actor.userId,
-        paymentTxnId: initialPaymentTxnId || `REWARD-SETTLED-${applicationNo}`,
-        invoiceNo: zeroInv
+        lockKey: `erp:applications:create:${customer.customerId}`,
+        run: async () => {
+          const applicationNo = await p3.docSequence.allocateNext("APPLICATION", p3.globalConfig.prefixes.APPLICATION);
+          createdAppNo = applicationNo;
+          const fy = p3.docSequence.getCurrentFinancialYear();
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const expectedDays = Math.max(
+            ...resolvedItems.map(
+              (item) => item.service.sla.processingMode === "RANGE" ? item.service.sla.maxDays : item.service.sla.expectedDays
+            )
+          );
+          const expectedCompletionDate = addDaysIso(now, expectedDays);
+          const assignedStaffId = b.assignedStaffId ? sanitizeText(String(b.assignedStaffId)) : actor.userId;
+          const assignedCounterCode = b.assignedCounterCode ? sanitizeText(String(b.assignedCounterCode)) : "CTR-01";
+          const newApp = {
+            id: erp.nextNumericId("app"),
+            applicationNo,
+            financialYear: fy,
+            customerId: customer.customerId,
+            customerSnapshot: {
+              customerId: customer.customerId,
+              fullName: customer.fullName,
+              fatherOrHusbandName: customer.fatherOrHusbandName,
+              dob: customer.dob,
+              gender: customer.gender,
+              mobile: customer.mobile,
+              whatsapp: customer.whatsapp,
+              village: customer.village,
+              presentAddress: customer.presentAddress
+            },
+            serviceId: service.serviceId,
+            serviceSnapshot: {
+              serviceId: service.serviceId,
+              serviceCode: resolvedItems.length > 1 ? `${service.serviceCode} (+${resolvedItems.length - 1})` : service.serviceCode,
+              name: combinedServiceName,
+              categoryName: Array.from(new Set(resolvedItems.map((i) => i.service.categoryName))).join(", "),
+              appliedFormVersion: formVersion.versionNo,
+              formFieldsSnapshot: JSON.parse(JSON.stringify(formFields)),
+              requiredDocsSnapshot: JSON.parse(JSON.stringify(service.requiredDocuments)),
+              customerChargeSnapshot: totalCustomerCharge,
+              serviceCostSnapshot: totalServiceCost,
+              profitSnapshot: totalProfitAmount,
+              termsSnapshot: service.termsAndConditions,
+              serviceItems: serviceItemsSnapshot
+            },
+            subtotalAmount: grossBillAmount,
+            govtFeeAmount,
+            otherChargesAmount,
+            grossBillAmount,
+            manualDiscountAmount,
+            scratchDiscountAmount,
+            referralDiscountAmount,
+            totalRewardDiscountAmount,
+            rewardsConsentGranted: Boolean(
+              b.rewardsConsentGranted ?? b.applyRewards ?? totalRewardDiscountAmount > 0
+            ),
+            rewardsRedeemedApplied: false,
+            discountType: billing.discountType,
+            discountValue: billing.discountValue,
+            discountAmount: combinedDiscountAmount,
+            discountReason: discountReason || (totalRewardDiscountAmount > 0 ? `Rewards applied (Scratch \u20B9${scratchDiscountAmount}, Referral \u20B9${referralDiscountAmount})` : void 0),
+            formData: validation.cleaned,
+            status: mode,
+            assignedStaffId,
+            assignedCounterCode,
+            submissionDate: mode === "Submitted" ? now : null,
+            expectedCompletionDate,
+            actualCompletionDate: null,
+            slaPausedMinutes: 0,
+            mandatoryDocExceptionReason: null,
+            duplicateOverrideReason: b.duplicateOverrideReason ? sanitizeText(String(b.duplicateOverrideReason)) : null,
+            references: [],
+            statusHistory: [
+              {
+                id: erp.nextNumericId("statusEvt"),
+                previousStatus: null,
+                newStatus: mode,
+                changedBy: actor.userId,
+                changedByRole: actor.role,
+                remarks: mode === "Draft" ? "Saved as Draft application" : "Application formally submitted",
+                reason: "Initial creation",
+                changedAt: now
+              }
+            ],
+            assignmentHistory: [
+              {
+                id: erp.nextNumericId("assign"),
+                previousStaffId: null,
+                newStaffId: assignedStaffId,
+                previousCounterCode: null,
+                newCounterCode: assignedCounterCode,
+                assignedBy: actor.userId,
+                reason: "Initial application intake assignment",
+                assignedAt: now
+              }
+            ],
+            archivedAt: null,
+            archivedBy: null,
+            deletionProposalStatus: "None",
+            createdBy: actor.userId,
+            createdAt: now,
+            updatedAt: now
+          };
+          erp.applications.unshift(newApp);
+          for (const d of initialDocsInput) {
+            const mime = d.mimeType;
+            erp.documents.unshift({
+              id: erp.nextNumericId("doc"),
+              fileUuid: import_node_crypto9.default.randomUUID(),
+              applicationNo,
+              customerId: customer.customerId,
+              docKey: sanitizeText(String(d.docKey || "supporting_doc")),
+              category: sanitizeText(String(d.category || "Supporting Document")),
+              originalName: sanitizeText(String(d.originalName)),
+              mimeType: mime,
+              fileSizeBytes: Number(d.fileSizeBytes ?? d.sizeBytes ?? 0),
+              contentBase64: void 0,
+              storageUrl: typeof d.storageUrl === "string" && d.storageUrl.trim() ? sanitizeText(d.storageUrl.trim()).slice(0, 1e3) : void 0,
+              storagePath: typeof d.storagePath === "string" && d.storagePath.trim() ? sanitizeText(d.storagePath.trim()).slice(0, 300) : void 0,
+              verificationStatus: "Pending",
+              versionNo: 1,
+              uploadedBy: actor.userId,
+              uploadedAt: now,
+              deletedAt: null,
+              verificationHistory: [
+                {
+                  status: "Pending",
+                  actor: actor.userId,
+                  reason: "Document metadata recorded during application creation",
+                  at: now
+                }
+              ]
+            });
+          }
+          let initialPaymentTxnId = "";
+          let initialPaymentInvoiceNo;
+          let initialPaymentConfirmed = false;
+          let createdPaymentRecord = null;
+          if (b.initialPayment && Number(b.initialPayment.amount) > 0) {
+            const amt = round22(Math.min(finalNetPayable, Number(b.initialPayment.amount)));
+            if (Number.isFinite(amt) && amt > 0 && amt <= 1e7) {
+              const method = ["Cash", "UPI", "Card", "Bank Transfer", "Other"].includes(
+                String(b.initialPayment.paymentMethod)
+              ) ? b.initialPayment.paymentMethod : "Cash";
+              const receiptNo = await p3.docSequence.allocateNext("RECEIPT", p3.globalConfig.prefixes.RECEIPT);
+              const invoiceNo = amt >= finalNetPayable ? await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE) : void 0;
+              const initialPaymentRecord = {
+                id: erp.nextNumericId("payment"),
+                transactionId: `TXN-${Date.now().toString().slice(-8)}-${erp.payments.length + 1}`,
+                receiptNo,
+                invoiceNo,
+                applicationNo,
+                customerId: customer.customerId,
+                customerName: customer.fullName,
+                serviceId: service.serviceId,
+                serviceName: combinedServiceName,
+                counterCode: assignedCounterCode,
+                collectedBy: actor.userId,
+                paymentType: amt >= finalNetPayable ? "Full" : "Advance",
+                paymentMethod: method,
+                upiReference: b.initialPayment.upiReference ? sanitizeText(String(b.initialPayment.upiReference)) : void 0,
+                amount: amt,
+                verificationStatus: method === "UPI" ? "Pending Verification" : "Confirmed",
+                verifiedBy: method === "UPI" ? null : actor.userId,
+                verifiedAt: method === "UPI" ? null : now,
+                recordedAt: now,
+                notes: sanitizeText(String(b.initialPayment.notes ?? "Initial intake payment"))
+              };
+              erp.payments.unshift(initialPaymentRecord);
+              createdPaymentRecord = initialPaymentRecord;
+              createdPaymentTxnId = initialPaymentRecord.transactionId;
+              initialPaymentTxnId = initialPaymentRecord.transactionId;
+              initialPaymentInvoiceNo = invoiceNo;
+              initialPaymentConfirmed = initialPaymentRecord.verificationStatus === "Confirmed";
+              await dispatchPaymentReceivedNotifications({
+                customer,
+                applicationNo,
+                receiptNo: initialPaymentRecord.receiptNo,
+                amount: initialPaymentRecord.amount,
+                paymentMethod: initialPaymentRecord.paymentMethod,
+                verificationStatus: initialPaymentRecord.verificationStatus,
+                actorUserId: actor.userId,
+                includeDashboard: true
+              });
+            }
+          }
+          if (initialPaymentConfirmed || finalNetPayable === 0 && totalRewardDiscountAmount > 0 && mode === "Submitted") {
+            const zeroInv = !initialPaymentInvoiceNo && finalNetPayable === 0 ? await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE) : initialPaymentInvoiceNo;
+            await resolveApplicationPaymentAndRewardsHooks({
+              erp,
+              application: newApp,
+              actorUserId: actor.userId,
+              paymentTxnId: initialPaymentTxnId || `REWARD-SETTLED-${applicationNo}`,
+              invoiceNo: zeroInv
+            });
+          }
+          erp.runAutomationsForEvent({
+            trigger: mode === "Submitted" ? "APPLICATION_SUBMITTED" : "APPLICATION_CREATED",
+            app: newApp,
+            actorUserId: actor.userId,
+            actorRole: actor.role
+          });
+          const createDashNotif = erp.dispatchNotification({
+            customer,
+            applicationNo,
+            channel: "DASHBOARD",
+            eventKey: mode === "Submitted" ? "APPLICATION_SUBMITTED" : "APPLICATION_CREATED",
+            consentCategory: "STATUS_UPDATE_CONSENT",
+            messagePreview: `Application ${applicationNo} (${combinedServiceName}) created with status ${mode}.`,
+            actorUserId: actor.userId
+          });
+          await assertRequiredAdminFirestoreWrite(
+            "notifications/application_create",
+            () => syncNotificationToFirebase({
+              ...createDashNotif,
+              recipientUid: customer.portalUid || "",
+              recipientUserId: customer.portalUid || "",
+              createdByUid: actor.firebaseUid || actor.userId,
+              isRead: false,
+              readAt: null
+            })
+          );
+          if (mode === "Submitted") {
+            const smsNotif = erp.dispatchNotification({
+              customer,
+              applicationNo,
+              channel: "SMS",
+              eventKey: "APPLICATION_SUBMITTED",
+              consentCategory: "SMS_CONSENT",
+              messagePreview: `Dear ${customer.fullName}, your application ${applicationNo} for ${combinedServiceName} is Submitted.`,
+              actorUserId: actor.userId
+            });
+            await assertRequiredAdminFirestoreWrite(
+              "notifications/application_submit_sms",
+              () => syncNotificationToFirebase({
+                ...smsNotif,
+                recipientUid: customer.portalUid || "",
+                recipientUserId: customer.portalUid || "",
+                createdByUid: actor.firebaseUid || actor.userId,
+                isRead: false,
+                readAt: null
+              })
+            );
+            if (customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted && customer.mobile) {
+              void sendFast2SmsTemplateMessage({
+                mobile: customer.mobile,
+                purpose: "SERVICE_REQUEST",
+                variables: [applicationNo, combinedServiceName],
+                fallbackText: `Dear ${customer.fullName}, your service request ${applicationNo} (${combinedServiceName}) is registered at MUN COMPUTER.`,
+                runtimeConfig: erp.phase03Store.getSmsGatewayConfig()
+              }).catch((err) => {
+                console.warn("[Fast2SMS Warning] application create SMS:", err instanceof Error ? err.message : String(err));
+              });
+            }
+          }
+          await commitRecordRevision({
+            req,
+            collection: "applications",
+            docId: newApp.applicationNo,
+            record: newApp,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          if (createdPaymentRecord) {
+            await commitRecordRevision({
+              req,
+              collection: "payments",
+              docId: createdPaymentRecord.transactionId,
+              record: createdPaymentRecord,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false
+            });
+          }
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: mode === "Submitted" ? "CREATE_AND_SUBMIT_APPLICATION" : "CREATE_DRAFT_APPLICATION",
+            applicationNo,
+            newValue: `${serviceItemsSnapshot.map((i) => `${i.serviceId}x${i.quantity}`).join(",")} -> ${customer.customerId}`,
+            reason: b.duplicateOverrideReason ? `Duplicate override: ${sanitizeText(String(b.duplicateOverrideReason))}` : "Application registered",
+            ipAddress: getIp(req)
+          });
+          return {
+            applicationNo: newApp.applicationNo,
+            payload: enrichApplication(newApp, true)
+          };
+        }
       });
-    }
-    erp.runAutomationsForEvent({
-      trigger: mode === "Submitted" ? "APPLICATION_SUBMITTED" : "APPLICATION_CREATED",
-      app: newApp,
-      actorUserId: actor.userId,
-      actorRole: actor.role
-    });
-    const createDashNotif = erp.dispatchNotification({
-      customer,
-      applicationNo,
-      channel: "DASHBOARD",
-      eventKey: mode === "Submitted" ? "APPLICATION_SUBMITTED" : "APPLICATION_CREATED",
-      consentCategory: "STATUS_UPDATE_CONSENT",
-      messagePreview: `Application ${applicationNo} (${combinedServiceName}) created with status ${mode}.`,
-      actorUserId: actor.userId
-    });
-    trackFirestoreSync(
-      "notifications/application_create",
-      syncNotificationToFirebase({
-        ...createDashNotif,
-        recipientUid: customer.portalUid || "",
-        recipientUserId: customer.portalUid || "",
-        createdByUid: actor.firebaseUid || actor.userId,
-        isRead: false,
-        readAt: null
-      })
-    );
-    if (mode === "Submitted") {
-      const smsNotif = erp.dispatchNotification({
-        customer,
-        applicationNo,
-        channel: "SMS",
-        eventKey: "APPLICATION_SUBMITTED",
-        consentCategory: "SMS_CONSENT",
-        messagePreview: `Dear ${customer.fullName}, your application ${applicationNo} for ${combinedServiceName} is Submitted.`,
-        actorUserId: actor.userId
-      });
-      trackFirestoreSync(
-        "notifications/application_submit_sms",
-        syncNotificationToFirebase({
-          ...smsNotif,
-          recipientUid: customer.portalUid || "",
-          recipientUserId: customer.portalUid || "",
-          createdByUid: actor.firebaseUid || actor.userId,
-          isRead: false,
-          readAt: null
-        })
-      );
-      if (customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted && customer.mobile) {
-        void sendFast2SmsTemplateMessage({
-          mobile: customer.mobile,
-          purpose: "SERVICE_REQUEST",
-          variables: [applicationNo, combinedServiceName],
-          fallbackText: `Dear ${customer.fullName}, your service request ${applicationNo} (${combinedServiceName}) is registered at MUN COMPUTER.`,
-          runtimeConfig: erp.phase03Store.getSmsGatewayConfig()
-        }).catch((err) => {
-          console.warn("[Fast2SMS Warning] application create SMS:", err instanceof Error ? err.message : String(err));
-        });
+      if (duplicate) {
+        return ok(res, result.payload, `Application ${result.applicationNo} already created (idempotent replay).`, 200);
       }
+      return ok(res, result.payload, `Application ${result.applicationNo} (${mode}) created.`, 201);
+    } catch (err) {
+      if (erp.applications.length > prevAppsLen && createdAppNo) {
+        erp.applications = erp.applications.filter((a) => a.applicationNo !== createdAppNo);
+      }
+      if (erp.documents.length > prevDocsLen && createdAppNo) {
+        erp.documents = erp.documents.filter((d) => d.applicationNo !== createdAppNo);
+      }
+      if (erp.payments.length > prevPaymentsLen && createdPaymentTxnId) {
+        erp.payments = erp.payments.filter((p) => p.transactionId !== createdPaymentTxnId);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      if (erp.notifications.length > prevNotificationsLen) {
+        erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+      }
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
     }
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: mode === "Submitted" ? "CREATE_AND_SUBMIT_APPLICATION" : "CREATE_DRAFT_APPLICATION",
-      applicationNo,
-      newValue: `${serviceItemsSnapshot.map((i) => `${i.serviceId}x${i.quantity}`).join(",")} -> ${customer.customerId}`,
-      reason: b.duplicateOverrideReason ? `Duplicate override: ${sanitizeText(String(b.duplicateOverrideReason))}` : "Application registered",
-      ipAddress: getIp(req)
-    });
-    return ok(
-      res,
-      enrichApplication(newApp, true),
-      `Application ${applicationNo} (${mode}) created.`,
-      201
-    );
   }));
   app.post("/api/erp/applications/:appNo/status", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
@@ -53496,106 +55207,129 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const { nextStatus, reason, remarks } = req.body ?? {};
     const targetStatus = nextStatus;
-    const allowedNext = ALLOWED_STATUS_TRANSITIONS[application.status] ?? [];
-    if (!allowedNext.includes(targetStatus)) {
-      return fail(
-        res,
-        `Invalid workflow transition: "${application.status}" cannot transition directly to "${targetStatus}".`,
-        422
-      );
-    }
     if (REASONS_REQUIRED_STATUSES.includes(targetStatus) && (!reason || String(reason).trim().length < 3)) {
       return fail(res, `A mandatory reason is required to transition to "${targetStatus}".`, 422);
     }
     if (targetStatus === "Reopened" && !securityStore.hasPermission(actor, "applications", "APPROVE")) {
       return fail(res, "Forbidden: Reopening closed applications requires Manager or Admin approval.", 403);
     }
-    if (application.status === "Draft" && targetStatus === "Submitted") {
-      application.submissionDate = (/* @__PURE__ */ new Date()).toISOString();
-    }
-    const prevStatus = application.status;
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    application.status = targetStatus;
-    if (targetStatus === "Completed" || targetStatus === "Approved") {
-      application.actualCompletionDate = application.actualCompletionDate ?? now;
-    }
-    application.updatedAt = now;
-    const trimmedReason = String(reason ?? "").trim();
-    const effectiveReason = sanitizeText(trimmedReason) || (targetStatus === "Completed" ? "Marked as Completed" : "Status workflow update");
-    if (targetStatus === "Cancelled" || targetStatus === "Rejected") {
-      await reverseRewardsForInvoice(erp, {
-        invoiceRef: application.applicationNo,
-        reason: effectiveReason || `Application ${targetStatus}`,
-        actorUserId: actor.userId
-      });
-    }
-    application.statusHistory.unshift({
-      id: erp.nextNumericId("statusEvt"),
-      previousStatus: prevStatus,
-      newStatus: targetStatus,
-      changedBy: actor.userId,
-      changedByRole: actor.role,
-      remarks: sanitizeText(String(remarks ?? "")),
-      reason: effectiveReason,
-      changedAt: now
-    });
-    erp.runAutomationsForEvent({
-      trigger: targetStatus === "Completed" ? "APPLICATION_COMPLETED" : "STATUS_CHANGED",
-      app: application,
-      actorUserId: actor.userId,
-      actorRole: actor.role
-    });
-    const customer = erp.customers.find((c) => c.customerId === application.customerId);
-    if (customer) {
-      const statusNotif = erp.dispatchNotification({
-        customer,
-        applicationNo: application.applicationNo,
-        channel: "DASHBOARD",
-        eventKey: "STATUS_CHANGED",
-        consentCategory: "STATUS_UPDATE_CONSENT",
-        messagePreview: `${application.applicationNo}: ${prevStatus} \u2192 ${targetStatus}.`,
-        actorUserId: actor.userId
-      });
-      trackFirestoreSync(
-        "notifications/application_status",
-        syncNotificationToFirebase({
-          ...statusNotif,
-          recipientUid: customer.portalUid || "",
-          recipientUserId: customer.portalUid || "",
-          createdByUid: actor.firebaseUid || actor.userId,
-          isRead: false,
-          readAt: null
-        })
-      );
-      if ((targetStatus === "Completed" || targetStatus === "Approved") && customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted && customer.mobile) {
-        void sendFast2SmsTemplateMessage({
-          mobile: customer.mobile,
-          purpose: "TASK_COMPLETED",
-          variables: [application.applicationNo, application.serviceSnapshot.name],
-          fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
-          runtimeConfig: erp.phase03Store.getSmsGatewayConfig()
-        }).catch((err) => {
-          console.warn("[Fast2SMS Warning] application status SMS:", err instanceof Error ? err.message : String(err));
-        });
+    return withOperationLock(`erp:applications:${application.applicationNo}`, async () => {
+      const allowedNext = ALLOWED_STATUS_TRANSITIONS[application.status] ?? [];
+      if (!allowedNext.includes(targetStatus)) {
+        return fail(
+          res,
+          `Invalid workflow transition: "${application.status}" cannot transition directly to "${targetStatus}".`,
+          422
+        );
       }
-    }
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "STATUS_TRANSITION",
-      applicationNo: application.applicationNo,
-      previousValue: prevStatus,
-      newValue: targetStatus,
-      reason: effectiveReason || sanitizeText(String(remarks ?? "")),
-      ipAddress: getIp(req)
+      const prevApp = structuredClone(application);
+      const prevScratchCards = structuredClone(erp.scratchCards);
+      const prevRewardLedger = structuredClone(erp.rewardLedger);
+      const prevNotificationsLen = erp.notifications.length;
+      try {
+        if (application.status === "Draft" && targetStatus === "Submitted") {
+          application.submissionDate = (/* @__PURE__ */ new Date()).toISOString();
+        }
+        const prevStatus = application.status;
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        application.status = targetStatus;
+        if (targetStatus === "Completed" || targetStatus === "Approved") {
+          application.actualCompletionDate = application.actualCompletionDate ?? now;
+        }
+        application.updatedAt = now;
+        const trimmedReason = String(reason ?? "").trim();
+        const effectiveReason = sanitizeText(trimmedReason) || (targetStatus === "Completed" ? "Marked as Completed" : "Status workflow update");
+        if (targetStatus === "Cancelled" || targetStatus === "Rejected") {
+          await reverseRewardsForInvoice(erp, {
+            invoiceRef: application.applicationNo,
+            reason: effectiveReason || `Application ${targetStatus}`,
+            actorUserId: actor.userId
+          });
+        }
+        application.statusHistory.unshift({
+          id: erp.nextNumericId("statusEvt"),
+          previousStatus: prevStatus,
+          newStatus: targetStatus,
+          changedBy: actor.userId,
+          changedByRole: actor.role,
+          remarks: sanitizeText(String(remarks ?? "")),
+          reason: effectiveReason,
+          changedAt: now
+        });
+        await commitRecordRevision({
+          req,
+          collection: "applications",
+          docId: application.applicationNo,
+          record: application,
+          actorUserId: actor.userId
+        });
+        erp.runAutomationsForEvent({
+          trigger: targetStatus === "Completed" ? "APPLICATION_COMPLETED" : "STATUS_CHANGED",
+          app: application,
+          actorUserId: actor.userId,
+          actorRole: actor.role
+        });
+        const customer = erp.customers.find((c) => c.customerId === application.customerId);
+        if (customer) {
+          const statusNotif = erp.dispatchNotification({
+            customer,
+            applicationNo: application.applicationNo,
+            channel: "DASHBOARD",
+            eventKey: "STATUS_CHANGED",
+            consentCategory: "STATUS_UPDATE_CONSENT",
+            messagePreview: `${application.applicationNo}: ${prevStatus} \u2192 ${targetStatus}.`,
+            actorUserId: actor.userId
+          });
+          await assertRequiredAdminFirestoreWrite(
+            "notifications/application_status",
+            () => syncNotificationToFirebase({
+              ...statusNotif,
+              recipientUid: customer.portalUid || "",
+              recipientUserId: customer.portalUid || "",
+              createdByUid: actor.firebaseUid || actor.userId,
+              isRead: false,
+              readAt: null
+            })
+          );
+          if ((targetStatus === "Completed" || targetStatus === "Approved") && customer.consents.find((c) => c.category === "SMS_CONSENT")?.granted && customer.mobile) {
+            void sendFast2SmsTemplateMessage({
+              mobile: customer.mobile,
+              purpose: "TASK_COMPLETED",
+              variables: [application.applicationNo, application.serviceSnapshot.name],
+              fallbackText: `Dear ${customer.fullName}, your service ${application.applicationNo} (${application.serviceSnapshot.name}) is ${targetStatus} at MUN COMPUTER.`,
+              runtimeConfig: erp.phase03Store.getSmsGatewayConfig()
+            }).catch((err) => {
+              console.warn("[Fast2SMS Warning] application status SMS:", err instanceof Error ? err.message : String(err));
+            });
+          }
+        }
+        erp.addActivity({
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "STATUS_TRANSITION",
+          applicationNo: application.applicationNo,
+          previousValue: prevStatus,
+          newValue: targetStatus,
+          reason: effectiveReason || sanitizeText(String(remarks ?? "")),
+          ipAddress: getIp(req)
+        });
+        return ok(
+          res,
+          enrichApplication(application, true),
+          `Application ${application.applicationNo} moved from ${prevStatus} to ${targetStatus}.`
+        );
+      } catch (err) {
+        Object.assign(application, prevApp);
+        erp.scratchCards = prevScratchCards;
+        erp.rewardLedger = prevRewardLedger;
+        if (erp.notifications.length > prevNotificationsLen) {
+          erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+        }
+        throw err;
+      }
     });
-    return ok(
-      res,
-      enrichApplication(application, true),
-      `Application ${application.applicationNo} moved from ${prevStatus} to ${targetStatus}.`
-    );
   }));
-  app.put("/api/erp/applications/:appNo/form-data", requireAuth, (req, res) => {
+  app.put("/api/erp/applications/:appNo/form-data", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
     if (!actor) return;
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
@@ -53613,18 +55347,31 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       for (const [k, v] of Object.entries(validation.errors)) errorBag[k] = [v];
       return fail(res, "Form data validation failed.", 422, errorBag);
     }
-    application.formData = validation.cleaned;
-    application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "UPDATE_APPLICATION_FORM_DATA",
-      applicationNo: application.applicationNo,
-      ipAddress: getIp(req)
-    });
-    return ok(res, enrichApplication(application, true), "Application form fields updated.");
-  });
-  app.patch("/api/erp/applications/:appNo/discount", requireAuth, (req, res) => {
+    const prevApp = structuredClone(application);
+    try {
+      application.formData = validation.cleaned;
+      application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      await commitRecordRevision({
+        req,
+        collection: "applications",
+        docId: application.applicationNo,
+        record: application,
+        actorUserId: actor.userId
+      });
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "UPDATE_APPLICATION_FORM_DATA",
+        applicationNo: application.applicationNo,
+        ipAddress: getIp(req)
+      });
+      return ok(res, enrichApplication(application, true), "Application form fields updated.");
+    } catch (err) {
+      Object.assign(application, prevApp);
+      throw err;
+    }
+  }));
+  app.patch("/api/erp/applications/:appNo/discount", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
     if (!actor) return;
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
@@ -53673,30 +55420,43 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         422
       );
     }
-    const discountReason = sanitizeText(String(b.discountReason ?? "")).slice(0, 200);
-    application.grossBillAmount = subtotalAmount;
-    application.subtotalAmount = subtotalAmount;
-    application.manualDiscountAmount = billing.discountAmount;
-    application.discountType = billing.discountType;
-    application.discountValue = billing.discountValue;
-    application.discountAmount = combinedDiscount;
-    application.discountReason = discountReason || void 0;
-    application.serviceSnapshot.profitSnapshot = round22(
-      finalNetPayable - application.serviceSnapshot.serviceCostSnapshot
-    );
-    application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "UPDATE_APPLICATION_DISCOUNT",
-      applicationNo: application.applicationNo,
-      newValue: `${billing.discountType}:${billing.discountValue} (-\u20B9${billing.discountAmount}, total -\u20B9${combinedDiscount})`,
-      reason: discountReason || "Billing discount updated",
-      ipAddress: getIp(req)
-    });
-    return ok(res, enrichApplication(application, true), "Application billing discount updated.");
-  });
-  app.post("/api/erp/applications/:appNo/assign", requireAuth, (req, res) => {
+    const prevApp = structuredClone(application);
+    try {
+      const discountReason = sanitizeText(String(b.discountReason ?? "")).slice(0, 200);
+      application.grossBillAmount = subtotalAmount;
+      application.subtotalAmount = subtotalAmount;
+      application.manualDiscountAmount = billing.discountAmount;
+      application.discountType = billing.discountType;
+      application.discountValue = billing.discountValue;
+      application.discountAmount = combinedDiscount;
+      application.discountReason = discountReason || void 0;
+      application.serviceSnapshot.profitSnapshot = round22(
+        finalNetPayable - application.serviceSnapshot.serviceCostSnapshot
+      );
+      application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      await commitRecordRevision({
+        req,
+        collection: "applications",
+        docId: application.applicationNo,
+        record: application,
+        actorUserId: actor.userId
+      });
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "UPDATE_APPLICATION_DISCOUNT",
+        applicationNo: application.applicationNo,
+        newValue: `${billing.discountType}:${billing.discountValue} (-\u20B9${billing.discountAmount}, total -\u20B9${combinedDiscount})`,
+        reason: discountReason || "Billing discount updated",
+        ipAddress: getIp(req)
+      });
+      return ok(res, enrichApplication(application, true), "Application billing discount updated.");
+    } catch (err) {
+      Object.assign(application, prevApp);
+      throw err;
+    }
+  }));
+  app.post("/api/erp/applications/:appNo/assign", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
     if (!actor) return;
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
@@ -53707,29 +55467,42 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (application.assignedStaffId && application.assignedStaffId !== actor.userId) {
         return fail(res, "Application is already assigned to another staff member.", 403);
       }
-      const prevStaff2 = application.assignedStaffId;
-      application.assignedStaffId = actor.userId;
-      application.assignedCounterCode = assignedCounterCode || application.assignedCounterCode || "CTR-01";
-      application.updatedAt = now;
-      application.assignmentHistory.unshift({
-        id: erp.nextNumericId("assign"),
-        previousStaffId: prevStaff2,
-        newStaffId: actor.userId,
-        previousCounterCode: application.assignedCounterCode,
-        newCounterCode: application.assignedCounterCode,
-        assignedBy: actor.userId,
-        reason: sanitizeText(String(reason ?? "Staff claimed unassigned application")),
-        assignedAt: now
-      });
-      erp.addActivity({
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-        action: "CLAIM_APPLICATION",
-        applicationNo: application.applicationNo,
-        newValue: actor.userId,
-        ipAddress: getIp(req)
-      });
-      return ok(res, enrichApplication(application, true), `Claimed by ${actor.userId}.`);
+      const prevApp2 = structuredClone(application);
+      try {
+        const prevStaff = application.assignedStaffId;
+        application.assignedStaffId = actor.userId;
+        application.assignedCounterCode = assignedCounterCode || application.assignedCounterCode || "CTR-01";
+        application.updatedAt = now;
+        application.assignmentHistory.unshift({
+          id: erp.nextNumericId("assign"),
+          previousStaffId: prevStaff,
+          newStaffId: actor.userId,
+          previousCounterCode: application.assignedCounterCode,
+          newCounterCode: application.assignedCounterCode,
+          assignedBy: actor.userId,
+          reason: sanitizeText(String(reason ?? "Staff claimed unassigned application")),
+          assignedAt: now
+        });
+        await commitRecordRevision({
+          req,
+          collection: "applications",
+          docId: application.applicationNo,
+          record: application,
+          actorUserId: actor.userId
+        });
+        erp.addActivity({
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "CLAIM_APPLICATION",
+          applicationNo: application.applicationNo,
+          newValue: actor.userId,
+          ipAddress: getIp(req)
+        });
+        return ok(res, enrichApplication(application, true), `Claimed by ${actor.userId}.`);
+      } catch (err) {
+        Object.assign(application, prevApp2);
+        throw err;
+      }
     }
     if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "applications", "ASSIGN") && !securityStore.hasPermission(actor, "applications", "APPROVE")) {
       return fail(
@@ -53738,33 +55511,46 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         403
       );
     }
-    const prevStaff = application.assignedStaffId;
-    const prevCtr = application.assignedCounterCode;
-    application.assignedStaffId = assignedStaffId ? sanitizeText(String(assignedStaffId)) : null;
-    application.assignedCounterCode = assignedCounterCode ? sanitizeText(String(assignedCounterCode)) : application.assignedCounterCode;
-    application.updatedAt = now;
-    application.assignmentHistory.unshift({
-      id: erp.nextNumericId("assign"),
-      previousStaffId: prevStaff,
-      newStaffId: application.assignedStaffId,
-      previousCounterCode: prevCtr,
-      newCounterCode: application.assignedCounterCode,
-      assignedBy: actor.userId,
-      reason: sanitizeText(String(reason ?? "Assigned by supervisor")),
-      assignedAt: now
-    });
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "ASSIGN_APPLICATION",
-      applicationNo: application.applicationNo,
-      previousValue: `${prevStaff ?? "Unassigned"} (${prevCtr ?? "-"})`,
-      newValue: `${application.assignedStaffId ?? "Unassigned"} (${application.assignedCounterCode ?? "-"})`,
-      reason: sanitizeText(String(reason ?? "")),
-      ipAddress: getIp(req)
-    });
-    return ok(res, enrichApplication(application, true), "Application assignment updated.");
-  });
+    const prevApp = structuredClone(application);
+    try {
+      const prevStaff = application.assignedStaffId;
+      const prevCtr = application.assignedCounterCode;
+      application.assignedStaffId = assignedStaffId ? sanitizeText(String(assignedStaffId)) : null;
+      application.assignedCounterCode = assignedCounterCode ? sanitizeText(String(assignedCounterCode)) : application.assignedCounterCode;
+      application.updatedAt = now;
+      application.assignmentHistory.unshift({
+        id: erp.nextNumericId("assign"),
+        previousStaffId: prevStaff,
+        newStaffId: application.assignedStaffId,
+        previousCounterCode: prevCtr,
+        newCounterCode: application.assignedCounterCode,
+        assignedBy: actor.userId,
+        reason: sanitizeText(String(reason ?? "Assigned by supervisor")),
+        assignedAt: now
+      });
+      await commitRecordRevision({
+        req,
+        collection: "applications",
+        docId: application.applicationNo,
+        record: application,
+        actorUserId: actor.userId
+      });
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "ASSIGN_APPLICATION",
+        applicationNo: application.applicationNo,
+        previousValue: `${prevStaff ?? "Unassigned"} (${prevCtr ?? "-"})`,
+        newValue: `${application.assignedStaffId ?? "Unassigned"} (${application.assignedCounterCode ?? "-"})`,
+        reason: sanitizeText(String(reason ?? "")),
+        ipAddress: getIp(req)
+      });
+      return ok(res, enrichApplication(application, true), "Application assignment updated.");
+    } catch (err) {
+      Object.assign(application, prevApp);
+      throw err;
+    }
+  }));
   app.get("/api/erp/reassignment-requests", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "applications", "VIEW");
     if (!actor) return;
@@ -54190,70 +55976,104 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (b.status === "Delivered" && !b.handoverConfirmed) {
       return fail(res, "Handover confirmation checkbox/acknowledgement is required before marking Delivered.", 422);
     }
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevApp = structuredClone(application);
+    const prevDeliveriesLen = erp.deliveries.length;
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    let existing = erp.deliveries.find((d) => d.applicationNo === application.applicationNo);
-    if (!existing) {
-      const deliveryId = await p3.docSequence.allocateNext("DELIVERY", "MCD");
-      existing = {
-        id: erp.nextNumericId("delivery"),
-        deliveryId,
-        applicationNo: application.applicationNo,
-        customerId: application.customerId,
-        serviceId: application.serviceId,
-        assignedStaffId: application.assignedStaffId,
-        counterCode: application.assignedCounterCode,
-        deliverableType: sanitizeText(String(b.deliverableType)),
-        deliverableDescription: sanitizeText(String(b.deliverableDescription ?? "")),
-        deliveryMethod: b.deliveryMethod,
-        deliveryDate: sanitizeText(String(b.deliveryDate ?? now.slice(0, 10))),
-        deliveryTime: sanitizeText(String(b.deliveryTime ?? now.slice(11, 16))),
-        preparedBy: actor.userId,
-        deliveredBy: b.status === "Delivered" ? actor.userId : null,
-        receivedBy: sanitizeText(String(b.receivedBy)),
-        representativeDetails: b.representativeDetails ? sanitizeText(String(b.representativeDetails)) : void 0,
-        handoverConfirmed: Boolean(b.handoverConfirmed),
-        otpConfirmed: Boolean(b.otpConfirmed),
-        acknowledgementRef: sanitizeText(String(b.acknowledgementRef ?? `ACK-${deliveryId}`)),
-        status: b.status || "Delivered",
-        remarks: sanitizeText(String(b.remarks ?? "")),
-        createdAt: now,
-        updatedAt: now
-      };
-      erp.deliveries.unshift(existing);
-    } else {
-      existing.deliverableType = sanitizeText(String(b.deliverableType));
-      existing.deliverableDescription = sanitizeText(String(b.deliverableDescription ?? existing.deliverableDescription));
-      existing.deliveryMethod = b.deliveryMethod;
-      existing.receivedBy = sanitizeText(String(b.receivedBy));
-      existing.handoverConfirmed = Boolean(b.handoverConfirmed);
-      existing.status = b.status || existing.status;
-      existing.deliveredBy = existing.status === "Delivered" ? actor.userId : existing.deliveredBy;
-      existing.remarks = sanitizeText(String(b.remarks ?? existing.remarks));
-      existing.updatedAt = now;
-    }
-    if (existing.status === "Delivered" && application.status === "Approved") {
-      application.status = "Completed";
-      application.actualCompletionDate = now;
-      application.statusHistory.unshift({
-        id: erp.nextNumericId("statusEvt"),
-        previousStatus: "Approved",
-        newStatus: "Completed",
-        changedBy: actor.userId,
-        changedByRole: actor.role,
-        remarks: `Delivered via ${existing.deliveryId}`,
-        reason: "Customer handover confirmed",
-        changedAt: now
+    const foundExisting = erp.deliveries.find((d) => d.applicationNo === application.applicationNo);
+    const prevExisting = foundExisting ? structuredClone(foundExisting) : null;
+    let existing = foundExisting;
+    let createdNewDelivery = false;
+    try {
+      if (!existing) {
+        createdNewDelivery = true;
+        const deliveryId = await p3.docSequence.allocateNext("DELIVERY", "MCD");
+        existing = {
+          id: erp.nextNumericId("delivery"),
+          deliveryId,
+          applicationNo: application.applicationNo,
+          customerId: application.customerId,
+          serviceId: application.serviceId,
+          assignedStaffId: application.assignedStaffId,
+          counterCode: application.assignedCounterCode,
+          deliverableType: sanitizeText(String(b.deliverableType)),
+          deliverableDescription: sanitizeText(String(b.deliverableDescription ?? "")),
+          deliveryMethod: b.deliveryMethod,
+          deliveryDate: sanitizeText(String(b.deliveryDate ?? now.slice(0, 10))),
+          deliveryTime: sanitizeText(String(b.deliveryTime ?? now.slice(11, 16))),
+          preparedBy: actor.userId,
+          deliveredBy: b.status === "Delivered" ? actor.userId : null,
+          receivedBy: sanitizeText(String(b.receivedBy)),
+          representativeDetails: b.representativeDetails ? sanitizeText(String(b.representativeDetails)) : void 0,
+          handoverConfirmed: Boolean(b.handoverConfirmed),
+          otpConfirmed: Boolean(b.otpConfirmed),
+          acknowledgementRef: sanitizeText(String(b.acknowledgementRef ?? `ACK-${deliveryId}`)),
+          status: b.status || "Delivered",
+          remarks: sanitizeText(String(b.remarks ?? "")),
+          createdAt: now,
+          updatedAt: now
+        };
+        erp.deliveries.unshift(existing);
+      } else {
+        existing.deliverableType = sanitizeText(String(b.deliverableType));
+        existing.deliverableDescription = sanitizeText(String(b.deliverableDescription ?? existing.deliverableDescription));
+        existing.deliveryMethod = b.deliveryMethod;
+        existing.receivedBy = sanitizeText(String(b.receivedBy));
+        existing.handoverConfirmed = Boolean(b.handoverConfirmed);
+        existing.status = b.status || existing.status;
+        existing.deliveredBy = existing.status === "Delivered" ? actor.userId : existing.deliveredBy;
+        existing.remarks = sanitizeText(String(b.remarks ?? existing.remarks));
+        existing.updatedAt = now;
+      }
+      if (existing.status === "Delivered" && application.status === "Approved") {
+        application.status = "Completed";
+        application.actualCompletionDate = now;
+        application.updatedAt = now;
+        application.statusHistory.unshift({
+          id: erp.nextNumericId("statusEvt"),
+          previousStatus: "Approved",
+          newStatus: "Completed",
+          changedBy: actor.userId,
+          changedByRole: actor.role,
+          remarks: `Delivered via ${existing.deliveryId}`,
+          reason: "Customer handover confirmed",
+          changedAt: now
+        });
+        await commitRecordRevision({
+          req,
+          collection: "applications",
+          docId: application.applicationNo,
+          record: application,
+          actorUserId: actor.userId
+        });
+      }
+      await commitRecordRevision({
+        req,
+        collection: "deliveries",
+        docId: existing.deliveryId,
+        record: existing,
+        actorUserId: actor.userId,
+        requireExpectedIfExisting: !createdNewDelivery
       });
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "RECORD_DELIVERY_HANDOVER",
+        applicationNo: application.applicationNo,
+        newValue: `${existing.deliveryId} (${existing.status}) -> ${existing.receivedBy}`,
+        ipAddress: getIp(req)
+      });
+      return ok(res, existing, `Delivery ${existing.deliveryId} saved (${existing.status}).`, 201);
+    } catch (err) {
+      if (createdNewDelivery && erp.deliveries.length > prevDeliveriesLen) {
+        erp.deliveries = erp.deliveries.filter((d) => d.deliveryId !== existing?.deliveryId);
+      } else if (foundExisting && prevExisting) {
+        Object.assign(foundExisting, prevExisting);
+      }
+      Object.assign(application, prevApp);
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
     }
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "RECORD_DELIVERY_HANDOVER",
-      applicationNo: application.applicationNo,
-      newValue: `${existing.deliveryId} (${existing.status}) -> ${existing.receivedBy}`,
-      ipAddress: getIp(req)
-    });
-    return ok(res, existing, `Delivery ${existing.deliveryId} saved (${existing.status}).`, 201);
   }));
   app.post("/api/erp/applications/:appNo/cancellation-requests", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
@@ -54477,6 +56297,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.get("/api/erp/payments", requireAuth, (req, res) => {
     const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || actor.role === "EMPLOYEE") {
+      return fail(res, "Forbidden.", 403);
+    }
     const canSeeFinance = securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW");
     if (!canSeeFinance) return fail(res, "Forbidden.", 403);
     return ok(res, {
@@ -54495,95 +56318,163 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Payment amount must be greater than zero.", 422);
     }
-    const alreadyPaid = round22(
-      erp.payments.filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
-    );
-    const appSubtotal = round22(
-      application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
-    );
-    const appDiscount = round22(
-      Math.min(appSubtotal, Math.max(0, Number(application.discountAmount ?? 0) || 0))
-    );
-    const appNetPayable = round22(Math.max(0, appSubtotal - appDiscount));
-    const maxPayable = round22(appNetPayable - alreadyPaid);
-    if (amt > maxPayable) {
-      return fail(
-        res,
-        `Payment \u20B9${amt} exceeds remaining application balance \u20B9${Math.max(0, maxPayable)}.`,
-        422
-      );
-    }
     const method = ["Cash", "UPI", "Card", "Bank Transfer", "Other"].includes(String(paymentMethod)) ? paymentMethod : "Cash";
-    if (method === "UPI" && (!upiReference || String(upiReference).trim().length < 4)) {
+    const cleanUpiRef = method === "UPI" ? sanitizeText(String(upiReference ?? "")).trim() : "";
+    if (method === "UPI" && cleanUpiRef.length < 4) {
       return fail(res, "UPI Transaction Reference ID is required for UPI settlements.", 422);
     }
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const receiptNo = await p3.docSequence.allocateNext("RECEIPT", p3.globalConfig.prefixes.RECEIPT);
-    const becomesFull = round22(alreadyPaid + amt) >= appNetPayable;
-    const invoiceNo = becomesFull ? await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE) : void 0;
-    const customer = erp.customers.find((c) => c.customerId === application.customerId);
-    const paymentNumId = erp.nextNumericId("payment");
-    const payment = {
-      id: paymentNumId,
-      transactionId: `TXN-${Date.now().toString().slice(-6)}-${String(paymentNumId).padStart(4, "0")}`,
-      receiptNo,
-      invoiceNo,
-      applicationNo: application.applicationNo,
-      customerId: application.customerId,
-      customerName: application.customerSnapshot.fullName,
-      serviceId: application.serviceId,
-      serviceName: application.serviceSnapshot.name,
-      counterCode: sanitizeText(String(counterCode || application.assignedCounterCode || "CTR-01")),
-      collectedBy: actor.userId,
-      paymentType: ["Advance", "Partial", "Full"].includes(String(paymentType)) ? paymentType : becomesFull ? "Full" : "Partial",
-      paymentMethod: method,
-      upiReference: upiReference ? sanitizeText(String(upiReference)) : void 0,
-      amount: amt,
-      verificationStatus: method === "UPI" ? "Pending Verification" : "Confirmed",
-      verifiedBy: method === "UPI" ? null : actor.userId,
-      verifiedAt: method === "UPI" ? null : now,
-      recordedAt: now,
-      notes: sanitizeText(String(notes ?? ""))
-    };
-    erp.payments.unshift(payment);
-    if (financeStore && payment.verificationStatus === "Confirmed") {
-      try {
-        financeStore.syncErpPaymentToGl(payment.transactionId, actor.userId);
-      } catch (err) {
-        erp.payments.shift();
-        return fail(res, err instanceof Error ? err.message : "GL Period Lock blocked payment posting.", 422);
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevApp = structuredClone(application);
+    const prevPaymentsLen = erp.payments.length;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevNotificationsLen = erp.notifications.length;
+    let createdTxnId = "";
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "erp:payments:create",
+        actorUserId: actor.userId,
+        lockKey: `erp:payments:${application.applicationNo}`,
+        run: async () => {
+          const alreadyPaid = round22(
+            erp.payments.filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
+          );
+          const appSubtotal = round22(
+            application.subtotalAmount ?? application.serviceSnapshot.customerChargeSnapshot
+          );
+          const appDiscount = round22(
+            Math.min(appSubtotal, Math.max(0, Number(application.discountAmount ?? 0) || 0))
+          );
+          const appNetPayable = round22(Math.max(0, appSubtotal - appDiscount));
+          const maxPayable = round22(appNetPayable - alreadyPaid);
+          if (amt > maxPayable) {
+            throw new HttpValidationError(
+              `Payment \u20B9${amt} exceeds remaining application balance \u20B9${Math.max(0, maxPayable)}.`,
+              422
+            );
+          }
+          if (method === "UPI" && cleanUpiRef) {
+            const dupUpi = erp.payments.find(
+              (p) => p.verificationStatus !== "Rejected" && String(p.upiReference || "").trim().toLowerCase() === cleanUpiRef.toLowerCase()
+            );
+            if (dupUpi) {
+              throw new HttpValidationError(
+                `Duplicate UPI Reference (${cleanUpiRef}) already recorded on ${dupUpi.receiptNo}.`,
+                409
+              );
+            }
+          }
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const receiptNo = await p3.docSequence.allocateNext("RECEIPT", p3.globalConfig.prefixes.RECEIPT);
+          const becomesFull = round22(alreadyPaid + amt) >= appNetPayable;
+          const invoiceNo = becomesFull ? await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE) : void 0;
+          const customer = erp.customers.find((c) => c.customerId === application.customerId);
+          const paymentNumId = erp.nextNumericId("payment");
+          const payment = {
+            id: paymentNumId,
+            transactionId: `TXN-${Date.now().toString().slice(-6)}-${String(paymentNumId).padStart(4, "0")}`,
+            receiptNo,
+            invoiceNo,
+            applicationNo: application.applicationNo,
+            customerId: application.customerId,
+            customerName: application.customerSnapshot.fullName,
+            serviceId: application.serviceId,
+            serviceName: application.serviceSnapshot.name,
+            counterCode: sanitizeText(String(counterCode || application.assignedCounterCode || "CTR-01")),
+            collectedBy: actor.userId,
+            paymentType: ["Advance", "Partial", "Full"].includes(String(paymentType)) ? paymentType : becomesFull ? "Full" : "Partial",
+            paymentMethod: method,
+            upiReference: cleanUpiRef || void 0,
+            amount: amt,
+            verificationStatus: method === "UPI" ? "Pending Verification" : "Confirmed",
+            verifiedBy: method === "UPI" ? null : actor.userId,
+            verifiedAt: method === "UPI" ? null : now,
+            recordedAt: now,
+            notes: sanitizeText(String(notes ?? ""))
+          };
+          createdTxnId = payment.transactionId;
+          erp.payments.unshift(payment);
+          if (financeStore && payment.verificationStatus === "Confirmed") {
+            try {
+              financeStore.syncErpPaymentToGl(payment.transactionId, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : "GL Period Lock blocked payment posting.",
+                422
+              );
+            }
+          }
+          if (payment.verificationStatus === "Confirmed") {
+            await resolveApplicationPaymentAndRewardsHooks({
+              erp,
+              application,
+              actorUserId: actor.userId,
+              paymentTxnId: payment.transactionId,
+              invoiceNo: payment.invoiceNo
+            });
+          }
+          application.updatedAt = now;
+          await commitRecordRevision({
+            req,
+            collection: "applications",
+            docId: application.applicationNo,
+            record: application,
+            actorUserId: actor.userId
+          });
+          await commitRecordRevision({
+            req,
+            collection: "payments",
+            docId: payment.transactionId,
+            record: payment,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          if (customer) {
+            await dispatchPaymentReceivedNotifications({
+              customer,
+              applicationNo: application.applicationNo,
+              receiptNo,
+              amount: amt,
+              paymentMethod: method,
+              verificationStatus: payment.verificationStatus,
+              actorUserId: actor.userId,
+              includeDashboard: true
+            });
+          }
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: "RECORD_PAYMENT",
+            applicationNo: application.applicationNo,
+            newValue: `${receiptNo} \xB7 \u20B9${amt} (${method})`,
+            ipAddress: getIp(req)
+          });
+          return { payment, receiptNo };
+        }
+      });
+      if (duplicate) {
+        return ok(res, result.payment, `Payment ${result.receiptNo} already recorded (idempotent replay).`, 200);
       }
+      return ok(res, result.payment, `Payment recorded (${result.receiptNo}).`, 201);
+    } catch (err) {
+      if (erp.payments.length > prevPaymentsLen && createdTxnId) {
+        erp.payments = erp.payments.filter((p) => p.transactionId !== createdTxnId);
+      }
+      Object.assign(application, prevApp);
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      if (erp.notifications.length > prevNotificationsLen) {
+        erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+      }
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
     }
-    if (customer) {
-      dispatchPaymentReceivedNotifications({
-        customer,
-        applicationNo: application.applicationNo,
-        receiptNo,
-        amount: amt,
-        paymentMethod: method,
-        verificationStatus: payment.verificationStatus,
-        actorUserId: actor.userId,
-        includeDashboard: true
-      });
-    }
-    if (payment.verificationStatus === "Confirmed") {
-      await resolveApplicationPaymentAndRewardsHooks({
-        erp,
-        application,
-        actorUserId: actor.userId,
-        paymentTxnId: payment.transactionId,
-        invoiceNo: payment.invoiceNo
-      });
-    }
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "RECORD_PAYMENT",
-      applicationNo: application.applicationNo,
-      newValue: `${receiptNo} \xB7 \u20B9${amt} (${method})`,
-      ipAddress: getIp(req)
-    });
-    return ok(res, payment, `Payment recorded (${receiptNo}).`, 201);
   }));
   app.post("/api/erp/payments/:transactionId/verify", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
@@ -54596,43 +56487,98 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!["Confirmed", "Rejected"].includes(String(decision))) {
       return fail(res, "Decision must be Confirmed or Rejected.", 422);
     }
-    const prevStatus = payment.verificationStatus;
-    payment.verificationStatus = decision;
-    payment.verifiedBy = actor.userId;
-    payment.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
-    if (financeStore) {
-      financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
-    }
-    const application = erp.applications.find((a) => a.applicationNo === payment.applicationNo);
-    if (decision === "Confirmed" && prevStatus !== "Confirmed") {
-      const customer = erp.customers.find((c) => c.customerId === payment.customerId);
-      dispatchPaymentReceivedNotifications({
-        customer,
-        applicationNo: payment.applicationNo,
-        receiptNo: payment.receiptNo,
-        amount: payment.amount,
-        paymentMethod: payment.paymentMethod,
-        verificationStatus: "Confirmed",
+    const application = erp.applications.find((a) => a.applicationNo === payment.applicationNo) || null;
+    const prevPayment = structuredClone(payment);
+    const prevApp = application ? structuredClone(application) : null;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevNotificationsLen = erp.notifications.length;
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `erp:payments:verify:${payment.transactionId}`,
         actorUserId: actor.userId,
-        includeDashboard: true
+        lockKey: `erp:payments:verify:${payment.transactionId}`,
+        run: async () => {
+          const prevStatus = payment.verificationStatus;
+          if (prevStatus === decision) {
+            return payment;
+          }
+          payment.verificationStatus = decision;
+          payment.verifiedBy = actor.userId;
+          payment.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
+          if (financeStore) {
+            financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
+          }
+          if (decision === "Confirmed" && prevStatus !== "Confirmed") {
+            const customer = erp.customers.find((c) => c.customerId === payment.customerId);
+            await dispatchPaymentReceivedNotifications({
+              customer,
+              applicationNo: payment.applicationNo,
+              receiptNo: payment.receiptNo,
+              amount: payment.amount,
+              paymentMethod: payment.paymentMethod,
+              verificationStatus: "Confirmed",
+              actorUserId: actor.userId,
+              includeDashboard: true
+            });
+            if (application) {
+              await resolveApplicationPaymentAndRewardsHooks({
+                erp,
+                application,
+                actorUserId: actor.userId,
+                paymentTxnId: payment.transactionId,
+                invoiceNo: payment.invoiceNo
+              });
+            }
+          } else if (decision === "Rejected" && prevStatus === "Confirmed" && application) {
+            await reverseRewardsForInvoice(erp, {
+              invoiceRef: application.applicationNo,
+              reason: `Payment ${payment.transactionId} rejected`,
+              actorUserId: actor.userId
+            });
+          }
+          await commitRecordRevision({
+            req,
+            collection: "payments",
+            docId: payment.transactionId,
+            record: payment,
+            actorUserId: actor.userId
+          });
+          if (application) {
+            application.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+            await commitRecordRevision({
+              req,
+              collection: "applications",
+              docId: application.applicationNo,
+              record: application,
+              actorUserId: actor.userId
+            });
+          }
+          return payment;
+        }
       });
-      if (application) {
-        await resolveApplicationPaymentAndRewardsHooks({
-          erp,
-          application,
-          actorUserId: actor.userId,
-          paymentTxnId: payment.transactionId,
-          invoiceNo: payment.invoiceNo
-        });
+      if (duplicate) {
+        return ok(res, result, `Transaction ${result.transactionId} already verified (idempotent replay).`, 200);
       }
-    } else if (decision === "Rejected" && prevStatus === "Confirmed" && application) {
-      await reverseRewardsForInvoice(erp, {
-        invoiceRef: application.applicationNo,
-        reason: `Payment ${payment.transactionId} rejected`,
-        actorUserId: actor.userId
-      });
+      return ok(res, result, `Transaction ${result.transactionId} marked ${decision}.`);
+    } catch (err) {
+      Object.assign(payment, prevPayment);
+      if (application && prevApp) {
+        Object.assign(application, prevApp);
+      }
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      if (erp.notifications.length > prevNotificationsLen) {
+        erp.notifications.splice(0, erp.notifications.length - prevNotificationsLen);
+      }
+      throw err;
     }
-    return ok(res, payment, `Transaction ${payment.transactionId} marked ${decision}.`);
   }));
   app.put("/api/erp/payments/:transactionId", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
@@ -54758,124 +56704,152 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const prevSnapshot = { ...payment };
-    const changes = [];
-    const recordDiff = (field, oldVal, newVal) => {
-      const o = String(oldVal ?? "");
-      const n = String(newVal ?? "");
-      if (o !== n) changes.push({ field, oldValue: o, newValue: n });
-    };
-    recordDiff("amount", payment.amount, nextAmount);
-    recordDiff("paymentMethod", payment.paymentMethod, nextMethod);
-    recordDiff("upiReference", payment.upiReference || "", nextUpiRef || "");
-    recordDiff("verificationStatus", payment.verificationStatus, nextVerificationStatus);
-    recordDiff("counterCode", payment.counterCode, nextCounterCode);
-    recordDiff("recordedAt", payment.recordedAt.slice(0, 10), nextRecordedAt.slice(0, 10));
-    recordDiff("serviceName", payment.serviceName, nextServiceName);
-    recordDiff("notes", payment.notes, nextNotes);
-    if (application && prevAppDiscountState && prevAppDiscountState.discountAmount !== application.discountAmount) {
-      recordDiff("discountAmount", prevAppDiscountState.discountAmount ?? 0, application.discountAmount ?? 0);
-    }
-    payment.amount = nextAmount;
-    payment.paymentMethod = nextMethod;
-    payment.upiReference = nextUpiRef;
-    payment.verificationStatus = nextVerificationStatus;
-    payment.counterCode = nextCounterCode;
-    payment.recordedAt = nextRecordedAt;
-    payment.serviceName = nextServiceName;
-    payment.notes = nextNotes;
-    if (nextVerificationStatus === "Confirmed") {
-      payment.verifiedBy = payment.verifiedBy || actor.userId;
-      payment.verifiedAt = payment.verifiedAt || now;
-    } else if (nextVerificationStatus === "Rejected") {
-      payment.verifiedBy = actor.userId;
-      payment.verifiedAt = now;
-    } else {
-      payment.verifiedBy = null;
-      payment.verifiedAt = null;
-    }
-    if (application) {
-      const confirmedAfter = round22(
-        erp.payments.filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
-      );
-      payment.paymentType = confirmedAfter >= targetNetPayable ? "Full" : payment.paymentType === "Advance" ? "Advance" : "Partial";
-      if (confirmedAfter >= targetNetPayable && !payment.invoiceNo) {
-        payment.invoiceNo = await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE);
+    const prevSnapshot = structuredClone(payment);
+    const prevAppFull = application ? structuredClone(application) : null;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    try {
+      const changes = [];
+      const recordDiff = (field, oldVal, newVal) => {
+        const o = String(oldVal ?? "");
+        const n = String(newVal ?? "");
+        if (o !== n) changes.push({ field, oldValue: o, newValue: n });
+      };
+      recordDiff("amount", payment.amount, nextAmount);
+      recordDiff("paymentMethod", payment.paymentMethod, nextMethod);
+      recordDiff("upiReference", payment.upiReference || "", nextUpiRef || "");
+      recordDiff("verificationStatus", payment.verificationStatus, nextVerificationStatus);
+      recordDiff("counterCode", payment.counterCode, nextCounterCode);
+      recordDiff("recordedAt", payment.recordedAt.slice(0, 10), nextRecordedAt.slice(0, 10));
+      recordDiff("serviceName", payment.serviceName, nextServiceName);
+      recordDiff("notes", payment.notes, nextNotes);
+      if (application && prevAppDiscountState && prevAppDiscountState.discountAmount !== application.discountAmount) {
+        recordDiff("discountAmount", prevAppDiscountState.discountAmount ?? 0, application.discountAmount ?? 0);
       }
-      application.updatedAt = now;
-    }
-    payment.editedAt = now;
-    payment.editedBy = actor.userId;
-    payment.editHistory = [
-      {
-        editedAt: now,
-        editedBy: actor.userId,
-        editedByRole: actor.role,
-        reason: editReason,
-        changes
-      },
-      ...payment.editHistory ?? []
-    ];
-    if (financeStore) {
-      try {
-        financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
-      } catch (err) {
-        Object.assign(payment, prevSnapshot);
-        if (application && prevAppDiscountState) {
-          application.subtotalAmount = prevAppDiscountState.subtotalAmount;
-          application.discountType = prevAppDiscountState.discountType;
-          application.discountValue = prevAppDiscountState.discountValue;
-          application.discountAmount = prevAppDiscountState.discountAmount;
-          application.discountReason = prevAppDiscountState.discountReason;
-          application.serviceSnapshot.profitSnapshot = prevAppDiscountState.profitSnapshot;
-          application.updatedAt = prevAppDiscountState.updatedAt;
-        }
-        return fail(res, err instanceof Error ? err.message : "GL Period Lock blocked receipt edit.", 422);
-      }
-    }
-    if (application) {
+      payment.amount = nextAmount;
+      payment.paymentMethod = nextMethod;
+      payment.upiReference = nextUpiRef;
+      payment.verificationStatus = nextVerificationStatus;
+      payment.counterCode = nextCounterCode;
+      payment.recordedAt = nextRecordedAt;
+      payment.serviceName = nextServiceName;
+      payment.notes = nextNotes;
       if (nextVerificationStatus === "Confirmed") {
-        await resolveApplicationPaymentAndRewardsHooks({
-          erp,
-          application,
-          actorUserId: actor.userId,
-          paymentTxnId: payment.transactionId,
-          invoiceNo: payment.invoiceNo
-        });
-      } else if (nextVerificationStatus === "Rejected" && prevSnapshot.verificationStatus === "Confirmed") {
-        await reverseRewardsForInvoice(erp, {
-          invoiceRef: application.applicationNo,
-          reason: `Payment ${payment.transactionId} edited to Rejected`,
+        payment.verifiedBy = payment.verifiedBy || actor.userId;
+        payment.verifiedAt = payment.verifiedAt || now;
+      } else if (nextVerificationStatus === "Rejected") {
+        payment.verifiedBy = actor.userId;
+        payment.verifiedAt = now;
+      } else {
+        payment.verifiedBy = null;
+        payment.verifiedAt = null;
+      }
+      if (application) {
+        const confirmedAfter = round22(
+          erp.payments.filter((p) => p.applicationNo === application.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
+        );
+        payment.paymentType = confirmedAfter >= targetNetPayable ? "Full" : payment.paymentType === "Advance" ? "Advance" : "Partial";
+        if (confirmedAfter >= targetNetPayable && !payment.invoiceNo) {
+          payment.invoiceNo = await p3.docSequence.allocateNext("INVOICE", p3.globalConfig.prefixes.INVOICE);
+        }
+        application.updatedAt = now;
+      }
+      payment.editedAt = now;
+      payment.editedBy = actor.userId;
+      payment.editHistory = [
+        {
+          editedAt: now,
+          editedBy: actor.userId,
+          editedByRole: actor.role,
+          reason: editReason,
+          changes
+        },
+        ...payment.editHistory ?? []
+      ];
+      if (financeStore) {
+        try {
+          financeStore.resyncErpPaymentToGl(payment.transactionId, actor.userId);
+        } catch (err) {
+          throw new HttpValidationError(
+            err instanceof Error ? err.message : "GL Period Lock blocked receipt edit.",
+            422
+          );
+        }
+      }
+      if (application) {
+        if (nextVerificationStatus === "Confirmed") {
+          await resolveApplicationPaymentAndRewardsHooks({
+            erp,
+            application,
+            actorUserId: actor.userId,
+            paymentTxnId: payment.transactionId,
+            invoiceNo: payment.invoiceNo
+          });
+        } else if (nextVerificationStatus === "Rejected" && prevSnapshot.verificationStatus === "Confirmed") {
+          await reverseRewardsForInvoice(erp, {
+            invoiceRef: application.applicationNo,
+            reason: `Payment ${payment.transactionId} edited to Rejected`,
+            actorUserId: actor.userId
+          });
+        }
+      }
+      await commitRecordRevision({
+        req,
+        collection: "payments",
+        docId: payment.transactionId,
+        record: payment,
+        actorUserId: actor.userId
+      });
+      if (application) {
+        await commitRecordRevision({
+          req,
+          collection: "applications",
+          docId: application.applicationNo,
+          record: application,
           actorUserId: actor.userId
         });
       }
+      erp.addActivity({
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "EDIT_PAYMENT_RECEIPT",
+        applicationNo: payment.applicationNo,
+        previousValue: `${prevSnapshot.receiptNo} \xB7 \u20B9${prevSnapshot.amount} (${prevSnapshot.paymentMethod}, ${prevSnapshot.verificationStatus})`,
+        newValue: `${payment.receiptNo} \xB7 \u20B9${payment.amount} (${payment.paymentMethod}, ${payment.verificationStatus})`,
+        reason: editReason,
+        ipAddress: getIp(req)
+      });
+      securityStore.addAuditLog({
+        actorUserId: actor.userId,
+        action: "EDIT_PAYMENT_RECEIPT",
+        targetType: "payment_receipt",
+        targetId: payment.transactionId,
+        details: `Edited ${payment.receiptNo} (${changes.map((c) => `${c.field}: ${c.oldValue} -> ${c.newValue}`).join("; ") || "metadata"}). Reason: ${editReason}`,
+        ipAddress: getIp(req)
+      });
+      return ok(
+        res,
+        {
+          payment,
+          application: application ? enrichApplication(application, true) : null
+        },
+        `Receipt ${payment.receiptNo} updated and synced across ledger.`
+      );
+    } catch (err) {
+      Object.assign(payment, prevSnapshot);
+      if (application && prevAppFull) {
+        Object.assign(application, prevAppFull);
+      }
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
     }
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "EDIT_PAYMENT_RECEIPT",
-      applicationNo: payment.applicationNo,
-      previousValue: `${prevSnapshot.receiptNo} \xB7 \u20B9${prevSnapshot.amount} (${prevSnapshot.paymentMethod}, ${prevSnapshot.verificationStatus})`,
-      newValue: `${payment.receiptNo} \xB7 \u20B9${payment.amount} (${payment.paymentMethod}, ${payment.verificationStatus})`,
-      reason: editReason,
-      ipAddress: getIp(req)
-    });
-    securityStore.addAuditLog({
-      actorUserId: actor.userId,
-      action: "EDIT_PAYMENT_RECEIPT",
-      targetType: "payment_receipt",
-      targetId: payment.transactionId,
-      details: `Edited ${payment.receiptNo} (${changes.map((c) => `${c.field}: ${c.oldValue} -> ${c.newValue}`).join("; ") || "metadata"}). Reason: ${editReason}`,
-      ipAddress: getIp(req)
-    });
-    return ok(
-      res,
-      {
-        payment,
-        application: application ? enrichApplication(application, true) : null
-      },
-      `Receipt ${payment.receiptNo} updated and synced across ledger.`
-    );
   }));
   app.post("/api/erp/refunds", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
@@ -54905,72 +56879,124 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!Number.isFinite(amt) || amt < 0) {
       return fail(res, "Refund amount cannot be negative.", 422);
     }
-    const priorRefunded = round22(
-      erp.refunds.filter(
-        (r) => r.originalTransactionId === payment.transactionId && (r.status === "Approved" || r.status === "Processed" || r.status === "Pending")
-      ).reduce((s2, r) => s2 + r.refundAmount, 0)
-    );
-    const remainingRefundable = round22(Math.max(0, payment.amount - priorRefunded));
-    if (amt > remainingRefundable) {
-      return fail(
+    const prevDocSeqState = structuredClone(p3.docSequence.exportState());
+    const prevPayment = structuredClone(payment);
+    const prevRefundsLen = erp.refunds.length;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    let createdRefundId = "";
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
         res,
-        `Refund amount \u20B9${amt} exceeds refundable balance \u20B9${remainingRefundable} on ${payment.transactionId}.`,
-        422
-      );
-    }
-    const refundId = await p3.docSequence.allocateNext("REFUND", "MCRF");
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const isAdminDirect = securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "transactions", "FINANCIAL");
-    const refundRecord = {
-      id: erp.nextNumericId("refund"),
-      refundId,
-      applicationNo: application.applicationNo,
-      customerId: application.customerId,
-      originalTransactionId: payment.transactionId,
-      refundType: ["Full", "Partial", "No Refund"].includes(String(refundType)) ? refundType : amt >= payment.amount ? "Full" : "Partial",
-      refundAmount: amt,
-      refundMethod: ["Cash", "UPI", "Bank Transfer"].includes(String(refundMethod)) ? refundMethod : "Cash",
-      refundReason: sanitizeText(String(refundReason)),
-      status: isAdminDirect ? "Processed" : "Pending",
-      requestedBy: actor.userId,
-      approvedBy: isAdminDirect ? actor.userId : null,
-      processedBy: isAdminDirect ? actor.userId : null,
-      transactionRef: `RF-REF-${Date.now().toString().slice(-6)}`,
-      remarks: isAdminDirect ? "Processed directly by Admin" : "Awaiting Admin/Manager approval",
-      createdAt: now,
-      processedAt: isAdminDirect ? now : null
-    };
-    erp.refunds.unshift(refundRecord);
-    if (financeStore && refundRecord.status === "Processed") {
-      try {
-        financeStore.syncErpRefundToGl(refundRecord.refundId, actor.userId);
-      } catch (err) {
-        erp.refunds.shift();
-        return fail(res, err instanceof Error ? err.message : "GL Period Lock blocked refund posting.", 422);
-      }
-    }
-    if (refundRecord.status === "Processed") {
-      await reverseRewardsForInvoice(erp, {
-        invoiceRef: application.applicationNo,
-        reason: `Refund ${refundRecord.refundId}: ${refundRecord.refundReason}`,
-        actorUserId: actor.userId
+        scope: "erp:refunds:create",
+        actorUserId: actor.userId,
+        lockKey: `erp:refunds:${payment.transactionId}`,
+        run: async () => {
+          const priorRefunded = round22(
+            erp.refunds.filter(
+              (r) => r.originalTransactionId === payment.transactionId && (r.status === "Approved" || r.status === "Processed" || r.status === "Pending")
+            ).reduce((s2, r) => s2 + r.refundAmount, 0)
+          );
+          const remainingRefundable = round22(Math.max(0, payment.amount - priorRefunded));
+          if (amt > remainingRefundable) {
+            throw new HttpValidationError(
+              `Refund amount \u20B9${amt} exceeds refundable balance \u20B9${remainingRefundable} on ${payment.transactionId}.`,
+              422
+            );
+          }
+          const refundId = await p3.docSequence.allocateNext("REFUND", "MCRF");
+          createdRefundId = refundId;
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const isAdminDirect = securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "transactions", "FINANCIAL");
+          const refundRecord = {
+            id: erp.nextNumericId("refund"),
+            refundId,
+            applicationNo: application.applicationNo,
+            customerId: application.customerId,
+            originalTransactionId: payment.transactionId,
+            refundType: ["Full", "Partial", "No Refund"].includes(String(refundType)) ? refundType : amt >= payment.amount ? "Full" : "Partial",
+            refundAmount: amt,
+            refundMethod: ["Cash", "UPI", "Bank Transfer"].includes(String(refundMethod)) ? refundMethod : "Cash",
+            refundReason: sanitizeText(String(refundReason)),
+            status: isAdminDirect ? "Processed" : "Pending",
+            requestedBy: actor.userId,
+            approvedBy: isAdminDirect ? actor.userId : null,
+            processedBy: isAdminDirect ? actor.userId : null,
+            transactionRef: `RF-REF-${Date.now().toString().slice(-6)}`,
+            remarks: isAdminDirect ? "Processed directly by Admin" : "Awaiting Admin/Manager approval",
+            createdAt: now,
+            processedAt: isAdminDirect ? now : null
+          };
+          erp.refunds.unshift(refundRecord);
+          if (financeStore && refundRecord.status === "Processed") {
+            try {
+              financeStore.syncErpRefundToGl(refundRecord.refundId, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : "GL Period Lock blocked refund posting.",
+                422
+              );
+            }
+          }
+          if (refundRecord.status === "Processed") {
+            await reverseRewardsForInvoice(erp, {
+              invoiceRef: application.applicationNo,
+              reason: `Refund ${refundRecord.refundId}: ${refundRecord.refundReason}`,
+              actorUserId: actor.userId
+            });
+          }
+          payment.updatedAt = now;
+          await commitRecordRevision({
+            req,
+            collection: "payments",
+            docId: payment.transactionId,
+            record: payment,
+            actorUserId: actor.userId
+          });
+          await commitRecordRevision({
+            req,
+            collection: "refunds",
+            docId: refundRecord.refundId,
+            record: refundRecord,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: isAdminDirect ? "PROCESS_REFUND" : "REQUEST_REFUND",
+            applicationNo: application.applicationNo,
+            newValue: `${refundId} \xB7 \u20B9${amt}`,
+            reason: refundRecord.refundReason,
+            ipAddress: getIp(req)
+          });
+          return { refundRecord, refundId, isAdminDirect };
+        }
       });
+      if (duplicate) {
+        return ok(res, result.refundRecord, `Refund ${result.refundId} already recorded (idempotent replay).`, 200);
+      }
+      return ok(
+        res,
+        result.refundRecord,
+        result.isAdminDirect ? `Refund ${result.refundId} (\u20B9${amt}) processed.` : `Refund ${result.refundId} submitted for Admin approval.`,
+        201
+      );
+    } catch (err) {
+      if (erp.refunds.length > prevRefundsLen && createdRefundId) {
+        erp.refunds = erp.refunds.filter((r) => r.refundId !== createdRefundId);
+      }
+      Object.assign(payment, prevPayment);
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      p3.docSequence.restoreState(prevDocSeqState);
+      throw err;
     }
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: isAdminDirect ? "PROCESS_REFUND" : "REQUEST_REFUND",
-      applicationNo: application.applicationNo,
-      newValue: `${refundId} \xB7 \u20B9${amt}`,
-      reason: refundRecord.refundReason,
-      ipAddress: getIp(req)
-    });
-    return ok(
-      res,
-      refundRecord,
-      isAdminDirect ? `Refund ${refundId} (\u20B9${amt}) processed.` : `Refund ${refundId} submitted for Admin approval.`,
-      201
-    );
   }));
   app.post("/api/erp/refunds/:refundId/process", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
@@ -54979,43 +57005,70 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const refund = erp.refunds.find((r) => r.refundId === req.params.refundId);
     if (!refund) return fail(res, "Refund record not found.", 404);
-    if (refund.status === "Processed") return fail(res, "Refund has already been processed (duplicate prevented).", 400);
     const decision = req.body?.decision === "Rejected" ? "Rejected" : "Processed";
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const prevState = {
-      status: refund.status,
-      approvedBy: refund.approvedBy,
-      processedBy: refund.processedBy,
-      processedAt: refund.processedAt,
-      remarks: refund.remarks
-    };
-    refund.status = decision;
-    refund.approvedBy = actor.userId;
-    if (decision === "Processed") refund.processedBy = actor.userId;
-    refund.processedAt = now;
-    if (req.body?.remarks) refund.remarks = sanitizeText(String(req.body.remarks));
-    if (financeStore && decision === "Processed") {
-      try {
-        financeStore.syncErpRefundToGl(refund.refundId, actor.userId);
-      } catch (err) {
-        refund.status = prevState.status;
-        refund.approvedBy = prevState.approvedBy;
-        refund.processedBy = prevState.processedBy;
-        refund.processedAt = prevState.processedAt;
-        refund.remarks = prevState.remarks;
-        return fail(res, err instanceof Error ? err.message : "GL Period Lock blocked refund posting.", 422);
-      }
-    }
-    if (decision === "Processed") {
-      await reverseRewardsForInvoice(erp, {
-        invoiceRef: refund.applicationNo,
-        reason: `Refund ${refund.refundId} processed`,
-        actorUserId: actor.userId
+    const prevRefund = structuredClone(refund);
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    const prevScratchCards = structuredClone(erp.scratchCards);
+    const prevRewardLedger = structuredClone(erp.rewardLedger);
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `erp:refunds:process:${refund.refundId}`,
+        actorUserId: actor.userId,
+        lockKey: `erp:refunds:process:${refund.refundId}`,
+        run: async () => {
+          if (refund.status === "Processed") {
+            throw new HttpValidationError("Refund has already been processed (duplicate prevented).", 409);
+          }
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          refund.status = decision;
+          refund.approvedBy = actor.userId;
+          if (decision === "Processed") refund.processedBy = actor.userId;
+          refund.processedAt = now;
+          if (req.body?.remarks) refund.remarks = sanitizeText(String(req.body.remarks));
+          if (financeStore && decision === "Processed") {
+            try {
+              financeStore.syncErpRefundToGl(refund.refundId, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : "GL Period Lock blocked refund posting.",
+                422
+              );
+            }
+          }
+          if (decision === "Processed") {
+            await reverseRewardsForInvoice(erp, {
+              invoiceRef: refund.applicationNo,
+              reason: `Refund ${refund.refundId} processed`,
+              actorUserId: actor.userId
+            });
+          }
+          await commitRecordRevision({
+            req,
+            collection: "refunds",
+            docId: refund.refundId,
+            record: refund,
+            actorUserId: actor.userId
+          });
+          return refund;
+        }
       });
+      if (duplicate) {
+        return ok(res, result, `Refund ${result.refundId} already processed (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Refund ${result.refundId} ${decision}.`);
+    } catch (err) {
+      Object.assign(refund, prevRefund);
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      erp.scratchCards = prevScratchCards;
+      erp.rewardLedger = prevRewardLedger;
+      throw err;
     }
-    return ok(res, refund, `Refund ${refund.refundId} ${decision}.`);
   }));
-  app.post("/api/erp/expenses", requireAuth, (req, res) => {
+  app.post("/api/erp/expenses", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "expenses", "ADD");
     if (!actor) return;
     const { category, description, counterCode, amount, expenseDate } = req.body ?? {};
@@ -55023,38 +57076,78 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Category, description, and positive amount are required.", 422);
     }
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const expId = erp.nextNumericId("expense");
-    const exp = {
-      id: expId,
-      voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, "")}-${String(expId).padStart(3, "0")}`,
-      category: sanitizeText(String(category)),
-      description: sanitizeText(String(description)),
-      counterCode: sanitizeText(String(counterCode || "CTR-01")),
-      amount: amt,
-      expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
-      recordedBy: actor.userId,
-      status: securityStore.hasPermission(actor, "expenses", "APPROVE") ? "Approved" : "Pending",
-      createdAt: now
-    };
-    erp.expenses.unshift(exp);
-    if (financeStore && exp.status === "Approved") {
-      try {
-        financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
-      } catch (err) {
-        erp.expenses.shift();
-        return fail(res, err instanceof Error ? err.message : "GL Period Lock blocked expense posting.", 422);
+    const prevExpensesLen = erp.expenses.length;
+    const prevFinSnap = financeStore ? structuredClone(financeStore.exportSnapshot()) : null;
+    let createdVoucherNo = "";
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "erp:expenses:create",
+        actorUserId: actor.userId,
+        lockKey: "erp:expenses:create",
+        run: async () => {
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const expId = erp.nextNumericId("expense");
+          const exp = {
+            id: expId,
+            voucherNo: `EXP-${now.slice(0, 10).replace(/-/g, "")}-${String(expId).padStart(3, "0")}`,
+            category: sanitizeText(String(category)),
+            description: sanitizeText(String(description)),
+            counterCode: sanitizeText(String(counterCode || "CTR-01")),
+            amount: amt,
+            expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
+            recordedBy: actor.userId,
+            status: securityStore.hasPermission(actor, "expenses", "APPROVE") ? "Approved" : "Pending",
+            createdAt: now
+          };
+          createdVoucherNo = exp.voucherNo;
+          erp.expenses.unshift(exp);
+          if (financeStore && exp.status === "Approved") {
+            try {
+              financeStore.syncErpExpenseToGl(exp.voucherNo, actor.userId);
+            } catch (err) {
+              throw new HttpValidationError(
+                err instanceof Error ? err.message : "GL Period Lock blocked expense posting.",
+                422
+              );
+            }
+          }
+          await commitRecordRevision({
+            req,
+            collection: "expenses",
+            docId: exp.voucherNo,
+            record: exp,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return exp;
+        }
+      });
+      if (duplicate) {
+        return ok(res, result, `Expense voucher ${result.voucherNo} already logged (idempotent replay).`, 200);
       }
+      return ok(res, result, `Expense voucher ${result.voucherNo} logged.`, 201);
+    } catch (err) {
+      if (erp.expenses.length > prevExpensesLen && createdVoucherNo) {
+        erp.expenses = erp.expenses.filter((e) => e.voucherNo !== createdVoucherNo);
+      }
+      if (financeStore && prevFinSnap) {
+        financeStore.hydrateSnapshot(prevFinSnap);
+      }
+      throw err;
     }
-    return ok(res, exp, `Expense voucher ${exp.voucherNo} logged.`, 201);
-  });
+  }));
   app.get("/api/erp/income", requireAuth, (req, res) => {
     const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || actor.role === "EMPLOYEE") {
+      return fail(res, "Forbidden.", 403);
+    }
     const canSeeFinance = securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW");
     if (!canSeeFinance) return fail(res, "Forbidden.", 403);
     return ok(res, erp.incomeVouchers);
   });
-  app.post("/api/erp/income", requireAuth, (req, res) => {
+  app.post("/api/erp/income", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "receipts", "ADD");
     if (!actor) return;
     const { category, description, counterCode, paymentMethod, amount, incomeDate, customerId, applicationNo } = req.body ?? {};
@@ -55062,37 +57155,68 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!category || !description || !Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Category, description, and positive amount are required.", 422);
     }
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const incId = erp.nextNumericId("income");
-    const incomeNo = `INC-${now.slice(0, 10).replace(/-/g, "")}-${String(incId).padStart(3, "0")}`;
-    const validMethods = ["Cash", "UPI", "Card", "Bank Transfer", "Other"];
-    const method = validMethods.includes(String(paymentMethod)) ? String(paymentMethod) : "Cash";
-    const record = {
-      id: incId,
-      incomeNo,
-      category: sanitizeText(String(category)),
-      description: sanitizeText(String(description)),
-      ...customerId ? { customerId: sanitizeText(String(customerId)) } : {},
-      ...applicationNo ? { applicationNo: sanitizeText(String(applicationNo)) } : {},
-      counterCode: sanitizeText(String(counterCode || "CTR-01")),
-      paymentMethod: method,
-      amount: amt,
-      incomeDate: sanitizeText(String(incomeDate || now.slice(0, 10))).slice(0, 10),
-      recordedBy: actor.userId,
-      status: "Approved",
-      createdAt: now,
-      updatedAt: now
-    };
-    erp.incomeVouchers.unshift(record);
-    erp.addActivity({
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "RECORD_DIRECT_INCOME",
-      newValue: `${incomeNo} \xB7 \u20B9${amt} (${method})`,
-      ipAddress: getIp(req)
-    });
-    return ok(res, record, `Direct income voucher ${incomeNo} saved.`, 201);
-  });
+    const prevIncomeLen = erp.incomeVouchers.length;
+    let createdIncomeNo = "";
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "erp:income:create",
+        actorUserId: actor.userId,
+        lockKey: "erp:income:create",
+        run: async () => {
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const incId = erp.nextNumericId("income");
+          const incomeNo = `INC-${now.slice(0, 10).replace(/-/g, "")}-${String(incId).padStart(3, "0")}`;
+          createdIncomeNo = incomeNo;
+          const validMethods = ["Cash", "UPI", "Card", "Bank Transfer", "Other"];
+          const method = validMethods.includes(String(paymentMethod)) ? String(paymentMethod) : "Cash";
+          const record = {
+            id: incId,
+            incomeNo,
+            category: sanitizeText(String(category)),
+            description: sanitizeText(String(description)),
+            ...customerId ? { customerId: sanitizeText(String(customerId)) } : {},
+            ...applicationNo ? { applicationNo: sanitizeText(String(applicationNo)) } : {},
+            counterCode: sanitizeText(String(counterCode || "CTR-01")),
+            paymentMethod: method,
+            amount: amt,
+            incomeDate: sanitizeText(String(incomeDate || now.slice(0, 10))).slice(0, 10),
+            recordedBy: actor.userId,
+            status: "Approved",
+            createdAt: now,
+            updatedAt: now
+          };
+          erp.incomeVouchers.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: "incomeVouchers",
+            docId: incomeNo,
+            record,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          erp.addActivity({
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: "RECORD_DIRECT_INCOME",
+            newValue: `${incomeNo} \xB7 \u20B9${amt} (${method})`,
+            ipAddress: getIp(req)
+          });
+          return record;
+        }
+      });
+      if (duplicate) {
+        return ok(res, result, `Direct income voucher ${result.incomeNo} already saved (idempotent replay).`, 200);
+      }
+      return ok(res, result, `Direct income voucher ${result.incomeNo} saved.`, 201);
+    } catch (err) {
+      if (erp.incomeVouchers.length > prevIncomeLen && createdIncomeNo) {
+        erp.incomeVouchers = erp.incomeVouchers.filter((v) => v.incomeNo !== createdIncomeNo);
+      }
+      throw err;
+    }
+  }));
   app.get("/api/erp/feedback", requireAuth, (req, res) => {
     const actor = req.authUser;
     const minRatingRaw = req.query.minRating !== void 0 ? Number(req.query.minRating) : void 0;
@@ -55528,13 +57652,15 @@ function getIp2(req) {
   return req.socket?.remoteAddress || "127.0.0.1";
 }
 function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersistRuntime, cscStore) {
-  app.get("/api/erp/rewards/summary", requireAuth, (req, res) => {
+  app.get("/api/erp/rewards/summary", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     if (actor.role === "CUSTOMER") {
       const linked = resolveLinkedErpCustomerForActor(erp, actor);
       if (linked) {
         expireDueScratchCardsForCustomer(erp, linked.customerId, nowIso, "SYSTEM");
+        await flushPendingRewardExpiryWrites(erp).catch(() => {
+        });
       }
       const customerOverview = linked ? getCustomerRewardsOverview(erp, linked.customerId) : null;
       const s2 = erp.rewardCampaignSettings;
@@ -55561,6 +57687,8 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
       return fail2(res, "Forbidden: insufficient permissions to view rewards summary.", 403);
     }
     expireDueScratchCardsForCustomer(erp, void 0, nowIso, "SYSTEM");
+    await flushPendingRewardExpiryWrites(erp).catch(() => {
+    });
     const today = typeof req.query.date === "string" && req.query.date.trim() ? req.query.date.trim() : getTodayIstDateStr();
     const dailyPoolStats = getDailyScratchPoolStats(erp, today);
     const wonCards = erp.scratchCards.filter((c) => c.outcome === "WON" && c.status !== "REVERSED");
@@ -56441,7 +58569,10 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     erp.notifications.unshift(dashNotif);
-    trackFirestoreSync(`notifications/${dashNotificationId}`, syncNotificationToFirebase(dashNotif));
+    await assertRequiredAdminFirestoreWrite(
+      `notifications/${dashNotificationId}`,
+      () => syncNotificationToFirebase(dashNotif)
+    );
     let smsDispatched = false;
     let smsSummary = "Dashboard alert recorded";
     const smsCfg = p3.getSmsGatewayConfig();
@@ -56489,7 +58620,10 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         createdAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       erp.notifications.unshift(smsNotif);
-      trackFirestoreSync(`notifications/${smsNotificationId}`, syncNotificationToFirebase(smsNotif));
+      await assertRequiredAdminFirestoreWrite(
+        `notifications/${smsNotificationId}`,
+        () => syncNotificationToFirebase(smsNotif)
+      );
     }
     record.notificationDispatched = true;
     record.notificationChannelSummary = smsSummary;
@@ -57351,7 +59485,10 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         createdAt: nowIso
       };
       erp.notifications.unshift(holNotif);
-      trackFirestoreSync(`notifications/${holNotificationId}`, syncNotificationToFirebase(holNotif));
+      await assertRequiredAdminFirestoreWrite(
+        `notifications/${holNotificationId}`,
+        () => syncNotificationToFirebase(holNotif)
+      );
     }
     onPersistRuntime?.();
     return ok3(
@@ -60479,7 +62616,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const list = finance.vouchers.filter((v) => (!entityCode || v.entityCode === entityCode) && (!status || v.status === status)).slice().sort((a, b) => (b.createdAt || b.voucherDate).localeCompare(a.createdAt || a.voucherDate));
     return ok4(res, list);
   });
-  app.post("/api/finance/vouchers", requireAuth, (req, res) => {
+  app.post("/api/finance/vouchers", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { entityCode, costCenter, voucherDate, voucherType, narration, currencyCode, exchangeRate, lines } = req.body ?? {};
@@ -60500,29 +62637,55 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     }));
     const grossAmount = normalizedLines.reduce((s2, l) => s2 + l.debitAmount, 0);
     const requiresAdminApproval = !securityStore.hasPermission(actor, "finance_engine", "APPROVE") && grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
+    const finSnap = structuredClone(finance.exportSnapshot());
     try {
-      const voucher = finance.postSystemVoucher({
-        entityCode: String(entityCode || "ENT-MAIN"),
-        costCenter: String(costCenter || "GENERAL"),
-        voucherDate: String(voucherDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-        voucherType: voucherType || "Journal",
-        narration: String(narration),
-        currencyCode: currency,
-        exchangeRate: rate,
-        status: requiresAdminApproval ? "Pending_Approval" : "Posted",
-        createdBy: actor.userId,
-        approvedBy: requiresAdminApproval ? null : actor.userId,
-        lines: normalizedLines
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "finance:vouchers:create",
+        actorUserId: actor.userId,
+        lockKey: "finance:vouchers:create",
+        run: async () => {
+          const voucher = finance.postSystemVoucher({
+            entityCode: String(entityCode || "ENT-MAIN"),
+            costCenter: String(costCenter || "GENERAL"),
+            voucherDate: String(voucherDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            voucherType: voucherType || "Journal",
+            narration: String(narration),
+            currencyCode: currency,
+            exchangeRate: rate,
+            status: requiresAdminApproval ? "Pending_Approval" : "Posted",
+            createdBy: actor.userId,
+            approvedBy: requiresAdminApproval ? null : actor.userId,
+            lines: normalizedLines
+          });
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: voucher.voucherNo,
+            record: voucher,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return voucher;
+        }
       });
-      finance.recomputeCounterBalances();
-      finance.saveEncryptedSnapshotToDisk();
+      if (duplicate) {
+        return ok4(res, result, `Voucher ${result.voucherNo} already recorded (idempotent replay).`, 200);
+      }
       return ok4(
         res,
-        voucher,
-        requiresAdminApproval ? `Voucher ${voucher.voucherNo} queued for Admin Maker-Checker approval (threshold >= \u20B9${finance.whiteLabelSettings.makerCheckerThresholdInr}).` : `Voucher ${voucher.voucherNo} posted to General Ledger.`,
+        result,
+        requiresAdminApproval ? `Voucher ${result.voucherNo} queued for Admin Maker-Checker approval (threshold >= \u20B9${finance.whiteLabelSettings.makerCheckerThresholdInr}).` : `Voucher ${result.voucherNo} posted to General Ledger.`,
         201
       );
     } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
       return fail4(res, err instanceof Error ? err.message : "Voucher validation failed.", 422);
     }
   });
@@ -60614,7 +62777,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     });
     return ok4(res, period, `Period ${period.periodCode} updated to ${status}.`);
   });
-  app.post("/api/finance/cash-transfers", requireAuth, (req, res) => {
+  app.post("/api/finance/cash-transfers", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { fromCounterCode, toTargetType, toTargetCode, amount, notes } = req.body ?? {};
@@ -60639,37 +62802,66 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       if (!bank) return fail4(res, "Valid non-CSP business bank account required.", 422);
       debitAcc = bank.coaAccountCode;
     }
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "TREASURY",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Contra",
-      referenceType: "CASH_TRANSFER",
-      referenceId: `${fromCounterCode}->${toTargetCode}`,
-      narration: `Cash Handover/Deposit: ${fromCounterCode} to ${toTargetCode} (${notes || "Counter settlement"})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: debitAcc, debitAmount: amt, creditAmount: 0, description: `Transfer in to ${toTargetCode}` },
-        { accountCode: creditAcc, debitAmount: 0, creditAmount: amt, description: `Transfer out from ${fromCounterCode}` }
-      ]
-    });
-    const record = {
-      transferId: finance.nextCode("XFER"),
-      fromCounterCode: fromCounter.counterCode,
-      toTargetType,
-      toTargetCode: String(toTargetCode),
-      amount: amt,
-      voucherNo: v.voucherNo,
-      transferDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      initiatedBy: actor.userId,
-      approvedBy: actor.userId,
-      notes: sanitizeText(String(notes || ""))
-    };
-    finance.cashTransfers.unshift(record);
-    finance.recomputeCounterBalances();
-    finance.saveEncryptedSnapshotToDisk();
-    return ok4(res, record, `Contra transfer ${record.transferId} posted (${v.voucherNo}).`, 201);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "finance:cash-transfers:create",
+        actorUserId: actor.userId,
+        run: async () => {
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "TREASURY",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Contra",
+            referenceType: "CASH_TRANSFER",
+            referenceId: `${fromCounterCode}->${toTargetCode}`,
+            narration: `Cash Handover/Deposit: ${fromCounterCode} to ${toTargetCode} (${notes || "Counter settlement"})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: debitAcc, debitAmount: amt, creditAmount: 0, description: `Transfer in to ${toTargetCode}` },
+              { accountCode: creditAcc, debitAmount: 0, creditAmount: amt, description: `Transfer out from ${fromCounterCode}` }
+            ]
+          });
+          const record = {
+            transferId: finance.nextCode("XFER"),
+            fromCounterCode: fromCounter.counterCode,
+            toTargetType,
+            toTargetCode: String(toTargetCode),
+            amount: amt,
+            voucherNo: v.voucherNo,
+            transferDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            initiatedBy: actor.userId,
+            approvedBy: actor.userId,
+            notes: sanitizeText(String(notes || ""))
+          };
+          finance.cashTransfers.unshift(record);
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { record, voucherNo: v.voucherNo };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result.record, `Contra transfer ${result.record.transferId} already posted (idempotent replay).`, 200);
+      }
+      return ok4(res, result.record, `Contra transfer ${result.record.transferId} posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Cash transfer failed.", 422);
+    }
   });
   app.post("/api/finance/pnb-csp", requireAuth, (req, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
@@ -60801,7 +62993,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     finance.suppliers.unshift(sup);
     return ok4(res, sup, `Supplier ${sup.name} registered.`, 201);
   });
-  app.post("/api/finance/supplier-bills", requireAuth, (req, res) => {
+  app.post("/api/finance/supplier-bills", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { supplierId, billDate, dueDate, expenseAccountCode, subtotal, gstAmount, tdsRatePct } = req.body ?? {};
@@ -60812,100 +63004,177 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const tds = round24(sub * (Number(tdsRatePct || 0) / 100));
     const netPayable = round24(sub + gst - tds);
     if (netPayable <= 0) return fail4(res, "Bill net payable must be positive.", 422);
-    const expAcc = String(expenseAccountCode || "6030");
-    const lines = [
-      { accountCode: expAcc, partyType: "SUPPLIER", partyId: sup.supplierId, debitAmount: sub, creditAmount: 0, description: `Purchase/Expense from ${sup.name}` }
-    ];
-    if (gst > 0) {
-      lines.push({ accountCode: "1150", debitAmount: gst, creditAmount: 0, description: "Input GST Credit" });
-    }
-    lines.push({ accountCode: "2001", partyType: "SUPPLIER", partyId: sup.supplierId, debitAmount: 0, creditAmount: netPayable, description: `Payable to ${sup.name}` });
-    if (tds > 0) {
-      lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: tds, description: "TDS Deducted at Source" });
-    }
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "PROCUREMENT",
-      voucherDate: String(billDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-      voucherType: "Purchase",
-      referenceType: "SUPPLIER_BILL",
-      referenceId: sup.supplierId,
-      narration: `Vendor Bill from ${sup.name} (Sub \u20B9${sub}, GST \u20B9${gst}, TDS \u20B9${tds})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines
-    });
-    const bill = {
-      billNo: finance.nextCode("BILL"),
-      supplierId: sup.supplierId,
-      supplierName: sup.name,
-      billDate: String(billDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-      dueDate: String(dueDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-      expenseOrAssetAccountCode: expAcc,
-      subtotal: sub,
-      gstAmount: gst,
-      tdsSection: tds > 0 ? "194C/194J" : "None",
-      tdsDeducted: tds,
-      netPayable,
-      paidAmount: 0,
-      voucherNo: v.voucherNo,
-      status: "Approved"
-    };
-    finance.supplierBills.unshift(bill);
-    if (gst > 0) {
-      finance.taxEntries.unshift({
-        taxEntryId: finance.nextCode("TAX"),
-        entryDate: bill.billDate,
-        returnType: "GSTR-2B Input",
-        partyName: sup.name,
-        gstinOrPan: sup.gstin || sup.pan || "UNREGISTERED",
-        hsnOrSection: "9987",
-        taxableValue: sub,
-        cgst: round24(gst / 2),
-        sgst: round24(gst / 2),
-        igst: 0,
-        tdsOrTcs: tds,
-        voucherNo: v.voucherNo,
-        filingStatus: "Ready for Return"
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:supplier-bills:create:${sup.supplierId}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:supplier-bills:create:${sup.supplierId}`,
+        run: async () => {
+          const expAcc = String(expenseAccountCode || "6030");
+          const lines = [
+            { accountCode: expAcc, partyType: "SUPPLIER", partyId: sup.supplierId, debitAmount: sub, creditAmount: 0, description: `Purchase/Expense from ${sup.name}` }
+          ];
+          if (gst > 0) {
+            lines.push({ accountCode: "1150", debitAmount: gst, creditAmount: 0, description: "Input GST Credit" });
+          }
+          lines.push({ accountCode: "2001", partyType: "SUPPLIER", partyId: sup.supplierId, debitAmount: 0, creditAmount: netPayable, description: `Payable to ${sup.name}` });
+          if (tds > 0) {
+            lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: tds, description: "TDS Deducted at Source" });
+          }
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "PROCUREMENT",
+            voucherDate: String(billDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            voucherType: "Purchase",
+            referenceType: "SUPPLIER_BILL",
+            referenceId: sup.supplierId,
+            narration: `Vendor Bill from ${sup.name} (Sub \u20B9${sub}, GST \u20B9${gst}, TDS \u20B9${tds})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines
+          });
+          const bill = {
+            billNo: finance.nextCode("BILL"),
+            supplierId: sup.supplierId,
+            supplierName: sup.name,
+            billDate: String(billDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            dueDate: String(dueDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            expenseOrAssetAccountCode: expAcc,
+            subtotal: sub,
+            gstAmount: gst,
+            tdsSection: tds > 0 ? "194C/194J" : "None",
+            tdsDeducted: tds,
+            netPayable,
+            paidAmount: 0,
+            voucherNo: v.voucherNo,
+            status: "Approved"
+          };
+          finance.supplierBills.unshift(bill);
+          if (gst > 0) {
+            finance.taxEntries.unshift({
+              taxEntryId: finance.nextCode("TAX"),
+              entryDate: bill.billDate,
+              returnType: "GSTR-2B Input",
+              partyName: sup.name,
+              gstinOrPan: sup.gstin || sup.pan || "UNREGISTERED",
+              hsnOrSection: "9987",
+              taxableValue: sub,
+              cgst: round24(gst / 2),
+              sgst: round24(gst / 2),
+              igst: 0,
+              tdsOrTcs: tds,
+              voucherNo: v.voucherNo,
+              filingStatus: "Ready for Return"
+            });
+          }
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "financeSupplierBills",
+            docId: bill.billNo,
+            record: bill,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return { bill, voucherNo: v.voucherNo };
+        }
       });
+      if (duplicate) {
+        return ok4(res, result.bill, `Supplier bill ${result.bill.billNo} already recorded (idempotent replay).`, 200);
+      }
+      return ok4(res, result.bill, `Supplier bill ${result.bill.billNo} recorded & posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Supplier bill creation failed.", 422);
     }
-    return ok4(res, bill, `Supplier bill ${bill.billNo} recorded & posted (${v.voucherNo}).`, 201);
   });
-  app.post("/api/finance/supplier-bills/:billNo/pay", requireAuth, (req, res) => {
+  app.post("/api/finance/supplier-bills/:billNo/pay", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const bill = finance.supplierBills.find((b) => b.billNo === req.params.billNo);
     if (!bill) return fail4(res, "Supplier bill not found.", 404);
-    const remaining = round24(bill.netPayable - bill.paidAmount);
-    const amt = round24(Number(req.body?.amount ?? remaining));
-    if (amt <= 0 || amt > remaining) return fail4(res, `Payment must be between \u20B90.01 and \u20B9${remaining}.`, 422);
-    const sourceAcc = req.body?.paymentMode === "Cash" ? "1001" : "1010";
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "PROCUREMENT",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Payment",
-      referenceType: "SUPPLIER_PAYMENT",
-      referenceId: bill.billNo,
-      narration: `Vendor Payment for ${bill.billNo} (${bill.supplierName})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: "2001", partyType: "SUPPLIER", partyId: bill.supplierId, debitAmount: amt, creditAmount: 0 },
-        { accountCode: sourceAcc, debitAmount: 0, creditAmount: amt }
-      ]
-    });
-    bill.paidAmount = round24(bill.paidAmount + amt);
-    bill.status = bill.paidAmount >= bill.netPayable - 0.01 ? "Paid" : "Partially Paid";
-    finance.recomputeCounterBalances();
-    return ok4(res, { bill, voucher: v }, `Paid \u20B9${amt} against ${bill.billNo}.`);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:supplier-bills:pay:${bill.billNo}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:supplier-bills:pay:${bill.billNo}`,
+        run: async () => {
+          const remaining = round24(bill.netPayable - bill.paidAmount);
+          const amt = round24(Number(req.body?.amount ?? remaining));
+          if (amt <= 0 || amt > remaining) {
+            throw new Error(`Payment must be between \u20B90.01 and \u20B9${remaining}.`);
+          }
+          const sourceAcc = req.body?.paymentMode === "Cash" ? "1001" : "1010";
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "PROCUREMENT",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Payment",
+            referenceType: "SUPPLIER_PAYMENT",
+            referenceId: bill.billNo,
+            narration: `Vendor Payment for ${bill.billNo} (${bill.supplierName})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: "2001", partyType: "SUPPLIER", partyId: bill.supplierId, debitAmount: amt, creditAmount: 0 },
+              { accountCode: sourceAcc, debitAmount: 0, creditAmount: amt }
+            ]
+          });
+          bill.paidAmount = round24(bill.paidAmount + amt);
+          bill.status = bill.paidAmount >= bill.netPayable - 0.01 ? "Paid" : "Partially Paid";
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "financeSupplierBills",
+            docId: bill.billNo,
+            record: bill,
+            actorUserId: actor.userId
+          });
+          return { bill, voucher: v, paidAmt: amt };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, { bill: result.bill, voucher: result.voucher }, `Vendor payment for ${bill.billNo} already recorded (idempotent replay).`, 200);
+      }
+      return ok4(res, { bill: result.bill, voucher: result.voucher }, `Paid \u20B9${result.paidAmt} against ${bill.billNo}.`);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Supplier payment failed.", 422);
+    }
   });
   app.get("/api/v1/employees", requireAuth, (req, res) => {
     const actor = requireFinancePerm(req, res, "employees", "VIEW", false);
     if (!actor) return;
     return ok4(res, { employees: finance.employees, payrollRuns: finance.payrollRuns });
   });
-  app.post("/api/v1/employees", requireAuth, (req, res) => {
+  app.post("/api/v1/employees", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "employees", "ADD");
     if (!actor) return;
     const {
@@ -60925,28 +63194,62 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       return fail4(res, "Employee name, designation, and positive basic salary required.", 422);
     }
     const cleanPhotoUrl = typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim()) ? photoUrl.trim().slice(0, 1e3) : void 0;
-    const emp = {
-      empId: finance.nextCode("EMP"),
-      userId: null,
-      fullName: sanitizeText(String(fullName)),
-      designation: sanitizeText(String(designation)),
-      department: sanitizeText(String(department || "Operations")),
-      mobile: sanitizeText(String(mobile || "")),
-      joinedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      basicSalary: round24(Number(basicSalary)),
-      hra: round24(Number(hra || 0)),
-      allowances: round24(Number(allowances || 0)),
-      pfDeduction: round24(Number(pfDeduction || 0)),
-      tdsDeduction: round24(Number(tdsDeduction || 0)),
-      advanceBalance: 0,
-      photoUrl: cleanPhotoUrl,
-      photoStoragePath: typeof photoStoragePath === "string" ? sanitizeText(photoStoragePath).slice(0, 300) : void 0,
-      status: "Active"
-    };
-    finance.employees.push(emp);
-    return ok4(res, emp, `Employee ${emp.fullName} added to Payroll Master.`, 201);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "finance:employees:create",
+        actorUserId: actor.userId,
+        lockKey: "finance:employees:create",
+        run: async () => {
+          const cleanMob = sanitizeText(String(mobile || ""));
+          if (cleanMob && finance.employees.some((e) => e.mobile === cleanMob && e.status === "Active")) {
+            throw new FirestorePersistenceError(`Employee with mobile ${cleanMob} already exists.`, 409, "DUPLICATE_EMPLOYEE");
+          }
+          const emp = {
+            empId: finance.nextCode("EMP"),
+            userId: null,
+            fullName: sanitizeText(String(fullName)),
+            designation: sanitizeText(String(designation)),
+            department: sanitizeText(String(department || "Operations")),
+            mobile: cleanMob,
+            joinedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            basicSalary: round24(Number(basicSalary)),
+            hra: round24(Number(hra || 0)),
+            allowances: round24(Number(allowances || 0)),
+            pfDeduction: round24(Number(pfDeduction || 0)),
+            tdsDeduction: round24(Number(tdsDeduction || 0)),
+            advanceBalance: 0,
+            photoUrl: cleanPhotoUrl,
+            photoStoragePath: typeof photoStoragePath === "string" ? sanitizeText(photoStoragePath).slice(0, 300) : void 0,
+            status: "Active"
+          };
+          finance.employees.push(emp);
+          await commitRecordRevision({
+            req,
+            collection: "employees",
+            docId: emp.empId,
+            record: emp,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return emp;
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result, `Employee ${result.fullName} already added (idempotent replay).`, 200);
+      }
+      return ok4(res, result, `Employee ${result.fullName} added to Payroll Master.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Unable to add employee.", 422);
+    }
   });
-  app.patch("/api/v1/employees/:empId", requireAuth, (req, res) => {
+  app.patch("/api/v1/employees/:empId", requireAuth, async (req, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
       ["employees", "EDIT"],
       ["users", "EDIT"]
@@ -60954,23 +63257,39 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!actor) return;
     const emp = finance.employees.find((e) => e.empId === req.params.empId);
     if (!emp) return fail4(res, "Employee not found.", 404);
-    const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
-    if (typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim())) {
-      emp.photoUrl = photoUrl.trim().slice(0, 1e3);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
+      if (typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim())) {
+        emp.photoUrl = photoUrl.trim().slice(0, 1e3);
+      }
+      if (typeof photoStoragePath === "string" && photoStoragePath.trim()) {
+        emp.photoStoragePath = sanitizeText(photoStoragePath).slice(0, 300);
+      }
+      if (status && ["Active", "On Leave", "Inactive"].includes(String(status))) {
+        emp.status = status;
+      }
+      if (typeof designation === "string" && designation.trim()) {
+        emp.designation = sanitizeText(designation);
+      }
+      if (typeof department === "string" && department.trim()) {
+        emp.department = sanitizeText(department);
+      }
+      await commitRecordRevision({
+        req,
+        collection: "employees",
+        docId: emp.empId,
+        record: emp,
+        actorUserId: actor.userId
+      });
+      return ok4(res, emp, `Employee ${emp.empId} updated.`);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Employee update failed.", 422);
     }
-    if (typeof photoStoragePath === "string" && photoStoragePath.trim()) {
-      emp.photoStoragePath = sanitizeText(photoStoragePath).slice(0, 300);
-    }
-    if (status && ["Active", "On Leave", "Inactive"].includes(String(status))) {
-      emp.status = status;
-    }
-    if (typeof designation === "string" && designation.trim()) {
-      emp.designation = sanitizeText(designation);
-    }
-    if (typeof department === "string" && department.trim()) {
-      emp.department = sanitizeText(department);
-    }
-    return ok4(res, emp, `Employee ${emp.empId} updated.`);
   });
   app.get("/api/v1/attendance", requireAuth, (req, res) => {
     const actor = requireFinancePerm(req, res, "employees", "VIEW", false);
@@ -60982,7 +63301,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     );
     return ok4(res, sorted);
   });
-  app.post("/api/v1/attendance", requireAuth, (req, res) => {
+  app.post("/api/v1/attendance", requireAuth, async (req, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
       ["employees", "EDIT"],
       ["daily_cash", "ADD"]
@@ -60996,92 +63315,167 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     }
     const validStatuses = ["Present", "Absent", "Half-Day", "Leave", "Holiday"];
     const status = validStatuses.includes(b.status) ? b.status : "Present";
-    const emp = finance.employees.find((e) => e.empId === empId);
     const attendanceId = `${datePart}_${empId}`;
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const existingIdx = finance.attendanceRecords.findIndex((r) => r.attendanceId === attendanceId);
-    const existing = existingIdx >= 0 ? finance.attendanceRecords[existingIdx] : void 0;
-    const record = {
-      attendanceId,
-      date: datePart,
-      empId,
-      employeeName: sanitizeText(String(emp?.fullName || b.employeeName || empId)),
-      department: sanitizeText(String(emp?.department || b.department || "Operations")),
-      checkInTime: String(existing?.checkInTime || b.checkInTime || now),
-      checkOutTime: typeof b.checkOutTime === "string" ? b.checkOutTime : existing?.checkOutTime,
-      status,
-      remarks: typeof b.remarks === "string" ? sanitizeText(b.remarks) : existing?.remarks,
-      markedBy: actor.userId,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now
-    };
-    if (existingIdx >= 0) {
-      finance.attendanceRecords[existingIdx] = record;
-    } else {
-      finance.attendanceRecords.unshift(record);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:attendance:${attendanceId}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:attendance:${attendanceId}`,
+        run: async () => {
+          const emp = finance.employees.find((e) => e.empId === empId);
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const existingIdx = finance.attendanceRecords.findIndex((r) => r.attendanceId === attendanceId);
+          const existing = existingIdx >= 0 ? finance.attendanceRecords[existingIdx] : void 0;
+          const record = {
+            ...existing ?? {},
+            attendanceId,
+            date: datePart,
+            empId,
+            employeeName: sanitizeText(String(emp?.fullName || b.employeeName || empId)),
+            department: sanitizeText(String(emp?.department || b.department || "Operations")),
+            checkInTime: String(existing?.checkInTime || b.checkInTime || now),
+            checkOutTime: typeof b.checkOutTime === "string" ? b.checkOutTime : existing?.checkOutTime,
+            status,
+            remarks: typeof b.remarks === "string" ? sanitizeText(b.remarks) : existing?.remarks,
+            markedBy: actor.userId,
+            createdAt: existing?.createdAt || now,
+            updatedAt: now
+          };
+          if (existingIdx >= 0) {
+            finance.attendanceRecords[existingIdx] = record;
+          } else {
+            finance.attendanceRecords.unshift(record);
+          }
+          await commitRecordRevision({
+            req,
+            collection: "attendance",
+            docId: attendanceId,
+            record,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: Boolean(existing)
+          });
+          return { record, wasExisting: Boolean(existing) };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result.record, `Attendance saved (${result.record.employeeName}: ${status}) (idempotent replay).`, 200);
+      }
+      return ok4(res, result.record, `Attendance saved (${result.record.employeeName}: ${status}).`, result.wasExisting ? 200 : 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Attendance save failed.", 422);
     }
-    return ok4(res, record, `Attendance saved (${record.employeeName}: ${status}).`, existing ? 200 : 201);
   });
-  app.post("/api/finance/payroll/run", requireAuth, (req, res) => {
+  app.post("/api/finance/payroll/run", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "employees", "FINANCIAL");
     if (!actor) return;
     if (!securityStore.hasPermission(actor, "finance_engine", "FINANCIAL")) {
       return fail4(res, "Forbidden: finance_engine.FINANCIAL permission required.", 403);
     }
     const monthCode = String(req.body?.monthCode || (/* @__PURE__ */ new Date()).toISOString().slice(0, 7));
-    if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
-      return fail4(res, `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`, 400);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:payroll:run:${monthCode}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:payroll:run:${monthCode}`,
+        run: async () => {
+          if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
+            throw new FirestorePersistenceError(
+              `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`,
+              400,
+              "DUPLICATE_PAYROLL_RUN"
+            );
+          }
+          const activeEmps = finance.employees.filter((e) => e.status === "Active");
+          if (activeEmps.length === 0) {
+            throw new Error("No active employees.");
+          }
+          let grossTotal = 0;
+          let totalDeductions = 0;
+          let netPayableTotal = 0;
+          const slips = activeEmps.map((e) => {
+            const gross = round24(e.basicSalary + e.hra + e.allowances);
+            const deductions = round24(e.pfDeduction + e.tdsDeduction);
+            const netPay = round24(Math.max(0, gross - deductions));
+            grossTotal = round24(grossTotal + gross);
+            totalDeductions = round24(totalDeductions + deductions);
+            netPayableTotal = round24(netPayableTotal + netPay);
+            return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
+          });
+          const lines = [
+            { accountCode: "6010", debitAmount: grossTotal, creditAmount: 0, description: `Monthly Payroll Gross (${monthCode})` },
+            { accountCode: "1010", debitAmount: 0, creditAmount: netPayableTotal, description: `Net Salary Bank Disbursement (${monthCode})` }
+          ];
+          if (totalDeductions > 0) {
+            lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: totalDeductions, description: `PF & TDS Statutory Payroll Deductions (${monthCode})` });
+          }
+          const v = finance.postSystemVoucher({
+            idempotencyKey: `payroll-run:${monthCode}`,
+            entityCode: "ENT-MAIN",
+            costCenter: "HR_PAYROLL",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Payroll",
+            referenceType: "PAYROLL_RUN",
+            referenceId: monthCode,
+            narration: `Payroll Run ${monthCode} for ${activeEmps.length} staff`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines
+          });
+          const run = {
+            runId: finance.nextCode("PAY"),
+            monthCode,
+            runDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            employeeCount: activeEmps.length,
+            grossTotal,
+            totalDeductions,
+            netPayableTotal,
+            voucherNo: v.voucherNo,
+            status: "Paid",
+            processedBy: actor.userId,
+            slips
+          };
+          finance.payrollRuns.unshift(run);
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "payrollRuns",
+            docId: run.runId,
+            record: run,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { run, voucherNo: v.voucherNo };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result.run, `Payroll ${result.run.runId} already posted (idempotent replay).`, 200);
+      }
+      return ok4(res, result.run, `Payroll ${result.run.runId} posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Payroll run failed.", 422);
     }
-    const activeEmps = finance.employees.filter((e) => e.status === "Active");
-    if (activeEmps.length === 0) return fail4(res, "No active employees.", 400);
-    let grossTotal = 0;
-    let totalDeductions = 0;
-    let netPayableTotal = 0;
-    const slips = activeEmps.map((e) => {
-      const gross = round24(e.basicSalary + e.hra + e.allowances);
-      const deductions = round24(e.pfDeduction + e.tdsDeduction);
-      const netPay = round24(Math.max(0, gross - deductions));
-      grossTotal = round24(grossTotal + gross);
-      totalDeductions = round24(totalDeductions + deductions);
-      netPayableTotal = round24(netPayableTotal + netPay);
-      return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
-    });
-    const lines = [
-      { accountCode: "6010", debitAmount: grossTotal, creditAmount: 0, description: `Monthly Payroll Gross (${monthCode})` },
-      { accountCode: "1010", debitAmount: 0, creditAmount: netPayableTotal, description: `Net Salary Bank Disbursement (${monthCode})` }
-    ];
-    if (totalDeductions > 0) {
-      lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: totalDeductions, description: `PF & TDS Statutory Payroll Deductions (${monthCode})` });
-    }
-    const v = finance.postSystemVoucher({
-      idempotencyKey: `payroll-run:${monthCode}`,
-      entityCode: "ENT-MAIN",
-      costCenter: "HR_PAYROLL",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Payroll",
-      referenceType: "PAYROLL_RUN",
-      referenceId: monthCode,
-      narration: `Payroll Run ${monthCode} for ${activeEmps.length} staff`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines
-    });
-    const run = {
-      runId: finance.nextCode("PAY"),
-      monthCode,
-      runDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      employeeCount: activeEmps.length,
-      grossTotal,
-      totalDeductions,
-      netPayableTotal,
-      voucherNo: v.voucherNo,
-      status: "Paid",
-      processedBy: actor.userId,
-      slips
-    };
-    finance.payrollRuns.unshift(run);
-    finance.saveEncryptedSnapshotToDisk();
-    return ok4(res, run, `Payroll ${run.runId} posted (${v.voucherNo}).`, 201);
   });
   app.get("/api/v1/products", requireAuth, (req, res) => {
     const actor = requireFinancePerm(req, res, "products", "VIEW", false);
@@ -61115,7 +63509,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     });
     return ok4(res, { inventory: items, movements: finance.inventoryMovements });
   });
-  app.post("/api/v1/products", requireAuth, (req, res) => {
+  app.post("/api/v1/products", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "products", "ADD");
     if (!actor) return;
     const { sku, name, category, hsnSac, gstRatePct, valuationMethod, sellingPrice, initialQty, initialUnitCost } = req.body ?? {};
@@ -61123,61 +63517,99 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!cleanSku || !name || Number(sellingPrice || 0) <= 0) {
       return fail4(res, "SKU, product name, and positive selling price are required.", 422);
     }
-    if (finance.products.some((p) => p.sku === cleanSku)) {
-      return fail4(res, `SKU ${cleanSku} already exists.`, 409);
-    }
-    const qty = Math.max(0, Math.floor(Number(initialQty || 0)));
-    const cost = round24(Math.max(0, Number(initialUnitCost || 0)));
-    const prod = {
-      sku: cleanSku,
-      name: sanitizeText(String(name)),
-      category: sanitizeText(String(category || "Hardware & Accessories")),
-      hsnSac: sanitizeText(String(hsnSac || "8471")),
-      gstRatePct: Number(gstRatePct ?? 18),
-      valuationMethod: valuationMethod === "WAC" ? "WAC" : "FIFO",
-      sellingPrice: round24(Number(sellingPrice)),
-      reorderLevel: 5,
-      warehouseLocation: "Main Store",
-      batches: qty > 0 ? [{ batchId: finance.nextCode("BAT"), receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), qtyRemaining: qty, unitCost: cost }] : [],
-      status: "active"
-    };
-    finance.products.unshift(prod);
-    if (qty > 0 && cost > 0) {
-      const invTotal = round24(qty * cost);
-      const v = finance.postSystemVoucher({
-        entityCode: "ENT-MAIN",
-        costCenter: "POS_INVENTORY",
-        voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-        voucherType: "Purchase",
-        referenceType: "INVENTORY_PURCHASE",
-        referenceId: prod.sku,
-        narration: `Initial Stock Receipt: ${qty} x ${prod.name} @ \u20B9${cost}`,
-        createdBy: actor.userId,
-        approvedBy: actor.userId,
-        lines: [
-          { accountCode: "1200", debitAmount: invTotal, creditAmount: 0, description: `Stock added (${prod.sku})` },
-          { accountCode: "1010", debitAmount: 0, creditAmount: invTotal, description: `Paid for stock (${prod.sku})` }
-        ]
-      });
-      finance.inventoryMovements.unshift({
-        movementId: finance.nextCode("MOV"),
-        sku: prod.sku,
-        productName: prod.name,
-        movementType: "PURCHASE_IN",
-        quantity: qty,
-        unitCost: cost,
-        cogsTotal: invTotal,
-        saleTotal: 0,
-        gstAmount: 0,
-        voucherNo: v.voucherNo,
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:products:create:${cleanSku}`,
         actorUserId: actor.userId,
-        recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        notes: "Initial catalog stock layer"
+        lockKey: `finance:inventory:${cleanSku}`,
+        run: async () => {
+          if (finance.products.some((p) => p.sku === cleanSku)) {
+            throw new FirestorePersistenceError(`SKU ${cleanSku} already exists.`, 409, "DUPLICATE_PRODUCT_SKU");
+          }
+          const qty = Math.max(0, Math.floor(Number(initialQty || 0)));
+          const cost = round24(Math.max(0, Number(initialUnitCost || 0)));
+          const prod = {
+            sku: cleanSku,
+            name: sanitizeText(String(name)),
+            category: sanitizeText(String(category || "Hardware & Accessories")),
+            hsnSac: sanitizeText(String(hsnSac || "8471")),
+            gstRatePct: Number(gstRatePct ?? 18),
+            valuationMethod: valuationMethod === "WAC" ? "WAC" : "FIFO",
+            sellingPrice: round24(Number(sellingPrice)),
+            reorderLevel: 5,
+            warehouseLocation: "Main Store",
+            batches: qty > 0 ? [{ batchId: finance.nextCode("BAT"), receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), qtyRemaining: qty, unitCost: cost }] : [],
+            status: "active"
+          };
+          finance.products.unshift(prod);
+          if (qty > 0 && cost > 0) {
+            const invTotal = round24(qty * cost);
+            const v = finance.postSystemVoucher({
+              entityCode: "ENT-MAIN",
+              costCenter: "POS_INVENTORY",
+              voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+              voucherType: "Purchase",
+              referenceType: "INVENTORY_PURCHASE",
+              referenceId: prod.sku,
+              narration: `Initial Stock Receipt: ${qty} x ${prod.name} @ \u20B9${cost}`,
+              createdBy: actor.userId,
+              approvedBy: actor.userId,
+              lines: [
+                { accountCode: "1200", debitAmount: invTotal, creditAmount: 0, description: `Stock added (${prod.sku})` },
+                { accountCode: "1010", debitAmount: 0, creditAmount: invTotal, description: `Paid for stock (${prod.sku})` }
+              ]
+            });
+            finance.inventoryMovements.unshift({
+              movementId: finance.nextCode("MOV"),
+              sku: prod.sku,
+              productName: prod.name,
+              movementType: "PURCHASE_IN",
+              quantity: qty,
+              unitCost: cost,
+              cogsTotal: invTotal,
+              saleTotal: 0,
+              gstAmount: 0,
+              voucherNo: v.voucherNo,
+              actorUserId: actor.userId,
+              recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
+              notes: "Initial catalog stock layer"
+            });
+            await commitRecordRevision({
+              req,
+              collection: "financeVouchers",
+              docId: v.voucherNo,
+              record: v,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false
+            });
+          }
+          await commitRecordRevision({
+            req,
+            collection: "products",
+            docId: prod.sku,
+            record: prod,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return prod;
+        }
       });
+      if (duplicate) {
+        return ok4(res, result, `Product ${result.sku} already created (idempotent replay).`, 200);
+      }
+      return ok4(res, result, `Product ${result.sku} created.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Unable to create product.", 422);
     }
-    return ok4(res, prod, `Product ${prod.sku} created.`, 201);
   });
-  app.post("/api/v1/inventory/purchase", requireAuth, (req, res) => {
+  app.post("/api/v1/inventory/purchase", requireAuth, async (req, res) => {
     const actor = requireFinancePerm(req, res, "inventory", "ADD");
     if (!actor) return;
     const { sku, quantity, unitCost, paymentAccount } = req.body ?? {};
@@ -61186,48 +63618,85 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const qty = Math.floor(Number(quantity || 0));
     const cost = round24(Number(unitCost || 0));
     if (qty <= 0 || cost <= 0) return fail4(res, "Quantity and unit cost must be positive.", 422);
-    const totalCost = round24(qty * cost);
-    const creditAcc = paymentAccount === "2001" ? "2001" : paymentAccount === "1001" ? "1001" : "1010";
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "POS_INVENTORY",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Purchase",
-      referenceType: "INVENTORY_PURCHASE",
-      referenceId: prod.sku,
-      narration: `Stock Purchase In: ${qty} x ${prod.name} @ \u20B9${cost} (${prod.valuationMethod})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: "1200", debitAmount: totalCost, creditAmount: 0 },
-        { accountCode: creditAcc, debitAmount: 0, creditAmount: totalCost }
-      ]
-    });
-    prod.batches.push({
-      batchId: finance.nextCode("BAT"),
-      receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      qtyRemaining: qty,
-      unitCost: cost
-    });
-    const mov = {
-      movementId: finance.nextCode("MOV"),
-      sku: prod.sku,
-      productName: prod.name,
-      movementType: "PURCHASE_IN",
-      quantity: qty,
-      unitCost: cost,
-      cogsTotal: totalCost,
-      saleTotal: 0,
-      gstAmount: 0,
-      voucherNo: v.voucherNo,
-      actorUserId: actor.userId,
-      recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      notes: "Restock purchase batch"
-    };
-    finance.inventoryMovements.unshift(mov);
-    return ok4(res, mov, `Added ${qty} units to ${prod.sku}.`, 201);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:inventory:purchase:${prod.sku}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:inventory:${prod.sku}`,
+        run: async () => {
+          const totalCost = round24(qty * cost);
+          const creditAcc = paymentAccount === "2001" ? "2001" : paymentAccount === "1001" ? "1001" : "1010";
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "POS_INVENTORY",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Purchase",
+            referenceType: "INVENTORY_PURCHASE",
+            referenceId: prod.sku,
+            narration: `Stock Purchase In: ${qty} x ${prod.name} @ \u20B9${cost} (${prod.valuationMethod})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: "1200", debitAmount: totalCost, creditAmount: 0 },
+              { accountCode: creditAcc, debitAmount: 0, creditAmount: totalCost }
+            ]
+          });
+          prod.batches.push({
+            batchId: finance.nextCode("BAT"),
+            receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            qtyRemaining: qty,
+            unitCost: cost
+          });
+          const mov = {
+            movementId: finance.nextCode("MOV"),
+            sku: prod.sku,
+            productName: prod.name,
+            movementType: "PURCHASE_IN",
+            quantity: qty,
+            unitCost: cost,
+            cogsTotal: totalCost,
+            saleTotal: 0,
+            gstAmount: 0,
+            voucherNo: v.voucherNo,
+            actorUserId: actor.userId,
+            recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
+            notes: "Restock purchase batch"
+          };
+          finance.inventoryMovements.unshift(mov);
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "products",
+            docId: prod.sku,
+            record: prod,
+            actorUserId: actor.userId
+          });
+          return mov;
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result, `Purchase for ${prod.sku} already recorded (idempotent replay).`, 200);
+      }
+      return ok4(res, result, `Added ${qty} units to ${prod.sku}.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Inventory purchase failed.", 422);
+    }
   });
-  app.post("/api/v1/inventory/pos-sale", requireAuth, (req, res) => {
+  app.post("/api/v1/inventory/pos-sale", requireAuth, async (req, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
       ["inventory", "ADD"],
       ["receipts", "ADD"]
@@ -61237,70 +63706,103 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const prod = finance.products.find((p) => p.sku === sku);
     if (!prod) return fail4(res, "Product SKU not found.", 404);
     const qty = Math.floor(Number(quantity || 0));
+    const finSnap = structuredClone(finance.exportSnapshot());
     try {
-      const { cogsTotal, unitCogsAvg } = calculateInventorySaleCogs(prod, qty, true);
-      const baseRevenue = round24(prod.sellingPrice * qty);
-      const gstAmount = round24(baseRevenue * (prod.gstRatePct / 100));
-      const grandTotal = round24(baseRevenue + gstAmount);
-      const cashOrBankAcc = paymentMethod === "Cash" ? "1001" : "1010";
-      const lines = [
-        { accountCode: cashOrBankAcc, debitAmount: grandTotal, creditAmount: 0, description: `POS Sale received (${paymentMethod || "Cash"})` },
-        { accountCode: "4010", debitAmount: 0, creditAmount: baseRevenue, description: `POS Hardware Sale: ${qty} x ${prod.name}` },
-        { accountCode: "5001", debitAmount: cogsTotal, creditAmount: 0, description: `COGS (${prod.valuationMethod})` },
-        { accountCode: "1200", debitAmount: 0, creditAmount: cogsTotal, description: `Inventory reduction (${prod.sku})` }
-      ];
-      if (gstAmount > 0) {
-        lines.push({ accountCode: "2110", debitAmount: 0, creditAmount: gstAmount, description: `Output GST @ ${prod.gstRatePct}%` });
-      }
-      const v = finance.postSystemVoucher({
-        entityCode: "ENT-MAIN",
-        costCenter: "POS_INVENTORY",
-        voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-        voucherType: "Sales",
-        referenceType: "POS_SALE",
-        referenceId: prod.sku,
-        narration: `POS Sale: ${qty} x ${prod.name} to ${customerName || "Walk-in"} (COGS ${prod.valuationMethod} \u20B9${cogsTotal})`,
-        createdBy: actor.userId,
-        approvedBy: actor.userId,
-        lines
-      });
-      const mov = {
-        movementId: finance.nextCode("MOV"),
-        sku: prod.sku,
-        productName: prod.name,
-        movementType: "POS_SALE_OUT",
-        quantity: qty,
-        unitCost: unitCogsAvg,
-        cogsTotal,
-        saleTotal: baseRevenue,
-        gstAmount,
-        voucherNo: v.voucherNo,
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:inventory:pos-sale:${prod.sku}`,
         actorUserId: actor.userId,
-        recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        notes: `Sold via ${paymentMethod || "Cash"} to ${customerName || "Walk-in Customer"}`
-      };
-      finance.inventoryMovements.unshift(mov);
-      if (gstAmount > 0) {
-        finance.taxEntries.unshift({
-          taxEntryId: finance.nextCode("TAX"),
-          entryDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-          returnType: "GSTR-1 Outward",
-          partyName: sanitizeText(String(customerName || "Walk-in POS Customer")),
-          gstinOrPan: "UNREGISTERED-B2C",
-          hsnOrSection: prod.hsnSac,
-          taxableValue: baseRevenue,
-          cgst: round24(gstAmount / 2),
-          sgst: round24(gstAmount / 2),
-          igst: 0,
-          tdsOrTcs: 0,
-          voucherNo: v.voucherNo,
-          filingStatus: "Ready for Return"
-        });
+        lockKey: `finance:inventory:${prod.sku}`,
+        run: async () => {
+          const { cogsTotal, unitCogsAvg } = calculateInventorySaleCogs(prod, qty, true);
+          const baseRevenue = round24(prod.sellingPrice * qty);
+          const gstAmount = round24(baseRevenue * (prod.gstRatePct / 100));
+          const grandTotal = round24(baseRevenue + gstAmount);
+          const cashOrBankAcc = paymentMethod === "Cash" ? "1001" : "1010";
+          const lines = [
+            { accountCode: cashOrBankAcc, debitAmount: grandTotal, creditAmount: 0, description: `POS Sale received (${paymentMethod || "Cash"})` },
+            { accountCode: "4010", debitAmount: 0, creditAmount: baseRevenue, description: `POS Hardware Sale: ${qty} x ${prod.name}` },
+            { accountCode: "5001", debitAmount: cogsTotal, creditAmount: 0, description: `COGS (${prod.valuationMethod})` },
+            { accountCode: "1200", debitAmount: 0, creditAmount: cogsTotal, description: `Inventory reduction (${prod.sku})` }
+          ];
+          if (gstAmount > 0) {
+            lines.push({ accountCode: "2110", debitAmount: 0, creditAmount: gstAmount, description: `Output GST @ ${prod.gstRatePct}%` });
+          }
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "POS_INVENTORY",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Sales",
+            referenceType: "POS_SALE",
+            referenceId: prod.sku,
+            narration: `POS Sale: ${qty} x ${prod.name} to ${customerName || "Walk-in"} (COGS ${prod.valuationMethod} \u20B9${cogsTotal})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines
+          });
+          const mov = {
+            movementId: finance.nextCode("MOV"),
+            sku: prod.sku,
+            productName: prod.name,
+            movementType: "POS_SALE_OUT",
+            quantity: qty,
+            unitCost: unitCogsAvg,
+            cogsTotal,
+            saleTotal: baseRevenue,
+            gstAmount,
+            voucherNo: v.voucherNo,
+            actorUserId: actor.userId,
+            recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
+            notes: `Sold via ${paymentMethod || "Cash"} to ${customerName || "Walk-in Customer"}`
+          };
+          finance.inventoryMovements.unshift(mov);
+          if (gstAmount > 0) {
+            finance.taxEntries.unshift({
+              taxEntryId: finance.nextCode("TAX"),
+              entryDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+              returnType: "GSTR-1 Outward",
+              partyName: sanitizeText(String(customerName || "Walk-in POS Customer")),
+              gstinOrPan: "UNREGISTERED-B2C",
+              hsnOrSection: prod.hsnSac,
+              taxableValue: baseRevenue,
+              cgst: round24(gstAmount / 2),
+              sgst: round24(gstAmount / 2),
+              igst: 0,
+              tdsOrTcs: 0,
+              voucherNo: v.voucherNo,
+              filingStatus: "Ready for Return"
+            });
+          }
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "products",
+            docId: prod.sku,
+            record: prod,
+            actorUserId: actor.userId
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { movement: mov, voucher: v };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result, `POS Sale already completed (${result.voucher.voucherNo}) (idempotent replay).`, 200);
       }
-      finance.recomputeCounterBalances();
-      finance.saveEncryptedSnapshotToDisk();
-      return ok4(res, { movement: mov, voucher: v }, `POS Sale completed (${v.voucherNo}).`, 201);
+      return ok4(res, result, `POS Sale completed (${result.voucher.voucherNo}).`, 201);
     } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
       return fail4(res, err instanceof Error ? err.message : "POS Sale failed.", 422);
     }
   });
@@ -61628,9 +64130,22 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, alert, `Alert ${alert.alertId} marked ${alert.status}.`);
   });
   app.post("/api/finance/customer-portal/lookup", requireAuth, (req, res) => {
+    const actor = req.authUser;
     const { customerId, mobileLast4 } = req.body ?? {};
+    const norm10 = (m) => String(m || "").replace(/\D/g, "").slice(-10);
+    const reqCustomerId = String(customerId || "").trim().toUpperCase();
+    if (actor.role === "CUSTOMER") {
+      const ownCust = finance.erpStore.customers.find(
+        (c) => !c.deletedAt && (c.portalUid === actor.userId || c.customerId.toUpperCase() === actor.userId.toUpperCase() || norm10(actor.mobile).length >= 6 && norm10(c.mobile) === norm10(actor.mobile) || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase())
+      );
+      if (!ownCust || !reqCustomerId || ownCust.customerId.toUpperCase() !== reqCustomerId) {
+        return fail4(res, "Forbidden: customers can only access their own portal records.", 403);
+      }
+    } else if (actor.role === "EMPLOYEE" || !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "VIEW") && !securityStore.hasPermission(actor, "applications", "VIEW") && !securityStore.hasPermission(actor, "finance_engine", "VIEW")) {
+      return fail4(res, "Forbidden: missing permission to look up customer portal records.", 403);
+    }
     const cust = finance.erpStore.customers.find(
-      (c) => c.customerId.toUpperCase() === String(customerId || "").trim().toUpperCase() && c.mobile.endsWith(String(mobileLast4 || "").trim())
+      (c) => !c.deletedAt && c.customerId.toUpperCase() === reqCustomerId && c.mobile.endsWith(String(mobileLast4 || "").trim())
     );
     if (!cust) {
       return fail4(res, "Customer ID and mobile last-4 verification did not match.", 404);
@@ -69207,13 +71722,42 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
     const filters = req.body?.filters ?? {};
     try {
       const dataset = dataEngine.generateReport(reportKey, actor, filters);
+      let archiveCode = null;
+      if (req.body?.saveToArchive !== false) {
+        const headerLine = dataset.columns.map((c) => `"${String(c.label || c.key).replace(/"/g, '""')}"`).join(",");
+        const dataLines = dataset.rows.map(
+          (row) => dataset.columns.map((c) => {
+            const rawVal = row[c.key];
+            const strVal = rawVal === null || rawVal === void 0 ? "" : String(rawVal);
+            return `"${strVal.replace(/"/g, '""')}"`;
+          }).join(",")
+        );
+        const csvBuf = Buffer.from([headerLine, ...dataLines].join("\n"), "utf8");
+        const archived = reportStore.saveToArchive({
+          reportKey: dataset.reportKey,
+          reportTitle: dataset.title,
+          category: dataset.category,
+          financialYear: dataset.financialYear,
+          exportFormat: "CSV",
+          rowCount: dataset.rows.length,
+          filtersSnapshot: filters,
+          fileBuffer: csvBuf,
+          passwordProtected: false,
+          generatedBy: actor.userId,
+          generatedRole: actor.role
+        });
+        archiveCode = archived.archiveCode;
+      }
       reportStore.addAuditLog({
         actorUserId: actor.userId,
         actorRole: actor.role,
         action: "GENERATE_REPORT",
         reportName: dataset.title,
         reportCategory: dataset.category,
-        filtersSnapshot: filters,
+        filtersSnapshot: {
+          ...filters,
+          ...archiveCode ? { archiveCode } : {}
+        },
         dateRangeLabel: dataset.dateRangeLabel,
         exportFormat: "VIEW",
         status: "SUCCESS",
@@ -70952,13 +73496,10 @@ function apiFail2(res, message2, status = 400, errors) {
 }
 function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireAuth, persistSecurityState) {
   const router = (0, import_express.Router)();
-  const revokeSessionEntry = (tokenHashKey, session) => {
+  const markSessionRevokedLocal = (tokenHashKey, session) => {
     session.status = "REVOKED";
     if (tokenHashKey) securityStore.revokedTokenHashes.add(tokenHashKey);
     if (session.tokenHash) securityStore.revokedTokenHashes.add(session.tokenHash);
-    void syncSessionRecordToFirebase(session).catch(
-      (err) => logSafeFirestoreSyncError(`phase08 revoke session (${session.sessionId || session.id})`, err)
-    );
   };
   const requireMasterAdmin = (req, res, next) => {
     const actor = req.authUser;
@@ -71128,10 +73669,33 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       req.headers["user-agent"],
       req.headers["x-device-name"]
     );
+    const sandboxAllowed = isSandboxOtpAllowed();
     let providerConfigured = chStatus.configured;
     let deliveryStatus = chStatus.configured ? "DELIVERED" : "NOT_CONFIGURED";
     let deliveryDetail = chStatus.detail;
-    let sandboxOtpPreview = chStatus.configured ? void 0 : otp;
+    let sandboxOtpPreview = !chStatus.configured && sandboxAllowed ? otp : void 0;
+    if (channel !== "SMS" && !chStatus.configured && !sandboxAllowed) {
+      p8.recordOtpLog({
+        challengeId,
+        userId: actor.userId,
+        purpose: "SENSITIVE_ACTION",
+        channel,
+        maskedTarget: targetRaw.replace(/.(?=.{4})/g, "*"),
+        providerConfigured: false,
+        deliveryStatus: "NOT_CONFIGURED",
+        deliveryDetail: chStatus.detail,
+        attemptsUsed: 0,
+        outcome: "PENDING",
+        ipAddress: getClientIp2(req),
+        deviceId: devMeta.deviceId,
+        verifiedAt: null
+      });
+      return apiFail2(
+        res,
+        chStatus.detail || `${channel} OTP provider is not configured in production.`,
+        503
+      );
+    }
     if (channel === "SMS") {
       const smsRes = await sendFast2SmsOtp({
         mobile: actor.mobile,
@@ -71161,7 +73725,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         return apiFail2(res, smsRes.detail || "Failed to dispatch Fast2SMS OTP.", 502);
       }
       deliveryStatus = !smsRes.sandboxMode && smsRes.providerConfigured ? "DELIVERED" : "NOT_CONFIGURED";
-      sandboxOtpPreview = smsRes.sandboxMode ? smsRes.sandboxOtpPreview : void 0;
+      sandboxOtpPreview = smsRes.sandboxMode && sandboxAllowed ? smsRes.sandboxOtpPreview : void 0;
     }
     securityStore.otpChallenges.set(challengeId, {
       id: challengeId,
@@ -71197,7 +73761,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       providerConfigured,
       deliveryDetail,
       expiresInSeconds: Math.floor(securityStore.otpTtlMs / 1e3),
-      ...sandboxOtpPreview ? { sandboxOtpPreview } : {}
+      ...sandboxOtpPreview && sandboxAllowed ? { sandboxOtpPreview } : {}
     });
   });
   router.get("/otp-logs", requireAuth, requireSecurityViewer, (_req, res) => {
@@ -71253,7 +73817,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     let revokedCount = 0;
     for (const [tokenHashKey, s2] of securityStore.sessions.entries()) {
       if (s2.userId === device.userId && s2.deviceId === device.deviceId && s2.status === "ACTIVE") {
-        revokeSessionEntry(tokenHashKey, s2);
+        markSessionRevokedLocal(tokenHashKey, s2);
         revokedCount += 1;
       }
     }
@@ -71290,7 +73854,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     let revokedSessions = 0;
     for (const [tokenHashKey, s2] of securityStore.sessions.entries()) {
       if (s2.userId === device.userId && s2.deviceId === device.deviceId && s2.status === "ACTIVE") {
-        revokeSessionEntry(tokenHashKey, s2);
+        markSessionRevokedLocal(tokenHashKey, s2);
         revokedSessions += 1;
       }
     }
@@ -71309,7 +73873,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     persistSecurityState?.();
     return apiOk2(res, { device, revokedSessions }, "Device revoked.");
   });
-  router.post("/emergency/lock-user/:userId", requireAuth, requireMasterAdmin, (req, res) => {
+  router.post("/emergency/lock-user/:userId", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
     const target = securityStore.findUserByUserId(req.params.userId);
     if (!target) return apiFail2(res, "Target user not found.", 404);
@@ -71318,19 +73882,44 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     }
     const reason = sanitizeText(String(req.body?.reason || "Emergency security lock triggered by Admin"));
     const before = { status: target.status, lockedUntil: target.lockedUntil };
+    const prevTarget = structuredClone(target);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+    );
     target.status = "SUSPENDED";
     target.lockedUntil = Date.now() + 24 * 60 * 6e4;
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     let revokedSessions = 0;
+    const sessionsToSync = [];
     for (const [tokenHashKey, s2] of securityStore.sessions.entries()) {
       if (s2.userId === target.userId && s2.status === "ACTIVE") {
-        revokeSessionEntry(tokenHashKey, s2);
+        markSessionRevokedLocal(tokenHashKey, s2);
+        sessionsToSync.push(s2);
         revokedSessions += 1;
       }
     }
-    void syncUserRecordToFirebase(target).catch(
-      (err) => logSafeFirestoreSyncError(`phase08 emergency lock (${target.userId})`, err)
-    );
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `phase08 emergency lock (${target.userId})`,
+        () => Promise.all([
+          syncUserRecordToFirebase(target),
+          ...sessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
+        ])
+      );
+    } catch (err) {
+      Object.assign(target, prevTarget);
+      securityStore.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+      securityStore.sessions.clear();
+      prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiFail2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist emergency lock to Cloud Firestore.",
+        status
+      );
+    }
     p8.raiseSecurityAlert({
       category: "ACCOUNT_LOCKOUT",
       severity: "CRITICAL",
@@ -71353,16 +73942,39 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     persistSecurityState?.();
     return apiOk2(res, { userId: target.userId, status: target.status, revokedSessions }, "Emergency lock executed.");
   });
-  router.post("/emergency/revoke-all-sessions/:userId", requireAuth, requireMasterAdmin, (req, res) => {
+  router.post("/emergency/revoke-all-sessions/:userId", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
     const target = securityStore.findUserByUserId(req.params.userId);
     if (!target) return apiFail2(res, "Target user not found.", 404);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+    );
     let revokedSessions = 0;
+    const sessionsToSync = [];
     for (const [tokenHashKey, s2] of securityStore.sessions.entries()) {
       if (s2.userId === target.userId && s2.status === "ACTIVE") {
-        revokeSessionEntry(tokenHashKey, s2);
+        markSessionRevokedLocal(tokenHashKey, s2);
+        sessionsToSync.push(s2);
         revokedSessions += 1;
       }
+    }
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `phase08 revoke-all-sessions (${target.userId})`,
+        () => Promise.all(sessionsToSync.map((s2) => syncSessionRecordToFirebase(s2)))
+      );
+    } catch (err) {
+      securityStore.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+      securityStore.sessions.clear();
+      prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiFail2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist session revocation to Cloud Firestore.",
+        status
+      );
     }
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -71470,7 +74082,11 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     res.setHeader("Content-Disposition", 'attachment; filename="mun-audit-chain.csv"');
     return res.send([header, ...rows].join("\n"));
   });
-  router.get("/custom-roles", requireAuth, (_req, res) => {
+  router.get("/custom-roles", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.hasPermission(actor, "roles", "VIEW") && !securityStore.hasPermission(actor, "security_logs", "VIEW")) {
+      return apiFail2(res, "Forbidden: missing roles.VIEW permission.", 403);
+    }
     return apiOk2(res, p8.customRoles);
   });
   router.post("/custom-roles", requireAuth, requireMasterAdmin, (req, res) => {
@@ -71516,7 +74132,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
     return apiOk2(res, created, "Custom role created.", 201);
   });
-  router.post("/custom-roles/:roleCode/assign", requireAuth, requireMasterAdmin, (req, res) => {
+  router.post("/custom-roles/:roleCode/assign", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
     const roleDef = p8.customRoles.find((r) => r.roleCode === req.params.roleCode);
     if (!roleDef) return apiFail2(res, "Custom role not found.", 404);
@@ -71528,19 +74144,32 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     if (securityStore.isMasterAdminUser(target)) {
       return apiFail2(res, "Cannot reassign Master Admin account to a custom sub-role.", 403);
     }
-    const prevCode = target.customRoleCode || null;
+    const prevCode = target.customRoleCode;
+    const prevUpdatedAt = target.updatedAt;
     target.customRoleCode = roleDef.roleCode;
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    void syncUserRecordToFirebase(target).catch(
-      (err) => logSafeFirestoreSyncError(`phase08 custom role (${target.userId})`, err)
-    );
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `phase08 custom role (${target.userId})`,
+        () => syncUserRecordToFirebase(target)
+      );
+    } catch (err) {
+      target.customRoleCode = prevCode;
+      target.updatedAt = prevUpdatedAt;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiFail2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist custom role assignment to Cloud Firestore.",
+        status
+      );
+    }
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
       userRole: actor.role,
       actionType: "ASSIGN_CUSTOM_ROLE",
       module: "roles",
       recordId: target.userId,
-      beforeValues: { customRoleCode: prevCode },
+      beforeValues: { customRoleCode: prevCode || null },
       afterValues: { customRoleCode: roleDef.roleCode },
       ipAddress: getClientIp2(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
@@ -71553,10 +74182,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       `Assigned custom role ${roleDef.roleName} to ${target.userId}.`
     );
   });
-  router.get("/permission-groups", requireAuth, (_req, res) => {
+  router.get("/permission-groups", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.hasPermission(actor, "permissions", "VIEW") && !securityStore.hasPermission(actor, "security_logs", "VIEW")) {
+      return apiFail2(res, "Forbidden: missing permissions.VIEW permission.", 403);
+    }
     return apiOk2(res, p8.permissionGroups);
   });
-  router.post("/permission-groups/:groupCode/apply", requireAuth, requireMasterAdmin, (req, res) => {
+  router.post("/permission-groups/:groupCode/apply", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
     const group = p8.permissionGroups.find((g) => g.groupCode === req.params.groupCode);
     if (!group) return apiFail2(res, "Permission group not found.", 404);
@@ -71569,15 +74202,28 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       return apiFail2(res, "Cannot overwrite Master Admin permissions.", 403);
     }
     const before = { ...target.customPermissions };
+    const prevUpdatedAt = target.updatedAt;
     for (const [k, v] of Object.entries(group.permissions)) {
       if (v && isValidPermissionKey(k)) {
         target.customPermissions[k] = true;
       }
     }
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    void syncUserRecordToFirebase(target).catch(
-      (err) => logSafeFirestoreSyncError(`phase08 apply permission group (${target.userId})`, err)
-    );
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `phase08 apply permission group (${target.userId})`,
+        () => syncUserRecordToFirebase(target)
+      );
+    } catch (err) {
+      target.customPermissions = before;
+      target.updatedAt = prevUpdatedAt;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiFail2(
+        res,
+        err instanceof Error ? err.message : "Unable to persist permission group changes to Cloud Firestore.",
+        status
+      );
+    }
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
       userRole: actor.role,
@@ -71593,7 +74239,11 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     persistSecurityState?.();
     return apiOk2(res, { userId: target.userId, permissions: securityStore.getEffectivePermissions(target) }, `Applied ${group.groupName} to ${target.userId}.`);
   });
-  router.get("/temporary-permissions", requireAuth, (_req, res) => {
+  router.get("/temporary-permissions", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.hasPermission(actor, "permissions", "VIEW") && !securityStore.hasPermission(actor, "security_logs", "VIEW")) {
+      return apiFail2(res, "Forbidden: missing permissions.VIEW permission.", 403);
+    }
     const now = Date.now();
     for (const g of p8.temporaryPermissions) {
       if (g.status === "ACTIVE" && Date.parse(g.expiresAt) <= now) {
@@ -71711,7 +74361,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     p8.permissionChangeRequests.unshift(request);
     return apiOk2(res, request, "Permission change request queued for Admin approval.", 201);
   });
-  router.post("/permission-requests/:requestCode/review", requireAuth, requireMasterAdmin, (req, res) => {
+  router.post("/permission-requests/:requestCode/review", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
     const reqItem = p8.permissionChangeRequests.find((r) => r.requestCode === req.params.requestCode);
     if (!reqItem) return apiFail2(res, "Permission request not found.", 404);
@@ -71731,6 +74381,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       }
     }
     const beforePerms = { ...target.customPermissions };
+    const prevTargetUpdatedAt = target.updatedAt;
+    const prevReq = structuredClone(reqItem);
     reqItem.status = approve ? "APPROVED" : "REJECTED";
     reqItem.reviewedBy = actor.userId;
     reqItem.reviewNotes = notes;
@@ -71742,9 +74394,22 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         }
       }
       target.updatedAt = reqItem.reviewedAt;
-      void syncUserRecordToFirebase(target).catch(
-        (err) => logSafeFirestoreSyncError(`phase08 approve permission change (${target.userId})`, err)
-      );
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `phase08 approve permission change (${target.userId})`,
+          () => syncUserRecordToFirebase(target)
+        );
+      } catch (err) {
+        Object.assign(reqItem, prevReq);
+        target.customPermissions = beforePerms;
+        target.updatedAt = prevTargetUpdatedAt;
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist approved permission change to Cloud Firestore.",
+          status
+        );
+      }
     }
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -72168,6 +74833,7 @@ var BACKUP_COLLECTIONS = {
   history: "system_backup_history",
   manifests: "system_backup_manifests",
   restoreHistory: "system_restore_history",
+  restorePreviews: "system_restore_previews",
   alerts: "system_backup_alerts",
   auditLogs: "system_backup_audit_logs",
   locks: "system_backup_locks"
@@ -72182,6 +74848,8 @@ var BackupMetadataStore = class {
     this.auditLogs = [];
     this.locks = /* @__PURE__ */ new Map();
     this.restorePreviews = /* @__PURE__ */ new Map();
+    this.hydrationPromise = null;
+    this.hydratedFromCloud = false;
     const resolved = getResolvedFirebaseAdminConfig();
     const envBucket = (process.env.BACKUP_GCS_BUCKET || "").replace(/^gs:\/\//i, "").trim();
     const defaultBucket = (options?.defaultBackupBucket || envBucket || (resolved.projectId ? `${resolved.projectId}-mun-backups` : "")).replace(/^gs:\/\//i, "").trim();
@@ -72285,19 +74953,42 @@ var BackupMetadataStore = class {
       );
     }
   }
+  async ensureHydrated(forceRefresh = false) {
+    if (!this.useAdminFirestore) return;
+    if (!isFirebaseAdminActive()) return;
+    if (this.hydratedFromCloud && !forceRefresh) return;
+    if (this.hydrationPromise && !forceRefresh) return this.hydrationPromise;
+    this.hydrationPromise = this.hydrateFromFirestore().catch((err) => {
+      this.hydrationPromise = null;
+      this.hydratedFromCloud = false;
+      throw err;
+    });
+    return this.hydrationPromise;
+  }
   async hydrateFromFirestore() {
     if (!this.useAdminFirestore) return;
     const db = getFirebaseAdminFirestore();
-    if (!db) return;
+    if (!db) {
+      if (isFirebaseAdminActive()) {
+        throw new FirestorePersistenceError(
+          "Firestore unavailable during backup metadata hydration.",
+          503,
+          "FIRESTORE_UNAVAILABLE"
+        );
+      }
+      return;
+    }
     try {
-      const [cfgSnap, histSnap, jobsSnap, manSnap, rstSnap, alertSnap, auditSnap] = await Promise.all([
+      const [cfgSnap, histSnap, jobsSnap, manSnap, rstSnap, alertSnap, auditSnap, lockSnap, previewSnap] = await Promise.all([
         db.collection(BACKUP_COLLECTIONS.config).doc("default").get(),
         db.collection(BACKUP_COLLECTIONS.history).orderBy("startedAt", "desc").limit(200).get(),
         db.collection(BACKUP_COLLECTIONS.jobs).orderBy("startedAt", "desc").limit(150).get(),
         db.collection(BACKUP_COLLECTIONS.manifests).orderBy("generatedAt", "desc").limit(100).get(),
         db.collection(BACKUP_COLLECTIONS.restoreHistory).orderBy("executedAt", "desc").limit(100).get(),
         db.collection(BACKUP_COLLECTIONS.alerts).orderBy("createdAt", "desc").limit(100).get(),
-        db.collection(BACKUP_COLLECTIONS.auditLogs).orderBy("createdAt", "desc").limit(200).get()
+        db.collection(BACKUP_COLLECTIONS.auditLogs).orderBy("createdAt", "desc").limit(200).get(),
+        db.collection(BACKUP_COLLECTIONS.locks).get(),
+        db.collection(BACKUP_COLLECTIONS.restorePreviews).get()
       ]);
       if (cfgSnap.exists) {
         this.config = { ...this.config, ...cfgSnap.data(), id: "default" };
@@ -72308,8 +74999,25 @@ var BackupMetadataStore = class {
       if (!rstSnap.empty) this.restoreHistory = rstSnap.docs.map((d) => d.data());
       if (!alertSnap.empty) this.alerts = alertSnap.docs.map((d) => d.data());
       if (!auditSnap.empty) this.auditLogs = auditSnap.docs.map((d) => d.data());
+      const nowMs = Date.now();
+      this.locks.clear();
+      lockSnap.docs.forEach((d) => {
+        const lock = d.data();
+        if (lock?.lockId && Date.parse(lock.expiresAt) > nowMs) {
+          this.locks.set(lock.lockId, lock);
+        }
+      });
+      previewSnap.docs.forEach((d) => {
+        const prev = d.data();
+        if (prev?.previewId && Date.parse(prev.expiresAt) > nowMs) {
+          this.restorePreviews.set(prev.previewId, prev);
+        }
+      });
+      this.hydratedFromCloud = true;
       this.persistToDisk();
     } catch (err) {
+      this.hydratedFromCloud = false;
+      this.hydrationPromise = null;
       logSafeFirestoreSyncError("BackupMetadataStore.hydrateFromFirestore", err);
       throw new FirestorePersistenceError(
         "Failed to hydrate backup metadata from Firestore.",
@@ -72442,6 +75150,76 @@ var BackupMetadataStore = class {
     this.locks.set(lockId, nextLock);
     return true;
   }
+  async saveRestorePreview(preview) {
+    this.restorePreviews.set(preview.previewId, preview);
+    await this.writeFirestoreDoc(BACKUP_COLLECTIONS.restorePreviews, preview.previewId, preview);
+  }
+  async getRestorePreview(previewId) {
+    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+      const db = getFirebaseAdminFirestore();
+      if (db) {
+        try {
+          const snap = await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).get();
+          if (snap.exists) {
+            const data = snap.data();
+            this.restorePreviews.set(previewId, data);
+            return data;
+          }
+          return this.restorePreviews.get(previewId);
+        } catch (err) {
+          logSafeFirestoreSyncError(`BackupMetadataStore.getRestorePreview(${previewId})`, err);
+          throw new FirestorePersistenceError(
+            "Unable to verify restore preview in Firestore.",
+            503,
+            "FIRESTORE_READ_FAILED"
+          );
+        }
+      }
+    }
+    return this.restorePreviews.get(previewId);
+  }
+  async deleteRestorePreview(previewId) {
+    this.restorePreviews.delete(previewId);
+    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+      const db = getFirebaseAdminFirestore();
+      if (db) {
+        try {
+          await db.collection(BACKUP_COLLECTIONS.restorePreviews).doc(previewId).delete();
+        } catch (err) {
+          logSafeFirestoreSyncError(`BackupMetadataStore.deleteRestorePreview(${previewId})`, err);
+        }
+      }
+    }
+  }
+  async getActiveLocksFromFirestore() {
+    const nowMs = Date.now();
+    if (this.useAdminFirestore && isFirebaseAdminActive()) {
+      const db = getFirebaseAdminFirestore();
+      if (db) {
+        try {
+          const snap = await db.collection(BACKUP_COLLECTIONS.locks).get();
+          this.locks.clear();
+          const list = [];
+          snap.docs.forEach((d) => {
+            const lock = d.data();
+            if (lock?.lockId && Date.parse(lock.expiresAt) > nowMs) {
+              this.locks.set(lock.lockId, lock);
+              list.push(lock);
+            }
+          });
+          return list;
+        } catch (err) {
+          logSafeFirestoreSyncError("BackupMetadataStore.getActiveLocksFromFirestore", err);
+          throw new FirestorePersistenceError(
+            "Unable to read active backup locks from Firestore.",
+            503,
+            "FIRESTORE_READ_FAILED"
+          );
+        }
+      }
+    }
+    return Array.from(this.locks.values()).filter((l) => Date.parse(l.expiresAt) > nowMs);
+  }
   async releaseLock(lockId, ownerJobId) {
     const current = this.locks.get(lockId);
     if (current && current.ownerJobId === ownerJobId) {
@@ -72474,7 +75252,7 @@ function isTransientBackupError(err) {
   }
   return true;
 }
-async function withTimeout2(promiseFactory, timeoutMs, label) {
+async function withTimeout(promiseFactory, timeoutMs, label) {
   const effectiveTimeout = Math.max(10, timeoutMs);
   let timer = null;
   try {
@@ -72496,7 +75274,7 @@ async function executeWithRetryBackoff(label, operation, options) {
   let lastError = new Error(`${label} failed`);
   for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
     try {
-      const value = await withTimeout2(
+      const value = await withTimeout(
         () => operation(attempt),
         options.timeoutMs,
         `${label} (attempt ${attempt})`
@@ -73261,6 +76039,7 @@ var BackupOrchestrator = class {
     };
   }
   async getDashboardTelemetry() {
+    await this.store.ensureHydrated();
     const cfg = this.store.config;
     const conn = await this.buildConnectionStatus();
     const latestFs = this.store.history.find(
@@ -73276,10 +76055,7 @@ var BackupOrchestrator = class {
     const totalBackupSizeBytes = activeBackups.filter((h) => h.status === "SUCCESS" || h.status === "PARTIAL").reduce((sum, h) => sum + Number(h.totalSizeBytes || 0), 0);
     const latestStorageManifest = this.store.getLatestSuccessfulManifest();
     const totalFilesBackedUp = latestStorageManifest?.totalFiles ?? (latestStorage?.totalFilesBackedUp || 0);
-    const nowMs = Date.now();
-    const activeLocks = Array.from(this.store.locks.values()).filter(
-      (l) => Date.parse(l.expiresAt) > nowMs
-    );
+    const activeLocks = await this.store.getActiveLocksFromFirestore();
     const failedHistory = this.store.history.filter(
       (h) => h.status === "FAILED" || h.status === "PARTIAL"
     );
@@ -73323,6 +76099,7 @@ var BackupOrchestrator = class {
     };
   }
   async updateConfig(patch, actor) {
+    await this.store.ensureHydrated();
     const cur = this.store.config;
     const next = {
       ...cur,
@@ -73353,6 +76130,7 @@ var BackupOrchestrator = class {
     return saved;
   }
   async runBackup(params) {
+    await this.store.ensureHydrated();
     const cfg = this.store.config;
     if (params.triggerType === "SCHEDULER" && !cfg.automaticBackupEnabled) {
       throw new Error("Automatic scheduled backups are currently paused by Administrator.");
@@ -73611,6 +76389,7 @@ var BackupOrchestrator = class {
     }
   }
   async verifyBackup(backupId, actor) {
+    await this.store.ensureHydrated();
     const existing = this.store.history.find((h) => h.backupId === backupId);
     if (!existing) {
       throw new Error(`Backup record ${backupId} not found.`);
@@ -73678,6 +76457,7 @@ var BackupOrchestrator = class {
     return updated;
   }
   async getAuthorizedManifest(backupId, actor) {
+    await this.store.ensureHydrated();
     const record = this.store.history.find((h) => h.backupId === backupId);
     if (!record || !record.manifestId) {
       throw new Error(`Storage backup manifest not found for backup ${backupId}.`);
@@ -73697,6 +76477,7 @@ var BackupOrchestrator = class {
     return manifest;
   }
   async previewRestore(params) {
+    await this.store.ensureHydrated();
     const record = this.store.history.find((h) => h.backupId === params.backupId);
     if (!record) {
       throw new Error(`Backup ${params.backupId} does not exist.`);
@@ -73781,7 +76562,7 @@ var BackupOrchestrator = class {
       generatedAt: new Date(now).toISOString(),
       expiresAt: new Date(now + 15 * 60 * 1e3).toISOString()
     };
-    this.store.restorePreviews.set(previewId, preview);
+    await this.store.saveRestorePreview(preview);
     await this.store.addAuditLog({
       logId: this.nextId("BAUD"),
       action: "RESTORE_PREVIEWED",
@@ -73793,15 +76574,16 @@ var BackupOrchestrator = class {
     return preview;
   }
   async executeRestore(params) {
+    await this.store.ensureHydrated();
     if (String(params.confirmationText || "").trim().toUpperCase() !== "CONFIRM RESTORE") {
       throw new Error('Explicit confirmation text "CONFIRM RESTORE" is required before executing restore.');
     }
-    const preview = this.store.restorePreviews.get(params.previewId);
+    const preview = await this.store.getRestorePreview(params.previewId);
     if (!preview) {
       throw new Error("Valid non-expired restore preview ID is required. Run dry-run preview first.");
     }
     if (Date.parse(preview.expiresAt) < Date.now()) {
-      this.store.restorePreviews.delete(params.previewId);
+      await this.store.deleteRestorePreview(params.previewId);
       throw new Error("Restore preview expired. Re-run dry-run preview before restoring.");
     }
     const lockId = "backup_execution_RESTORE";
@@ -73867,7 +76649,7 @@ var BackupOrchestrator = class {
         completedAt
       };
       await this.store.addRestoreHistory(historyRecord);
-      this.store.restorePreviews.delete(params.previewId);
+      await this.store.deleteRestorePreview(params.previewId);
       await this.store.addAuditLog({
         logId: this.nextId("BAUD"),
         action: "RESTORE_EXECUTED",
@@ -73929,6 +76711,7 @@ var BackupOrchestrator = class {
     }
   }
   async runRetentionCleanup(actor) {
+    await this.store.ensureHydrated();
     return this.retentionService.applyRetentionPolicy({
       actorUserId: actor.userId,
       actorRole: actor.role
@@ -73937,6 +76720,9 @@ var BackupOrchestrator = class {
 };
 
 // server/backup/backupRoutes.ts
+function errStatus(err, fallback) {
+  return err instanceof FirestorePersistenceError ? err.statusCode : fallback;
+}
 function ok6(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -73995,6 +76781,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun("/admin/dashboard", "GET", void 0, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -74002,13 +76789,14 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
         const telemetry = await orchestrator.getDashboardTelemetry();
         return ok6(res, telemetry, "Firebase backup & restore telemetry loaded.");
       } catch (err) {
-        return fail6(res, err instanceof Error ? err.message : "Unable to load backup telemetry.", 500);
+        return fail6(res, err instanceof Error ? err.message : "Unable to load backup telemetry.", errStatus(err, 500));
       }
     });
     app.put(`${base}/config`, requireAuth, async (req, res) => {
       const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const b = req.body ?? {};
         const forwarded = await tryForwardToCloudRun("/admin/config", "PUT", b, actor);
         if (forwarded.forwarded) {
@@ -74017,7 +76805,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
         const updated = await orchestrator.updateConfig(b, actor);
         return ok6(res, updated, "Automatic backup configuration updated.");
       } catch (err) {
-        return fail6(res, err instanceof Error ? err.message : "Failed to update backup config.", 400);
+        return fail6(res, err instanceof Error ? err.message : "Failed to update backup config.", errStatus(err, 400));
       }
     });
     app.post(`${base}/run`, requireAuth, async (req, res) => {
@@ -74026,6 +76814,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       const b = req.body ?? {};
       const component = b.component === "FIRESTORE" || b.component === "STORAGE" || b.component === "COMPLETE" ? b.component : "COMPLETE";
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun("/admin/run", "POST", { component }, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -74046,7 +76835,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Backup execution failed.";
-        const statusCode = msg.toLowerCase().includes("lock") ? 409 : 500;
+        const statusCode = msg.toLowerCase().includes("lock") ? 409 : errStatus(err, 500);
         return fail6(res, msg, statusCode);
       }
     });
@@ -74054,6 +76843,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun(
           `/admin/verify/${encodeURIComponent(req.params.backupId)}`,
           "POST",
@@ -74067,13 +76857,14 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
         return ok6(res, updated, `Backup ${updated.backupId} verified: ${updated.verificationStatus}.`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Verification failed.";
-        return fail6(res, msg, msg.includes("not found") ? 404 : 400);
+        return fail6(res, msg, msg.includes("not found") ? 404 : errStatus(err, 400));
       }
     });
     app.get(`${base}/:backupId/manifest`, requireAuth, async (req, res) => {
       const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun(
           `/admin/manifest/${encodeURIComponent(req.params.backupId)}`,
           "GET",
@@ -74087,13 +76878,14 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
         return ok6(res, manifest, "Authorized storage backup manifest loaded.");
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Manifest lookup failed.";
-        return fail6(res, msg, msg.includes("not found") ? 404 : 400);
+        return fail6(res, msg, msg.includes("not found") ? 404 : errStatus(err, 400));
       }
     });
     app.post(`${base}/retention/run`, requireAuth, async (req, res) => {
       const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun("/admin/retention/run", "POST", {}, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -74101,7 +76893,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
         const result = await orchestrator.runRetentionCleanup(actor);
         return ok6(res, result, "Retention policy enforcement completed safely.");
       } catch (err) {
-        return fail6(res, err instanceof Error ? err.message : "Retention check failed.", 500);
+        return fail6(res, err instanceof Error ? err.message : "Retention check failed.", errStatus(err, 500));
       }
     });
     app.post(`${base}/restore/preview`, requireAuth, async (req, res) => {
@@ -74110,6 +76902,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       const b = req.body ?? {};
       const scope = b.scope === "FIRESTORE" || b.scope === "STORAGE" || b.scope === "COMPLETE" ? b.scope : "COMPLETE";
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun("/admin/restore/preview", "POST", b, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -74125,7 +76918,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
         });
         return ok6(res, preview, "Restore dry-run preview generated.");
       } catch (err) {
-        return fail6(res, err instanceof Error ? err.message : "Restore preview blocked.", 400);
+        return fail6(res, err instanceof Error ? err.message : "Restore preview blocked.", errStatus(err, 400));
       }
     });
     app.post(`${base}/restore/execute`, requireAuth, async (req, res) => {
@@ -74133,6 +76926,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       if (!actor) return;
       const b = req.body ?? {};
       try {
+        await orchestrator.store.ensureHydrated();
         const forwarded = await tryForwardToCloudRun("/admin/restore/execute", "POST", b, actor);
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
@@ -74144,7 +76938,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
         });
         return ok6(res, record, `Restore ${record.restoreId} completed (${record.status}).`);
       } catch (err) {
-        return fail6(res, err instanceof Error ? err.message : "Restore failed.", 400);
+        return fail6(res, err instanceof Error ? err.message : "Restore failed.", errStatus(err, 400));
       }
     });
   }
@@ -76782,6 +79576,15 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
     }
     return next();
   };
+  const requireInternalTeam = (req, res, next) => {
+    const actor = req.authUser;
+    if (!actor) return apiFail3(res, "Authentication required.", 401);
+    if (actor.role === "CUSTOMER") {
+      auditQa(actor, req, "QA_CUSTOMER_FORBIDDEN", req.path, null, { blocked: true }, "BLOCKED");
+      return apiFail3(res, "Forbidden: External customer accounts cannot access internal QA tools.", 403);
+    }
+    return next();
+  };
   router.get("/dashboard", requireAuth, requireQaViewer, (req, res) => {
     const overview = qaStore.getDashboardOverview({
       fromDate: typeof req.query.fromDate === "string" ? req.query.fromDate : void 0,
@@ -76931,7 +79734,7 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
       notifications: qaStore.bugNotifications.slice(0, 40)
     });
   });
-  router.post("/bugs", requireAuth, (req, res) => {
+  router.post("/bugs", requireAuth, requireInternalTeam, (req, res) => {
     const actor = req.authUser;
     const title = String(req.body.title || "").trim();
     const description = String(req.body.description || "").trim();
@@ -76966,7 +79769,7 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
     });
     return apiOk3(res, bug, `Bug ${bug.bugCode} logged (${bug.priority}).`, 201);
   });
-  router.patch("/bugs/:bugCode", requireAuth, (req, res) => {
+  router.patch("/bugs/:bugCode", requireAuth, requireInternalTeam, (req, res) => {
     const actor = req.authUser;
     const before = qaStore.bugs.find((b) => b.bugCode === req.params.bugCode);
     if (!before) return apiFail3(res, "Bug report not found.", 404);
@@ -77059,7 +79862,7 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
   router.get("/browser-matrix", requireAuth, requireQaViewer, (_req, res) => {
     return apiOk3(res, qaStore.browserMatrix);
   });
-  router.patch("/browser-matrix/:matrixCode", requireAuth, (req, res) => {
+  router.patch("/browser-matrix/:matrixCode", requireAuth, requireInternalTeam, (req, res) => {
     const actor = req.authUser;
     const item = qaStore.browserMatrix.find((b) => b.matrixCode === req.params.matrixCode);
     if (!item) return apiFail3(res, "Browser compatibility record not found.", 404);
@@ -77118,7 +79921,7 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
   router.get("/uat", requireAuth, requireQaViewer, (_req, res) => {
     return apiOk3(res, qaStore.uatSessions);
   });
-  router.post("/uat", requireAuth, (req, res) => {
+  router.post("/uat", requireAuth, requireInternalTeam, (req, res) => {
     const actor = req.authUser;
     const workflowName = String(req.body.workflowName || "").trim();
     const feedback = String(req.body.feedback || "").trim();
@@ -77166,7 +79969,7 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
     auditQa(actor, req, "QA_UAT_REVIEW", uat.uatCode, before, uat);
     return apiOk3(res, uat, `UAT ${uat.uatCode} reviewed as ${uat.acceptanceStatus}.`);
   });
-  router.post("/attachments", requireAuth, (req, res) => {
+  router.post("/attachments", requireAuth, requireInternalTeam, (req, res) => {
     const actor = req.authUser;
     const fileName = String(req.body.fileName || "").trim();
     const entityCode = String(req.body.entityCode || "").trim();
@@ -77449,8 +80252,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.get("/api/csc/dashboard-kpis", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role === "CUSTOMER") {
-      return fail7(res, "Forbidden: Admin/Operator dashboard KPIs are not available to customers.", 403);
+    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.reportView") && !hasOperatorPerm(actor, "csc.orderCreate") && !securityStore.hasPermission(actor, "reports", "VIEW")) {
+      return fail7(res, "Forbidden: Admin/Operator dashboard KPIs are not available for this account.", 403);
     }
     const fromDate = typeof req.query.fromDate === "string" ? req.query.fromDate : void 0;
     const toDate = typeof req.query.toDate === "string" ? req.query.toDate : void 0;
@@ -77622,7 +80425,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.get("/api/csc/rate-history", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.orderCreate") && !canEditRates(actor) && !securityStore.hasPermission(actor, "services", "VIEW")) {
+      return fail7(res, "Forbidden.", 403);
+    }
     const serviceId = typeof req.query.serviceId === "string" ? req.query.serviceId : "";
     const rows = serviceId ? cscStore.rateHistory.filter((h) => h.serviceId === serviceId) : cscStore.rateHistory;
     return ok7(res, rows);
@@ -77652,7 +80457,10 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     }
   });
   app.get("/api/csc/pvc/slabs", requireAuth, (req, res) => {
-    if (req.authUser.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.pvcOrderEntry") && !canEditRates(actor) && !securityStore.hasPermission(actor, "services", "VIEW")) {
+      return fail7(res, "Forbidden.", 403);
+    }
     const mode = typeof req.query.mode === "string" ? req.query.mode.toUpperCase() : "";
     const slabs = mode === "INDIVIDUAL" || mode === "WHOLESALE" ? cscStore.pvcSlabs.filter((s2) => s2.mode === mode) : cscStore.pvcSlabs;
     return ok7(res, slabs);
@@ -77693,11 +80501,17 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     }
   });
   app.get("/api/csc/pvc/rate-history", requireAuth, (req, res) => {
-    if (req.authUser.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.pvcOrderEntry") && !canEditRates(actor) && !securityStore.hasPermission(actor, "services", "VIEW")) {
+      return fail7(res, "Forbidden.", 403);
+    }
     return ok7(res, cscStore.pvcRateHistory);
   });
   app.post("/api/csc/pvc/quote", requireAuth, (req, res) => {
-    if (req.authUser.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    const actor = req.authUser;
+    if (!hasOperatorPerm(actor, "csc.pvcOrderEntry") && !canEditRates(actor)) {
+      return fail7(res, "Forbidden: missing csc.pvcOrderEntry permission.", 403);
+    }
     try {
       const mode = req.body?.mode === "WHOLESALE" ? "WHOLESALE" : "INDIVIDUAL";
       const items = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -77717,7 +80531,10 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     }
   });
   app.get("/api/csc/pvc/shops", requireAuth, (req, res) => {
-    if (req.authUser.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.pvcOrderEntry") && !canEditRates(actor) && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden: missing wholesale shop view permission.", 403);
+    }
     return ok7(res, cscStore.wholesaleShops);
   });
   app.post("/api/csc/pvc/shops", requireAuth, (req, res) => {
@@ -77739,7 +80556,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.put("/api/csc/pvc/shops/:id", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    if (!hasOperatorPerm(actor, "csc.pvcOrderEntry") && !canEditRates(actor)) {
+      return fail7(res, "Forbidden: missing csc.pvcOrderEntry or rate edit permission.", 403);
+    }
     const body = req.body ?? {};
     const touchesRateOrApproval = body.customRatePerCard !== void 0 || body.approvalStatus !== void 0;
     if (touchesRateOrApproval && !canEditRates(actor)) {
@@ -77760,7 +80579,10 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     }
   });
   app.get("/api/csc/pvc/shops/:id/profile", requireAuth, (req, res) => {
-    if (req.authUser.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.pvcOrderEntry") && !canEditRates(actor) && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden.", 403);
+    }
     try {
       return ok7(res, cscStore.getWholesaleShopProfile(req.params.id));
     } catch (err) {
@@ -77768,11 +80590,17 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     }
   });
   app.get("/api/csc/pvc/customers/profiles", requireAuth, (req, res) => {
-    if (req.authUser.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.pvcOrderEntry") && !hasOperatorPerm(actor, "csc.customerSearch") && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden.", 403);
+    }
     return ok7(res, cscStore.getPvcCustomerProfiles());
   });
   app.get("/api/csc/pvc/reports", requireAuth, (req, res) => {
-    if (req.authUser.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.reportView") && !securityStore.hasReportPermission(actor, "report.view") && !securityStore.hasPermission(actor, "reports", "VIEW")) {
+      return fail7(res, "Forbidden: missing report view permission.", 403);
+    }
     const reportKey = typeof req.query.reportKey === "string" ? req.query.reportKey : "daily-summary";
     const fromDate = typeof req.query.fromDate === "string" ? req.query.fromDate : void 0;
     const toDate = typeof req.query.toDate === "string" ? req.query.toDate : void 0;
@@ -77790,23 +80618,53 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         )
       );
     }
+    if (!hasOperatorPerm(actor, "csc.pvcOrderEntry") && !hasOperatorPerm(actor, "csc.receiptPrint") && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden: missing PVC order view permission.", 403);
+    }
     return ok7(res, cscStore.pvcOrders);
   });
-  app.post("/api/csc/pvc/orders", requireAuth, (req, res) => {
+  app.post("/api/csc/pvc/orders", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!hasOperatorPerm(actor, "csc.pvcOrderEntry")) {
       return fail7(res, "Forbidden: missing csc.pvcOrderEntry permission.", 403);
     }
+    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
     try {
-      const order = cscStore.createPvcOrder(
-        {
-          ...req.body ?? {},
-          maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent
-        },
-        actor
-      );
+      const { duplicate, result: order } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "csc:pvc:orders:create",
+        actorUserId: actor.userId,
+        lockKey: "csc:pvc:orders:create",
+        run: async () => {
+          const created = cscStore.createPvcOrder(
+            {
+              ...req.body ?? {},
+              maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent
+            },
+            actor
+          );
+          await commitRecordRevision({
+            req,
+            collection: "pvcOrders",
+            docId: created.orderId || String(created.id),
+            record: created,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return created;
+        }
+      });
+      if (duplicate) {
+        return ok7(res, order, "PVC order already created (idempotent replay).", 200);
+      }
+      onPersistRuntime?.();
       return ok7(res, order, "PVC order created.", 201);
     } catch (err) {
+      cscStore.hydrateSnapshot(prevCscSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail7(res, err.message, err.statusCode);
+      }
       return fail7(res, err instanceof Error ? err.message : "Unable to create PVC order.", 422);
     }
   });
@@ -77819,21 +80677,49 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         if (payload.receipt.customerId !== cust?.customerId && payload.receipt.mobile !== actor.mobile) {
           return fail7(res, "Forbidden: customers can only view their own PVC invoices.", 403);
         }
+      } else if (!hasOperatorPerm(actor, "csc.pvcOrderEntry") && !hasOperatorPerm(actor, "csc.receiptPrint") && !hasOperatorPerm(actor, "csc.reportView")) {
+        return fail7(res, "Forbidden: missing PVC invoice print/view permission.", 403);
       }
       return ok7(res, payload, "PVC A4 Invoice prepared.");
     } catch (err) {
       return fail7(res, err instanceof Error ? err.message : "PVC order not found.", 404);
     }
   });
-  app.post("/api/csc/pvc/orders/:id/payments", requireAuth, (req, res) => {
+  app.post("/api/csc/pvc/orders/:id/payments", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!hasOperatorPerm(actor, "csc.paymentEntry")) {
       return fail7(res, "Forbidden: missing csc.paymentEntry permission.", 403);
     }
+    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
     try {
-      const result = cscStore.collectPvcPayment(req.params.id, req.body ?? {}, actor);
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `csc:pvc:orders:payment:${req.params.id}`,
+        actorUserId: actor.userId,
+        lockKey: `csc:pvc:orders:payment:${req.params.id}`,
+        run: async () => {
+          const collected = cscStore.collectPvcPayment(req.params.id, req.body ?? {}, actor);
+          await commitRecordRevision({
+            req,
+            collection: "pvcOrders",
+            docId: collected.order.orderId || String(collected.order.id),
+            record: collected.order,
+            actorUserId: actor.userId
+          });
+          return collected;
+        }
+      });
+      if (duplicate) {
+        return ok7(res, result, "PVC payment already recorded (idempotent replay).", 200);
+      }
+      onPersistRuntime?.();
       return ok7(res, result, "PVC payment recorded.", 201);
     } catch (err) {
+      cscStore.hydrateSnapshot(prevCscSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail7(res, err.message, err.statusCode);
+      }
       return fail7(res, err instanceof Error ? err.message : "Payment error.", 422);
     }
   });
@@ -77857,49 +80743,79 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       const cust = resolveCustomerForPortal(actor);
       return ok7(res, cust ? [cust] : []);
     }
-    if (!hasOperatorPerm(actor, "csc.customerSearch") && !securityStore.hasPermission(actor, "customers", "VIEW")) {
+    if (!hasOperatorPerm(actor, "csc.customerSearch") && !hasOperatorPerm(actor, "csc.customerReg") && !hasOperatorPerm(actor, "csc.reportView")) {
       return fail7(res, "Forbidden: missing customer search permission.", 403);
     }
     return ok7(res, cscStore.customers);
   });
-  app.post("/api/csc/customers", requireAuth, (req, res) => {
+  app.post("/api/csc/customers", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!hasOperatorPerm(actor, "csc.customerReg")) {
       return fail7(res, "Forbidden: missing csc.customerReg permission.", 403);
     }
+    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
     try {
       const b = req.body ?? {};
-      const existing = b.customerId ? cscStore.customers.find((c) => c.customerId === b.customerId) : void 0;
-      if (existing && (existing.referralLocked || existing.referredByCustomerId) && (b.referredByCustomerId !== void 0 || b.referredByCode !== void 0 || b.referralLocked === false)) {
-        return fail7(res, "Referral attribution is permanently locked after registration and cannot be changed manually.", 403);
-      }
-      let referredByCustomerId;
-      let referredByCode;
-      if (erpStore && !existing && (b.referredByCode || b.referralCodeUsed)) {
-        const refCheck = validateAndBindReferralForNewCustomer({
-          erp: erpStore,
-          referredByCode: String(b.referredByCode || b.referralCodeUsed),
-          mobile: String(b.mobile || ""),
-          email: b.email ? String(b.email) : void 0
-        });
-        if (!refCheck.valid) {
-          return fail7(res, refCheck.error || "Invalid referral code.", 422);
+      const { duplicate, result: cust } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "csc:customers:upsert",
+        actorUserId: actor.userId,
+        lockKey: `csc:customers:${String(b.customerId || b.mobile || "create")}`,
+        run: async () => {
+          const existing = b.customerId ? cscStore.customers.find((c) => c.customerId === b.customerId) : void 0;
+          if (existing && (existing.referralLocked || existing.referredByCustomerId) && (b.referredByCustomerId !== void 0 || b.referredByCode !== void 0 || b.referralLocked === false)) {
+            throw new FirestorePersistenceError(
+              "Referral attribution is permanently locked after registration and cannot be changed manually.",
+              403,
+              "REFERRAL_LOCKED"
+            );
+          }
+          let referredByCustomerId;
+          let referredByCode;
+          if (erpStore && !existing && (b.referredByCode || b.referralCodeUsed)) {
+            const refCheck = validateAndBindReferralForNewCustomer({
+              erp: erpStore,
+              referredByCode: String(b.referredByCode || b.referralCodeUsed),
+              mobile: String(b.mobile || ""),
+              email: b.email ? String(b.email) : void 0
+            });
+            if (!refCheck.valid) {
+              throw new Error(refCheck.error || "Invalid referral code.");
+            }
+            referredByCustomerId = refCheck.referrer?.customerId;
+            referredByCode = refCheck.referralCodeUsed;
+          }
+          const savedCust = cscStore.upsertCustomer({
+            ...b,
+            referredByCustomerId,
+            referredByCode,
+            referralLocked: Boolean(referredByCustomerId)
+          });
+          if (erpStore) {
+            findOrSyncErpCustomer(savedCust, actor.userId);
+          }
+          await commitRecordRevision({
+            req,
+            collection: "erp_customers",
+            docId: `CSC-${String(savedCust.customerId)}`,
+            record: { ...savedCust, _cscExtended: true },
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: Boolean(existing)
+          });
+          return savedCust;
         }
-        referredByCustomerId = refCheck.referrer?.customerId;
-        referredByCode = refCheck.referralCodeUsed;
-      }
-      const cust = cscStore.upsertCustomer({
-        ...b,
-        referredByCustomerId,
-        referredByCode,
-        referralLocked: Boolean(referredByCustomerId)
       });
-      if (erpStore) {
-        findOrSyncErpCustomer(cust, actor.userId);
+      if (duplicate) {
+        return ok7(res, cust, "Customer profile already saved (idempotent replay).", 200);
       }
       onPersistRuntime?.();
       return ok7(res, cust, "Customer profile saved.", 201);
     } catch (err) {
+      cscStore.hydrateSnapshot(prevCscSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail7(res, err.message, err.statusCode);
+      }
       return fail7(res, err instanceof Error ? err.message : "Customer save error.", 422);
     }
   });
@@ -77911,8 +80827,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     const cust = cscStore.customers.find((c) => c.customerId === req.params.customerId);
     if (!cust) return fail7(res, "Customer not found.", 404);
     const password = typeof req.body?.password === "string" ? req.body.password.trim() : "";
-    if (password.length < 8) {
-      return fail7(res, "Portal password must be at least 8 characters.", 422);
+    const pwdErr = validateStrongPassword(password);
+    if (pwdErr) {
+      return fail7(res, pwdErr, 422);
     }
     const existing = securityStore.users.find((u) => u.mobile === cust.mobile || u.userId === cust.portalUid);
     if (existing) {
@@ -77920,6 +80837,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     }
     const uid = await securityStore.sequenceService.allocateNext("CUSTOMER");
     const now = (/* @__PURE__ */ new Date()).toISOString();
+    const prevPortalUid = cust.portalUid;
+    const prevUpdatedAt = cust.updatedAt;
     const portalUser = {
       id: securityStore.users.length + 1,
       userId: uid,
@@ -77945,7 +80864,21 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     securityStore.users.unshift(portalUser);
     cust.portalUid = uid;
     cust.updatedAt = now;
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `auth_users/${portalUser.userId}`,
+        () => syncUserRecordToFirebase(portalUser)
+      );
+    } catch (err) {
+      const idx = securityStore.users.findIndex((u) => u.userId === portalUser.userId);
+      if (idx !== -1) securityStore.users.splice(idx, 1);
+      cust.portalUid = prevPortalUid;
+      cust.updatedAt = prevUpdatedAt;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail7(res, err instanceof Error ? err.message : "Unable to persist customer portal user to Cloud Firestore.", status);
+    }
     persistSecurityState?.();
+    onPersistRuntime?.();
     if (phase03Store && portalUser.mobile) {
       void sendFast2SmsTemplateMessage({
         mobile: portalUser.mobile,
@@ -77969,6 +80902,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
           (o) => o.customerId === cust?.customerId || actor.mobile && o.mobile === actor.mobile
         )
       );
+    }
+    if (!hasOperatorPerm(actor, "csc.orderCreate") && !hasOperatorPerm(actor, "csc.appEntry") && !hasOperatorPerm(actor, "csc.statusUpdate") && !hasOperatorPerm(actor, "csc.receiptPrint") && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden: missing CSC order view permission.", 403);
     }
     const moduleTag = typeof req.query.moduleTag === "string" ? req.query.moduleTag : "";
     const status = typeof req.query.status === "string" ? req.query.status : "";
@@ -78003,53 +80939,75 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         }
       }
     }
+    const prevCscSnap = structuredClone(cscStore.exportSnapshot());
     try {
       const b = req.body ?? {};
-      let rewardPreview;
-      if (erpStore && Array.isArray(items) && items.length > 0) {
-        let totalSvc = 0;
-        let totalGov = 0;
-        const svcIds = [];
-        for (const line of items) {
-          const svc = cscStore.services.find((s2) => s2.id === line.serviceId || s2.code === line.serviceId);
-          if (svc && svc.serviceCharge !== null && svc.govtFee !== null) {
-            const qty = Math.max(1, Math.floor(Number(line.quantity ?? 1)));
-            totalSvc += svc.serviceCharge * qty;
-            totalGov += svc.govtFee * qty;
-            svcIds.push(svc.id);
+      const { duplicate, result: order } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "csc:orders:create",
+        actorUserId: actor.userId,
+        lockKey: `csc:orders:create:${String(b.customerId || b.mobile || "walkin")}`,
+        run: async () => {
+          let rewardPreview;
+          if (erpStore && Array.isArray(items) && items.length > 0) {
+            let totalSvc = 0;
+            let totalGov = 0;
+            const svcIds = [];
+            for (const line of items) {
+              const svc = cscStore.services.find((s2) => s2.id === line.serviceId || s2.code === line.serviceId);
+              if (svc && svc.serviceCharge !== null && svc.govtFee !== null) {
+                const qty = Math.max(1, Math.floor(Number(line.quantity ?? 1)));
+                totalSvc += svc.serviceCharge * qty;
+                totalGov += svc.govtFee * qty;
+                svcIds.push(svc.id);
+              }
+            }
+            const cscCust = b.customerId ? cscStore.customers.find((c) => c.customerId === b.customerId) : b.mobile ? cscStore.customers.find((c) => norm10(c.mobile) === norm10(String(b.mobile))) : void 0;
+            const erpCust = cscCust ? findOrSyncErpCustomer(cscCust, actor.userId) : void 0;
+            if (erpCust && totalSvc + totalGov > 0) {
+              const prev = previewInvoiceRewards(erpStore, {
+                customerId: erpCust.customerId,
+                serviceChargeAmount: totalSvc,
+                govtFeeAmount: totalGov,
+                otherChargesAmount: 0,
+                manualDiscountValue: b.discountType === "PERCENT" ? Math.round((totalSvc + totalGov) * Math.min(100, Math.max(0, Number(b.discountValue || 0))) / 100 * 100) / 100 : Math.max(0, Number(b.discountAmount ?? b.discountValue ?? 0)),
+                manualDiscountType: b.discountType === "PERCENT" ? "PERCENT" : "FLAT",
+                serviceIds: svcIds,
+                useScratchReward: b.applyScratchRewards !== void 0 ? Boolean(b.applyScratchRewards) : void 0,
+                useReferralReward: b.applyReferralRewards !== void 0 ? Boolean(b.applyReferralRewards) : void 0
+              });
+              rewardPreview = {
+                scratchDiscountAmount: prev.scratchDiscountAmount,
+                referralDiscountAmount: prev.referralDiscountAmount,
+                totalRewardDiscountAmount: prev.totalRewardDiscountAmount,
+                rewardsConsentGranted: b.rewardsConsentGranted !== void 0 ? Boolean(b.rewardsConsentGranted) : true
+              };
+            }
           }
-        }
-        const cscCust = b.customerId ? cscStore.customers.find((c) => c.customerId === b.customerId) : b.mobile ? cscStore.customers.find((c) => norm10(c.mobile) === norm10(String(b.mobile))) : void 0;
-        const erpCust = cscCust ? findOrSyncErpCustomer(cscCust, actor.userId) : void 0;
-        if (erpCust && totalSvc + totalGov > 0) {
-          const prev = previewInvoiceRewards(erpStore, {
-            customerId: erpCust.customerId,
-            serviceChargeAmount: totalSvc,
-            govtFeeAmount: totalGov,
-            otherChargesAmount: 0,
-            manualDiscountValue: b.discountType === "PERCENT" ? Math.round((totalSvc + totalGov) * Math.min(100, Math.max(0, Number(b.discountValue || 0))) / 100 * 100) / 100 : Math.max(0, Number(b.discountAmount ?? b.discountValue ?? 0)),
-            manualDiscountType: b.discountType === "PERCENT" ? "PERCENT" : "FLAT",
-            serviceIds: svcIds,
-            useScratchReward: b.applyScratchRewards !== void 0 ? Boolean(b.applyScratchRewards) : void 0,
-            useReferralReward: b.applyReferralRewards !== void 0 ? Boolean(b.applyReferralRewards) : void 0
+          const createdOrder = cscStore.createCscOrder(
+            {
+              ...b,
+              maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
+              rewardPreview
+            },
+            actor
+          );
+          await resolveCscOrderRewardsHooks(createdOrder, actor.userId, createdOrder.payments[0]?.receiptNumber);
+          await commitRecordRevision({
+            req,
+            collection: "cscOrders",
+            docId: createdOrder.orderId,
+            record: createdOrder,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
           });
-          rewardPreview = {
-            scratchDiscountAmount: prev.scratchDiscountAmount,
-            referralDiscountAmount: prev.referralDiscountAmount,
-            totalRewardDiscountAmount: prev.totalRewardDiscountAmount,
-            rewardsConsentGranted: b.rewardsConsentGranted !== void 0 ? Boolean(b.rewardsConsentGranted) : true
-          };
+          return createdOrder;
         }
+      });
+      if (duplicate) {
+        return ok7(res, order, "CSC Order already created (idempotent replay).", 200);
       }
-      const order = cscStore.createCscOrder(
-        {
-          ...b,
-          maxDiscountPercent: phase03Store?.globalConfig?.maxDiscountPercent,
-          rewardPreview
-        },
-        actor
-      );
-      await resolveCscOrderRewardsHooks(order, actor.userId, order.payments[0]?.receiptNumber);
       securityStore.addAuditLog({
         actorUserId: actor.userId,
         action: "CSC_ORDER_CREATE",
@@ -78072,6 +81030,10 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       onPersistRuntime?.();
       return ok7(res, order, "CSC Order created.", 201);
     } catch (err) {
+      cscStore.hydrateSnapshot(prevCscSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail7(res, err.message, err.statusCode);
+      }
       return fail7(res, err instanceof Error ? err.message : "Unable to create CSC order.", 422);
     }
   });
@@ -78080,46 +81042,84 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     if (!hasOperatorPerm(actor, "csc.statusUpdate")) {
       return fail7(res, "Forbidden: missing csc.statusUpdate permission.", 403);
     }
-    try {
-      const updated = cscStore.updateOrderStatus(
-        req.params.orderId,
-        req.body?.status,
-        actor.userId,
-        req.body?.remarks,
-        req.body?.ekycStatus,
-        req.body?.externalAckNo
-      );
-      if (erpStore && (updated.applicationStatus === "Cancelled" || updated.applicationStatus === "Rejected")) {
-        await reverseRewardsForInvoice(erpStore, {
-          invoiceRef: updated.orderId,
-          reason: `CSC Order moved to ${updated.applicationStatus}`,
+    return withOperationLock(`csc:orders:status:${req.params.orderId}`, async () => {
+      const prevCscSnap = structuredClone(cscStore.exportSnapshot());
+      try {
+        const updated = cscStore.updateOrderStatus(
+          req.params.orderId,
+          req.body?.status,
+          actor.userId,
+          req.body?.remarks,
+          req.body?.ekycStatus,
+          req.body?.externalAckNo
+        );
+        if (erpStore && (updated.applicationStatus === "Cancelled" || updated.applicationStatus === "Rejected")) {
+          await reverseRewardsForInvoice(erpStore, {
+            invoiceRef: updated.orderId,
+            reason: `CSC Order moved to ${updated.applicationStatus}`,
+            actorUserId: actor.userId
+          });
+        }
+        await commitRecordRevision({
+          req,
+          collection: "cscOrders",
+          docId: updated.orderId,
+          record: updated,
           actorUserId: actor.userId
         });
+        if (phase03Store && updated.mobile && (updated.applicationStatus === "Completed" || updated.applicationStatus === "Delivered" || updated.applicationStatus === "Approved")) {
+          void sendFast2SmsTemplateMessage({
+            mobile: updated.mobile,
+            purpose: "TASK_COMPLETED",
+            variables: [updated.orderId, updated.applicationStatus],
+            fallbackText: `Dear ${updated.customerName}, your CSC order ${updated.orderId} is ${updated.applicationStatus} at MUN COMPUTER.`,
+            runtimeConfig: phase03Store.getSmsGatewayConfig()
+          }).catch((err) => {
+            console.warn("[Fast2SMS Warning] csc order status SMS:", err instanceof Error ? err.message : "SMS send failed");
+          });
+        }
+        onPersistRuntime?.();
+        return ok7(res, updated, `Order moved to '${updated.applicationStatus}'.`);
+      } catch (err) {
+        cscStore.hydrateSnapshot(prevCscSnap);
+        if (err instanceof FirestorePersistenceError) {
+          return fail7(res, err.message, err.statusCode);
+        }
+        return fail7(res, err instanceof Error ? err.message : "Unable to update status.", 422);
       }
-      if (phase03Store && updated.mobile && (updated.applicationStatus === "Completed" || updated.applicationStatus === "Delivered" || updated.applicationStatus === "Approved")) {
-        void sendFast2SmsTemplateMessage({
-          mobile: updated.mobile,
-          purpose: "TASK_COMPLETED",
-          variables: [updated.orderId, updated.applicationStatus],
-          fallbackText: `Dear ${updated.customerName}, your CSC order ${updated.orderId} is ${updated.applicationStatus} at MUN COMPUTER.`,
-          runtimeConfig: phase03Store.getSmsGatewayConfig()
-        }).catch((err) => {
-          console.warn("[Fast2SMS Warning] csc order status SMS:", err instanceof Error ? err.message : "SMS send failed");
-        });
-      }
-      onPersistRuntime?.();
-      return ok7(res, updated, `Order moved to '${updated.applicationStatus}'.`);
-    } catch (err) {
-      return fail7(res, err instanceof Error ? err.message : "Unable to update status.", 422);
-    }
+    });
   });
   app.post("/api/csc/orders/:orderId/payments", requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!hasOperatorPerm(actor, "csc.paymentEntry")) {
       return fail7(res, "Forbidden: missing csc.paymentEntry permission.", 403);
     }
+    const existingOrder = cscStore.orders.find(
+      (o) => o.orderId === req.params.orderId || o.id === req.params.orderId
+    );
+    const prevOrderSnap = existingOrder ? structuredClone(existingOrder) : null;
     try {
-      const result = cscStore.collectOrderPayment(req.params.orderId, req.body ?? {}, actor);
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `csc:orders:payment:${req.params.orderId}`,
+        actorUserId: actor.userId,
+        lockKey: `csc:orders:payment:${req.params.orderId}`,
+        run: async () => {
+          const collected = cscStore.collectOrderPayment(req.params.orderId, req.body ?? {}, actor);
+          await commitRecordRevision({
+            req,
+            collection: "cscOrders",
+            docId: collected.order.orderId,
+            record: collected.order,
+            actorUserId: actor.userId
+          });
+          return collected;
+        }
+      });
+      if (duplicate) {
+        return ok7(res, result, "Order payment already recorded (idempotent replay).", 200);
+      }
       if (erpStore) {
         if (result.order.paymentStatus === "Refunded") {
           await reverseRewardsForInvoice(erpStore, {
@@ -78150,6 +81150,12 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       onPersistRuntime?.();
       return ok7(res, result, "Order payment updated.", 201);
     } catch (err) {
+      if (existingOrder && prevOrderSnap) {
+        Object.assign(existingOrder, prevOrderSnap);
+      }
+      if (err instanceof FirestorePersistenceError) {
+        return fail7(res, err.message, err.statusCode);
+      }
       return fail7(res, err instanceof Error ? err.message : "Payment error.", 422);
     }
   });
@@ -78161,6 +81167,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         res,
         cscStore.documents.filter((d) => cust && d.customerId === cust.customerId)
       );
+    }
+    if (!hasOperatorPerm(actor, "csc.docUpload") && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden: missing document view permission.", 403);
     }
     const customerId = typeof req.query.customerId === "string" ? req.query.customerId : "";
     const orderId = typeof req.query.orderId === "string" ? req.query.orderId : "";
@@ -78190,8 +81199,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.patch("/api/csc/documents/:docId/verify", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role === "CUSTOMER") {
-      return fail7(res, "Forbidden: customers cannot verify documents.", 403);
+    if (!hasOperatorPerm(actor, "csc.docUpload") && !securityStore.hasPermission(actor, "documents", "EDIT") && !securityStore.hasPermission(actor, "documents", "APPROVE") && !securityStore.hasPermission(actor, "applications", "APPROVE")) {
+      return fail7(res, "Forbidden: missing document verification permission.", 403);
     }
     try {
       const updated = cscStore.verifyOrRejectDocument(
@@ -78215,6 +81224,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
           (g) => g.customerId === cust?.customerId || actor.mobile && g.mobile === actor.mobile
         )
       );
+    }
+    if (!hasOperatorPerm(actor, "csc.appEntry") && !hasOperatorPerm(actor, "csc.statusUpdate") && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden: missing grievance view permission.", 403);
     }
     return ok7(res, cscStore.grievances);
   });
@@ -78281,6 +81293,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         res,
         all.filter((r) => r.customerId === cust?.customerId || actor.mobile && r.mobile === actor.mobile)
       );
+    }
+    if (!hasOperatorPerm(actor, "csc.receiptPrint") && !hasOperatorPerm(actor, "csc.paymentEntry") && !hasOperatorPerm(actor, "csc.reportView")) {
+      return fail7(res, "Forbidden: missing receipt view permission.", 403);
     }
     return ok7(res, all);
   });
@@ -78724,15 +81739,38 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         }
       ]
     };
-    annapurnaStore.cases.unshift(record);
     try {
-      await assertRequiredAdminFirestoreWrite(
-        `annapurnaCases/${record.caseId}`,
-        () => syncAnnapurnaCaseToFirebase(record)
-      );
+      const { duplicate: duplicate2, result: persistedRecord } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "annapurna:cases:create",
+        actorUserId: actor.userId,
+        run: async () => {
+          annapurnaStore.cases.unshift(record);
+          await commitRecordRevision({
+            req,
+            collection: "annapurnaCases",
+            docId: record.caseId,
+            record,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await assertRequiredAdminFirestoreWrite(
+            `annapurnaCases/${record.caseId}`,
+            () => syncAnnapurnaCaseToFirebase(record)
+          );
+          return record;
+        }
+      });
+      if (duplicate2) {
+        return ok8(res, persistedRecord, `Annapurna Yojana case ${persistedRecord.caseId} already created (idempotent replay).`, 200);
+      }
     } catch (err) {
       annapurnaStore.cases = annapurnaStore.cases.filter((c) => c.caseId !== record.caseId);
       logSafeFirestoreSyncError(`POST /api/annapurna/cases/${record.caseId}`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return fail8(res, err.message, err.statusCode, err.code);
+      }
       return fail8(res, "Failed to persist Annapurna Yojana case to Firestore.", 503);
     }
     phase08Store?.recordBeforeAfterAudit({
@@ -78812,6 +81850,13 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       note: remarks || `Moved from ${prevSnapshot.status} to ${nextStatus}`
     });
     try {
+      await commitRecordRevision({
+        req,
+        collection: "annapurnaCases",
+        docId: target.caseId,
+        record: target,
+        actorUserId: actor.userId
+      });
       await assertRequiredAdminFirestoreWrite(
         `annapurnaCases/${target.caseId}`,
         () => syncAnnapurnaCaseToFirebase(target)
@@ -78819,6 +81864,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     } catch (err) {
       Object.assign(target, prevSnapshot);
       logSafeFirestoreSyncError(`POST /api/annapurna/cases/${target.caseId}/status`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return fail8(res, err.message, err.statusCode, err.code);
+      }
       return fail8(res, "Failed to persist Annapurna status transition to Firestore.", 503);
     }
     phase08Store?.recordBeforeAfterAudit({
@@ -78875,43 +81923,78 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     if (amount <= 0 && entitlementKg <= 0) {
       return fail8(res, "Specify either positive disbursement amount or grain entitlement kg.", 422);
     }
-    const prevSnapshot = JSON.parse(JSON.stringify(target));
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const trancheNo = target.trancheHistory.length + 1;
-    const paymentModeRaw = String(req.body?.paymentMode || "DBT");
-    const paymentMode = paymentModeRaw === "Bank Transfer" || paymentModeRaw === "Cash" || paymentModeRaw === "Food Grain Voucher" ? paymentModeRaw : "DBT";
-    const tranche = {
-      trancheId: `${target.caseId}-TR${String(trancheNo).padStart(2, "0")}`,
-      trancheNo,
-      amount: Math.round(amount * 100) / 100,
-      entitlementKg,
-      installmentMonth,
-      paymentMode,
-      referenceNo: referenceNo || `REF-${Date.now()}`,
-      disbursedBy: actor.userId,
-      disbursedAt: now,
-      remarks: req.body?.remarks ? sanitizeText(String(req.body.remarks)).slice(0, 300) : void 0
-    };
-    target.trancheHistory.push(tranche);
-    target.status = "Disbursed";
-    target.updatedAt = now;
-    target.auditTrail.push({
-      timestamp: now,
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "TRANCHE_DISBURSED",
-      fromStatus: prevSnapshot.status,
-      toStatus: "Disbursed",
-      note: `Tranche #${trancheNo} (${installmentMonth}): Rs.${tranche.amount} / ${entitlementKg}kg (${paymentMode})`
-    });
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `annapurnaCases/${target.caseId}`,
-        () => syncAnnapurnaCaseToFirebase(target)
+    const explicitRef = req.body?.referenceNo ? sanitizeText(String(req.body.referenceNo)).trim() : "";
+    if (explicitRef && target.trancheHistory.some(
+      (t) => t.installmentMonth === installmentMonth && String(t.referenceNo || "").trim().toUpperCase() === explicitRef.toUpperCase()
+    )) {
+      return fail8(
+        res,
+        `Duplicate disbursement prevented: tranche with reference ${explicitRef} for ${installmentMonth} already exists.`,
+        409,
+        "DUPLICATE_DISBURSEMENT"
       );
+    }
+    const prevSnapshot = structuredClone(target);
+    let latestTranche = null;
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `annapurna:disburse:${target.caseId}`,
+        actorUserId: actor.userId,
+        run: async () => {
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const trancheNo = target.trancheHistory.length + 1;
+          const paymentModeRaw = String(req.body?.paymentMode || "DBT");
+          const paymentMode = paymentModeRaw === "Bank Transfer" || paymentModeRaw === "Cash" || paymentModeRaw === "Food Grain Voucher" ? paymentModeRaw : "DBT";
+          const tranche = {
+            trancheId: `${target.caseId}-TR${String(trancheNo).padStart(2, "0")}`,
+            trancheNo,
+            amount: Math.round(amount * 100) / 100,
+            entitlementKg,
+            installmentMonth,
+            paymentMode,
+            referenceNo: referenceNo || `REF-${Date.now()}`,
+            disbursedBy: actor.userId,
+            disbursedAt: now,
+            remarks: req.body?.remarks ? sanitizeText(String(req.body.remarks)).slice(0, 300) : void 0
+          };
+          target.trancheHistory.push(tranche);
+          target.status = "Disbursed";
+          target.updatedAt = now;
+          target.auditTrail.push({
+            timestamp: now,
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: "TRANCHE_DISBURSED",
+            fromStatus: prevSnapshot.status,
+            toStatus: "Disbursed",
+            note: `Tranche #${trancheNo} (${installmentMonth}): Rs.${tranche.amount} / ${entitlementKg}kg (${paymentMode})`
+          });
+          await commitRecordRevision({
+            req,
+            collection: "annapurnaCases",
+            docId: target.caseId,
+            record: target,
+            actorUserId: actor.userId
+          });
+          await assertRequiredAdminFirestoreWrite(
+            `annapurnaCases/${target.caseId}`,
+            () => syncAnnapurnaCaseToFirebase(target)
+          );
+          return { caseRecord: target, tranche };
+        }
+      });
+      if (duplicate) {
+        return ok8(res, result.caseRecord, `Disbursement tranche ${result.tranche.trancheId} already recorded (idempotent replay).`, 200);
+      }
+      latestTranche = result.tranche;
     } catch (err) {
       Object.assign(target, prevSnapshot);
       logSafeFirestoreSyncError(`POST /api/annapurna/cases/${target.caseId}/disburse`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return fail8(res, err.message, err.statusCode, err.code);
+      }
       return fail8(res, "Failed to persist Annapurna tranche disbursement to Firestore.", 503);
     }
     phase08Store?.recordBeforeAfterAudit({
@@ -78921,13 +82004,13 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       module: "annapurna_yojana",
       recordId: target.caseId,
       beforeValues: { trancheCount: prevSnapshot.trancheHistory.length, status: prevSnapshot.status },
-      afterValues: { trancheCount: target.trancheHistory.length, latestTranche: tranche },
+      afterValues: { trancheCount: target.trancheHistory.length, latestTranche },
       ipAddress: getClientIp5(req),
       deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
       actionResult: "SUCCESS"
     });
     onPersistRuntime?.();
-    return ok8(res, target, `Disbursement tranche ${tranche.trancheId} recorded.`, 201);
+    return ok8(res, target, `Disbursement tranche ${latestTranche.trancheId} recorded.`, 201);
   });
   app.patch("/api/annapurna/cases/:caseId", requireAuth, async (req, res) => {
     const actor = req.authUser;
@@ -78994,6 +82077,13 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       note: "Updated beneficiary details or verification checklist"
     });
     try {
+      await commitRecordRevision({
+        req,
+        collection: "annapurnaCases",
+        docId: target.caseId,
+        record: target,
+        actorUserId: actor.userId
+      });
       await assertRequiredAdminFirestoreWrite(
         `annapurnaCases/${target.caseId}`,
         () => syncAnnapurnaCaseToFirebase(target)
@@ -79001,6 +82091,9 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     } catch (err) {
       Object.assign(target, prevSnapshot);
       logSafeFirestoreSyncError(`PATCH /api/annapurna/cases/${target.caseId}`, err);
+      if (err instanceof FirestorePersistenceError) {
+        return fail8(res, err.message, err.statusCode, err.code);
+      }
       return fail8(res, "Failed to save Annapurna case updates to Firestore.", 503);
     }
     onPersistRuntime?.();
@@ -79366,9 +82459,10 @@ function createApp(store = new SecurityStore(), options = {}) {
       const isWriteMethod = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
       const isSystemRoute = req.path.startsWith("/api/system/");
       const isPurgeRoute = req.path === "/api/v1/security/purge-demo-data";
+      const isAuthOrIdentityRoute = req.path.startsWith("/api/auth/") || req.path.startsWith("/api/users") || req.path.startsWith("/api/roles") || req.path.startsWith("/api/permissions") || req.path.startsWith("/api/registration-requests") || req.path.startsWith("/api/sessions") || req.path.startsWith("/api/departments") || req.path.startsWith("/api/service-permissions/") || req.path.startsWith("/api/notifications/security/");
       const domains = isPurgeRoute ? [] : resolveDomainsForApiPath(req.method, req.path);
       const isSecurityMutation = isWriteMethod && !isPurgeRoute && domains.includes("security");
-      const isRuntimeMutation = isWriteMethod && !isSystemRoute && !isPurgeRoute && domains.some((d) => d !== "security");
+      const isRuntimeMutation = isWriteMethod && !isSystemRoute && !isPurgeRoute && !isAuthOrIdentityRoute && domains.some((d) => d !== "security");
       const shouldCommitFirestore = domains.length > 0 && isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();
       const preSnap = shouldCommitFirestore ? captureDomainSnapshots(domains, storeBundle) : null;
       const preRevision = runtimeRevision;
@@ -79400,6 +82494,18 @@ function createApp(store = new SecurityStore(), options = {}) {
         flushed = true;
         const okResponse = res.statusCode < 400;
         if (!okResponse) {
+          const locals = res.locals;
+          if (Array.isArray(locals.onFirestoreRollback) && locals.onFirestoreRollback.length > 0) {
+            void (async () => {
+              for (const hook of locals.onFirestoreRollback) {
+                await hook().catch(() => {
+                });
+              }
+              applyHeaders();
+              sendFn();
+            })();
+            return res;
+          }
           applyHeaders();
           return sendFn();
         }
@@ -79418,7 +82524,12 @@ function createApp(store = new SecurityStore(), options = {}) {
         void (async () => {
           const locals = res.locals;
           try {
-            await Promise.all(domains.map((dom) => commitDomainToFirestore(dom, storeBundle)));
+            const commitDomains = domains.filter(
+              (dom) => dom === "security" || coldHydrationStatus === "ready"
+            );
+            await Promise.all(
+              commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
+            );
             if (Array.isArray(locals.onFirestoreCommit)) {
               for (const hook of locals.onFirestoreCommit) {
                 await hook();
@@ -79443,10 +82554,10 @@ function createApp(store = new SecurityStore(), options = {}) {
             }
             if (!res.headersSent) {
               res.removeHeader("Set-Cookie");
-              const errStatus = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+              const errStatus2 = err instanceof FirestorePersistenceError ? err.statusCode : 503;
               const errCode = err instanceof FirestorePersistenceError ? err.code : "FIRESTORE_WRITE_FAILED";
               const errMsg = err instanceof Error ? err.message : "Required Firestore persistence failed; changes were rolled back.";
-              res.status(errStatus);
+              res.status(errStatus2);
               applyHeaders();
               origJson({
                 success: false,
@@ -79473,78 +82584,54 @@ function createApp(store = new SecurityStore(), options = {}) {
     next();
   });
   let coldHydrationPromise = null;
-  app.use("/api/", async (req, _res, next) => {
+  let coldHydrationStatus = "idle";
+  app.use("/api/", async (req, res, next) => {
     const cleanPath = (req.path || "").split("?")[0];
     if (cleanPath === "/auth/captcha" || cleanPath === "/auth/config" || cleanPath === "/version" || cleanPath === "/health" || cleanPath === "/system/health") {
       return next();
     }
     try {
-      if (cleanPath === "/auth/session-status") {
-        const cookieHdr = String(req.headers.cookie || "");
-        const authHdr = String(req.headers.authorization || "");
-        const hasSessionHint = cookieHdr.includes("mun_session=") || authHdr.toLowerCase().startsWith("bearer ");
-        if (!hasSessionHint) {
-          void preloadFirebaseAdminModules().then(() => {
-            if (isFirebaseAdminActive()) {
-              return hydrateAuthStateFromFirebase(store);
-            }
-            return void 0;
-          }).catch((err) => {
-            logSafeFirestoreSyncError("session-status preload", err);
-          });
-          return next();
-        }
-        await Promise.race([
-          preloadFirebaseAdminModules().then(() => {
-            if (isFirebaseAdminActive()) {
-              return hydrateAuthStateFromFirebase(store);
-            }
-            return void 0;
-          }),
-          new Promise((resolve) => setTimeout(resolve, 2500))
-        ]);
-        return next();
-      }
       await preloadFirebaseAdminModules();
       if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
         const isAuthEndpoint = cleanPath.startsWith("/auth/");
-        const authHydration = hydrateAuthStateFromFirebase(store);
         if (isAuthEndpoint) {
-          await Promise.race([
-            authHydration,
-            new Promise((resolve) => setTimeout(resolve, 4500))
-          ]);
-        } else {
-          if (!firebaseRuntimeHydrationAttempted && isServerCold()) {
-            if (!coldHydrationPromise) {
-              coldHydrationPromise = (async () => {
-                firebaseRuntimeHydrationAttempted = true;
+          await hydrateAuthStateFromFirebase(store);
+        } else if (coldHydrationStatus !== "ready" || !firebaseRuntimeHydrationAttempted) {
+          if (!coldHydrationPromise) {
+            coldHydrationStatus = "hydrating";
+            coldHydrationPromise = (async () => {
+              try {
+                await hydrateAuthStateFromFirebase(store);
                 const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
+                firebaseRuntimeHydrationAttempted = true;
+                coldHydrationStatus = "ready";
                 if (hydrated) {
                   wasHydratedOnBoot = true;
                   runtimeWarm = true;
                   runtimeRevision = Math.max(1, runtimeRevision);
                   runtimeSavedAt = runtimeSavedAt || (/* @__PURE__ */ new Date()).toISOString();
                 }
-              })();
-            }
-            const work = Promise.all([authHydration, coldHydrationPromise]);
-            await Promise.race([
-              work,
-              new Promise((resolve) => setTimeout(resolve, 4500))
-            ]);
-          } else {
-            await Promise.race([
-              authHydration,
-              new Promise((resolve) => setTimeout(resolve, 2500))
-            ]);
+              } catch (err) {
+                coldHydrationStatus = "failed";
+                coldHydrationPromise = null;
+                firebaseRuntimeHydrationAttempted = false;
+                throw err;
+              }
+            })();
           }
+          await coldHydrationPromise;
+        } else {
+          await hydrateAuthStateFromFirebase(store);
         }
       }
+      return next();
     } catch (err) {
-      console.error("[API Firebase Hydration Middleware Error]", err);
+      logSafeFirestoreSyncError("API Firebase Hydration Middleware", err);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      const code = err instanceof FirestorePersistenceError ? err.code : "FIRESTORE_HYDRATION_FAILED";
+      const msg = err instanceof Error ? err.message : "Cloud Firestore cold-start hydration failed. Retry shortly.";
+      return apiError(res, msg, status, { code: [code] });
     }
-    next();
   });
   const authRateLimiter = (req, res, next) => {
     if (!enableRateLimit) return next();
@@ -79583,7 +82670,8 @@ function createApp(store = new SecurityStore(), options = {}) {
         sealedMcp = parsed.mcp;
         sealedPca = parsed.pca;
         if (!session) {
-          const resolvedRole = parsed.role && VALID_ROLES2.includes(parsed.role) ? parsed.role : parsed.r && VALID_ROLES2.includes(parsed.r) ? parsed.r : parsed.u ? store.findUserByUserId(parsed.u)?.role : void 0;
+          const storeUser = parsed.u ? store.findUserByUserId(parsed.u) : void 0;
+          const resolvedRole = storeUser ? storeUser.role : parsed.role && VALID_ROLES2.includes(parsed.role) ? parsed.role : parsed.r && VALID_ROLES2.includes(parsed.r) ? parsed.r : void 0;
           if (parsed.sid && parsed.u && resolvedRole && parsed.ca && typeof parsed.ea === "number" && typeof parsed.mea === "number" && parsed.ea > Date.now() && parsed.mea > Date.now()) {
             session = {
               id: parsed.sid,
@@ -79660,6 +82748,18 @@ function createApp(store = new SecurityStore(), options = {}) {
         user.passwordChangedAt = sealedPca;
       }
     }
+    const userPwdChangedMs = Date.parse(user.passwordChangedAt || "");
+    const sealedPwdChangedMs = sealedPca ? Date.parse(sealedPca) : NaN;
+    const sessionCreatedMs = Date.parse(session.createdAt || "");
+    const invalidatedBySealedPca = Boolean(sealedPca) && Boolean(user.passwordChangedAt) && sealedPca !== user.passwordChangedAt && Number.isFinite(userPwdChangedMs) && (!Number.isFinite(sealedPwdChangedMs) || userPwdChangedMs > sealedPwdChangedMs);
+    const invalidatedByCreatedAt = !sealedPca && Number.isFinite(userPwdChangedMs) && Number.isFinite(sessionCreatedMs) && userPwdChangedMs > sessionCreatedMs + 1e3;
+    if (invalidatedBySealedPca || invalidatedByCreatedAt) {
+      session.status = "REVOKED";
+      store.revokedTokenHashes.add(tokenHash);
+      store.revokedTokenHashes.add(session.tokenHash);
+      return { ok: false, status: 401, message: "Session invalidated after password change." };
+    }
+    session.role = user.role;
     return { ok: true, user, session };
   };
   const resolveSessionFromRequest = (req) => {
@@ -79708,12 +82808,53 @@ function createApp(store = new SecurityStore(), options = {}) {
       hasBearerToken: Boolean(bearerToken)
     };
   };
-  const requireAuth = (req, res, next) => {
+  const remoteSessionCheckAt = /* @__PURE__ */ new Map();
+  const requireAuth = async (req, res, next) => {
     const resolved = resolveSessionFromRequest(req);
     if (!resolved.ok) {
       return apiError(res, resolved.message, resolved.status);
     }
-    const { user, session, source, cookies } = resolved;
+    const { user, session, rawToken, source, cookies } = resolved;
+    if (options.verifyRemoteSession || isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+      const reqPath = (req.originalUrl || req.path || "").split("?")[0];
+      const forceRemoteCheck = reqPath.startsWith("/api/auth/") || reqPath.startsWith("/api/users") || reqPath.startsWith("/api/v1/security");
+      const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
+      if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3e3) {
+        try {
+          const remote = await (options.verifyRemoteSession ?? verifyActiveSessionInFirebase)(
+            session.tokenHash,
+            user.userId
+          );
+          remoteSessionCheckAt.set(session.tokenHash, Date.now());
+          if (remote.checked) {
+            if (!remote.valid) {
+              session.status = "REVOKED";
+              store.revokedTokenHashes.add(session.tokenHash);
+              store.revokedTokenHashes.add(sha256(rawToken));
+              return apiError(res, remote.reason || "Session has been invalidated.", 401);
+            }
+            if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
+              user.role = remote.remoteRole;
+              session.role = remote.remoteRole;
+            }
+            if (remote.remotePasswordChangedAt) {
+              const rMs = Date.parse(remote.remotePasswordChangedAt);
+              const lMs = Date.parse(user.passwordChangedAt || "1970-01-01T00:00:00.000Z");
+              if (Number.isFinite(rMs) && (!Number.isFinite(lMs) || rMs > lMs)) {
+                user.passwordChangedAt = remote.remotePasswordChangedAt;
+                const recheck = evaluateSessionToken(req, rawToken);
+                if (!recheck.ok) {
+                  return apiError(res, recheck.message, recheck.status);
+                }
+              }
+            }
+          }
+        } catch (err) {
+          logSafeFirestoreSyncError("Remote Session Verification", err);
+          return apiError(res, "Unable to verify active session state with Firestore.", 503);
+        }
+      }
+    }
     if (source === "cookie" && ["POST", "PUT", "PATCH", "DELETE"].includes(req.method.toUpperCase())) {
       const csrfCookie = cookies[CSRF_COOKIE];
       const csrfHeader = req.headers["x-csrf-token"];
@@ -79988,8 +83129,12 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   });
   app.post("/api/system/runtime-snapshot/restore", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role === "CUSTOMER") {
-      return apiError(res, "Forbidden: Customer role cannot restore workspace runtime snapshot.", 403);
+    if (!store.isMasterAdminUser(actor) && actor.role !== "ADMIN" && actor.role !== "MANAGER" && !store.hasPermission(actor, "settings", "EDIT")) {
+      return apiError(
+        res,
+        "Forbidden: Master Admin, Admin, Manager, or settings.EDIT permission required to restore runtime snapshot.",
+        403
+      );
     }
     const body = req.body ?? {};
     const snapshot = body.snapshot;
@@ -80085,7 +83230,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     persistRuntimeState: () => persistRuntimeState(void 0, false),
     getRuntimeMeta,
     verifyFirebaseToken: options.verifyFirebaseToken ?? verifyFirebaseIdToken,
-    fetchFirestoreUserDoc: options.fetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken
+    fetchFirestoreUserDoc: options.fetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken,
+    verifyRemoteSession: options.verifyRemoteSession ?? verifyActiveSessionInFirebase
   });
   const canActorInspectPermissions = (actor, target) => actor.userId === target.userId || store.isMasterAdminUser(actor) || store.hasPermission(actor, "permissions", "VIEW");
   app.get(
@@ -80149,11 +83295,14 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         profilePhotoUrl
       } = req.body ?? {};
       const targetRole = String(role ?? "STAFF").toUpperCase();
-      if (!["ADMIN", "MANAGER", "STAFF", "AUDITOR", "CUSTOMER"].includes(targetRole)) {
+      if (!["ADMIN", "MANAGER", "STAFF", "EMPLOYEE", "AUDITOR", "CUSTOMER"].includes(targetRole)) {
         return apiError(res, "Invalid target role.", 422);
       }
       if (store.isMasterAdminUser(actor)) {
       } else if (actor.role === "ADMIN") {
+        if (!store.hasPermission(actor, "users", "ADD")) {
+          return apiError(res, "Forbidden: users.ADD permission required to create accounts.", 403);
+        }
         if (targetRole === "ADMIN") {
           store.addSecurityLog({
             actorUserId: actor.userId,
@@ -80342,17 +83491,30 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         passwordChangedAt: now,
         customPermissions: {}
       };
+      const prevHistory = [...phase08Store.passwordHistory.get(newUser.userId) ?? []];
       store.users.unshift(newUser);
       phase08Store.pushPasswordHistory(newUser.userId, newUser.passwordHash);
-      persistSecurityState();
-      if (isFirebaseAdminActive()) {
-        await Promise.race([
-          syncUserRecordToFirebase(newUser).catch((err) => {
-            logSafeFirestoreSyncError(`auth_users/${newUser.userId}`, err);
-          }),
-          new Promise((resolve) => setTimeout(resolve, 2500))
-        ]);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${newUser.userId}`,
+          () => syncUserRecordToFirebase(newUser)
+        );
+      } catch (err) {
+        const idx = store.users.findIndex((u) => u.userId === newUser.userId);
+        if (idx !== -1) store.users.splice(idx, 1);
+        if (prevHistory.length > 0) {
+          phase08Store.passwordHistory.set(newUser.userId, prevHistory);
+        } else {
+          phase08Store.passwordHistory.delete(newUser.userId);
+        }
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : "Unable to persist new user to Cloud Firestore.",
+          status
+        );
       }
+      persistSecurityState();
       store.addAuditLog({
         actorUserId: actor.userId,
         action: "CREATE_USER",
@@ -80411,7 +83573,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     }
     return apiSuccess(res, store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)));
   });
-  app.put("/api/users/:id", requireAuth, (req, res) => {
+  app.put("/api/users/:id", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
     if (!target) return apiError(res, "User not found.", 404);
@@ -80422,6 +83584,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     if (target.role === "ADMIN" && !isSelf && !store.isMasterAdminUser(actor)) {
       return apiError(res, "Forbidden: only Master Admin can modify another Admin account.", 403);
     }
+    const prevTarget = structuredClone(target);
     const {
       fullName,
       email,
@@ -80468,8 +83631,21 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       store.ensureCoreUsersIntegrity();
     }
     target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `auth_users/${target.userId}`,
+        () => syncUserRecordToFirebase(target)
+      );
+    } catch (err) {
+      Object.assign(target, prevTarget);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : "Unable to persist user profile update to Cloud Firestore.",
+        status
+      );
+    }
     persistSecurityState();
-    trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
     store.addAuditLog({
       actorUserId: actor.userId,
       action: "UPDATE_USER_PROFILE",
@@ -80577,6 +83753,12 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         );
       }
       const revokeCurrentSession = Boolean(req.body?.revokeCurrentSession);
+      const prevTarget = structuredClone(target);
+      const prevHistory = [...phase08Store.passwordHistory.get(target.userId) ?? []];
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnapshot = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
       const nextHash = hashPassword(cleanNew);
       target.passwordHash = nextHash;
       target.passwordAlgo = "bcrypt-12";
@@ -80589,14 +83771,14 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       phase08Store.pushPasswordHistory(target.userId, nextHash);
       target.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
       target.updatedAt = target.passwordChangedAt;
-      store.saveSnapshot();
       const currentSess = req.authSession;
+      const sessionsToSync = [];
       for (const [tokenHashKey, session] of store.sessions.entries()) {
         if (session.userId === target.userId && session.status === "ACTIVE" && (revokeCurrentSession || session.id !== currentSess.id)) {
           session.status = "REVOKED";
           store.revokedTokenHashes.add(tokenHashKey);
           if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
+          sessionsToSync.push(session);
         }
       }
       let refreshedCsrf = "";
@@ -80606,9 +83788,10 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         if (currentSess.tokenHash) {
           store.revokedTokenHashes.add(currentSess.tokenHash);
         }
-        trackFirestoreSync(`auth_sessions/${currentSess.id}`, syncSessionRecordToFirebase(currentSess));
+        if (!sessionsToSync.includes(currentSess)) {
+          sessionsToSync.push(currentSess);
+        }
       } else {
-        const remainingTtlMs = Math.max(1e3, currentSess.maxAllowedExpiresAt - Date.now());
         refreshedCsrf = generateToken(24);
         const refreshedSealed = Buffer.from(
           encryptSensitiveField(
@@ -80632,7 +83815,33 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         const nextTokenHash = sha256(refreshedRawToken);
         currentSess.tokenHash = nextTokenHash;
         store.sessions.set(nextTokenHash, currentSess);
+        if (!sessionsToSync.includes(currentSess)) {
+          sessionsToSync.push(currentSess);
+        }
       }
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${target.userId} change-password`,
+          () => Promise.all([
+            syncUserRecordToFirebase(target),
+            ...sessionsToSync.map((sess) => syncSessionRecordToFirebase(sess))
+          ])
+        );
+      } catch (err) {
+        Object.assign(target, prevTarget);
+        phase08Store.passwordHistory.set(target.userId, prevHistory);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnapshot.forEach((s2, k) => store.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : "Unable to persist password change to Cloud Firestore.",
+          status
+        );
+      }
+      store.saveSnapshot();
       store.addSecurityLog({
         actorUserId: actor.userId,
         targetUserId: target.userId,
@@ -80664,19 +83873,6 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       store.otpStep1Cooldowns.delete(target.userId);
       persistSecurityState();
       persistRuntimeState(void 0, false);
-      if (isFirebaseAdminActive()) {
-        await Promise.race([
-          Promise.allSettled([
-            syncUserRecordToFirebase(target).catch((err) => {
-              logSafeFirestoreSyncError(`auth_users/${target.userId}`, err);
-            }),
-            syncSessionRecordToFirebase(currentSess).catch((err) => {
-              logSafeFirestoreSyncError(`auth_sessions/${currentSess.id}`, err);
-            })
-          ]),
-          new Promise((resolve) => setTimeout(resolve, 2500))
-        ]);
-      }
       if (revokeCurrentSession) {
         clearSessionCookies(res);
       } else {
@@ -80768,6 +83964,12 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           }
           effectiveNewPassword = cleanNew;
         }
+        const prevTarget = structuredClone(target);
+        const prevHistory = [...phase08Store.passwordHistory.get(target.userId) ?? []];
+        const prevRevoked = new Set(store.revokedTokenHashes);
+        const prevSessionsSnapshot = new Map(
+          Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+        );
         const nextHash = hashPassword(effectiveNewPassword);
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         target.passwordHash = nextHash;
@@ -80782,14 +83984,37 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         target.updatedAt = nowIso;
         phase08Store.pushPasswordHistory(target.userId, nextHash);
         let revokedSessions = 0;
+        const sessionsToSync = [];
         for (const [tokenHashKey, session] of store.sessions.entries()) {
           if (session.userId === target.userId && session.status === "ACTIVE") {
             session.status = "REVOKED";
             store.revokedTokenHashes.add(tokenHashKey);
             if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
             revokedSessions += 1;
-            trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
+            sessionsToSync.push(session);
           }
+        }
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `auth_users/${target.userId} set-password`,
+            () => Promise.all([
+              syncUserRecordToFirebase(target),
+              ...sessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
+            ])
+          );
+        } catch (err) {
+          Object.assign(target, prevTarget);
+          phase08Store.passwordHistory.set(target.userId, prevHistory);
+          store.revokedTokenHashes.clear();
+          prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+          store.sessions.clear();
+          prevSessionsSnapshot.forEach((s2, k) => store.sessions.set(k, s2));
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError(
+            res,
+            err instanceof Error ? err.message : "Unable to persist admin password update to Cloud Firestore.",
+            status
+          );
         }
         store.addAuditLog({
           actorUserId: actor.userId,
@@ -80833,10 +84058,6 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         });
         persistSecurityState();
         persistRuntimeState(void 0, false);
-        await Promise.race([
-          Promise.allSettled([syncUserRecordToFirebase(target)]),
-          new Promise((resolve) => setTimeout(resolve, 4500))
-        ]);
         return apiSuccess(
           res,
           {
@@ -80858,7 +84079,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     "/api/users/:id/status",
     requireAuth,
     requirePermission("users", "EDIT"),
-    (req, res) => {
+    async (req, res) => {
       const actor = req.authUser;
       const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, "User not found.", 404);
@@ -80890,6 +84111,11 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       if (store.isProtectedCoreUser(target) && (nextStatus === "DEACTIVATED" || nextStatus === "REJECTED")) {
         return apiError(res, "Core team profile is protected and cannot be permanently deactivated or rejected.", 403);
       }
+      const prevTarget = structuredClone(target);
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnapshot = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
       const prevStatus = target.status;
       target.status = nextStatus;
       target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -80897,15 +84123,36 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         target.failedLoginAttempts = 0;
         target.lockedUntil = null;
       }
-      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
+      const sessionsToSync = [];
       if (nextStatus === "SUSPENDED" || nextStatus === "DEACTIVATED") {
         for (const s2 of store.sessions.values()) {
           if (s2.userId === target.userId && s2.status === "ACTIVE") {
             s2.status = "REVOKED";
             store.revokedTokenHashes.add(s2.tokenHash);
-            trackFirestoreSync(`auth_sessions/${s2.id}`, syncSessionRecordToFirebase(s2));
+            sessionsToSync.push(s2);
           }
         }
+      }
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${target.userId} status`,
+          () => Promise.all([
+            syncUserRecordToFirebase(target),
+            ...sessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
+          ])
+        );
+      } catch (err) {
+        Object.assign(target, prevTarget);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnapshot.forEach((s2, k) => store.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : "Unable to persist account status update to Cloud Firestore.",
+          status
+        );
       }
       persistSecurityState();
       store.addSecurityLog({
@@ -80948,7 +84195,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     "/api/users/:id",
     requireAuth,
     requirePermission("users", "DELETE"),
-    (req, res) => {
+    async (req, res) => {
       const actor = req.authUser;
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
         return apiError(res, "Forbidden: users.MANAGE or Master Admin authority required to deactivate accounts.", 403);
@@ -80970,16 +84217,42 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       if (actor.userId === target.userId) {
         return apiError(res, "Cannot delete your own active session account.", 400);
       }
+      const prevTarget = structuredClone(target);
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      const prevSessionsSnapshot = new Map(
+        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+      );
       const prev = target.status;
       target.status = "DEACTIVATED";
       target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
+      const sessionsToSync = [];
       for (const s2 of store.sessions.values()) {
         if (s2.userId === target.userId && s2.status === "ACTIVE") {
           s2.status = "REVOKED";
           store.revokedTokenHashes.add(s2.tokenHash);
-          trackFirestoreSync(`auth_sessions/${s2.id}`, syncSessionRecordToFirebase(s2));
+          sessionsToSync.push(s2);
         }
+      }
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${target.userId} deactivate`,
+          () => Promise.all([
+            syncUserRecordToFirebase(target),
+            ...sessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
+          ])
+        );
+      } catch (err) {
+        Object.assign(target, prevTarget);
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        store.sessions.clear();
+        prevSessionsSnapshot.forEach((s2, k) => store.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : "Unable to persist account deactivation to Cloud Firestore.",
+          status
+        );
       }
       persistSecurityState();
       store.addSecurityLog({
@@ -81247,6 +84520,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         passwordChangedAt: now,
         customPermissions: {}
       };
+      const prevReqRecord = structuredClone(reqRecord);
+      const prevHistory = [...phase08Store.passwordHistory.get(newUser.userId) ?? []];
       store.users.unshift(newUser);
       phase08Store.pushPasswordHistory(newUser.userId, newUser.passwordHash);
       reqRecord.status = "APPROVED";
@@ -81255,15 +84530,28 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       reqRecord.reviewNotes = sanitizeText(String(req.body?.notes || "Approved and activated."));
       reqRecord.issuedUserId = issuedUserId;
       reqRecord.updatedAt = now;
-      persistSecurityState();
-      if (isFirebaseAdminActive()) {
-        await Promise.race([
-          syncUserRecordToFirebase(newUser).catch((err) => {
-            logSafeFirestoreSyncError(`auth_users/${newUser.userId}`, err);
-          }),
-          new Promise((resolve) => setTimeout(resolve, 2500))
-        ]);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${newUser.userId} approve`,
+          () => syncUserRecordToFirebase(newUser)
+        );
+      } catch (err) {
+        const idx = store.users.findIndex((u) => u.userId === newUser.userId);
+        if (idx !== -1) store.users.splice(idx, 1);
+        if (prevHistory.length > 0) {
+          phase08Store.passwordHistory.set(newUser.userId, prevHistory);
+        } else {
+          phase08Store.passwordHistory.delete(newUser.userId);
+        }
+        Object.assign(reqRecord, prevReqRecord);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : "Unable to persist approved staff user to Cloud Firestore.",
+          status
+        );
       }
+      persistSecurityState();
       store.addAuditLog({
         actorUserId: actor.userId,
         action: "APPROVE_REGISTRATION",
@@ -81342,7 +84630,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       );
     }
   );
-  app.get("/api/roles", requireAuth, (_req, res) => {
+  app.get("/api/roles", requireAuth, requirePermission("roles", "VIEW"), (_req, res) => {
     const roles = ["ADMIN", "MANAGER", "STAFF", "AUDITOR"].map((role) => ({
       role,
       userCount: store.users.filter((u) => u.role === role).length,
@@ -81350,7 +84638,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     }));
     return apiSuccess(res, roles);
   });
-  app.get("/api/permissions", requireAuth, (_req, res) => {
+  app.get("/api/permissions", requireAuth, requirePermission("permissions", "VIEW"), (_req, res) => {
     return apiSuccess(res, {
       modules: ALL_MODULES,
       permissionTypes: ALL_PERMISSION_TYPES,
@@ -81363,7 +84651,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     "/api/users/:id/permissions",
     requireAuth,
     requirePermission("permissions", "EDIT"),
-    (req, res) => {
+    async (req, res) => {
       const actor = req.authUser;
       if (!store.isMasterAdminUser(actor)) {
         store.addSecurityLog({
@@ -81397,6 +84685,9 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       if (!updates || typeof updates !== "object") {
         return apiError(res, "Permissions object is required.", 422);
       }
+      const prevCustomPermissions = { ...target.customPermissions };
+      const prevUpdatedAt = target.updatedAt;
+      const prevPermHistLen = store.permissionHistory.length;
       const before = store.getEffectivePermissions(target);
       let changedCount = 0;
       for (const [key, val] of Object.entries(updates)) {
@@ -81423,8 +84714,25 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         }
       }
       target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_users/${target.userId} permissions`,
+          () => syncUserRecordToFirebase(target)
+        );
+      } catch (err) {
+        target.customPermissions = prevCustomPermissions;
+        target.updatedAt = prevUpdatedAt;
+        if (store.permissionHistory.length > prevPermHistLen) {
+          store.permissionHistory.splice(0, store.permissionHistory.length - prevPermHistLen);
+        }
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error ? err.message : "Unable to persist permission changes to Cloud Firestore.",
+          status
+        );
+      }
       persistSecurityState();
-      trackFirestoreSync(`auth_users/${target.userId}`, syncUserRecordToFirebase(target));
       if (changedCount > 0) {
         store.addSecurityLog({
           actorUserId: actor.userId,
@@ -81514,7 +84822,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     })).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return apiSuccess(res, list);
   });
-  app.delete("/api/sessions/:id", requireAuth, (req, res) => {
+  app.delete("/api/sessions/:id", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const targetSession = Array.from(store.sessions.values()).find(
       (s2) => s2.id === req.params.id
@@ -81524,6 +84832,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     if (!canManageAllSessions && targetSession.userId !== actor.userId) {
       return apiError(res, "Forbidden: cannot revoke another user session.", 403);
     }
+    const prevStatus = targetSession.status;
+    const prevRevoked = new Set(store.revokedTokenHashes);
     targetSession.status = "REVOKED";
     for (const [tokenHashKey, s2] of store.sessions.entries()) {
       if (s2.id === targetSession.id) {
@@ -81533,8 +84843,23 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     if (targetSession.tokenHash) {
       store.revokedTokenHashes.add(targetSession.tokenHash);
     }
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `auth_sessions/${targetSession.id} revoke`,
+        () => syncSessionRecordToFirebase(targetSession)
+      );
+    } catch (err) {
+      targetSession.status = prevStatus;
+      store.revokedTokenHashes.clear();
+      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : "Unable to persist session revocation to Cloud Firestore.",
+        status
+      );
+    }
     persistSecurityState();
-    trackFirestoreSync(`auth_sessions/${targetSession.id}`, syncSessionRecordToFirebase(targetSession));
     if (targetSession.id === req.authSession.id) {
       clearSessionCookies(res);
     }
@@ -81549,7 +84874,10 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     });
     return apiSuccess(res, { revoked: true, id: targetSession.id }, "Session revoked.");
   });
-  app.get("/api/departments", requireAuth, (_req, res) => {
+  app.get("/api/departments", requireAuth, (req, res) => {
+    if (req.authUser.role === "CUSTOMER") {
+      return apiError(res, "Forbidden: Department directory is restricted to internal staff.", 403);
+    }
     return apiSuccess(res, store.departments);
   });
   app.post("/api/departments", requireAuth, (req, res) => {
@@ -81577,6 +84905,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       updatedAt: now
     };
     store.departments.push(dept);
+    persistSecurityState();
     return apiSuccess(res, dept, `Department ${dept.code} created.`, 201);
   });
   app.get("/api/service-permissions/overview", requireAuth, (req, res) => {
@@ -81888,8 +85217,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   registerPhase08Routes(app, store, phase08Store, backupScheduler, requireAuth, persistSecurityState);
   const firebaseBackupOrchestrator = options.firebaseBackupOrchestrator ?? new BackupOrchestrator();
   if (process.env.NODE_ENV !== "test" && options.enableBackupScheduler !== false) {
-    void firebaseBackupOrchestrator.store.hydrateFromFirestore().catch((err) => {
-      logSafeFirestoreSyncError("firebaseBackupOrchestrator hydrateFromFirestore", err);
+    void firebaseBackupOrchestrator.store.ensureHydrated().catch((err) => {
+      logSafeFirestoreSyncError("firebaseBackupOrchestrator ensureHydrated", err);
     });
   }
   registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator, store);
@@ -81952,7 +85281,13 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     const safeMsg = err instanceof Error && err.message ? err.message.replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
     console.error(`[API Error] ${req.method} ${req.originalUrl} (${status}): ${safeMsg}`);
     if (res.headersSent) return;
-    return apiError(res, status === 400 ? "Invalid request payload." : safeMsg, status);
+    const errCode = err instanceof FirestorePersistenceError ? err.code : void 0;
+    return apiError(
+      res,
+      status === 400 ? "Invalid request payload." : safeMsg,
+      status,
+      errCode ? { code: [errCode] } : void 0
+    );
   });
   return app;
 }

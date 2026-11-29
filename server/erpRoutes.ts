@@ -1853,8 +1853,22 @@ export function registerErpRoutes(
 
   // Idempotent customer rehydration across serverless cold starts or multi-instance requests
   app.post('/api/erp/customers/sync', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'customers', 'VIEW');
-    if (!actor) return;
+    const actor = req.authUser!;
+    const canSyncCustomers =
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.hasPermission(actor, 'customers', 'ADD') ||
+        securityStore.hasPermission(actor, 'customers', 'EDIT'));
+    if (!canSyncCustomers) {
+      securityStore.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'UNAUTHORIZED_ACCESS',
+        result: 'BLOCKED',
+        ipAddress: getIp(req),
+        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        summary: `Blocked ${actor.role} ${actor.userId} from syncing customers without ADD/EDIT permission.`,
+      });
+      return fail(res, 'Forbidden: customers.ADD or customers.EDIT permission required to sync customers.', 403);
+    }
 
     return withOperationLock('erp:customers:sync', async () => {
     const rawList = Array.isArray(req.body?.customers) ? req.body.customers.slice(0, 500) : [];
@@ -3090,8 +3104,15 @@ export function registerErpRoutes(
   });
 
   app.post('/api/erp/services/audit-log', requireAuth, (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'services', 'VIEW');
-    if (!actor) return;
+    const actor = req.authUser!;
+    const canWriteServiceAudit =
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.hasPermission(actor, 'services', 'ADD') ||
+        securityStore.hasPermission(actor, 'services', 'EDIT') ||
+        securityStore.isMasterAdminUser(actor));
+    if (!canWriteServiceAudit) {
+      return fail(res, 'Forbidden: services.ADD or services.EDIT permission required to record service catalog audits.', 403);
+    }
     const summary = sanitizeText(String(req.body?.summary || 'Service catalog audit')).slice(0, 400);
     const rawEventType = sanitizeText(String(req.body?.eventType || 'SERVICE_CATALOG_SYNCED')).slice(0, 80);
     const allowedServiceEvents: ReadonlySet<SecurityLogRecord['eventType']> = new Set([
