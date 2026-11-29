@@ -1652,7 +1652,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return apiSuccess(
         res,
         {
-          user: store.sanitizePublicUser(user, user.role),
+          user: store.sanitizePublicUser(user, true),
           permissions: store.getEffectivePermissions(user),
           csrfToken,
           accessToken: rawToken,
@@ -2700,7 +2700,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       return apiSuccess(res, {
         authenticated: true,
-        user: store?.sanitizePublicUser ? store.sanitizePublicUser(user, user.role) : user,
+        user: store?.sanitizePublicUser ? store.sanitizePublicUser(user, true) : user,
         permissions: store?.getEffectivePermissions ? store.getEffectivePermissions(user) : {},
         passwordExpired: phase08Store?.isPasswordExpired ? phase08Store.isPasswordExpired(user) : false,
         csrfToken,
@@ -2965,7 +2965,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return apiSuccess(
         res,
         {
-          user: store.sanitizePublicUser(user, user.role),
+          user: store.sanitizePublicUser(user, true),
           permissions: store.getEffectivePermissions(user),
           csrfToken,
           accessToken: rawToken,
@@ -3113,7 +3113,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     const csrfMatch = cookieHeader.match(/(?:^|;\s*)mun_csrf=([^;]+)/);
     const csrfToken = csrfMatch ? decodeURIComponent(csrfMatch[1]) : null;
     return apiSuccess(res, {
-      user: store.sanitizePublicUser(user, user.role),
+      user: store.sanitizePublicUser(user, true),
       permissions: store.getEffectivePermissions(user),
       passwordExpired: phase08Store.isPasswordExpired(user),
       csrfToken,

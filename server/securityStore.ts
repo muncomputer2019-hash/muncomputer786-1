@@ -90,33 +90,33 @@ export const ALL_PERMISSION_TYPES: PermissionType[] = [
  */
 export const ROLE_PERMISSION_MATRIX: Record<RoleName, Record<ModuleKey, PermissionType[]>> = {
   ADMIN: {
-    dashboard: ['VIEW', 'EXPORT', 'PRINT', 'MANAGE'],
-    customers: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'MANAGE'],
-    services: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'APPROVE', 'REJECT', 'ASSIGN', 'EXECUTE', 'FINANCIAL', 'MANAGE'],
-    applications: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT', 'ASSIGN', 'EXECUTE', 'MANAGE'],
-    appointments: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT', 'ASSIGN', 'EXECUTE', 'MANAGE'],
-    transactions: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'FINANCIAL', 'MANAGE'],
-    receipts: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'FINANCIAL'],
-    invoices: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'FINANCIAL'],
-    expenses: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT', 'FINANCIAL'],
-    daily_cash: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT', 'FINANCIAL'],
-    finance_engine: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT', 'FINANCIAL', 'MANAGE'],
-    employees: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT', 'FINANCIAL', 'MANAGE'],
-    products: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'FINANCIAL'],
-    inventory: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'FINANCIAL'],
-    documents: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT'],
-    notifications: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'MANAGE'],
-    reports: ['VIEW', 'PRINT', 'EXPORT', 'FINANCIAL', 'MANAGE'],
-    users: ['VIEW', 'ADD', 'EDIT', 'DELETE', 'APPROVE', 'REJECT', 'MANAGE'],
-    roles: ['VIEW', 'EDIT', 'ASSIGN', 'MANAGE'],
-    permissions: ['VIEW', 'EDIT', 'APPROVE', 'REJECT', 'ASSIGN', 'MANAGE'],
-    approvals: ['VIEW', 'APPROVE', 'REJECT', 'MANAGE'],
+    dashboard: ['VIEW', 'EXPORT', 'PRINT'],
+    customers: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
+    services: ['VIEW', 'ADD', 'EDIT', 'ASSIGN', 'EXECUTE'],
+    applications: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT', 'ASSIGN', 'EXECUTE'],
+    appointments: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT', 'ASSIGN', 'EXECUTE'],
+    transactions: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
+    receipts: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
+    invoices: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
+    expenses: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT'],
+    daily_cash: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT'],
+    finance_engine: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
+    employees: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
+    products: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
+    inventory: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
+    documents: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT', 'APPROVE', 'REJECT'],
+    notifications: ['VIEW', 'ADD', 'EDIT'],
+    reports: ['VIEW', 'PRINT', 'EXPORT'],
+    users: ['VIEW', 'ADD', 'EDIT'],
+    roles: ['VIEW'],
+    permissions: ['VIEW'],
+    approvals: ['VIEW', 'APPROVE', 'REJECT'],
     approval_history: ['VIEW', 'EXPORT'],
-    security_logs: ['VIEW', 'EXPORT', 'MANAGE'],
-    settings: ['VIEW', 'EDIT', 'MANAGE'],
+    security_logs: ['VIEW', 'EXPORT'],
+    settings: ['VIEW', 'EDIT'],
     settings_proposal: ['VIEW', 'ADD', 'APPROVE', 'REJECT'],
     service_rate_proposals: ['VIEW', 'ADD', 'APPROVE', 'REJECT'],
-    csc_portal: ['VIEW', 'MANAGE'],
+    csc_portal: ['VIEW'],
   },
   MANAGER: {
     dashboard: ['VIEW', 'PRINT'],
@@ -294,6 +294,92 @@ export const CSC_OPERATOR_PERMISSION_KEYS = [
   'csc.rateEdit',
 ] as const;
 
+export type CscOperatorPermissionKey = (typeof CSC_OPERATOR_PERMISSION_KEYS)[number];
+
+export const DEFAULT_CSC_PERMISSION_MATRIX: Record<
+  RoleName,
+  Record<CscOperatorPermissionKey, boolean>
+> = {
+  ADMIN: {
+    'csc.customerReg': true,
+    'csc.orderCreate': true,
+    'csc.appEntry': true,
+    'csc.docUpload': true,
+    'csc.paymentEntry': true,
+    'csc.receiptPrint': true,
+    'csc.statusUpdate': true,
+    'csc.pvcOrderEntry': true,
+    'csc.customerSearch': true,
+    'csc.reportView': true,
+    'csc.rateEdit': false,
+  },
+  MANAGER: {
+    'csc.customerReg': true,
+    'csc.orderCreate': true,
+    'csc.appEntry': true,
+    'csc.docUpload': true,
+    'csc.paymentEntry': true,
+    'csc.receiptPrint': true,
+    'csc.statusUpdate': true,
+    'csc.pvcOrderEntry': true,
+    'csc.customerSearch': true,
+    'csc.reportView': false,
+    'csc.rateEdit': false,
+  },
+  STAFF: {
+    'csc.customerReg': true,
+    'csc.orderCreate': true,
+    'csc.appEntry': true,
+    'csc.docUpload': true,
+    'csc.paymentEntry': true,
+    'csc.receiptPrint': true,
+    'csc.statusUpdate': true,
+    'csc.pvcOrderEntry': true,
+    'csc.customerSearch': true,
+    'csc.reportView': false,
+    'csc.rateEdit': false,
+  },
+  EMPLOYEE: {
+    'csc.customerReg': false,
+    'csc.orderCreate': false,
+    'csc.appEntry': false,
+    'csc.docUpload': false,
+    'csc.paymentEntry': false,
+    'csc.receiptPrint': false,
+    'csc.statusUpdate': false,
+    'csc.pvcOrderEntry': false,
+    'csc.customerSearch': false,
+    'csc.reportView': false,
+    'csc.rateEdit': false,
+  },
+  AUDITOR: {
+    'csc.customerReg': false,
+    'csc.orderCreate': false,
+    'csc.appEntry': false,
+    'csc.docUpload': false,
+    'csc.paymentEntry': false,
+    'csc.receiptPrint': false,
+    'csc.statusUpdate': false,
+    'csc.pvcOrderEntry': false,
+    'csc.customerSearch': false,
+    'csc.reportView': true,
+    'csc.rateEdit': false,
+  },
+  CUSTOMER: {
+    'csc.customerReg': false,
+    'csc.orderCreate': false,
+    'csc.appEntry': false,
+    'csc.docUpload': false,
+    'csc.paymentEntry': false,
+    'csc.receiptPrint': false,
+    'csc.statusUpdate': false,
+    'csc.pvcOrderEntry': false,
+    'csc.customerSearch': false,
+    'csc.reportView': false,
+    'csc.rateEdit': false,
+  },
+};
+
 export const DEFAULT_REPORT_PERMISSION_MATRIX: Record<
   RoleName,
   Record<ReportGranularPermissionKey, boolean>
@@ -302,13 +388,13 @@ export const DEFAULT_REPORT_PERMISSION_MATRIX: Record<
     'report.view': true,
     'report.create': true,
     'report.update': true,
-    'report.delete': true,
+    'report.delete': false,
     'report.export.pdf': true,
     'report.export.excel': true,
     'report.print': true,
-    'report.schedule': true,
+    'report.schedule': false,
     'report.archive.view': true,
-    'report.audit.view': true,
+    'report.audit.view': false,
   },
   MANAGER: {
     'report.view': true,
@@ -749,14 +835,17 @@ export class SecurityStore {
   }
 
   public getEffectivePermissions(user: ServerUser): Record<string, boolean> {
+    const isMaster = this.isMasterAdminUser(user);
     const roleMatrix = ROLE_PERMISSION_MATRIX[user.role];
     const effective: Record<string, boolean> = {};
 
     for (const mod of ALL_MODULES) {
-      const allowed = roleMatrix[mod] ?? [];
+      const allowed = roleMatrix?.[mod] ?? [];
       for (const perm of ALL_PERMISSION_TYPES) {
         const key = `${mod}.${perm}`;
-        if (Object.prototype.hasOwnProperty.call(user.customPermissions, key)) {
+        if (isMaster) {
+          effective[key] = true;
+        } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, key)) {
           effective[key] = Boolean(user.customPermissions[key]);
         } else {
           effective[key] = allowed.includes(perm);
@@ -766,27 +855,28 @@ export class SecurityStore {
 
     const reportDefaults = DEFAULT_REPORT_PERMISSION_MATRIX[user.role];
     for (const rKey of REPORT_PERMISSION_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(user.customPermissions, rKey)) {
+      if (isMaster) {
+        effective[rKey] = true;
+      } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, rKey)) {
         effective[rKey] = Boolean(user.customPermissions[rKey]);
       } else {
         effective[rKey] = Boolean(reportDefaults?.[rKey]);
       }
     }
 
+    const cscDefaults = DEFAULT_CSC_PERMISSION_MATRIX[user.role];
     for (const cKey of CSC_OPERATOR_PERMISSION_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(user.customPermissions, cKey)) {
-        effective[cKey] = Boolean(user.customPermissions[cKey]);
-      } else if (user.role === 'ADMIN') {
+      if (isMaster) {
         effective[cKey] = true;
-      } else if (user.role === 'MANAGER' || user.role === 'STAFF') {
-        effective[cKey] = cKey !== 'csc.rateEdit' && cKey !== 'csc.reportView';
+      } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, cKey)) {
+        effective[cKey] = Boolean(user.customPermissions[cKey]);
       } else {
-        effective[cKey] = cKey === 'csc.reportView' && user.role === 'AUDITOR';
+        effective[cKey] = Boolean(cscDefaults?.[cKey]);
       }
     }
 
     // Merge Phase 08 Custom Role & Active Temporary Permissions
-    if (this.externalPermissionResolver) {
+    if (!isMaster && this.externalPermissionResolver) {
       const extra = this.externalPermissionResolver(user.userId, user.customRoleCode);
       for (const [k, v] of Object.entries(extra)) {
         if (v) effective[k] = true;
@@ -1576,10 +1666,11 @@ export class SecurityStore {
     return pruned;
   }
 
-  public sanitizePublicUser(user: ServerUser, viewerRole?: RoleName) {
+  public sanitizePublicUser(user: ServerUser, viewer?: RoleName | boolean) {
     const now = Date.now();
     const hasActiveLock = Boolean(user.lockedUntil && user.lockedUntil > now);
     const hasExpiredLock = Boolean(user.lockedUntil && user.lockedUntil <= now);
+    const includePermissions = viewer === true;
     return {
       id: user.id,
       userId: user.userId,
@@ -1622,10 +1713,7 @@ export class SecurityStore {
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
       passwordChangedAt: user.passwordChangedAt,
-      permissions:
-        viewerRole === 'ADMIN' || viewerRole === 'MANAGER'
-          ? this.getEffectivePermissions(user)
-          : undefined,
+      permissions: includePermissions ? this.getEffectivePermissions(user) : undefined,
     };
   }
 
@@ -1933,5 +2021,76 @@ export class SecurityStore {
 
     this.pruneExpiredSecurityState(hydrateNow);
     this.ensureCoreUsersIntegrity();
+  }
+
+  public restoreExactAuthSnapshot(snapshot: ReturnType<SecurityStore['exportAuthSnapshot']>): void {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    this.users.splice(
+      0,
+      this.users.length,
+      ...snapshot.users.map((u) => ({
+        ...u,
+        customPermissions: { ...(u.customPermissions ?? {}) },
+        recoveryCodeHashes: Array.isArray(u.recoveryCodeHashes) ? [...u.recoveryCodeHashes] : undefined,
+      }))
+    );
+    this.sessions.clear();
+    for (const s of snapshot.sessions) {
+      this.sessions.set(s.tokenHash, { ...s });
+    }
+    this.revokedTokenHashes.clear();
+    for (const h of snapshot.revokedTokenHashes) {
+      this.revokedTokenHashes.add(h);
+    }
+    this.registrationRequests.splice(
+      0,
+      this.registrationRequests.length,
+      ...snapshot.registrationRequests.map((r) => ({ ...r }))
+    );
+    this.securityLogs.splice(0, this.securityLogs.length, ...snapshot.securityLogs.map((l) => ({ ...l })));
+    this.auditLogs.splice(0, this.auditLogs.length, ...snapshot.auditLogs.map((l) => ({ ...l })));
+    this.permissionHistory.splice(
+      0,
+      this.permissionHistory.length,
+      ...snapshot.permissionHistory.map((h) => ({ ...h }))
+    );
+    this.departments.splice(0, this.departments.length, ...snapshot.departments.map((d) => ({ ...d })));
+    this.managerServiceAssignments.splice(
+      0,
+      this.managerServiceAssignments.length,
+      ...snapshot.managerServiceAssignments.map((a) => ({ ...a, permissions: [...a.permissions] }))
+    );
+    this.staffServiceRequests.splice(
+      0,
+      this.staffServiceRequests.length,
+      ...snapshot.staffServiceRequests.map((r) => ({
+        ...r,
+        requestedPermissions: [...r.requestedPermissions],
+      }))
+    );
+    this.staffServicePermissions.splice(
+      0,
+      this.staffServicePermissions.length,
+      ...snapshot.staffServicePermissions.map((p) => ({ ...p, permissions: [...p.permissions] }))
+    );
+    this.serviceApprovalLogs.splice(
+      0,
+      this.serviceApprovalLogs.length,
+      ...snapshot.serviceApprovalLogs.map((l) => ({ ...l }))
+    );
+    this.phase02Notifications.splice(
+      0,
+      this.phase02Notifications.length,
+      ...snapshot.phase02Notifications.map((n) => ({ ...n }))
+    );
+    if (snapshot.userSequence) {
+      this.sequenceService.hydrateState(snapshot.userSequence);
+    }
+    if (snapshot.counters) {
+      this.nextUserNumericId = snapshot.counters.nextUserNumericId;
+      this.nextRequestNumericId = snapshot.counters.nextRequestNumericId;
+      this.nextLogId = snapshot.counters.nextLogId;
+      this.nextSvcSeq = snapshot.counters.nextSvcSeq;
+    }
   }
 }

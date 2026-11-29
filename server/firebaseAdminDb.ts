@@ -52,7 +52,20 @@ export class FirestorePersistenceError extends Error {
   }
 }
 
+let testFirestoreAdapter: Firestore | null = null;
+
+export function setFirestoreTestAdapter(adapter: Firestore | null): void {
+  testFirestoreAdapter = adapter;
+}
+
+export function getFirestoreTestAdapter(): Firestore | null {
+  return testFirestoreAdapter;
+}
+
 export function isTestRuntimeWithoutEmulator(): boolean {
+  if (testFirestoreAdapter) {
+    return false;
+  }
   return (
     (process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT)) &&
     !process.env.FIRESTORE_EMULATOR_HOST
@@ -312,6 +325,14 @@ export function ensureFirebaseAdminInitialized(): {
   firestore: Firestore | null;
   storage: Storage | null;
 } {
+  if (testFirestoreAdapter) {
+    return {
+      enabled: true,
+      app: adminAppInstance,
+      firestore: testFirestoreAdapter,
+      storage: null,
+    };
+  }
   if (initAttempted) {
     return {
       enabled: initialized,
@@ -403,21 +424,31 @@ export function ensureFirebaseAdminInitialized(): {
   };
 }
 
-function formatAdminFirestoreError(area: string, err: unknown): FirestorePersistenceError {
+export function formatAdminFirestoreError(area: string, err: unknown): FirestorePersistenceError {
+  if (err instanceof FirestorePersistenceError) {
+    return err;
+  }
   const msg = err instanceof Error ? err.message : String(err);
   const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(msg);
   const permDenied =
     /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) ||
     (err as { code?: number } | null)?.code === 7;
+  const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(msg);
 
   const friendly = serviceDisabled
     ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || 'appmuncomputerorg'}.`
     : permDenied
       ? `Firebase Admin SDK lacks Cloud Datastore User (roles/datastore.user) permission on Firestore (${area}).`
-      : `Cloud Firestore ${area} failed: ${msg}`;
+      : revConflict
+        ? `Concurrency conflict on ${area}: ${msg}`
+        : `Cloud Firestore ${area} failed: ${msg}`;
 
   lastInitError = friendly;
-  return new FirestorePersistenceError(friendly, 503, serviceDisabled ? 'FIRESTORE_API_DISABLED' : 'FIRESTORE_WRITE_FAILED');
+  return new FirestorePersistenceError(
+    friendly,
+    revConflict ? 409 : 503,
+    serviceDisabled ? 'FIRESTORE_API_DISABLED' : revConflict ? 'REVISION_CONFLICT' : 'FIRESTORE_WRITE_FAILED'
+  );
 }
 
 export function logSafeFirestoreSyncError(context: string, err: unknown): void {
@@ -477,6 +508,9 @@ export async function assertRequiredAdminFirestoreWrite(
 }
 
 export async function requireAdminFirestore(area = 'operation'): Promise<Firestore> {
+  if (testFirestoreAdapter) {
+    return testFirestoreAdapter;
+  }
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) {
@@ -491,6 +525,7 @@ export async function requireAdminFirestore(area = 'operation'): Promise<Firesto
 }
 
 export function isFirebaseAdminActive(): boolean {
+  if (testFirestoreAdapter) return true;
   return ensureFirebaseAdminInitialized().enabled;
 }
 
@@ -765,7 +800,7 @@ export async function checkFirebaseConnectionHealth(): Promise<{
   };
 }
 
-function sanitizeKey(raw: string): string {
+export function sanitizeKey(raw: string): string {
   return raw.replace(/[.#$/[\]]/g, '_');
 }
 
@@ -1506,49 +1541,14 @@ export async function hydrateErpCustomersFromFirebase(target: {
   return erpCustHydrationPromise;
 }
 
-export async function syncFullRuntimeSnapshotToFirebase(state: unknown): Promise<boolean> {
-  if (!state || typeof state !== 'object') {
-    throw new FirestorePersistenceError('Invalid runtime state payload.', 400);
-  }
-  if (isTestRuntimeWithoutEmulator()) return true;
-  const firestore = await requireAdminFirestore('runtime snapshot write');
-  try {
-    const serialized = JSON.stringify(state);
-    if (Buffer.byteLength(serialized, 'utf8') > 900_000) {
-      throw new FirestorePersistenceError(
-        'Runtime snapshot exceeds Firestore 900KB limit and Firebase Storage is disabled (STORAGE_NOT_ENABLED).',
-        503,
-        'STORAGE_NOT_ENABLED'
-      );
-    }
-    await firestore.collection('system_runtime_state').doc('erp_runtime_v1').set({
-      payloadJson: serialized,
-      updatedAt: new Date().toISOString(),
-    });
-    return true;
-  } catch (err) {
-    if (err instanceof FirestorePersistenceError) throw err;
-    throw formatAdminFirestoreError('system_runtime_state/erp_runtime_v1', err);
-  }
+// Legacy 900KB monolithic runtime snapshot retired in Phase 12.
+// Operational state is persisted exclusively into dedicated per-entity Firestore collections via firestoreRepo.ts.
+export async function syncFullRuntimeSnapshotToFirebase(_state: unknown): Promise<boolean> {
+  return false;
 }
 
 export async function hydrateFullRuntimeSnapshotFromFirebase<T = Record<string, unknown>>(): Promise<T | null> {
-  if (isTestRuntimeWithoutEmulator()) return null;
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return null;
-  try {
-    const snap = await firestore.collection('system_runtime_state').doc('erp_runtime_v1').get();
-    if (!snap.exists) return null;
-    const data = snap.data() as { payloadJson?: string; storageObjectPath?: string } | undefined;
-    if (data?.payloadJson && typeof data.payloadJson === 'string') {
-      return JSON.parse(data.payloadJson) as T;
-    }
-    return null;
-  } catch (err) {
-    console.error('[Firestore Runtime Hydration Error]', formatAdminFirestoreError('runtime hydrate', err).message);
-    return null;
-  }
+  return null;
 }
 
 let appointmentHydrationPromise: Promise<void> | null = null;
@@ -1644,19 +1644,23 @@ export async function hydrateAppointmentsFromFirebase(target: {
 export async function syncAppointmentSettingsToFirebase(settings: AppointmentSettings): Promise<void> {
   if (!settings || isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('appointment settings write');
+  const now = settings.updatedAt || new Date().toISOString();
   try {
     await firestore
-      .collection('system_runtime_state')
-      .doc('appointment_settings_v1')
+      .collection('settings')
+      .doc('appointmentSettings')
       .set(
-        {
+        stripUndefinedDeep({
           ...settings,
-          updatedAt: settings.updatedAt || new Date().toISOString(),
-        },
+          settingKey: 'appointmentSettings',
+          updatedByUid: 'SYSTEM',
+          createdAt: now,
+          updatedAt: now,
+        }),
         { merge: true }
       );
   } catch (err) {
-    throw formatAdminFirestoreError('appointment_settings_v1', err);
+    throw formatAdminFirestoreError('settings/appointmentSettings', err);
   }
 }
 
@@ -1668,7 +1672,11 @@ export async function hydrateAppointmentSettingsFromFirebase(target: {
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) return;
   try {
-    const snap = await firestore.collection('system_runtime_state').doc('appointment_settings_v1').get();
+    let snap = await firestore.collection('settings').doc('appointmentSettings').get();
+    if (!snap.exists) {
+      // Non-destructive read-only fallback for pre-Phase-12 production settings docs
+      snap = await firestore.collection('system_runtime_state').doc('appointment_settings_v1').get();
+    }
     if (!snap.exists) return;
     const raw = snap.data() as Partial<AppointmentSettings> | undefined;
     if (!raw || typeof raw !== 'object') return;
@@ -2206,7 +2214,7 @@ export async function hydrateRewardsFromFirebase(target: {
   }
 }
 
-function stripUndefinedDeep<T>(value: T): T {
+export function stripUndefinedDeep<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
   }

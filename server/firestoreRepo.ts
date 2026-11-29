@@ -1,0 +1,1999 @@
+import crypto from 'node:crypto';
+import type { Request, Response } from 'express';
+import type { Firestore, WriteBatch } from 'firebase-admin/firestore';
+import {
+  FirestorePersistenceError,
+  assertRequiredAdminFirestoreWrite,
+  formatAdminFirestoreError,
+  getFirebaseAdminFirestore,
+  isFirebaseAdminActive,
+  isTestRuntimeWithoutEmulator,
+  preloadFirebaseAdminModules,
+  requireAdminFirestore,
+  sanitizeKey,
+  stripUndefinedDeep,
+  syncDeletedServiceToFirebase,
+  deleteDeletedServiceFromFirebase,
+} from './firebaseAdminDb.js';
+import type { SecurityStore } from './securityStore.js';
+import type { Phase03Store } from './phase03Store.js';
+import type { ErpStore } from './erpStore.js';
+import type { CscStore } from './cscStore.js';
+import type { AnnapurnaStore } from './annapurnaStore.js';
+import type { FinanceStore } from './finance/financeStore.js';
+import type { ReportStore } from './reports/reportStore.js';
+import type { Phase08Store } from './phase08/phase08Store.js';
+import type { QaStore } from './phase09/qaStore.js';
+import type { ErpCustomer } from './erpTypes.js';
+
+export type RepoDomain =
+  | 'security'
+  | 'phase03'
+  | 'erp'
+  | 'appointments'
+  | 'rewards'
+  | 'csc'
+  | 'annapurna'
+  | 'finance'
+  | 'reports'
+  | 'phase08'
+  | 'qa'
+  | 'all';
+
+export interface StoreBundle {
+  securityStore: SecurityStore;
+  phase03Store: Phase03Store;
+  erpStore: ErpStore;
+  cscStore: CscStore;
+  annapurnaStore: AnnapurnaStore;
+  financeStore: FinanceStore;
+  reportStore: ReportStore;
+  phase08Store: Phase08Store;
+  qaStore: QaStore;
+}
+
+interface PendingDocOp {
+  collection: string;
+  id: string;
+  data?: Record<string, unknown>;
+  delete?: boolean;
+}
+
+const MAX_FIRESTORE_DOC_BYTES = 900_000;
+const MAX_BATCH_OPS = 400;
+
+// Per-process hash cache keyed by `${collection}/${docId}` so only mutated/new/removed documents
+// are transmitted to Firestore on domain commits, eliminating redundant writes and avoiding 900 KB snapshots.
+const committedDocHashes = new WeakMap<object, Map<string, string>>();
+const committedCollectionIds = new WeakMap<object, Map<string, Set<string>>>();
+
+function getHashMap(anchor: object): Map<string, string> {
+  let map = committedDocHashes.get(anchor);
+  if (!map) {
+    map = new Map<string, string>();
+    committedDocHashes.set(anchor, map);
+  }
+  return map;
+}
+
+function getCollectionIdMap(anchor: object): Map<string, Set<string>> {
+  let map = committedCollectionIds.get(anchor);
+  if (!map) {
+    map = new Map<string, Set<string>>();
+    committedCollectionIds.set(anchor, map);
+  }
+  return map;
+}
+
+function recordCommittedId(colIdMap: Map<string, Set<string>>, collection: string, cleanId: string): void {
+  let set = colIdMap.get(collection);
+  if (!set) {
+    set = new Set<string>();
+    colIdMap.set(collection, set);
+  }
+  set.add(cleanId);
+}
+
+export function markDocCommitted(
+  anchor: object,
+  collection: string,
+  rawId: string,
+  data: Record<string, unknown>
+): void {
+  const cleanId = sanitizeKey(rawId);
+  if (!cleanId) return;
+  const hashMap = getHashMap(anchor);
+  const colIdMap = getCollectionIdMap(anchor);
+  hashMap.set(makeDocKey(collection, cleanId), stableHash(stripUndefinedDeep(data)));
+  recordCommittedId(colIdMap, collection, cleanId);
+}
+
+function stableHash(value: unknown): string {
+  const json = JSON.stringify(value) ?? '';
+  return crypto.createHash('sha1').update(json).digest('hex');
+}
+
+function makeDocKey(collection: string, id: string): string {
+  return `${collection}/${sanitizeKey(id)}`;
+}
+
+function assertDocWithinLimit(collection: string, docId: string, payload: Record<string, unknown>): void {
+  const size = Buffer.byteLength(JSON.stringify(payload) ?? '', 'utf8');
+  if (size > MAX_FIRESTORE_DOC_BYTES) {
+    throw new FirestorePersistenceError(
+      `Document ${collection}/${docId} (${size} bytes) exceeds 900KB Firestore limit (STORAGE_NOT_ENABLED).`,
+      503,
+      'STORAGE_NOT_ENABLED'
+    );
+  }
+}
+
+export async function upsertEntityWithRevision<T extends Record<string, unknown>>(
+  collection: string,
+  rawId: string,
+  payload: T,
+  opts?: {
+    expectedRev?: number;
+    actorUserId?: string;
+    strictRevision?: boolean;
+  }
+): Promise<T & { _rev: number; updatedAt: string }> {
+  const cleanId = sanitizeKey(String(rawId || '').trim());
+  if (!cleanId) {
+    throw new FirestorePersistenceError(`Missing document ID for ${collection}.`, 400, 'INVALID_DOC_ID');
+  }
+  const now = new Date().toISOString();
+  const cleanPayload = stripUndefinedDeep({
+    ...payload,
+    updatedAt: typeof payload.updatedAt === 'string' && payload.updatedAt ? payload.updatedAt : now,
+  }) as Record<string, unknown>;
+
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    const nextRev =
+      typeof opts?.expectedRev === 'number'
+        ? opts.expectedRev + 1
+        : Math.max(1, Number((cleanPayload._rev as number | undefined) || 0) + 1);
+    return {
+      ...(cleanPayload as T),
+      _rev: nextRev,
+      updatedAt: String(cleanPayload.updatedAt),
+    };
+  }
+
+  const firestore = await requireAdminFirestore(`${collection}/${cleanId}`);
+  let committedRev = 1;
+
+  await assertRequiredAdminFirestoreWrite(`${collection}/${cleanId}`, async () => {
+    await firestore.runTransaction(async (tx) => {
+      const ref = firestore.collection(collection).doc(cleanId);
+      const snap = await tx.get(ref);
+      const existingData = snap.exists ? (snap.data() as Record<string, unknown> | undefined) : undefined;
+      const currentRev = Number(existingData?._rev || 0);
+
+      if (opts?.expectedRev !== undefined && snap.exists && currentRev !== opts.expectedRev) {
+        throw new FirestorePersistenceError(
+          `Concurrency conflict on ${collection}/${cleanId}: expected revision ${opts.expectedRev}, current revision is ${currentRev}.`,
+          409,
+          'REVISION_CONFLICT'
+        );
+      }
+      if (opts?.strictRevision && !snap.exists && opts.expectedRev && opts.expectedRev > 0) {
+        throw new FirestorePersistenceError(
+          `Concurrency conflict on ${collection}/${cleanId}: record no longer exists.`,
+          409,
+          'REVISION_CONFLICT'
+        );
+      }
+
+      committedRev = currentRev + 1;
+      const toWrite = stripUndefinedDeep({
+        ...cleanPayload,
+        _rev: committedRev,
+        createdAt:
+          (existingData?.createdAt as string | undefined) ||
+          (cleanPayload.createdAt as string | undefined) ||
+          now,
+        updatedAt: now,
+        ...(opts?.actorUserId ? { updatedBy: opts.actorUserId } : {}),
+      }) as Record<string, unknown>;
+
+      assertDocWithinLimit(collection, cleanId, toWrite);
+      tx.set(ref, toWrite, { merge: true });
+    });
+  });
+
+  return {
+    ...(cleanPayload as T),
+    _rev: committedRev,
+    updatedAt: now,
+  };
+}
+
+export async function claimIdempotencyKey<TResult = Record<string, unknown>>(
+  scope: string,
+  idempotencyKey: string,
+  actorUserId: string,
+  produce: () => Promise<TResult>
+): Promise<{ duplicate: boolean; result: TResult }> {
+  const cleanKey = sanitizeKey(`${scope}__${String(idempotencyKey || '').trim()}`);
+  if (!idempotencyKey || !String(idempotencyKey).trim()) {
+    const result = await produce();
+    return { duplicate: false, result };
+  }
+
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    const result = await produce();
+    return { duplicate: false, result };
+  }
+
+  const firestore = await requireAdminFirestore(`idempotencyKeys/${cleanKey}`);
+  const ref = firestore.collection('idempotencyKeys').doc(cleanKey);
+
+  let existingResult: TResult | null = null;
+  await assertRequiredAdminFirestoreWrite(`idempotencyKeys/check/${cleanKey}`, async () => {
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists) {
+        const data = snap.data() as { status?: string; resultSnapshot?: TResult } | undefined;
+        if (data?.status === 'COMMITTED' && data.resultSnapshot !== undefined) {
+          existingResult = data.resultSnapshot;
+          return;
+        }
+        if (data?.status === 'IN_PROGRESS') {
+          throw new FirestorePersistenceError(
+            `Duplicate concurrent request detected for idempotency key (${scope}).`,
+            409,
+            'DUPLICATE_IDEMPOTENT_REQUEST'
+          );
+        }
+      }
+      tx.set(ref, {
+        key: cleanKey,
+        scope,
+        actorUserId,
+        status: 'IN_PROGRESS',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+    });
+  });
+
+  if (existingResult !== null) {
+    return { duplicate: true, result: existingResult };
+  }
+
+  try {
+    const result = await produce();
+    await assertRequiredAdminFirestoreWrite(`idempotencyKeys/commit/${cleanKey}`, async () => {
+      await ref.set(
+        stripUndefinedDeep({
+          key: cleanKey,
+          scope,
+          actorUserId,
+          status: 'COMMITTED',
+          resultSnapshot: result,
+          updatedAt: new Date().toISOString(),
+        }),
+        { merge: true }
+      );
+    });
+    return { duplicate: false, result };
+  } catch (err) {
+    await ref.delete().catch(() => {});
+    throw err;
+  }
+}
+
+export async function deleteDocInFirestore(collection: string, rawId: string): Promise<void> {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) return;
+  const cleanId = sanitizeKey(rawId);
+  const firestore = await requireAdminFirestore(`${collection}/${cleanId} delete`);
+  await assertRequiredAdminFirestoreWrite(`${collection}/${cleanId} delete`, () =>
+    firestore.collection(collection).doc(cleanId).delete()
+  );
+}
+
+async function flushOpsInBatches(
+  firestore: Firestore,
+  ops: PendingDocOp[],
+  context: string
+): Promise<void> {
+  if (ops.length === 0) return;
+
+  for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
+    const slice = ops.slice(i, i + MAX_BATCH_OPS);
+    await assertRequiredAdminFirestoreWrite(`${context}[${i}:${i + slice.length}]`, async () => {
+      const batch: WriteBatch = firestore.batch();
+      for (const op of slice) {
+        const cleanId = sanitizeKey(op.id);
+        const ref = firestore.collection(op.collection).doc(cleanId);
+        if (op.delete) {
+          batch.delete(ref);
+        } else if (op.data) {
+          const cleanData = stripUndefinedDeep(op.data);
+          assertDocWithinLimit(op.collection, cleanId, cleanData);
+          batch.set(ref, cleanData, { merge: true });
+        }
+      }
+      await batch.commit();
+    });
+  }
+}
+
+function collectArrayDocs(
+  ops: PendingDocOp[],
+  collection: string,
+  items: unknown[],
+  getId: (item: Record<string, unknown>, idx: number) => string,
+  extraFields?: (item: Record<string, unknown>) => Record<string, unknown>
+): void {
+  for (let i = 0; i < items.length; i += 1) {
+    const raw = items[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const obj = raw as Record<string, unknown>;
+    const id = getId(obj, i);
+    if (!id) continue;
+    const data = extraFields ? { ...obj, ...extraFields(obj) } : { ...obj };
+    ops.push({ collection, id, data });
+  }
+}
+
+function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[] {
+  const ops: PendingDocOp[] = [];
+  const include = (target: RepoDomain) => domain === 'all' || domain === target;
+
+  // 1. Security & RBAC (users, sessions, departments, 3-tier service permissions, logs)
+  if (include('security')) {
+    const sec = stores.securityStore;
+    collectArrayDocs(ops, 'auth_users', sec.users, (u) => String(u.userId || u.id));
+    collectArrayDocs(ops, 'auth_sessions', Array.from(sec.sessions.values()), (s) =>
+      String(s.id || s.sessionId)
+    );
+    collectArrayDocs(ops, 'departments', sec.departments, (d) => String(d.code || d.id));
+    collectArrayDocs(ops, 'managerServiceAssignments', sec.managerServiceAssignments, (a) =>
+      String(a.assignmentCode || a.id)
+    );
+    collectArrayDocs(ops, 'staffServiceRequests', sec.staffServiceRequests, (r) =>
+      String(r.requestCode || r.id)
+    );
+    collectArrayDocs(ops, 'staffServicePermissions', sec.staffServicePermissions, (p) =>
+      String(p.permissionCode || p.id)
+    );
+    collectArrayDocs(ops, 'serviceApprovalLogs', sec.serviceApprovalLogs.slice(0, 500), (l) =>
+      String(l.logCode || l.id)
+    );
+    collectArrayDocs(
+      ops,
+      'notifications',
+      sec.phase02Notifications.slice(0, 500),
+      (n) => String(n.notificationCode || n.id),
+      (n) => ({
+        notificationId: String(n.notificationCode || n.id),
+        recipientUid: String(n.recipientUserId || ''),
+        channel: 'DASHBOARD',
+        eventKey: String(n.triggerType || 'SECURITY_EVENT'),
+        messagePreview: String(n.message || n.title || ''),
+      })
+    );
+    collectArrayDocs(ops, 'securityLogs', sec.securityLogs.slice(0, 500), (l) =>
+      `SEC-${String(l.id)}`
+    );
+    collectArrayDocs(ops, 'auth_audit_logs', sec.auditLogs.slice(0, 500), (l) =>
+      `AUD-${String(l.id)}`
+    );
+    collectArrayDocs(ops, 'auth_audit_logs', sec.permissionHistory.slice(0, 500), (h) =>
+      `PERM-${String(h.id)}`
+    );
+    collectArrayDocs(ops, 'auth_audit_logs', sec.registrationRequests, (r) =>
+      `REG-${String(r.requestId || r.id)}`
+    );
+    ops.push({
+      collection: 'sequences',
+      id: 'userSequence',
+      data: { ...sec.sequenceService.exportState(), kind: 'userSequence' },
+    });
+  }
+
+  // 2. Phase 03: Master Settings, Service Rates, Branches, Counters, Proposals, Daily Cash, Uploaded Docs
+  if (include('phase03')) {
+    const p3 = stores.phase03Store;
+    const masterDocs: Array<[string, Record<string, unknown>]> = [
+      ['companyProfile', p3.companyProfile as unknown as Record<string, unknown>],
+      ['globalConfig', p3.globalConfig as unknown as Record<string, unknown>],
+      ['notificationTemplates', { items: p3.notificationTemplates }],
+      ['printSettings', p3.printSettings as unknown as Record<string, unknown>],
+      ['documentTemplates', { items: p3.documentTemplates }],
+      ['paymentQrSettings', p3.paymentQrSettings as unknown as Record<string, unknown>],
+      ['securityPolicy', p3.securityPolicy as unknown as Record<string, unknown>],
+      ['customerPrivacy', p3.customerPrivacy as unknown as Record<string, unknown>],
+      ['dashboardPreferences', p3.dashboardPreferences as unknown as Record<string, unknown>],
+      ['reportSettings', p3.reportSettings as unknown as Record<string, unknown>],
+      ['appearanceTheme', p3.appearanceTheme as unknown as Record<string, unknown>],
+      ['maintenanceSettings', p3.maintenanceSettings as unknown as Record<string, unknown>],
+      ['userLanguagePrefs', { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
+      ['integrationsConfig', p3.exportIntegrationsSnapshot() as unknown as Record<string, unknown>],
+      ['settingsHistory', { items: p3.settingsHistory.slice(0, 500) }],
+      ['completedRateSnapshots', { items: p3.completedRateSnapshots.slice(0, 500) }],
+    ];
+    for (const [docId, docData] of masterDocs) {
+      ops.push({ collection: 'masterSettings', id: docId, data: { ...docData, docId } });
+    }
+    collectArrayDocs(ops, 'serviceRates', p3.serviceRates, (r) => String(r.serviceCode || r.id));
+    collectArrayDocs(ops, 'branches', p3.branches, (b) => String(b.branchCode || b.id));
+    collectArrayDocs(ops, 'counters', p3.counters, (c) => String(c.counterCode || c.id));
+    collectArrayDocs(ops, 'settingsProposals', p3.settingsProposals, (p) =>
+      String(p.proposalId || p.id)
+    );
+    collectArrayDocs(ops, 'dailyCashClosings', p3.dailyCashClosings, (c) =>
+      String(c.closingCode || c.id)
+    );
+    collectArrayDocs(ops, 'uploadedDocuments', p3.uploadedDocuments, (d) =>
+      String(d.docId || d.id)
+    );
+    collectArrayDocs(
+      ops,
+      'systemBackups',
+      p3.backupLogs.map(({ encryptedPayload: _omit, ...safe }) => safe),
+      (b) => String(b.backupCode || b.id)
+    );
+    ops.push({
+      collection: 'sequences',
+      id: 'docSequence',
+      data: { ...p3.docSequence.exportState(), kind: 'docSequence' },
+    });
+  }
+
+  // 3. Core ERP: Customers, Services, Applications, Payments, Receipts, Invoices, Expenses, Income, Refunds, Deliveries, Feedbacks
+  if (include('erp') || include('appointments') || include('rewards')) {
+    const erp = stores.erpStore;
+    if (include('erp')) {
+      collectArrayDocs(ops, 'erp_customers', erp.customers, (c) => String(c.customerId || c.id));
+      for (const delId of erp.deletedCustomerIds) {
+        ops.push({
+          collection: 'erp_customer_tombstones',
+          id: delId,
+          data: { customerId: delId, deletedAt: new Date().toISOString() },
+        });
+      }
+      collectArrayDocs(ops, 'serviceCategories', erp.serviceCategories, (c) =>
+        String(c.code || c.id)
+      );
+      collectArrayDocs(ops, 'serviceSubcategories', erp.serviceSubcategories, (s) =>
+        String(s.code || s.id)
+      );
+      collectArrayDocs(ops, 'services', erp.services, (s) => String(s.serviceId || s.serviceCode));
+      for (const delId of erp.deletedServiceIds) {
+        ops.push({
+          collection: 'deleted_services',
+          id: delId,
+          data: { serviceId: delId, deletedAt: new Date().toISOString() },
+        });
+      }
+      collectArrayDocs(ops, 'applications', erp.applications, (a) =>
+        String(a.applicationNo || a.id)
+      );
+      collectArrayDocs(ops, 'uploadedDocuments', erp.documents, (d) =>
+        String(d.fileUuid || d.id)
+      );
+      collectArrayDocs(ops, 'deliveryRecords', erp.deliveries, (d) =>
+        String(d.applicationNo ? `DEL-${d.applicationNo}-${d.id}` : d.id)
+      );
+      collectArrayDocs(ops, 'payments', erp.payments, (p) => String(p.transactionId || p.id));
+      // Persist dedicated receipts & invoices documents alongside payments
+      for (const p of erp.payments) {
+        if (p.receiptNo) {
+          ops.push({
+            collection: 'receipts',
+            id: p.receiptNo,
+            data: {
+              receiptNo: p.receiptNo,
+              transactionId: p.transactionId,
+              applicationNo: p.applicationNo,
+              customerId: p.customerId,
+              amount: p.amount,
+              method: p.paymentMethod,
+              status: p.verificationStatus,
+              date: p.recordedAt,
+              createdBy: p.collectedBy,
+            },
+          });
+        }
+        if (p.invoiceNo) {
+          ops.push({
+            collection: 'invoices',
+            id: p.invoiceNo,
+            data: {
+              invoiceNo: p.invoiceNo,
+              transactionId: p.transactionId,
+              applicationNo: p.applicationNo,
+              customerId: p.customerId,
+              amount: p.amount,
+              method: p.paymentMethod,
+              status: p.verificationStatus,
+              date: p.recordedAt,
+              createdBy: p.collectedBy,
+            },
+          });
+        }
+      }
+      collectArrayDocs(ops, 'refunds', erp.refunds, (r) => String(r.refundId || r.id));
+      collectArrayDocs(ops, 'expenses', erp.expenses, (e) => String(e.voucherNo || e.id));
+      collectArrayDocs(ops, 'income', erp.incomeVouchers, (v) => String(v.incomeNo || v.id));
+      collectArrayDocs(ops, 'feedbacks', erp.feedbacks, (f) => `FB-${String(f.id)}`);
+      collectArrayDocs(ops, 'notifications', erp.notifications.slice(0, 500), (n) =>
+        `NOTIF-${String(n.id)}`
+      );
+      ops.push({
+        collection: 'masterSettings',
+        id: 'erpWorkflowAux',
+        data: {
+          referenceFields: erp.referenceFields,
+          reassignmentRequests: erp.reassignmentRequests,
+          followUps: erp.followUps,
+          notes: erp.notes,
+          cancellationRequests: erp.cancellationRequests,
+          activities: erp.activities.slice(0, 400),
+          exportLogs: erp.exportLogs.slice(0, 300),
+          deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
+          deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
+          deletedApplicationNos: Array.from(erp.deletedApplicationNos),
+        },
+      });
+      ops.push({
+        collection: 'sequences',
+        id: 'erpSequences',
+        data: {
+          nextIds: erp.nextIds,
+          serviceCodeSequences: erp.serviceCodeSequences,
+          issuedServiceCodes: Array.from(erp.issuedServiceCodes.values()),
+        },
+      });
+    }
+
+    if (include('appointments')) {
+      collectArrayDocs(ops, 'appointments', erp.appointments, (a) =>
+        String(a.appointmentId || a.id)
+      );
+      ops.push({
+        collection: 'settings',
+        id: 'appointmentSettings',
+        data: {
+          ...erp.appointmentSettings,
+          settingKey: 'appointmentSettings',
+          updatedByUid: 'SYSTEM',
+          createdAt: erp.appointmentSettings.updatedAt || new Date().toISOString(),
+          updatedAt: erp.appointmentSettings.updatedAt || new Date().toISOString(),
+        },
+      });
+      ops.push({
+        collection: 'sequences',
+        id: 'appointmentTokenSequences',
+        data: { tokens: erp.appointmentTokenSequences },
+      });
+    }
+
+    if (include('rewards')) {
+      ops.push({
+        collection: 'rewardSettings',
+        id: erp.rewardCampaignSettings.settingId || 'default',
+        data: erp.rewardCampaignSettings as unknown as Record<string, unknown>,
+      });
+      collectArrayDocs(ops, 'rewardScratchCards', erp.scratchCards, (c) => String(c.cardId));
+      collectArrayDocs(ops, 'rewardReferralEarnings', erp.referralEarnings, (e) =>
+        String(e.earningId)
+      );
+      collectArrayDocs(ops, 'rewardLedger', erp.rewardLedger.slice(0, 500), (l) =>
+        String(l.ledgerId)
+      );
+      collectArrayDocs(ops, 'rewardAuditLogs', erp.campaignAuditLogs.slice(0, 500), (a) =>
+        String(a.auditId)
+      );
+    }
+  }
+
+  // 4. CSC & PVC Module
+  if (include('csc')) {
+    const csc = stores.cscStore;
+    collectArrayDocs(ops, 'cscCustomCategories', csc.categories, (c) => String(c.id));
+    collectArrayDocs(ops, 'cscServiceOverrides', csc.services, (s) => String(s.id));
+    collectArrayDocs(ops, 'cscRateHistory', csc.rateHistory.slice(0, 400), (r) =>
+      `RATE-${String(r.id)}`
+    );
+    collectArrayDocs(ops, 'cscRateHistory', csc.serviceHistory.slice(0, 400), (s) =>
+      `SVC-${String(s.id)}`
+    );
+    collectArrayDocs(ops, 'pvcSlabs', csc.pvcSlabs, (s) => String(s.id));
+    collectArrayDocs(ops, 'pvcSlabs', csc.pvcCardTypes, (t) => `CARDTYPE-${String(t.id)}`);
+    collectArrayDocs(ops, 'pvcRateHistory', csc.pvcRateHistory.slice(0, 400), (r) =>
+      String(r.id)
+    );
+    collectArrayDocs(ops, 'wholesaleShops', csc.wholesaleShops, (w) => String(w.id));
+    collectArrayDocs(ops, 'pvcOrders', csc.pvcOrders, (o) =>
+      String(o.orderId || o.id || o.orderNumber)
+    );
+    collectArrayDocs(
+      ops,
+      'erp_customers',
+      csc.customers,
+      (c) => `CSC-${String(c.customerId || c.id || c.customerCode)}`,
+      () => ({ _cscExtended: true })
+    );
+    collectArrayDocs(ops, 'cscOrders', csc.orders, (o) =>
+      String(o.orderId || o.id || o.orderNumber)
+    );
+    collectArrayDocs(ops, 'cscGrievances', csc.grievances, (g) =>
+      String(g.trackingId || g.grievanceId || g.id)
+    );
+    collectArrayDocs(ops, 'cscDocuments', csc.documents, (d) => String(d.docId || d.id));
+    ops.push({
+      collection: 'masterSettings',
+      id: 'cscPaymentMethods',
+      data: {
+        items: csc.paymentMethods,
+        deletedSlabIds: Array.from(csc.deletedSlabIds),
+        deletedCategoryIds: Array.from(csc.deletedCategoryIds),
+        deletedServiceIds: Array.from(csc.deletedServiceIds),
+      },
+    });
+    ops.push({
+      collection: 'sequences',
+      id: 'cscSequences',
+      data: {
+        orderSeq: csc.orderSeq,
+        pvcOrderSeq: csc.pvcOrderSeq,
+        grievanceSeq: csc.grievanceSeq,
+        receiptSeq: csc.receiptSeq,
+        docSeq: csc.docSeq,
+        customSvcSeq: csc.customSvcSeq,
+        shopSeq: csc.shopSeq,
+        custSeq: csc.custSeq,
+      },
+    });
+  }
+
+  // 5. Annapurna Yojana Module
+  if (include('annapurna')) {
+    const ann = stores.annapurnaStore;
+    collectArrayDocs(ops, 'annapurnaCases', ann.cases, (c) => String(c.caseId));
+    ops.push({
+      collection: 'sequences',
+      id: 'annapurnaSequences',
+      data: { caseCounter: ann.exportSnapshot().caseCounter },
+    });
+  }
+
+  // 6. Phase 05 Central Financial Engine, Banking, Payroll, Attendance, Products
+  if (include('finance')) {
+    const fin = stores.financeStore;
+    collectArrayDocs(ops, 'financeAccounts', fin.chartOfAccounts, (a) => String(a.accountCode));
+    collectArrayDocs(ops, 'financeVouchers', fin.vouchers, (v) => String(v.voucherNo || v.id));
+    collectArrayDocs(ops, 'financePeriods', fin.fiscalPeriods, (p) => String(p.periodCode || p.id));
+    collectArrayDocs(ops, 'pnbCspLedger', fin.pnbCspLedger, (p) =>
+      String(p.cspTxnId || p.entryCode || p.id)
+    );
+    collectArrayDocs(ops, 'financeSuppliers', fin.suppliers, (s) =>
+      String(s.supplierId || s.supplierCode || s.id)
+    );
+    collectArrayDocs(ops, 'financeSupplierBills', fin.supplierBills, (b) =>
+      String(b.billNo || b.id)
+    );
+    collectArrayDocs(ops, 'financeBankStatements', fin.bankStatements, (s) =>
+      String(s.lineId || s.lineCode || s.id)
+    );
+    collectArrayDocs(ops, 'financeAssetsLoans', fin.fixedAssets, (a) =>
+      `ASSET-${String(a.assetCode || a.assetId || a.id)}`
+    );
+    collectArrayDocs(ops, 'financeAssetsLoans', fin.loans, (l) =>
+      `LOAN-${String(l.loanCode || l.loanId || l.id)}`
+    );
+    collectArrayDocs(ops, 'financeAssetsLoans', fin.investments, (i) =>
+      `INV-${String(i.investmentCode || i.investmentId || i.id)}`
+    );
+    collectArrayDocs(ops, 'financeVaultDocs', fin.documentVault, (d) =>
+      String(d.vaultId || d.vaultCode || d.id)
+    );
+    collectArrayDocs(ops, 'financeTasks', fin.tasks, (t) => String(t.taskId || t.taskCode || t.id));
+    collectArrayDocs(ops, 'financeFraudAlerts', fin.fraudAlerts, (a) =>
+      String(a.alertId || a.alertCode || a.id)
+    );
+    collectArrayDocs(ops, 'employees', fin.employees, (e) =>
+      String(e.empId || e.employeeCode || e.id)
+    );
+    collectArrayDocs(ops, 'attendance', fin.attendanceRecords, (a) =>
+      String(a.attendanceId || a.id)
+    );
+    collectArrayDocs(ops, 'payrollRuns', fin.payrollRuns, (p) => String(p.runId || p.runCode || p.id));
+    collectArrayDocs(ops, 'products', fin.products, (p) => String(p.sku || p.id));
+    ops.push({
+      collection: 'financeAccounts',
+      id: 'FIN_CONFIG_BUNDLE',
+      data: {
+        entities: fin.entities,
+        fiscalYears: fin.fiscalYears,
+        cashCounters: fin.cashCounters,
+        cashTransfers: fin.cashTransfers,
+        paymentModes: fin.paymentModes,
+        customerCredits: fin.customerCredits,
+        bankAccounts: fin.bankAccounts,
+        cheques: fin.cheques,
+        taxEntries: fin.taxEntries,
+        budgets: fin.budgets,
+        recurringRules: fin.recurringRules,
+        inventoryMovements: fin.inventoryMovements.slice(0, 500),
+        partners: fin.partners,
+        franchises: fin.franchises,
+        subscriptions: fin.subscriptions,
+        currencyRates: fin.currencyRates,
+        approvalMatrix: fin.approvalMatrix,
+        compliancePolicies: fin.compliancePolicies,
+        importBatches: fin.importBatches,
+        auditObservations: fin.auditObservations,
+        whiteLabelSettings: fin.whiteLabelSettings,
+        workflowRules: fin.workflowRules,
+        notificationRules: fin.notificationRules,
+        latestAuditCertificate: fin.latestAuditCertificate,
+        aiQueryHistory: fin.aiQueryHistory.slice(0, 100),
+      },
+    });
+    ops.push({
+      collection: 'sequences',
+      id: 'financeSequences',
+      data: {
+        voucherCounter: fin.voucherCounter,
+        seqCounters: fin.seqCounters,
+      },
+    });
+  }
+
+  // 7. Phase 07 Reporting & BI
+  if (include('reports')) {
+    const rep = stores.reportStore;
+    collectArrayDocs(ops, 'reportTemplates', rep.templates, (t) => String(t.templateCode || t.id));
+    collectArrayDocs(ops, 'reportArchives', rep.archives, (a) => String(a.archiveCode || a.id));
+    for (const [k, v] of rep.encryptedArchiveBlobs.entries()) {
+      ops.push({
+        collection: 'reportArchiveBlobs',
+        id: k,
+        data: { storageFileName: k, encryptedBlob: v, updatedAt: new Date().toISOString() },
+      });
+    }
+    collectArrayDocs(ops, 'reportSchedules', rep.schedules, (s) => String(s.scheduleCode || s.id));
+    collectArrayDocs(ops, 'reportScheduleRuns', rep.scheduleRuns.slice(0, 400), (r) =>
+      String(r.runCode || r.id)
+    );
+    collectArrayDocs(ops, 'reportAuditLogs', rep.auditLogs.slice(0, 400), (l) =>
+      String(l.auditCode || l.id)
+    );
+    ops.push({
+      collection: 'sequences',
+      id: 'reportSequences',
+      data: {
+        nextTemplateId: rep.nextTemplateId,
+        nextScheduleId: rep.nextScheduleId,
+        nextRunId: rep.nextRunId,
+        nextArchiveId: rep.nextArchiveId,
+        nextAuditId: rep.nextAuditId,
+      },
+    });
+  }
+
+  // 8. Phase 08 Security, Tamper Audit, Devices, Soft-Delete Recovery, Encrypted Backups
+  if (include('phase08')) {
+    const p8 = stores.phase08Store;
+    const p8Snap = p8.exportSnapshot();
+    collectArrayDocs(ops, 'auditLogs', p8.tamperAuditLogs.slice(0, 500), (a) =>
+      String(a.auditUuid || a.id)
+    );
+    collectArrayDocs(
+      ops,
+      'registeredDevices',
+      Array.from(p8.registeredDevices.values()),
+      (d) => `${String(d.userId)}_${String(d.deviceHash)}`
+    );
+    collectArrayDocs(ops, 'deletedRecords', p8.deletedRecords, (r) => String(r.deletionCode));
+    collectArrayDocs(ops, 'securityAlerts', p8.securityAlerts, (a) => String(a.alertCode));
+    collectArrayDocs(ops, 'securityIncidents', p8.securityIncidents, (i) =>
+      String(i.incidentCode)
+    );
+    collectArrayDocs(ops, 'systemBackups', p8.backupHistory, (b) => String(b.backupCode));
+    collectArrayDocs(ops, 'systemRestoreHistory', p8.restoreHistory, (r) =>
+      String(r.restoreCode)
+    );
+    for (const [k, v] of p8.encryptedBackupPayloads.entries()) {
+      ops.push({
+        collection: 'phase08_backup_bundles',
+        id: k,
+        data: { backupCode: k, serializedBundle: v, updatedAt: new Date().toISOString() },
+      });
+    }
+    ops.push({
+      collection: 'systemSecurity',
+      id: 'phase08CoreConfig',
+      data: {
+        settings: p8Snap.settings,
+        keyRing: p8Snap.keyRing,
+        otpLogs: p8Snap.otpLogs.slice(0, 300),
+        customRoles: p8Snap.customRoles,
+        permissionGroups: p8Snap.permissionGroups,
+        temporaryPermissions: p8Snap.temporaryPermissions,
+        permissionChangeRequests: p8Snap.permissionChangeRequests,
+        lastAuditHash: p8Snap.lastAuditHash,
+        backupSchedules: p8Snap.backupSchedules,
+        storageLocations: p8Snap.storageLocations,
+        backupIntegrityLogs: p8Snap.backupIntegrityLogs.slice(0, 300),
+        dataRecoveryLogs: p8Snap.dataRecoveryLogs.slice(0, 300),
+        adminSecurityNotifications: p8Snap.adminSecurityNotifications.slice(0, 300),
+        cloudCredentialSealed: p8Snap.cloudCredentialSealed,
+        nextSeq: p8Snap.nextSeq,
+        backupVersionCounter: p8Snap.backupVersionCounter,
+      },
+    });
+  }
+
+  // 9. Phase 09 QA & Release Gate
+  if (include('qa')) {
+    const qa = stores.qaStore;
+    const qaSnap = qa.exportSnapshot();
+    collectArrayDocs(ops, 'qaTestCases', qa.testCases, (c) => String(c.caseCode));
+    collectArrayDocs(ops, 'qaExecutions', qa.executions.slice(0, 200), (e) =>
+      String(e.executionCode)
+    );
+    collectArrayDocs(ops, 'qaBugs', qa.bugs, (b) => String(b.bugCode));
+    collectArrayDocs(ops, 'qaReconciliations', qa.financialReconciliations, (r) =>
+      String(r.reconciliationCode)
+    );
+    collectArrayDocs(ops, 'qaBackupDrills', qa.backupDrills, (d) => String(d.drillCode));
+    collectArrayDocs(ops, 'qaUatSessions', qa.uatSessions, (u) => String(u.uatCode));
+    collectArrayDocs(ops, 'qaReleases', qa.releaseHistory, (r) => String(r.releaseCode));
+    ops.push({
+      collection: 'qaRegistry',
+      id: 'qaRegistryState',
+      data: {
+        environments: qaSnap.environments,
+        suites: qaSnap.suites,
+        results: qaSnap.results.slice(0, 300),
+        securityFindings: qaSnap.securityFindings,
+        performanceResults: qaSnap.performanceResults,
+        regressionRuns: qaSnap.regressionRuns,
+        browserMatrix: qaSnap.browserMatrix,
+        attachments: qaSnap.attachments,
+        latestApproval: qaSnap.latestApproval,
+        bugNotifications: qaSnap.bugNotifications.slice(0, 200),
+        nextSeq: qaSnap.nextSeq,
+      },
+    });
+  }
+
+  return ops;
+}
+
+// Uncapped entity collections owned exclusively by the listed domain so hard-deletes stay synced
+const DOMAIN_SYNCED_COLLECTIONS: Record<Exclude<RepoDomain, 'all'>, string[]> = {
+  security: ['departments', 'managerServiceAssignments', 'staffServiceRequests', 'staffServicePermissions'],
+  phase03: ['serviceRates', 'branches', 'counters', 'settingsProposals', 'dailyCashClosings'],
+  erp: [
+    'serviceCategories',
+    'serviceSubcategories',
+    'services',
+    'applications',
+    'deliveryRecords',
+    'payments',
+    'receipts',
+    'invoices',
+    'refunds',
+    'expenses',
+    'income',
+    'feedbacks',
+  ],
+  appointments: ['appointments'],
+  rewards: ['rewardScratchCards', 'rewardReferralEarnings'],
+  csc: ['cscCustomCategories', 'cscServiceOverrides', 'pvcOrders', 'wholesaleShops', 'cscOrders', 'cscGrievances', 'cscDocuments'],
+  annapurna: ['annapurnaCases'],
+  finance: [
+    'financeVouchers',
+    'financePeriods',
+    'pnbCspLedger',
+    'financeSuppliers',
+    'financeSupplierBills',
+    'financeBankStatements',
+    'financeVaultDocs',
+    'financeTasks',
+    'financeFraudAlerts',
+    'employees',
+    'attendance',
+    'payrollRuns',
+    'products',
+  ],
+  reports: ['reportTemplates', 'reportArchives', 'reportSchedules'],
+  phase08: ['deletedRecords', 'securityAlerts', 'securityIncidents', 'systemBackups'],
+  qa: ['qaTestCases', 'qaBugs', 'qaReconciliations', 'qaBackupDrills', 'qaUatSessions', 'qaReleases'],
+};
+
+export async function commitDomainToFirestore(
+  domain: RepoDomain,
+  stores: StoreBundle,
+  opts?: { forceFull?: boolean }
+): Promise<number> {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return 0;
+  }
+
+  const firestore = await requireAdminFirestore(`commit/${domain}`);
+  const ops = buildDomainOps(domain, stores);
+  const hashMap = getHashMap(stores);
+  const colIdMap = getCollectionIdMap(stores);
+
+  const changedOps: PendingDocOp[] = [];
+  const nextHashes = new Map<string, string>();
+  const currentIdsByCol = new Map<string, Set<string>>();
+
+  for (const op of ops) {
+    const cleanId = sanitizeKey(op.id);
+    if (!cleanId) continue;
+    recordCommittedId(currentIdsByCol, op.collection, cleanId);
+    const key = makeDocKey(op.collection, cleanId);
+    const cleanData = op.delete ? { __deleted: true } : stripUndefinedDeep(op.data ?? {});
+    const hash = stableHash(cleanData);
+    nextHashes.set(key, hash);
+    if (opts?.forceFull || hashMap.get(key) !== hash) {
+      changedOps.push(op.delete ? op : { ...op, data: cleanData as Record<string, unknown> });
+    }
+  }
+
+  // Detect hard-deletes in exclusive uncapped collections for this domain
+  const activeDomains: Array<Exclude<RepoDomain, 'all'>> =
+    domain === 'all'
+      ? (Object.keys(DOMAIN_SYNCED_COLLECTIONS) as Array<Exclude<RepoDomain, 'all'>>)
+      : [domain];
+  const deletedKeys: Array<{ col: string; id: string; key: string }> = [];
+
+  for (const dom of activeDomains) {
+    for (const col of DOMAIN_SYNCED_COLLECTIONS[dom] ?? []) {
+      const prevSet = colIdMap.get(col);
+      if (!prevSet) continue;
+      const curSet = currentIdsByCol.get(col) ?? new Set<string>();
+      for (const prevId of prevSet) {
+        if (!curSet.has(prevId)) {
+          changedOps.push({ collection: col, id: prevId, delete: true });
+          deletedKeys.push({ col, id: prevId, key: makeDocKey(col, prevId) });
+        }
+      }
+    }
+  }
+  // Scoped cleanup for shared collections
+  if (domain === 'all' || domain === 'erp') {
+    const prevCusts = colIdMap.get('erp_customers');
+    const curCusts = currentIdsByCol.get('erp_customers') ?? new Set<string>();
+    if (prevCusts) {
+      for (const prevId of prevCusts) {
+        if (!prevId.startsWith('CSC-') && !curCusts.has(prevId)) {
+          changedOps.push({ collection: 'erp_customers', id: prevId, delete: true });
+          deletedKeys.push({ col: 'erp_customers', id: prevId, key: makeDocKey('erp_customers', prevId) });
+        }
+      }
+    }
+  }
+  if (domain === 'all' || domain === 'csc') {
+    const prevSlabs = colIdMap.get('pvcSlabs');
+    const curSlabs = currentIdsByCol.get('pvcSlabs') ?? new Set<string>();
+    if (prevSlabs) {
+      for (const prevId of prevSlabs) {
+        if (!curSlabs.has(prevId)) {
+          changedOps.push({ collection: 'pvcSlabs', id: prevId, delete: true });
+          deletedKeys.push({ col: 'pvcSlabs', id: prevId, key: makeDocKey('pvcSlabs', prevId) });
+        }
+      }
+    }
+  }
+  if (domain === 'all' || domain === 'finance') {
+    const prevAccts = colIdMap.get('financeAccounts');
+    const curAccts = currentIdsByCol.get('financeAccounts') ?? new Set<string>();
+    if (prevAccts) {
+      for (const prevId of prevAccts) {
+        if (prevId !== 'FIN_CONFIG_BUNDLE' && !curAccts.has(prevId)) {
+          changedOps.push({ collection: 'financeAccounts', id: prevId, delete: true });
+          deletedKeys.push({ col: 'financeAccounts', id: prevId, key: makeDocKey('financeAccounts', prevId) });
+        }
+      }
+    }
+  }
+
+  if (changedOps.length === 0) {
+    return 0;
+  }
+
+  await flushOpsInBatches(firestore, changedOps, `commitDomain(${domain})`);
+
+  for (const [k, h] of nextHashes.entries()) {
+    hashMap.set(k, h);
+  }
+  for (const [col, ids] of currentIdsByCol.entries()) {
+    if (col === 'erp_customers' && domain !== 'all') {
+      const existing = colIdMap.get('erp_customers') ?? new Set<string>();
+      for (const prevId of Array.from(existing)) {
+        if (domain === 'erp' && !prevId.startsWith('CSC-')) existing.delete(prevId);
+        if (domain === 'csc' && prevId.startsWith('CSC-')) existing.delete(prevId);
+      }
+      for (const id of ids) existing.add(id);
+      colIdMap.set('erp_customers', existing);
+    } else {
+      colIdMap.set(col, ids);
+    }
+  }
+  for (const d of deletedKeys) {
+    hashMap.delete(d.key);
+    colIdMap.get(d.col)?.delete(d.id);
+  }
+  return changedOps.length;
+}
+
+export async function commitErpCustomerRecord(
+  customer: ErpCustomer,
+  opts?: { expectedRev?: number; actorUserId?: string }
+): Promise<ErpCustomer & { _rev: number }> {
+  const saved = await upsertEntityWithRevision(
+    'erp_customers',
+    customer.customerId,
+    customer as unknown as Record<string, unknown>,
+    opts
+  );
+  return saved as unknown as ErpCustomer & { _rev: number };
+}
+
+export async function persistServiceDeletionTombstones(
+  serviceId: string,
+  serviceCode: string
+): Promise<void> {
+  await syncDeletedServiceToFirebase(serviceId, serviceCode);
+}
+
+export async function removeServiceDeletionTombstones(
+  serviceId: string,
+  serviceCode: string
+): Promise<void> {
+  await deleteDeletedServiceFromFirebase(serviceId, serviceCode);
+}
+
+async function readCollectionDocs(
+  firestore: Firestore,
+  collection: string
+): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  const snap = await firestore.collection(collection).get();
+  const list: Array<{ id: string; data: Record<string, unknown> }> = [];
+  snap.forEach((d) => {
+    list.push({ id: d.id, data: (d.data() || {}) as Record<string, unknown> });
+  });
+  return list;
+}
+
+export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promise<boolean> {
+  if (isTestRuntimeWithoutEmulator()) return false;
+  await preloadFirebaseAdminModules();
+  if (!isFirebaseAdminActive()) return false;
+  const firestore = getFirebaseAdminFirestore();
+  if (!firestore) return false;
+
+  const hashMap = getHashMap(stores);
+  const colIdMap = getCollectionIdMap(stores);
+  let hydratedAny = false;
+
+  const loadCol = async (col: string) => {
+    try {
+      const docs = await readCollectionDocs(firestore, col);
+      for (const d of docs) {
+        const cleanId = sanitizeKey(d.id);
+        hashMap.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+        recordCommittedId(colIdMap, col, cleanId);
+      }
+      if (docs.length > 0) hydratedAny = true;
+      return docs;
+    } catch (err) {
+      console.warn(`[FirestoreRepo Hydrate Warning] ${col}:`, formatAdminFirestoreError(col, err).message);
+      return [];
+    }
+  };
+
+  const [
+    departments,
+    managerAssignments,
+    staffRequests,
+    staffPerms,
+    serviceApprovalLogs,
+    masterSettingsDocs,
+    serviceRates,
+    branches,
+    counters,
+    settingsProposals,
+    dailyCashClosings,
+    uploadedDocs,
+    sequencesDocs,
+    erpCustomers,
+    legacyCustomers,
+    custTombstones,
+    serviceCats,
+    serviceSubcats,
+    servicesDocs,
+    deletedServicesDocs,
+    applicationsDocs,
+    deliveriesDocs,
+    paymentsDocs,
+    refundsDocs,
+    expensesDocs,
+    incomeDocs,
+    feedbacksDocs,
+    appointmentsDocs,
+    appSettingsDocs,
+    rewardSettingsDocs,
+    rewardCardsDocs,
+    rewardRefDocs,
+    rewardLedgerDocs,
+    rewardAuditDocs,
+    cscCatsDocs,
+    cscSvcsDocs,
+    cscRateHistDocs,
+    pvcSlabsDocs,
+    pvcRateHistDocs,
+    wholesaleDocs,
+    pvcOrdersDocs,
+    cscOrdersDocs,
+    cscGrievancesDocs,
+    cscDocsDocs,
+    annapurnaDocs,
+    finAcctsDocs,
+    finVouchersDocs,
+    finPeriodsDocs,
+    pnbCspDocs,
+    finSuppliersDocs,
+    finBillsDocs,
+    finBankDocs,
+    finAssetsLoansDocs,
+    finVaultDocs,
+    finTasksDocs,
+    finFraudDocs,
+    employeesDocs,
+    attendanceDocs,
+    payrollDocs,
+    productsDocs,
+    repTemplatesDocs,
+    repArchivesDocs,
+    repBlobsDocs,
+    repSchedDocs,
+    repRunsDocs,
+    repAuditDocs,
+    auditLogsDocs,
+    regDevicesDocs,
+    deletedRecordsDocs,
+    secAlertsDocs,
+    secIncidentsDocs,
+    sysBackupsDocs,
+    sysRestoreDocs,
+    p8BundlesDocs,
+    sysSecurityDocs,
+    qaCasesDocs,
+    qaExecDocs,
+    qaBugsDocs,
+    qaReconDocs,
+    qaDrillDocs,
+    qaUatDocs,
+    qaRelDocs,
+    qaRegDocs,
+  ] = await Promise.all([
+    loadCol('departments'),
+    loadCol('managerServiceAssignments'),
+    loadCol('staffServiceRequests'),
+    loadCol('staffServicePermissions'),
+    loadCol('serviceApprovalLogs'),
+    loadCol('masterSettings'),
+    loadCol('serviceRates'),
+    loadCol('branches'),
+    loadCol('counters'),
+    loadCol('settingsProposals'),
+    loadCol('dailyCashClosings'),
+    loadCol('uploadedDocuments'),
+    loadCol('sequences'),
+    loadCol('erp_customers'),
+    loadCol('customers'),
+    loadCol('erp_customer_tombstones'),
+    loadCol('serviceCategories'),
+    loadCol('serviceSubcategories'),
+    loadCol('services'),
+    loadCol('deleted_services'),
+    loadCol('applications'),
+    loadCol('deliveryRecords'),
+    loadCol('payments'),
+    loadCol('refunds'),
+    loadCol('expenses'),
+    loadCol('income'),
+    loadCol('feedbacks'),
+    loadCol('appointments'),
+    loadCol('settings'),
+    loadCol('rewardSettings'),
+    loadCol('rewardScratchCards'),
+    loadCol('rewardReferralEarnings'),
+    loadCol('rewardLedger'),
+    loadCol('rewardAuditLogs'),
+    loadCol('cscCustomCategories'),
+    loadCol('cscServiceOverrides'),
+    loadCol('cscRateHistory'),
+    loadCol('pvcSlabs'),
+    loadCol('pvcRateHistory'),
+    loadCol('wholesaleShops'),
+    loadCol('pvcOrders'),
+    loadCol('cscOrders'),
+    loadCol('cscGrievances'),
+    loadCol('cscDocuments'),
+    loadCol('annapurnaCases'),
+    loadCol('financeAccounts'),
+    loadCol('financeVouchers'),
+    loadCol('financePeriods'),
+    loadCol('pnbCspLedger'),
+    loadCol('financeSuppliers'),
+    loadCol('financeSupplierBills'),
+    loadCol('financeBankStatements'),
+    loadCol('financeAssetsLoans'),
+    loadCol('financeVaultDocs'),
+    loadCol('financeTasks'),
+    loadCol('financeFraudAlerts'),
+    loadCol('employees'),
+    loadCol('attendance'),
+    loadCol('payrollRuns'),
+    loadCol('products'),
+    loadCol('reportTemplates'),
+    loadCol('reportArchives'),
+    loadCol('reportArchiveBlobs'),
+    loadCol('reportSchedules'),
+    loadCol('reportScheduleRuns'),
+    loadCol('reportAuditLogs'),
+    loadCol('auditLogs'),
+    loadCol('registeredDevices'),
+    loadCol('deletedRecords'),
+    loadCol('securityAlerts'),
+    loadCol('securityIncidents'),
+    loadCol('systemBackups'),
+    loadCol('systemRestoreHistory'),
+    loadCol('phase08_backup_bundles'),
+    loadCol('systemSecurity'),
+    loadCol('qaTestCases'),
+    loadCol('qaExecutions'),
+    loadCol('qaBugs'),
+    loadCol('qaReconciliations'),
+    loadCol('qaBackupDrills'),
+    loadCol('qaUatSessions'),
+    loadCol('qaReleases'),
+    loadCol('qaRegistry'),
+  ]);
+
+  const masterMap = new Map(masterSettingsDocs.map((d) => [d.id, d.data]));
+  const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
+
+  // Hydrate Security RBAC collections
+  if (departments.length > 0) stores.securityStore.departments = departments.map((d) => d.data as never);
+  if (managerAssignments.length > 0) {
+    stores.securityStore.managerServiceAssignments = managerAssignments.map((d) => d.data as never);
+  }
+  if (staffRequests.length > 0) {
+    stores.securityStore.staffServiceRequests = staffRequests.map((d) => d.data as never);
+  }
+  if (staffPerms.length > 0) {
+    stores.securityStore.staffServicePermissions = staffPerms.map((d) => d.data as never);
+  }
+  if (serviceApprovalLogs.length > 0) {
+    stores.securityStore.serviceApprovalLogs = serviceApprovalLogs.map((d) => d.data as never);
+  }
+  const userSeq = seqMap.get('userSequence');
+  if (userSeq) {
+    stores.securityStore.sequenceService.hydrateState(userSeq as never);
+  }
+
+  // Hydrate Phase 03
+  const docSeq = seqMap.get('docSequence');
+  if (docSeq) {
+    stores.phase03Store.docSequence.hydrateState(docSeq as never);
+  }
+  stores.phase03Store.hydrateSnapshot({
+    ...(masterMap.get('companyProfile') ? { companyProfile: masterMap.get('companyProfile') as never } : {}),
+    ...(masterMap.get('globalConfig') ? { globalConfig: masterMap.get('globalConfig') as never } : {}),
+    ...(Array.isArray(masterMap.get('notificationTemplates')?.items)
+      ? { notificationTemplates: masterMap.get('notificationTemplates')!.items as never }
+      : {}),
+    ...(masterMap.get('printSettings') ? { printSettings: masterMap.get('printSettings') as never } : {}),
+    ...(Array.isArray(masterMap.get('documentTemplates')?.items)
+      ? { documentTemplates: masterMap.get('documentTemplates')!.items as never }
+      : {}),
+    ...(masterMap.get('paymentQrSettings')
+      ? { paymentQrSettings: masterMap.get('paymentQrSettings') as never }
+      : {}),
+    ...(masterMap.get('securityPolicy') ? { securityPolicy: masterMap.get('securityPolicy') as never } : {}),
+    ...(masterMap.get('customerPrivacy') ? { customerPrivacy: masterMap.get('customerPrivacy') as never } : {}),
+    ...(masterMap.get('dashboardPreferences')
+      ? { dashboardPreferences: masterMap.get('dashboardPreferences') as never }
+      : {}),
+    ...(masterMap.get('reportSettings') ? { reportSettings: masterMap.get('reportSettings') as never } : {}),
+    ...(masterMap.get('appearanceTheme') ? { appearanceTheme: masterMap.get('appearanceTheme') as never } : {}),
+    ...(masterMap.get('maintenanceSettings')
+      ? { maintenanceSettings: masterMap.get('maintenanceSettings') as never }
+      : {}),
+    ...(masterMap.get('userLanguagePrefs')?.prefs
+      ? { userLanguagePrefs: masterMap.get('userLanguagePrefs')!.prefs as never }
+      : {}),
+    ...(Array.isArray(masterMap.get('settingsHistory')?.items)
+      ? { settingsHistory: masterMap.get('settingsHistory')!.items as never }
+      : {}),
+    ...(Array.isArray(masterMap.get('completedRateSnapshots')?.items)
+      ? { completedRateSnapshots: masterMap.get('completedRateSnapshots')!.items as never }
+      : {}),
+    ...(serviceRates.length > 0 ? { serviceRates: serviceRates.map((d) => d.data as never) } : {}),
+    ...(branches.length > 0 ? { branches: branches.map((d) => d.data as never) } : {}),
+    ...(counters.length > 0 ? { counters: counters.map((d) => d.data as never) } : {}),
+    ...(settingsProposals.length > 0
+      ? { settingsProposals: settingsProposals.map((d) => d.data as never) }
+      : {}),
+    ...(dailyCashClosings.length > 0
+      ? { dailyCashClosings: dailyCashClosings.map((d) => d.data as never) }
+      : {}),
+    ...(uploadedDocs.some((d) => d.data.docId)
+      ? {
+          uploadedDocuments: uploadedDocs
+            .filter((d) => Boolean(d.data.docId))
+            .map((d) => d.data as never),
+        }
+      : {}),
+  });
+  if (masterMap.get('integrationsConfig')) {
+    stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get('integrationsConfig') as never);
+  }
+
+  // Hydrate ERP Core + Appointments + Rewards
+  const erpAux = masterMap.get('erpWorkflowAux') ?? {};
+  const erpSeq = seqMap.get('erpSequences') ?? {};
+  const appSettingsDoc = appSettingsDocs.find((d) => d.id === 'appointmentSettings')?.data;
+  const appTokenSeq = seqMap.get('appointmentTokenSequences')?.tokens;
+
+  const nonCscErpCustomers = [
+    ...legacyCustomers.map((d) => d.data as unknown as ErpCustomer),
+    ...erpCustomers
+      .filter((d) => !d.data._cscExtended && !d.id.startsWith('CSC-'))
+      .map((d) => d.data as unknown as ErpCustomer),
+  ];
+  const dedupedErpCustomers = Array.from(
+    new Map(
+      nonCscErpCustomers
+        .filter((c) => Boolean(c?.customerId))
+        .map((c) => [c.customerId, c])
+    ).values()
+  );
+
+  const deletedServiceIds = new Set<string>(Array.from(stores.erpStore.deletedServiceIds));
+  const deletedServiceCodes = new Set<string>(Array.from(stores.erpStore.deletedServiceCodes));
+  for (const ds of deletedServicesDocs) {
+    if (typeof ds.data.serviceId === 'string') deletedServiceIds.add(ds.data.serviceId);
+    if (typeof ds.data.serviceCode === 'string') deletedServiceCodes.add(ds.data.serviceCode);
+    if (ds.id) deletedServiceIds.add(ds.id);
+  }
+
+  stores.erpStore.hydrateSnapshot({
+    ...(dedupedErpCustomers.length > 0 ? { customers: dedupedErpCustomers } : {}),
+    ...(custTombstones.length > 0
+      ? { deletedCustomerIds: custTombstones.map((d) => String(d.data.customerId || d.id)) }
+      : {}),
+    ...(serviceCats.length > 0 ? { serviceCategories: serviceCats.map((d) => d.data as never) } : {}),
+    ...(serviceSubcats.length > 0
+      ? { serviceSubcategories: serviceSubcats.map((d) => d.data as never) }
+      : {}),
+    ...(servicesDocs.length > 0 ? { services: servicesDocs.map((d) => d.data as never) } : {}),
+    deletedServiceIds: Array.from(deletedServiceIds),
+    deletedServiceCodes: Array.from(deletedServiceCodes),
+    ...(applicationsDocs.length > 0
+      ? { applications: applicationsDocs.map((d) => d.data as never) }
+      : {}),
+    ...(uploadedDocs.some((d) => d.data.fileUuid)
+      ? {
+          documents: uploadedDocs
+            .filter((d) => Boolean(d.data.fileUuid))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(deliveriesDocs.length > 0 ? { deliveries: deliveriesDocs.map((d) => d.data as never) } : {}),
+    ...(paymentsDocs.length > 0 ? { payments: paymentsDocs.map((d) => d.data as never) } : {}),
+    ...(refundsDocs.length > 0 ? { refunds: refundsDocs.map((d) => d.data as never) } : {}),
+    ...(expensesDocs.length > 0 ? { expenses: expensesDocs.map((d) => d.data as never) } : {}),
+    ...(incomeDocs.length > 0 ? { incomeVouchers: incomeDocs.map((d) => d.data as never) } : {}),
+    ...(feedbacksDocs.length > 0 ? { feedbacks: feedbacksDocs.map((d) => d.data as never) } : {}),
+    ...(appointmentsDocs.length > 0
+      ? { appointments: appointmentsDocs.map((d) => d.data as never) }
+      : {}),
+    ...(appSettingsDoc ? { appointmentSettings: appSettingsDoc as never } : {}),
+    ...(appTokenSeq ? { appointmentTokenSequences: appTokenSeq as never } : {}),
+    ...(rewardSettingsDocs.length > 0
+      ? { rewardCampaignSettings: rewardSettingsDocs[0].data as never }
+      : {}),
+    ...(rewardCardsDocs.length > 0
+      ? { scratchCards: rewardCardsDocs.map((d) => d.data as never) }
+      : {}),
+    ...(rewardRefDocs.length > 0
+      ? { referralEarnings: rewardRefDocs.map((d) => d.data as never) }
+      : {}),
+    ...(rewardLedgerDocs.length > 0
+      ? { rewardLedger: rewardLedgerDocs.map((d) => d.data as never) }
+      : {}),
+    ...(rewardAuditDocs.length > 0
+      ? { campaignAuditLogs: rewardAuditDocs.map((d) => d.data as never) }
+      : {}),
+    ...(Array.isArray(erpAux.referenceFields) ? { referenceFields: erpAux.referenceFields as never } : {}),
+    ...(Array.isArray(erpAux.reassignmentRequests)
+      ? { reassignmentRequests: erpAux.reassignmentRequests as never }
+      : {}),
+    ...(Array.isArray(erpAux.followUps) ? { followUps: erpAux.followUps as never } : {}),
+    ...(Array.isArray(erpAux.notes) ? { notes: erpAux.notes as never } : {}),
+    ...(Array.isArray(erpAux.cancellationRequests)
+      ? { cancellationRequests: erpAux.cancellationRequests as never }
+      : {}),
+    ...(Array.isArray(erpAux.activities) ? { activities: erpAux.activities as never } : {}),
+    ...(Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs as never } : {}),
+    ...(Array.isArray(erpAux.deletedCategoryCodes)
+      ? { deletedCategoryCodes: erpAux.deletedCategoryCodes as never }
+      : {}),
+    ...(Array.isArray(erpAux.deletedSubcategoryCodes)
+      ? { deletedSubcategoryCodes: erpAux.deletedSubcategoryCodes as never }
+      : {}),
+    ...(Array.isArray(erpAux.deletedApplicationNos)
+      ? { deletedApplicationNos: erpAux.deletedApplicationNos as never }
+      : {}),
+    ...(erpSeq.nextIds ? { nextIds: erpSeq.nextIds as never } : {}),
+    ...(erpSeq.serviceCodeSequences
+      ? { serviceCodeSequences: erpSeq.serviceCodeSequences as never }
+      : {}),
+    ...(Array.isArray(erpSeq.issuedServiceCodes)
+      ? { issuedServiceCodes: erpSeq.issuedServiceCodes as never }
+      : {}),
+  });
+
+  // Hydrate CSC
+  const cscPayMethods = masterMap.get('cscPaymentMethods') ?? {};
+  const cscSeq = seqMap.get('cscSequences') as Record<string, number> | undefined;
+  const cscCustomers = erpCustomers
+    .filter((d) => Boolean(d.data._cscExtended) || d.id.startsWith('CSC-'))
+    .map((d) => {
+      const copy = { ...d.data };
+      delete copy._cscExtended;
+      return copy as never;
+    });
+  stores.cscStore.hydrateSnapshot({
+    ...(cscCatsDocs.length > 0 ? { categories: cscCatsDocs.map((d) => d.data as never) } : {}),
+    ...(cscSvcsDocs.length > 0 ? { services: cscSvcsDocs.map((d) => d.data as never) } : {}),
+    ...(cscRateHistDocs.some((d) => d.id.startsWith('RATE-'))
+      ? {
+          rateHistory: cscRateHistDocs
+            .filter((d) => d.id.startsWith('RATE-'))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(cscRateHistDocs.some((d) => d.id.startsWith('SVC-'))
+      ? {
+          serviceHistory: cscRateHistDocs
+            .filter((d) => d.id.startsWith('SVC-'))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(pvcSlabsDocs.some((d) => d.id.startsWith('CARDTYPE-'))
+      ? {
+          pvcCardTypes: pvcSlabsDocs
+            .filter((d) => d.id.startsWith('CARDTYPE-'))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(pvcSlabsDocs.some((d) => !d.id.startsWith('CARDTYPE-'))
+      ? {
+          pvcSlabs: pvcSlabsDocs
+            .filter((d) => !d.id.startsWith('CARDTYPE-'))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(pvcRateHistDocs.length > 0
+      ? { pvcRateHistory: pvcRateHistDocs.map((d) => d.data as never) }
+      : {}),
+    ...(wholesaleDocs.length > 0 ? { wholesaleShops: wholesaleDocs.map((d) => d.data as never) } : {}),
+    ...(pvcOrdersDocs.length > 0 ? { pvcOrders: pvcOrdersDocs.map((d) => d.data as never) } : {}),
+    ...(cscCustomers.length > 0 ? { customers: cscCustomers } : {}),
+    ...(cscOrdersDocs.length > 0 ? { orders: cscOrdersDocs.map((d) => d.data as never) } : {}),
+    ...(cscGrievancesDocs.length > 0 ? { grievances: cscGrievancesDocs.map((d) => d.data as never) } : {}),
+    ...(cscDocsDocs.length > 0 ? { documents: cscDocsDocs.map((d) => d.data as never) } : {}),
+    ...(Array.isArray(cscPayMethods.items) ? { paymentMethods: cscPayMethods.items as never } : {}),
+    ...(Array.isArray(cscPayMethods.deletedSlabIds)
+      ? { deletedSlabIds: cscPayMethods.deletedSlabIds as never }
+      : {}),
+    ...(Array.isArray(cscPayMethods.deletedCategoryIds)
+      ? { deletedCategoryIds: cscPayMethods.deletedCategoryIds as never }
+      : {}),
+    ...(Array.isArray(cscPayMethods.deletedServiceIds)
+      ? { deletedServiceIds: cscPayMethods.deletedServiceIds as never }
+      : {}),
+    ...(cscSeq ? { sequences: cscSeq as never } : {}),
+  } as never);
+
+  // Hydrate Annapurna
+  const annSeq = seqMap.get('annapurnaSequences') as { caseCounter?: number } | undefined;
+  if (annapurnaDocs.length > 0) {
+    stores.annapurnaStore.hydrateSnapshot({
+      cases: annapurnaDocs.map((d) => d.data as never),
+      caseCounter: Number(annSeq?.caseCounter || annapurnaDocs.length),
+    });
+  }
+
+  // Hydrate Finance
+  const finConfig = finAcctsDocs.find((d) => d.id === 'FIN_CONFIG_BUNDLE')?.data ?? {};
+  const finCoaDocs = finAcctsDocs.filter((d) => d.id !== 'FIN_CONFIG_BUNDLE');
+  const finSeq = seqMap.get('financeSequences') ?? {};
+  stores.financeStore.hydrateSnapshot({
+    ...finConfig,
+    ...(finCoaDocs.length > 0 ? { chartOfAccounts: finCoaDocs.map((d) => d.data as never) } : {}),
+    ...(finVouchersDocs.length > 0 ? { vouchers: finVouchersDocs.map((d) => d.data as never) } : {}),
+    ...(finPeriodsDocs.length > 0
+      ? { fiscalPeriods: finPeriodsDocs.map((d) => d.data as never) }
+      : {}),
+    ...(pnbCspDocs.length > 0 ? { pnbCspLedger: pnbCspDocs.map((d) => d.data as never) } : {}),
+    ...(finSuppliersDocs.length > 0
+      ? { suppliers: finSuppliersDocs.map((d) => d.data as never) }
+      : {}),
+    ...(finBillsDocs.length > 0 ? { supplierBills: finBillsDocs.map((d) => d.data as never) } : {}),
+    ...(finBankDocs.length > 0 ? { bankStatements: finBankDocs.map((d) => d.data as never) } : {}),
+    ...(finAssetsLoansDocs.some((d) => d.id.startsWith('ASSET-'))
+      ? {
+          fixedAssets: finAssetsLoansDocs
+            .filter((d) => d.id.startsWith('ASSET-'))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(finAssetsLoansDocs.some((d) => d.id.startsWith('LOAN-'))
+      ? {
+          loans: finAssetsLoansDocs
+            .filter((d) => d.id.startsWith('LOAN-'))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(finAssetsLoansDocs.some((d) => d.id.startsWith('INV-'))
+      ? {
+          investments: finAssetsLoansDocs
+            .filter((d) => d.id.startsWith('INV-'))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(finVaultDocs.length > 0 ? { documentVault: finVaultDocs.map((d) => d.data as never) } : {}),
+    ...(finTasksDocs.length > 0 ? { tasks: finTasksDocs.map((d) => d.data as never) } : {}),
+    ...(finFraudDocs.length > 0 ? { fraudAlerts: finFraudDocs.map((d) => d.data as never) } : {}),
+    ...(employeesDocs.length > 0 ? { employees: employeesDocs.map((d) => d.data as never) } : {}),
+    ...(attendanceDocs.length > 0
+      ? { attendanceRecords: attendanceDocs.map((d) => d.data as never) }
+      : {}),
+    ...(payrollDocs.length > 0 ? { payrollRuns: payrollDocs.map((d) => d.data as never) } : {}),
+    ...(productsDocs.length > 0 ? { products: productsDocs.map((d) => d.data as never) } : {}),
+    ...(typeof finSeq.voucherCounter === 'number' ? { voucherCounter: finSeq.voucherCounter } : {}),
+    ...(finSeq.seqCounters ? { seqCounters: finSeq.seqCounters as never } : {}),
+  } as never);
+
+  // Hydrate Reports
+  const repSeq = seqMap.get('reportSequences') ?? {};
+  const repBlobMap: Record<string, string> = {};
+  for (const b of repBlobsDocs) {
+    const fname = String(b.data.storageFileName || b.id);
+    if (typeof b.data.encryptedBlob === 'string') repBlobMap[fname] = b.data.encryptedBlob;
+  }
+  stores.reportStore.hydrateSnapshot({
+    ...(repTemplatesDocs.length > 0 ? { templates: repTemplatesDocs.map((d) => d.data as never) } : {}),
+    ...(repArchivesDocs.length > 0 ? { archives: repArchivesDocs.map((d) => d.data as never) } : {}),
+    ...(Object.keys(repBlobMap).length > 0 ? { encryptedArchiveBlobs: repBlobMap } : {}),
+    ...(repSchedDocs.length > 0 ? { schedules: repSchedDocs.map((d) => d.data as never) } : {}),
+    ...(repRunsDocs.length > 0 ? { scheduleRuns: repRunsDocs.map((d) => d.data as never) } : {}),
+    ...(repAuditDocs.length > 0 ? { auditLogs: repAuditDocs.map((d) => d.data as never) } : {}),
+    ...(repSeq as never),
+  } as never);
+
+  // Hydrate Phase 08
+  const p8Core = sysSecurityDocs.find((d) => d.id === 'phase08CoreConfig')?.data ?? {};
+  stores.phase08Store.hydrateSnapshot({
+    ...p8Core,
+    ...(auditLogsDocs.length > 0 ? { tamperAuditLogs: auditLogsDocs.map((d) => d.data as never) } : {}),
+    ...(regDevicesDocs.length > 0
+      ? {
+          registeredDevices: regDevicesDocs.map((d) => [
+            `${String(d.data.userId)}_${String(d.data.deviceHash)}`,
+            d.data,
+          ]),
+        }
+      : {}),
+    ...(deletedRecordsDocs.length > 0
+      ? { deletedRecords: deletedRecordsDocs.map((d) => d.data as never) }
+      : {}),
+    ...(secAlertsDocs.length > 0 ? { securityAlerts: secAlertsDocs.map((d) => d.data as never) } : {}),
+    ...(secIncidentsDocs.length > 0
+      ? { securityIncidents: secIncidentsDocs.map((d) => d.data as never) }
+      : {}),
+    ...(sysBackupsDocs.some((d) => String(d.id).startsWith('BAK-'))
+      ? {
+          backupHistory: sysBackupsDocs
+            .filter((d) => String(d.id).startsWith('BAK-'))
+            .map((d) => d.data as never),
+        }
+      : {}),
+    ...(sysRestoreDocs.length > 0 ? { restoreHistory: sysRestoreDocs.map((d) => d.data as never) } : {}),
+    ...(p8BundlesDocs.length > 0
+      ? {
+          encryptedBackupPayloads: p8BundlesDocs
+            .filter((d) => typeof d.data.serializedBundle === 'string')
+            .map((d) => [String(d.data.backupCode || d.id), String(d.data.serializedBundle)]),
+        }
+      : {}),
+  } as never);
+
+  // Hydrate Phase 09 QA
+  const qaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data ?? {};
+  stores.qaStore.hydrateSnapshot({
+    ...qaReg,
+    ...(qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data as never) } : {}),
+    ...(qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data as never) } : {}),
+    ...(qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data as never) } : {}),
+    ...(qaReconDocs.length > 0
+      ? { financialReconciliations: qaReconDocs.map((d) => d.data as never) }
+      : {}),
+    ...(qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data as never) } : {}),
+    ...(qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data as never) } : {}),
+    ...(qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data as never) } : {}),
+  } as never);
+
+  return hydratedAny;
+}
+
+export interface CapturedDomainSnapshots {
+  security?: ReturnType<SecurityStore['exportAuthSnapshot']>;
+  phase03?: ReturnType<Phase03Store['exportSnapshot']>;
+  phase03Integrations?: ReturnType<Phase03Store['exportIntegrationsSnapshot']>;
+  phase03DocSequence?: ReturnType<Phase03Store['docSequence']['exportState']>;
+  erp?: ReturnType<ErpStore['exportSnapshot']>;
+  csc?: ReturnType<CscStore['exportSnapshot']>;
+  annapurna?: ReturnType<AnnapurnaStore['exportSnapshot']>;
+  finance?: ReturnType<FinanceStore['exportSnapshot']>;
+  reports?: ReturnType<ReportStore['exportSnapshot']>;
+  phase08?: ReturnType<Phase08Store['exportSnapshot']>;
+  qa?: ReturnType<QaStore['exportSnapshot']>;
+}
+
+export function captureDomainSnapshots(
+  domains: RepoDomain[],
+  stores: StoreBundle
+): CapturedDomainSnapshots {
+  const has = (d: RepoDomain) => domains.includes('all') || domains.includes(d);
+  const snap: CapturedDomainSnapshots = {};
+  if (has('security')) {
+    snap.security = structuredClone(stores.securityStore.exportAuthSnapshot());
+  }
+  if (has('phase03')) {
+    snap.phase03 = structuredClone(stores.phase03Store.exportSnapshot());
+    snap.phase03Integrations = structuredClone(stores.phase03Store.exportIntegrationsSnapshot());
+    snap.phase03DocSequence = structuredClone(stores.phase03Store.docSequence.exportState());
+  }
+  if (has('erp') || has('appointments') || has('rewards')) {
+    snap.erp = structuredClone(stores.erpStore.exportSnapshot());
+  }
+  if (has('csc')) {
+    snap.csc = structuredClone(stores.cscStore.exportSnapshot());
+  }
+  if (has('annapurna')) {
+    snap.annapurna = structuredClone(stores.annapurnaStore.exportSnapshot());
+  }
+  if (has('finance')) {
+    snap.finance = structuredClone(stores.financeStore.exportSnapshot());
+  }
+  if (has('reports')) {
+    snap.reports = structuredClone(stores.reportStore.exportSnapshot());
+  }
+  if (has('phase08')) {
+    snap.phase08 = structuredClone(stores.phase08Store.exportSnapshot());
+  }
+  if (has('qa')) {
+    snap.qa = structuredClone(stores.qaStore.exportSnapshot());
+  }
+  return snap;
+}
+
+export function restoreDomainSnapshots(
+  stores: StoreBundle,
+  snap: CapturedDomainSnapshots | null | undefined
+): void {
+  if (!snap) return;
+  if (snap.security) stores.securityStore.restoreExactAuthSnapshot(snap.security);
+  if (snap.phase03) stores.phase03Store.hydrateSnapshot(snap.phase03);
+  if (snap.phase03Integrations) {
+    stores.phase03Store.hydrateIntegrationsSnapshot(snap.phase03Integrations);
+  }
+  if (snap.phase03DocSequence) {
+    stores.phase03Store.docSequence.hydrateState(snap.phase03DocSequence);
+  }
+  if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp);
+  if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc);
+  if (snap.annapurna) stores.annapurnaStore.hydrateSnapshot(snap.annapurna);
+  if (snap.finance) stores.financeStore.hydrateSnapshot(snap.finance);
+  if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports);
+  if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08);
+  if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa);
+}
+
+const READ_ONLY_POST_PATHS = new Set<string>([
+  '/api/auth/login-credentials',
+  '/api/auth/login',
+  '/api/finance/customer-portal/lookup',
+  '/api/erp/applications/check-duplicate',
+  '/api/service-permissions/check',
+  '/api/service-permissions/execute',
+  '/api/system/runtime-status',
+  '/api/reports/preview',
+  '/api/v1/reports/preview',
+  '/api/reports/custom-builder/preview',
+]);
+
+export function resolveDomainsForApiPath(method: string, reqPath: string): RepoDomain[] {
+  const upper = method.toUpperCase();
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(upper)) return [];
+  const clean = (reqPath || '').split('?')[0];
+  if (READ_ONLY_POST_PATHS.has(clean)) return [];
+  if (clean.startsWith('/api/system/') && clean !== '/api/system/runtime-snapshot/restore') return [];
+  if (clean === '/api/v1/security/purge-demo-data') return ['all'];
+
+  if (
+    [
+      '/api/users',
+      '/api/roles',
+      '/api/permissions',
+      '/api/registration-requests',
+      '/api/sessions',
+      '/api/departments',
+      '/api/service-permissions/',
+      '/api/notifications/security/',
+    ].some((p) => clean.startsWith(p))
+  ) {
+    return ['security', 'phase08'];
+  }
+  if (clean.startsWith('/api/auth/')) {
+    if (
+      clean === '/api/auth/logout' ||
+      clean === '/api/auth/firebase-session' ||
+      clean.startsWith('/api/auth/sessions') ||
+      clean.startsWith('/api/auth/totp') ||
+      clean.startsWith('/api/auth/verify-') ||
+      clean.startsWith('/api/auth/password-reset')
+    ) {
+      return ['security', 'phase08'];
+    }
+    return [];
+  }
+  if (clean.startsWith('/api/appointments') || clean.startsWith('/api/public/appointments')) {
+    return ['appointments', 'phase08'];
+  }
+  if (clean.startsWith('/api/erp/rewards') || clean.startsWith('/api/rewards')) {
+    return ['rewards', 'erp', 'phase08'];
+  }
+  if (clean.startsWith('/api/erp/')) {
+    return ['erp', 'phase08'];
+  }
+  if (clean.startsWith('/api/csc/')) {
+    return ['csc', 'erp', 'phase08'];
+  }
+  if (clean.startsWith('/api/annapurna/')) {
+    return ['annapurna', 'csc', 'erp', 'phase08'];
+  }
+  if (
+    clean.startsWith('/api/finance/') ||
+    clean.startsWith('/api/v1/employees') ||
+    clean.startsWith('/api/v1/attendance') ||
+    clean.startsWith('/api/v1/products') ||
+    clean.startsWith('/api/v1/inventory')
+  ) {
+    return ['finance', 'erp', 'phase08'];
+  }
+  if (clean.startsWith('/api/reports/') || clean.startsWith('/api/v1/reports/')) {
+    return ['reports', 'phase08'];
+  }
+  if (
+    clean.startsWith('/api/phase08/') ||
+    clean.startsWith('/api/security/') ||
+    clean.startsWith('/api/v1/security/') ||
+    clean.startsWith('/api/v1/backup')
+  ) {
+    return ['phase08', 'security'];
+  }
+  if (clean.startsWith('/api/qa/') || clean.startsWith('/api/v1/qa/')) {
+    return ['qa', 'phase08'];
+  }
+  if (
+    [
+      '/api/master-settings',
+      '/api/service-rates',
+      '/api/daily-cash',
+      '/api/documents',
+      '/api/backups',
+      '/api/settings-proposals',
+      '/api/counters',
+      '/api/document-sequences',
+      '/api/integrations',
+      '/api/branches',
+    ].some((p) => clean.startsWith(p))
+  ) {
+    return ['phase03', 'phase08'];
+  }
+  if (clean === '/api/system/runtime-snapshot/restore') {
+    return ['all'];
+  }
+  return [];
+}
+
+export function resolveSseTopicsForDomains(domains: RepoDomain[]): string[] {
+  const topics = new Set<string>();
+  for (const d of domains) {
+    if (d === 'all') {
+      return [
+        'security',
+        'users',
+        'master-settings',
+        'erp',
+        'appointments',
+        'rewards',
+        'csc',
+        'annapurna',
+        'finance',
+        'reports',
+        'phase08',
+        'qa',
+      ];
+    }
+    if (d === 'security') topics.add('users').add('security');
+    else if (d === 'phase03') topics.add('master-settings');
+    else topics.add(d);
+  }
+  return Array.from(topics);
+}
+
+const inMemIdempotencyCache = new WeakMap<object, Map<string, unknown>>();
+
+export function extractIdempotencyKey(req: Request): string {
+  const raw =
+    req.headers['idempotency-key'] ??
+    req.headers['x-idempotency-key'] ??
+    (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).idempotencyKey : undefined);
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+export function extractExpectedRevision(req: Request): number | undefined {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const raw = body.expectedRev ?? body._rev ?? req.headers['if-match'];
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const cleaned = String(raw).replace(/^W\//i, '').replace(/["']/g, '').trim();
+  if (!cleaned) return undefined;
+  const num = Number(cleaned);
+  return Number.isFinite(num) && num >= 0 ? num : undefined;
+}
+
+export async function commitRecordRevision<T extends Record<string, unknown>>(opts: {
+  req: Request;
+  collection: string;
+  docId: string;
+  record: T;
+  actorUserId?: string;
+}): Promise<T & { _rev: number; updatedAt: string }> {
+  const expectedRev = extractExpectedRevision(opts.req);
+  const saved = await upsertEntityWithRevision(opts.collection, opts.docId, opts.record, {
+    expectedRev,
+    actorUserId: opts.actorUserId,
+    strictRevision: expectedRev !== undefined,
+  });
+  Object.assign(opts.record, { _rev: saved._rev, updatedAt: saved.updatedAt });
+  const bundle = opts.req.app?.locals?.storeBundle as StoreBundle | undefined;
+  if (bundle) {
+    markDocCommitted(bundle, opts.collection, opts.docId, opts.record);
+  }
+  return saved;
+}
+
+export async function executeIdempotentMutation<T>(opts: {
+  req: Request;
+  res: Response;
+  scope: string;
+  actorUserId: string;
+  run: () => T | Promise<T>;
+}): Promise<{ duplicate: boolean; result: T }> {
+  const rawKey = extractIdempotencyKey(opts.req);
+  if (!rawKey) {
+    const result = await opts.run();
+    return { duplicate: false, result };
+  }
+
+  const cleanKey = sanitizeKey(`${opts.scope}__${rawKey}`);
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    const anchor = (opts.req.app as object | undefined) ?? opts.req;
+    let map = inMemIdempotencyCache.get(anchor);
+    if (!map) {
+      map = new Map<string, unknown>();
+      inMemIdempotencyCache.set(anchor, map);
+    }
+    if (map.has(cleanKey)) {
+      return { duplicate: true, result: map.get(cleanKey) as T };
+    }
+    const result = await opts.run();
+    map.set(cleanKey, structuredClone(result));
+    return { duplicate: false, result };
+  }
+
+  const firestore = await requireAdminFirestore(`idempotencyKeys/${cleanKey}`);
+  const ref = firestore.collection('idempotencyKeys').doc(cleanKey);
+
+  let existingResult: T | null = null;
+  await assertRequiredAdminFirestoreWrite(`idempotencyKeys/check/${cleanKey}`, async () => {
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists) {
+        const data = snap.data() as { status?: string; resultSnapshot?: T } | undefined;
+        if (data?.status === 'COMMITTED' && data.resultSnapshot !== undefined) {
+          existingResult = data.resultSnapshot;
+          return;
+        }
+        if (data?.status === 'IN_PROGRESS') {
+          throw new FirestorePersistenceError(
+            `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
+            409,
+            'DUPLICATE_IDEMPOTENT_REQUEST'
+          );
+        }
+      }
+      tx.set(ref, {
+        key: cleanKey,
+        scope: opts.scope,
+        actorUserId: opts.actorUserId,
+        status: 'IN_PROGRESS',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+    });
+  });
+
+  if (existingResult !== null) {
+    return { duplicate: true, result: existingResult };
+  }
+
+  let result: T;
+  try {
+    result = await opts.run();
+  } catch (err) {
+    await ref.delete().catch(() => {});
+    throw err;
+  }
+
+  const commitHook = async () => {
+    await assertRequiredAdminFirestoreWrite(`idempotencyKeys/commit/${cleanKey}`, () =>
+      ref.set(
+        stripUndefinedDeep({
+          key: cleanKey,
+          scope: opts.scope,
+          actorUserId: opts.actorUserId,
+          status: 'COMMITTED',
+          resultSnapshot: result,
+          updatedAt: new Date().toISOString(),
+        }),
+        { merge: true }
+      )
+    );
+  };
+  const rollbackHook = async () => {
+    await ref.delete().catch(() => {});
+  };
+
+  const locals = opts.res.locals as {
+    onFirestoreCommit?: Array<() => Promise<void>>;
+    onFirestoreRollback?: Array<() => Promise<void>>;
+  };
+  locals.onFirestoreCommit = locals.onFirestoreCommit ?? [];
+  locals.onFirestoreCommit.push(commitHook);
+  locals.onFirestoreRollback = locals.onFirestoreRollback ?? [];
+  locals.onFirestoreRollback.push(rollbackHook);
+
+  return { duplicate: false, result };
+}
+
+

@@ -54,7 +54,7 @@ export function isDiskPersistenceEnabled(): boolean {
 }
 
 export function resolvePersistenceFilePath(): string {
-  return 'firestore://system_runtime_state/erp_runtime_v1';
+  return 'firestore://dedicated_collections';
 }
 
 export function resolveSecurityPersistenceFilePath(): string {

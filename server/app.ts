@@ -38,28 +38,28 @@ import {
   fetchFirestoreUserDocWithIdToken,
   FirestorePersistenceError,
   getResolvedFirebaseAdminConfig,
-  hydrateAnnapurnaCasesFromFirebase,
-  hydrateAppointmentSettingsFromFirebase,
-  hydrateAppointmentsFromFirebase,
   hydrateAuthStateFromFirebase,
-  hydrateBranchesFromFirebase,
-  hydrateErpCustomersFromFirebase,
-  hydrateDeletedServicesFromFirebase,
-  hydrateFullRuntimeSnapshotFromFirebase,
-  hydrateNotificationsFromFirebase,
-  hydrateRewardsFromFirebase,
   isFirebaseAdminActive,
+  isTestRuntimeWithoutEmulator,
   logSafeFirestoreSyncError,
   markNotificationReadInFirebase,
   preloadFirebaseAdminModules,
   purgeDemoDataFromFirebaseAdmin,
-  syncFullRuntimeSnapshotToFirebase,
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
   trackFirestoreSync,
   type VerifiedFirestoreUserProfile,
   verifyFirebaseIdToken,
 } from './firebaseAdminDb.js';
+import {
+  captureDomainSnapshots,
+  commitDomainToFirestore,
+  hydrateAllStoresFromFirestore,
+  resolveDomainsForApiPath,
+  resolveSseTopicsForDomains,
+  restoreDomainSnapshots,
+  type StoreBundle,
+} from './firestoreRepo.js';
 import {
   AccountStatus,
   ModuleKey,
@@ -260,6 +260,19 @@ export function createApp(
   const persistSecurityState = () => {
     saveSecurityStoreToDisk(store, phase08Store, phase03Store);
   };
+  const storeBundle: StoreBundle = {
+    securityStore: store,
+    phase03Store,
+    erpStore,
+    cscStore,
+    annapurnaStore,
+    financeStore,
+    reportStore,
+    phase08Store,
+    qaStore,
+  };
+  app.locals.storeBundle = storeBundle;
+
   const persistRuntimeState = (minRevision?: number, markWarm = true) => {
     if (markWarm) {
       runtimeWarm = true;
@@ -277,12 +290,6 @@ export function createApp(
       purgedAt: runtimePurgedAt,
     };
     saveRuntimeStoresToDisk(erpStore, phase03Store, extraOpts);
-    if (markWarm && isFirebaseAdminActive()) {
-      const sanitized = sanitizeRuntimeStateForBrowser(
-        exportRuntimeStoresSnapshot(erpStore, phase03Store, extraOpts)
-      );
-      trackFirestoreSync('systemRuntime/current', syncFullRuntimeSnapshotToFirebase(sanitized));
-    }
   };
   const backupScheduler = new BackupSchedulerService(phase08Store);
   app.locals.cscStore = cscStore;
@@ -402,62 +409,26 @@ export function createApp(
       const isWriteMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
       const isSystemRoute = req.path.startsWith('/api/system/');
       const isPurgeRoute = req.path === '/api/v1/security/purge-demo-data';
+      const domains = isPurgeRoute ? [] : resolveDomainsForApiPath(req.method, req.path);
+      const isSecurityMutation = isWriteMethod && !isPurgeRoute && domains.includes('security');
       const isRuntimeMutation =
         isWriteMethod &&
         !isSystemRoute &&
         !isPurgeRoute &&
-        [
-          '/api/erp/',
-          '/api/appointments',
-          '/api/public/appointments/',
-          '/api/csc/',
-          '/api/annapurna/',
-          '/api/finance/',
-          '/api/v1/employees',
-          '/api/v1/attendance',
-          '/api/v1/products',
-          '/api/v1/inventory',
-          '/api/reports/',
-          '/api/v1/reports/',
-          '/api/master-settings',
-          '/api/service-rates',
-          '/api/daily-cash',
-          '/api/documents',
-          '/api/backups',
-          '/api/v1/backup',
-          '/api/settings-proposals',
-          '/api/counters',
-          '/api/document-sequences',
-          '/api/integrations',
-          '/api/phase08/',
-          '/api/security/',
-          '/api/v1/security/',
-          '/api/qa/',
-          '/api/v1/qa/',
-        ].some((prefix) => req.path.startsWith(prefix));
-      const isSecurityMutation =
-        isWriteMethod &&
-        !isPurgeRoute &&
-        [
-          '/api/departments',
-          '/api/service-permissions/',
-          '/api/notifications/security/',
-          '/api/users',
-          '/api/roles',
-          '/api/permissions',
-          '/api/registration-requests',
-          '/api/sessions',
-        ].some((prefix) => req.path.startsWith(prefix));
+        domains.some((d) => d !== 'security');
+      const shouldCommitFirestore =
+        domains.length > 0 && isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();
+      const preSnap = shouldCommitFirestore ? captureDomainSnapshots(domains, storeBundle) : null;
+      const preRevision = runtimeRevision;
+      const preWarm = runtimeWarm;
+      const preSavedAt = runtimeSavedAt;
 
       let flushed = false;
-      const applyHeadersAndPersist = () => {
-        if (!flushed) {
-          flushed = true;
-          if ((isRuntimeMutation || isSecurityMutation) && res.statusCode < 400) {
-            if (isSecurityMutation) persistSecurityState();
-            if (isRuntimeMutation) persistRuntimeState();
-          }
-        }
+      const applySyncMetadata = () => {
+        if (isSecurityMutation) persistSecurityState();
+        if (isRuntimeMutation) persistRuntimeState();
+      };
+      const applyHeaders = () => {
         if (!res.headersSent) {
           res.setHeader('X-Runtime-Boot-Id', runtimeBootId);
           res.setHeader('X-Runtime-Revision', String(runtimeRevision));
@@ -470,21 +441,100 @@ export function createApp(
       };
 
       const origJson = res.json.bind(res);
-      res.json = ((body?: unknown) => {
-        applyHeadersAndPersist();
-        return origJson(body);
-      }) as Response['json'];
       const origSend = res.send.bind(res);
-      res.send = ((body?: unknown) => {
-        applyHeadersAndPersist();
-        return origSend(body);
-      }) as Response['send'];
-      res.on('finish', applyHeadersAndPersist);
+
+      const flushAndRespond = (sendFn: () => Response) => {
+        if (flushed) {
+          applyHeaders();
+          return sendFn();
+        }
+        flushed = true;
+        const okResponse = res.statusCode < 400;
+        if (!okResponse) {
+          applyHeaders();
+          return sendFn();
+        }
+        if (!shouldCommitFirestore) {
+          if (isRuntimeMutation || isSecurityMutation) {
+            applySyncMetadata();
+          }
+          if (domains.length > 0) {
+            for (const topic of resolveSseTopicsForDomains(domains)) {
+              emitServerEvent(topic, { method: req.method, path: req.path });
+            }
+          }
+          applyHeaders();
+          return sendFn();
+        }
+
+        void (async () => {
+          const locals = res.locals as {
+            onFirestoreCommit?: Array<() => Promise<void>>;
+            onFirestoreRollback?: Array<() => Promise<void>>;
+          };
+          try {
+            await Promise.all(domains.map((dom) => commitDomainToFirestore(dom, storeBundle)));
+            if (Array.isArray(locals.onFirestoreCommit)) {
+              for (const hook of locals.onFirestoreCommit) {
+                await hook();
+              }
+            }
+            applySyncMetadata();
+            for (const topic of resolveSseTopicsForDomains(domains)) {
+              emitServerEvent(topic, { method: req.method, path: req.path });
+            }
+            applyHeaders();
+            sendFn();
+          } catch (err) {
+            restoreDomainSnapshots(storeBundle, preSnap);
+            runtimeRevision = preRevision;
+            runtimeWarm = preWarm;
+            runtimeSavedAt = preSavedAt;
+            if (Array.isArray(locals.onFirestoreRollback)) {
+              for (const hook of locals.onFirestoreRollback) {
+                await hook().catch(() => {});
+              }
+            }
+            if (!res.headersSent) {
+              res.removeHeader('Set-Cookie');
+              const errStatus =
+                err instanceof FirestorePersistenceError ? err.statusCode : 503;
+              const errCode =
+                err instanceof FirestorePersistenceError ? err.code : 'FIRESTORE_WRITE_FAILED';
+              const errMsg =
+                err instanceof Error
+                  ? err.message
+                  : 'Required Firestore persistence failed; changes were rolled back.';
+              res.status(errStatus);
+              applyHeaders();
+              origJson({
+                success: false,
+                message: errMsg,
+                data: { code: errCode, rolledBack: true },
+                meta: { timestamp: new Date().toISOString() },
+              });
+            }
+          }
+        })();
+        return res;
+      };
+
+      res.json = ((body?: unknown) => flushAndRespond(() => origJson(body))) as Response['json'];
+      res.send = ((body?: unknown) => flushAndRespond(() => origSend(body))) as Response['send'];
+      res.on('finish', () => {
+        if (!flushed) {
+          flushed = true;
+          if ((isRuntimeMutation || isSecurityMutation) && res.statusCode < 400) {
+            applySyncMetadata();
+          }
+        }
+      });
     }
     next();
   });
 
-  // Hydrate persistent auth & ERP runtime state once on cold-start if Firebase Admin credentials are set
+  // Hydrate persistent auth & dedicated Firestore ERP collections once on cold-start
+  let coldHydrationPromise: Promise<void> | null = null;
   app.use('/api/', async (req, _res, next) => {
     const cleanPath = (req.path || '').split('?')[0];
     if (
@@ -527,70 +577,39 @@ export function createApp(
         return next();
       }
       await preloadFirebaseAdminModules();
-      if (isFirebaseAdminActive()) {
+      if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
         const isAuthEndpoint = cleanPath.startsWith('/auth/');
         const authHydration = hydrateAuthStateFromFirebase(store);
         if (isAuthEndpoint) {
-          // Wait up to 4.5s for persisted auth users/passwords so cold starts never verify against stale seeded hashes
           await Promise.race([
             authHydration,
             new Promise<void>((resolve) => setTimeout(resolve, 4500)),
           ]);
         } else {
-          const hydrationWork = Promise.all([
-            authHydration,
-            hydrateErpCustomersFromFirebase({
-              customers: erpStore.customers,
-              deletedCustomerIds: erpStore.deletedCustomerIds,
-              seedSequence: (cid) => erpStore.seedCustomerSequenceFromId(cid),
-            }),
-            hydrateDeletedServicesFromFirebase({
-              deletedServiceIds: erpStore.deletedServiceIds,
-              deletedServiceCodes: erpStore.deletedServiceCodes,
-            }),
-            hydrateAppointmentsFromFirebase({
-              appointments: erpStore.appointments,
-              seedTokenSequence: (dt, seq) => erpStore.seedAppointmentTokenSequence(dt, seq),
-            }),
-            hydrateAppointmentSettingsFromFirebase(erpStore),
-            hydrateBranchesFromFirebase(phase03Store),
-            hydrateNotificationsFromFirebase(erpStore),
-            hydrateRewardsFromFirebase(erpStore),
-            hydrateAnnapurnaCasesFromFirebase(annapurnaStore),
-            (!firebaseRuntimeHydrationAttempted && isServerCold()
-              ? (async () => {
-                  firebaseRuntimeHydrationAttempted = true;
-                  const fbSnap = await hydrateFullRuntimeSnapshotFromFirebase<PersistedRuntimeState>();
-                  if (fbSnap && typeof fbSnap === 'object') {
-                    const ok = applyRuntimeSnapshotToStores(
-                      fbSnap,
-                      options.erpStore ? null : erpStore,
-                      phase03Store,
-                      {
-                        hydratePhase03: !options.phase03Store,
-                        cscStore: options.cscStore ? undefined : cscStore,
-                        annapurnaStore: options.annapurnaStore ? undefined : annapurnaStore,
-                        financeStore: options.financeStore ? undefined : financeStore,
-                        reportStore: options.reportStore ? undefined : reportStore,
-                        phase08Store: options.phase08Store ? undefined : phase08Store,
-                        qaStore: options.qaStore ? undefined : qaStore,
-                      }
-                    );
-                    if (ok) {
-                      wasHydratedOnBoot = true;
-                      runtimeWarm = true;
-                      runtimeRevision = Math.max(1, Number(fbSnap.revision || 1));
-                      runtimeSavedAt = fbSnap.savedAt ?? null;
-                      runtimePurgedAt = fbSnap.purgedAt ?? null;
-                    }
-                  }
-                })()
-              : Promise.resolve()),
-          ]);
-          await Promise.race([
-            hydrationWork,
-            new Promise<void>((resolve) => setTimeout(resolve, 3500)),
-          ]);
+          if (!firebaseRuntimeHydrationAttempted && isServerCold()) {
+            if (!coldHydrationPromise) {
+              coldHydrationPromise = (async () => {
+                firebaseRuntimeHydrationAttempted = true;
+                const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
+                if (hydrated) {
+                  wasHydratedOnBoot = true;
+                  runtimeWarm = true;
+                  runtimeRevision = Math.max(1, runtimeRevision);
+                  runtimeSavedAt = runtimeSavedAt || new Date().toISOString();
+                }
+              })();
+            }
+            const work = Promise.all([authHydration, coldHydrationPromise]);
+            await Promise.race([
+              work,
+              new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+            ]);
+          } else {
+            await Promise.race([
+              authHydration,
+              new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+            ]);
+          }
         }
       }
     } catch (err) {
@@ -1100,7 +1119,20 @@ export function createApp(
   };
   app.locals.emitServerEvent = emitServerEvent;
 
-  app.get('/api/events/stream', requireAuth, (req: AuthedRequest, res) => {
+  app.get(
+    '/api/events/stream',
+    (req, res, next) => {
+      if (req.query && req.query.token !== undefined) {
+        return apiError(
+          res,
+          'Query-string session tokens are disabled for security. Send Authorization Bearer header or HTTP-only session cookie.',
+          400
+        );
+      }
+      return next();
+    },
+    requireAuth,
+    (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1279,6 +1311,11 @@ export function createApp(
   // ==========================================================================
   // USER MANAGEMENT ROUTES
   // ==========================================================================
+  const canActorInspectPermissions = (actor: ServerUser, target: ServerUser): boolean =>
+    actor.userId === target.userId ||
+    store.isMasterAdminUser(actor) ||
+    store.hasPermission(actor, 'permissions', 'VIEW');
+
   app.get(
     '/api/users',
     requireAuth,
@@ -1292,7 +1329,7 @@ export function createApp(
       );
       return apiSuccess(
         res,
-        visible.map((u) => store.sanitizePublicUser(u, actor.role))
+        visible.map((u) => store.sanitizePublicUser(u, canActorInspectPermissions(actor, u)))
       );
     }
   );
@@ -1349,7 +1386,7 @@ export function createApp(
         return apiError(res, 'Invalid target role.', 422);
       }
 
-      // Role creation permission matrix (Master Admin exclusive for ADMIN accounts)
+      // Role creation permission matrix (Master Admin exclusive for ADMIN; MANAGER/AUDITOR require Master Admin or users.MANAGE)
       if (store.isMasterAdminUser(actor)) {
         // MASTER_ADMIN can create ADMIN, MANAGER, STAFF, EMPLOYEE, AUDITOR, CUSTOMER
       } else if (actor.role === 'ADMIN') {
@@ -1363,6 +1400,9 @@ export function createApp(
             summary: `Secondary Admin ${actor.userId} blocked from creating ADMIN account.`,
           });
           return apiError(res, 'Only Master Admin can create ADMIN accounts.', 403);
+        }
+        if (['MANAGER', 'AUDITOR'].includes(targetRole) && !store.hasPermission(actor, 'users', 'MANAGE')) {
+          return apiError(res, `Explicit users.MANAGE permission required to create ${targetRole} accounts.`, 403);
         }
       } else if (actor.role === 'MANAGER') {
         if (!['STAFF', 'EMPLOYEE'].includes(targetRole)) {
@@ -1602,7 +1642,10 @@ export function createApp(
 
       return apiSuccess(
         res,
-        { user: store.sanitizePublicUser(newUser, actor.role), requiresApproval: false },
+        {
+          user: store.sanitizePublicUser(newUser, canActorInspectPermissions(actor, newUser)),
+          requiresApproval: false,
+        },
         `User ${newUser.userId} created.`,
         201
       );
@@ -1626,7 +1669,7 @@ export function createApp(
     ) {
       return apiError(res, 'Forbidden: insufficient permissions to inspect Admin accounts.', 403);
     }
-    return apiSuccess(res, store.sanitizePublicUser(target, actor.role));
+    return apiSuccess(res, store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)));
   });
 
   app.put('/api/users/:id', requireAuth, (req: AuthedRequest, res) => {
@@ -1715,7 +1758,11 @@ export function createApp(
       summary: `Profile details updated for ${target.userId}.`,
     });
 
-    return apiSuccess(res, store.sanitizePublicUser(target, actor.role), 'Profile updated.');
+    return apiSuccess(
+      res,
+      store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)),
+      'Profile updated.'
+    );
   });
 
   app.post('/api/users/:id/change-password', requireAuth, async (req: AuthedRequest, res) => {
@@ -1955,7 +2002,7 @@ export function createApp(
           ...(revokeCurrentSession
             ? {}
             : { csrfToken: refreshedCsrf, accessToken: refreshedRawToken }),
-          user: store.sanitizePublicUser(target, target.role),
+          user: store.sanitizePublicUser(target, true),
         },
         revokeCurrentSession
           ? 'Password successfully changed. Please log in again with your new password.'
@@ -2116,7 +2163,7 @@ export function createApp(
           {
             updated: true,
             revokedSessions,
-            user: store.sanitizePublicUser(target, actor.role),
+            user: store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)),
           },
           `Password updated for ${target.userId}. ${revokedSessions} active session(s) revoked.`
         );
@@ -2222,7 +2269,7 @@ export function createApp(
 
       return apiSuccess(
         res,
-        store.sanitizePublicUser(target, actor.role),
+        store.sanitizePublicUser(target, canActorInspectPermissions(actor, target)),
         `Account ${target.userId} marked ${nextStatus}.`
       );
     }
@@ -2613,7 +2660,7 @@ export function createApp(
           requestId: reqRecord.requestId,
           status: reqRecord.status,
           issuedUserId,
-          user: store.sanitizePublicUser(newUser, actor.role),
+          user: store.sanitizePublicUser(newUser, canActorInspectPermissions(actor, newUser)),
         },
         `Request approved. User ID ${issuedUserId} activated.`
       );
@@ -2950,11 +2997,11 @@ export function createApp(
   app.get('/api/service-permissions/overview', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
-      actor.role !== 'STAFF' &&
       !store.isMasterAdminUser(actor) &&
-      !store.hasPermission(actor, 'permissions', 'VIEW')
+      !store.hasPermission(actor, 'permissions', 'VIEW') &&
+      !store.hasPermission(actor, 'services', 'EXECUTE')
     ) {
-      return apiError(res, 'Forbidden: permissions.VIEW permission required.', 403);
+      return apiError(res, 'Forbidden: permissions.VIEW or services.EXECUTE permission required.', 403);
     }
     store.expireStaleServicePermissions();
 
