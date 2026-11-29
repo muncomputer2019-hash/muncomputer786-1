@@ -1522,7 +1522,64 @@ export class SecurityStore {
     return `REQ-${year}-${String(num).padStart(4, '0')}`;
   }
 
+  public clearExpiredLock(user: ServerUser, now = Date.now()): boolean {
+    if (!user) return false;
+    let changed = false;
+    if (typeof user.lockedUntil === 'number' && !Number.isFinite(user.lockedUntil)) {
+      user.lockedUntil = null;
+      changed = true;
+    }
+    if (user.lockedUntil && user.lockedUntil <= now) {
+      user.lockedUntil = null;
+      user.failedLoginAttempts = 0;
+      changed = true;
+    }
+    if (!Number.isFinite(user.failedLoginAttempts) || user.failedLoginAttempts < 0) {
+      user.failedLoginAttempts = 0;
+      changed = true;
+    }
+    return changed;
+  }
+
+  public pruneExpiredSecurityState(now = Date.now()): number {
+    let pruned = 0;
+    for (const [id, ch] of this.otpChallenges.entries()) {
+      if (!ch || ch.expiresAt <= now) {
+        this.otpChallenges.delete(id);
+        pruned += 1;
+      }
+    }
+    for (const [id, ch] of this.authChallenges.entries()) {
+      if (!ch || ch.expiresAt <= now) {
+        this.authChallenges.delete(id);
+        pruned += 1;
+      }
+    }
+    for (const [id, ch] of this.captchaChallenges.entries()) {
+      if (!ch || ch.expiresAt <= now) {
+        this.captchaChallenges.delete(id);
+        pruned += 1;
+      }
+    }
+    for (const [key, until] of this.otpStep1Cooldowns.entries()) {
+      if (!Number.isFinite(until) || until <= now) {
+        this.otpStep1Cooldowns.delete(key);
+        pruned += 1;
+      }
+    }
+    for (const [key, bucket] of this.rateLimitBuckets.entries()) {
+      if (!bucket || bucket.resetAt <= now) {
+        this.rateLimitBuckets.delete(key);
+        pruned += 1;
+      }
+    }
+    return pruned;
+  }
+
   public sanitizePublicUser(user: ServerUser, viewerRole?: RoleName) {
+    const now = Date.now();
+    const hasActiveLock = Boolean(user.lockedUntil && user.lockedUntil > now);
+    const hasExpiredLock = Boolean(user.lockedUntil && user.lockedUntil <= now);
     return {
       id: user.id,
       userId: user.userId,
@@ -1558,9 +1615,9 @@ export class SecurityStore {
         typeof user.passwordChanged === 'boolean'
           ? user.passwordChanged
           : !(user.mustChangePassword || user.passwordMigrationRequired || user.isFirstLogin),
-      failedLoginAttempts: user.failedLoginAttempts,
-      isLocked: Boolean(user.lockedUntil && user.lockedUntil > Date.now()),
-      lockedUntil: user.lockedUntil ? new Date(user.lockedUntil).toISOString() : null,
+      failedLoginAttempts: hasExpiredLock ? 0 : user.failedLoginAttempts,
+      isLocked: hasActiveLock,
+      lockedUntil: hasActiveLock && user.lockedUntil ? new Date(user.lockedUntil).toISOString() : null,
       createdBy: user.createdBy,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
@@ -1657,6 +1714,7 @@ export class SecurityStore {
   }): void {
     if (!snapshot || typeof snapshot !== 'object') return;
 
+    const hydrateNow = Date.now();
     if (Array.isArray(snapshot.users) && snapshot.users.length > 0) {
       const hydratedUsers: ServerUser[] = snapshot.users
         .filter((u) => u && typeof u.userId === 'string' && typeof u.passwordHash === 'string')
@@ -1693,6 +1751,7 @@ export class SecurityStore {
               ? [...u.recoveryCodeHashes]
               : undefined,
           };
+          this.clearExpiredLock(candidate, hydrateNow);
 
           if (existing) {
             const curPwdTime = Date.parse(String(existing.passwordChangedAt || ''));
@@ -1872,6 +1931,7 @@ export class SecurityStore {
       }
     }
 
+    this.pruneExpiredSecurityState(hydrateNow);
     this.ensureCoreUsersIntegrity();
   }
 }

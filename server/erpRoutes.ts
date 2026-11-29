@@ -30,7 +30,7 @@ import {
   hmacOtp,
   sanitizeText,
 } from './crypto.js';
-import { ModuleKey, PermissionType, ServerUser } from './types.js';
+import { ModuleKey, PermissionType, SecurityLogRecord, ServerUser } from './types.js';
 import type { FinanceStore } from './finance/financeStore.js';
 import type { CscStore } from './cscStore.js';
 import { calculateDiscountedBilling, DiscountType } from '../shared/billingDiscount.js';
@@ -145,6 +145,76 @@ function round2(n: number): number {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label = 'ERP operation'): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`${label} timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function safeAsyncHandler<Req extends Request = AuthedRequest>(
+  handler: (req: Req, res: Response) => Promise<unknown>
+): (req: Req, res: Response) => void {
+  return (req: Req, res: Response) => {
+    Promise.resolve(handler(req, res)).catch((err) => {
+      console.error(`[ERP Async Route Error] ${req.method} ${req.originalUrl}`, err);
+      if (!res.headersSent) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Internal server error while processing ERP request.';
+        fail(res, msg, 500);
+      }
+    });
+  };
+}
+
+function resolveErpMutationTopics(method: string, path: string): string[] {
+  const m = method.toUpperCase();
+  if (m !== 'POST' && m !== 'PUT' && m !== 'PATCH' && m !== 'DELETE') {
+    return [];
+  }
+  const cleanPath = path.split('?')[0];
+  if (
+    cleanPath === '/customers/reserve-id' ||
+    cleanPath === '/applications/check-duplicate' ||
+    cleanPath.startsWith('/storage/')
+  ) {
+    return [];
+  }
+  if (cleanPath.startsWith('/customers')) return ['mun:customers-changed'];
+  if (cleanPath.startsWith('/service') || cleanPath.startsWith('/reference-fields')) {
+    return ['mun:services-changed'];
+  }
+  if (
+    cleanPath.startsWith('/applications') ||
+    cleanPath.startsWith('/cancellation-requests') ||
+    cleanPath.startsWith('/reassignment-requests') ||
+    cleanPath.startsWith('/follow-ups') ||
+    cleanPath.startsWith('/documents')
+  ) {
+    return ['mun:applications-changed'];
+  }
+  if (cleanPath.startsWith('/payments')) {
+    return ['mun:payments-changed', 'mun:receipts-changed', 'mun:applications-changed'];
+  }
+  if (cleanPath.startsWith('/refunds')) {
+    return ['mun:refunds-changed', 'mun:payments-changed', 'mun:applications-changed'];
+  }
+  if (cleanPath.startsWith('/expenses')) return ['mun:expenses-changed'];
+  if (cleanPath.startsWith('/income')) return ['mun:income-changed'];
+  if (cleanPath.startsWith('/feedback')) return ['mun:feedbacks-changed'];
+  if (cleanPath.startsWith('/notifications')) return ['mun:notifications-changed'];
+  return [];
+}
+
 export function registerErpRoutes(
   app: Express,
   securityStore: SecurityStore,
@@ -155,6 +225,29 @@ export function registerErpRoutes(
   cscStore?: CscStore
 ) {
   const reservedCustomerIds = new Set<string>();
+
+  app.use('/api/erp', (req: Request, res: Response, next: () => void) => {
+    const topics = resolveErpMutationTopics(req.method, req.path || '');
+    if (topics.length > 0) {
+      res.on('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          const emit = req.app?.locals?.emitServerEvent as
+            | ((topic: string, payload?: Record<string, unknown>) => void)
+            | undefined;
+          if (typeof emit === 'function') {
+            for (const topic of topics) {
+              try {
+                emit(topic, { method: req.method, path: req.path });
+              } catch {
+                // Non-blocking SSE broadcast
+              }
+            }
+          }
+        }
+      });
+    }
+    next();
+  });
   const dispatchPaymentReceivedNotifications = (params: {
     customer: ErpStore['customers'][number] | undefined;
     applicationNo: string;
@@ -472,7 +565,7 @@ export function registerErpRoutes(
     return pinCode && !base.includes(pinCode) ? `${base} - ${pinCode}` : base;
   };
 
-  app.get('/api/public/customers/verify/:customerId', async (req: Request, res: Response) => {
+  app.get('/api/public/customers/verify/:customerId', safeAsyncHandler<Request>(async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     let rawId = '';
     try {
@@ -494,11 +587,15 @@ export function registerErpRoutes(
       const fsDb = getFirebaseAdminFirestore();
       if (fsDb) {
         const safeKey = rawId.replace(/[.#$/[\]]/g, '_');
-        const [pubDoc, erpDoc, tombDoc] = await Promise.all([
-          fsDb.collection('customers').doc(safeKey).get(),
-          fsDb.collection('erp_customers').doc(safeKey).get(),
-          fsDb.collection('erp_customer_tombstones').doc(safeKey).get(),
-        ]);
+        const [pubDoc, erpDoc, tombDoc] = await withTimeout(
+          Promise.all([
+            fsDb.collection('customers').doc(safeKey).get(),
+            fsDb.collection('erp_customers').doc(safeKey).get(),
+            fsDb.collection('erp_customer_tombstones').doc(safeKey).get(),
+          ]),
+          4500,
+          'Public customer verification lookup'
+        );
         if (tombDoc.exists) {
           isTombstonedInFs = true;
         }
@@ -510,11 +607,15 @@ export function registerErpRoutes(
           candidates.push({ customerId: erpDoc.id, ...(erpDoc.data() as Record<string, unknown>) });
         }
         if (candidates.length === 0) {
-          const qSnap = await fsDb
-            .collection('customers')
-            .where('customerId', '==', rawId)
-            .limit(1)
-            .get();
+          const qSnap = await withTimeout(
+            fsDb
+              .collection('customers')
+              .where('customerId', '==', rawId)
+              .limit(1)
+              .get(),
+            4500,
+            'Public customer verification query'
+          );
           if (!qSnap.empty) {
             candidates.push({ customerId: qSnap.docs[0].id, ...(qSnap.docs[0].data() as Record<string, unknown>) });
           }
@@ -615,7 +716,7 @@ export function registerErpRoutes(
       },
       'Customer verification record fetched.'
     );
-  });
+  }));
 
   app.get('/api/erp/customers', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'VIEW');
@@ -740,7 +841,7 @@ export function registerErpRoutes(
     });
   });
 
-  app.post('/api/erp/customers/reserve-id', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/customers/reserve-id', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'ADD');
     if (!actor) return;
 
@@ -812,9 +913,9 @@ export function registerErpRoutes(
     reservedCustomerIds.add(customerId);
     const referenceNo = `MCR-${customerId.replace(/^MCC-/, '')}`;
     return ok(res, { customerId, referenceNo }, `Reserved Customer ID ${customerId}.`);
-  });
+  }));
 
-  app.post('/api/erp/customers', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/customers', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'ADD');
     if (!actor) return;
 
@@ -1069,7 +1170,7 @@ export function registerErpRoutes(
       `Customer ${customerId} registered.`,
       201
     );
-  });
+  }));
 
   app.put('/api/erp/customers/:customerId', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'EDIT');
@@ -2281,7 +2382,7 @@ export function registerErpRoutes(
   });
 
   // Bulk Customer CSV/Excel Import (Preview & Commit)
-  app.post('/api/erp/customers/bulk-import', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/customers/bulk-import', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'ADD');
     if (!actor) return;
 
@@ -2392,7 +2493,7 @@ export function registerErpRoutes(
         ? `Imported ${createdIds.length} valid customer(s).`
         : 'Bulk import validation preview ready.'
     );
-  });
+  }));
 
   // ==========================================================================
   // 2. SERVICE CATEGORIES, SUBCATEGORIES, CATALOG, DYNAMIC FORM BUILDER & SLA
@@ -2612,7 +2713,7 @@ export function registerErpRoutes(
     return `${sla.processingMode} ${dur} (${sla.dayType}, ${sla.startEvent}, hol:${sla.excludeHolidays ? 'excl' : 'incl'})`;
   };
 
-  app.post('/api/erp/services/sync-catalog', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/services/sync-catalog', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'EDIT');
     if (!actor) return;
     const restoreDeleted = Boolean(req.body?.restoreDeleted);
@@ -2621,10 +2722,16 @@ export function registerErpRoutes(
       const firestore = getFirebaseAdminFirestore();
       if (firestore) {
         try {
-          const snap = await firestore.collection('deleted_services').get();
-          const batch = firestore.batch();
-          snap.forEach((d) => batch.delete(d.ref));
-          await batch.commit();
+          const snap = await withTimeout(
+            firestore.collection('deleted_services').get(),
+            4500,
+            'Catalog deleted_services read'
+          );
+          if (!snap.empty) {
+            const batch = firestore.batch();
+            snap.forEach((d) => batch.delete(d.ref));
+            await withTimeout(batch.commit(), 4500, 'Catalog deleted_services batch delete');
+          }
         } catch (cleanupErr) {
           console.warn(
             '[Catalog Sync Warning] Failed to clear deleted_services:',
@@ -2667,7 +2774,7 @@ export function registerErpRoutes(
       },
       `Synced ${activeServices.length} services (${codeRange}) across ${erp.serviceCategories.length} categories.`
     );
-  });
+  }));
 
   app.post('/api/erp/services/cleanup-duplicates', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'EDIT');
@@ -2708,7 +2815,21 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'services', 'VIEW');
     if (!actor) return;
     const summary = sanitizeText(String(req.body?.summary || 'Service catalog audit')).slice(0, 400);
-    const eventType = sanitizeText(String(req.body?.eventType || 'CATALOG_AUDIT')).slice(0, 80);
+    const rawEventType = sanitizeText(String(req.body?.eventType || 'SERVICE_CATALOG_SYNCED')).slice(0, 80);
+    const allowedServiceEvents: ReadonlySet<SecurityLogRecord['eventType']> = new Set([
+      'SERVICE_CREATED',
+      'SERVICE_UPDATED',
+      'SERVICE_DELETED',
+      'SERVICE_CATEGORY_CHANGED',
+      'SERVICE_FORM_PUBLISHED',
+      'SERVICE_CATALOG_SYNCED',
+      'SERVICE_DUPLICATES_CLEANED',
+    ]);
+    const eventType: SecurityLogRecord['eventType'] = allowedServiceEvents.has(
+      rawEventType as SecurityLogRecord['eventType']
+    )
+      ? (rawEventType as SecurityLogRecord['eventType'])
+      : 'SERVICE_CATALOG_SYNCED';
     const logEntry = securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType,
@@ -3092,7 +3213,7 @@ export function registerErpRoutes(
     return ok(res, list);
   });
 
-  app.post('/api/erp/services', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/services', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'ADD');
     if (!actor) return;
 
@@ -3313,7 +3434,7 @@ export function registerErpRoutes(
     });
 
     return ok(res, erp.withServiceSerial(created), `Service ${created.serviceCode} created.`, 201);
-  });
+  }));
 
   app.put('/api/erp/services/:serviceId', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'EDIT');
@@ -3907,7 +4028,7 @@ export function registerErpRoutes(
     });
   });
 
-  app.post('/api/erp/applications', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/applications', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'applications', 'ADD');
     if (!actor) return;
 
@@ -4477,10 +4598,10 @@ export function registerErpRoutes(
       `Application ${applicationNo} (${mode}) created.`,
       201
     );
-  });
+  }));
 
   // Validated 12-Status Workflow Transition Engine
-  app.post('/api/erp/applications/:appNo/status', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/applications/:appNo/status', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'applications', 'EDIT');
     if (!actor) return;
 
@@ -4614,7 +4735,7 @@ export function registerErpRoutes(
       enrichApplication(application, true),
       `Application ${application.applicationNo} moved from ${prevStatus} to ${targetStatus}.`
     );
-  });
+  }));
 
   // Update Application Form Data (preserves version schema)
   app.put('/api/erp/applications/:appNo/form-data', requireAuth, (req: AuthedRequest, res) => {
@@ -5322,7 +5443,7 @@ export function registerErpRoutes(
   });
 
   // Customer Delivery & Handover Tracking (MCD-YYYY-YY-NNNNNN)
-  app.post('/api/erp/applications/:appNo/delivery', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/applications/:appNo/delivery', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'applications', 'EDIT');
     if (!actor) return;
 
@@ -5405,7 +5526,7 @@ export function registerErpRoutes(
     });
 
     return ok(res, existing, `Delivery ${existing.deliveryId} saved (${existing.status}).`, 201);
-  });
+  }));
 
   // Cancellation Request & Approval
   app.post('/api/erp/applications/:appNo/cancellation-requests', requireAuth, (req: AuthedRequest, res) => {
@@ -5437,7 +5558,7 @@ export function registerErpRoutes(
     return ok(res, reqItem, 'Cancellation request submitted for Manager/Admin review.', 201);
   });
 
-  app.post('/api/erp/cancellation-requests/:requestCode/review', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/cancellation-requests/:requestCode/review', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!securityStore.hasPermission(actor, 'applications', 'APPROVE')) {
       return fail(res, 'Forbidden: only Manager or Admin may review cancellation requests.', 403);
@@ -5481,7 +5602,7 @@ export function registerErpRoutes(
     }
 
     return ok(res, reqItem, `Cancellation request ${decision}.`);
-  });
+  }));
 
   // Archive / Soft-Delete Application
   app.post('/api/erp/applications/:appNo/archive', requireAuth, (req: AuthedRequest, res) => {
@@ -5691,7 +5812,7 @@ export function registerErpRoutes(
     });
   });
 
-  app.post('/api/erp/payments', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/payments', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'receipts', 'ADD');
     if (!actor) return;
 
@@ -5815,9 +5936,9 @@ export function registerErpRoutes(
     });
 
     return ok(res, payment, `Payment recorded (${receiptNo}).`, 201);
-  });
+  }));
 
-  app.post('/api/erp/payments/:transactionId/verify', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/payments/:transactionId/verify', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
       !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') &&
@@ -5870,9 +5991,9 @@ export function registerErpRoutes(
       });
     }
     return ok(res, payment, `Transaction ${payment.transactionId} marked ${decision}.`);
-  });
+  }));
 
-  app.put('/api/erp/payments/:transactionId', requireAuth, async (req: AuthedRequest, res) => {
+  app.put('/api/erp/payments/:transactionId', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
       !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') &&
@@ -6191,10 +6312,10 @@ export function registerErpRoutes(
       },
       `Receipt ${payment.receiptNo} updated and synced across ledger.`
     );
-  });
+  }));
 
   // Cancellation Refunds (MCRF-YYYY-YY-NNNNNN) with Double-Refund & Amount Guard
-  app.post('/api/erp/refunds', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/refunds', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const canRefund =
       securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') ||
@@ -6313,9 +6434,9 @@ export function registerErpRoutes(
         : `Refund ${refundId} submitted for Admin approval.`,
       201
     );
-  });
+  }));
 
-  app.post('/api/erp/refunds/:refundId/process', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/refunds/:refundId/process', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
       !securityStore.isMasterAdminUser(actor) &&
@@ -6365,7 +6486,7 @@ export function registerErpRoutes(
     }
 
     return ok(res, refund, `Refund ${refund.refundId} ${decision}.`);
-  });
+  }));
 
   app.post('/api/erp/expenses', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'expenses', 'ADD');
@@ -6717,7 +6838,7 @@ export function registerErpRoutes(
     return ok(res, erp.notifications);
   });
 
-  app.post('/api/erp/notifications/send', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/notifications/send', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'notifications', 'ADD');
     if (!actor) return;
 
@@ -6753,9 +6874,9 @@ export function registerErpRoutes(
     }
 
     return ok(res, dispatch, `Notification logged with status: ${dispatch.status}`, 201);
-  });
+  }));
 
-  app.patch('/api/erp/notifications/:id/read', requireAuth, async (req: AuthedRequest, res) => {
+  app.patch('/api/erp/notifications/:id/read', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'notifications', 'VIEW');
     if (!actor) return;
     const rawId = sanitizeText(String(req.params.id || '')).trim();
@@ -6778,9 +6899,9 @@ export function registerErpRoutes(
       return fail(res, 'Failed to update notification read status in Firestore.', 503);
     }
     return ok(res, { id: docId, isRead: true, readAt }, 'Notification marked as read.');
-  });
+  }));
 
-  app.post('/api/erp/notifications/mark-all-read', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/erp/notifications/mark-all-read', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'notifications', 'VIEW');
     if (!actor) return;
     const readAt = new Date().toISOString();
@@ -6799,7 +6920,7 @@ export function registerErpRoutes(
       return fail(res, 'Failed to mark notifications as read in Firestore.', 503);
     }
     return ok(res, { updatedCount: ids.length, readAt }, 'All notifications marked as read.');
-  });
+  }));
 
   app.get('/api/erp/reports/summary', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'reports', 'VIEW');

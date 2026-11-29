@@ -440,6 +440,8 @@ export function trackFirestoreSync(context: string, promise: Promise<unknown>): 
   });
 }
 
+const FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8000;
+
 export async function assertRequiredAdminFirestoreWrite(
   context: string,
   writeFn: () => Promise<unknown>
@@ -447,12 +449,30 @@ export async function assertRequiredAdminFirestoreWrite(
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return;
   }
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
   try {
-    await writeFn();
+    await Promise.race([
+      writeFn(),
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          reject(
+            new FirestorePersistenceError(
+              `Cloud Firestore ${context} timed out after ${FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS}ms.`,
+              504,
+              'FIRESTORE_TIMEOUT'
+            )
+          );
+        }, FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS);
+      }),
+    ]);
   } catch (err) {
     logSafeFirestoreSyncError(context, err);
     if (err instanceof FirestorePersistenceError) throw err;
     throw formatAdminFirestoreError(context, err);
+  } finally {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+    }
   }
 }
 

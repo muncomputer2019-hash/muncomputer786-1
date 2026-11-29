@@ -497,6 +497,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
       }
 
+      store.pruneExpiredSecurityState();
+
       // Prevent User ID enumeration while still applying timing-safe failed checks
       if (!user) {
         store.addSecurityLog({
@@ -508,6 +510,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           summary: 'Step 1 credentials failed for unknown User ID.',
         });
         return apiError(res, 'Invalid User ID or password.', 401);
+      }
+
+      if (store.clearExpiredLock(user)) {
+        persistSecurityState?.();
       }
 
       if (user.lockedUntil && user.lockedUntil > Date.now()) {
@@ -1904,327 +1910,375 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   app.post('/api/auth/reset-password', authRateLimiter, async (req, res) => {
-    const { challengeId, otp, totpCode, newPassword, confirmPassword } = req.body ?? {};
-    const cleanOtp = typeof otp === 'string' ? otp.trim() : '';
-    const cleanNewPassword = typeof newPassword === 'string' ? newPassword.trim() : '';
-    const cleanConfirmPassword = typeof confirmPassword === 'string' ? confirmPassword.trim() : '';
-    const errors: Record<string, string[]> = {};
-    if (!challengeId) errors.challengeId = ['Reset challenge is missing.'];
-    if (!cleanOtp) errors.otp = ['OTP is required.'];
-    const pwdErr = validateStrongPassword(cleanNewPassword);
-    if (pwdErr) errors.newPassword = [pwdErr];
-    if (cleanNewPassword !== cleanConfirmPassword) {
-      errors.confirmPassword = ['Passwords do not match.'];
-    }
-    if (Object.keys(errors).length > 0) {
-      return apiError(res, 'Validation failed.', 422, errors);
-    }
+    try {
+      store.pruneExpiredSecurityState();
+      const { challengeId, otp, totpCode, newPassword, confirmPassword } = req.body ?? {};
+      const cleanOtp = typeof otp === 'string' ? otp.trim() : '';
+      const cleanNewPassword = typeof newPassword === 'string' ? newPassword.trim() : '';
+      const cleanConfirmPassword = typeof confirmPassword === 'string' ? confirmPassword.trim() : '';
+      const errors: Record<string, string[]> = {};
+      if (!challengeId) errors.challengeId = ['Reset challenge is missing.'];
+      if (!cleanOtp) errors.otp = ['OTP is required.'];
+      const pwdErr = validateStrongPassword(cleanNewPassword);
+      if (pwdErr) errors.newPassword = [pwdErr];
+      if (cleanNewPassword !== cleanConfirmPassword) {
+        errors.confirmPassword = ['Passwords do not match.'];
+      }
+      if (Object.keys(errors).length > 0) {
+        return apiError(res, 'Validation failed.', 422, errors);
+      }
 
-    const rawChallengeId = String(challengeId).trim();
-    if (store.revokedTokenHashes.has(sha256(`fp-used:${rawChallengeId}`))) {
-      return apiError(res, 'Password reset OTP has already been used. Request a new OTP.', 400);
-    }
+      const rawChallengeId = String(challengeId).trim();
+      if (store.revokedTokenHashes.has(sha256(`fp-used:${rawChallengeId}`))) {
+        return apiError(res, 'Password reset OTP has already been used. Request a new OTP.', 400);
+      }
 
-    let challenge = store.otpChallenges.get(rawChallengeId);
-    let otpVerifySalt = rawChallengeId;
-    if (!challenge && rawChallengeId.startsWith('fp1.')) {
-      try {
-        const rawEnc = Buffer.from(rawChallengeId.slice(4), 'base64url').toString('utf8');
-        const parsed = JSON.parse(decryptSensitiveField(rawEnc)) as {
-          k?: string;
-          u?: string;
-          t?: string;
-          oh?: string;
-          r?: number;
-          e?: number;
-        };
-        if (parsed.k && parsed.u && parsed.t && parsed.oh && parsed.e && parsed.e > Date.now()) {
-          otpVerifySalt = parsed.k;
-          challenge = {
-            id: rawChallengeId,
-            target: parsed.t,
-            purpose: 'PASSWORD_RESET',
-            otpHash: parsed.oh,
-            attempts: 0,
-            maxAttempts: 5,
-            resendAvailableAt: parsed.r ?? Date.now(),
-            expiresAt: parsed.e,
-            verified: false,
-            userId: parsed.u,
+      let challenge = store.otpChallenges.get(rawChallengeId);
+      let otpVerifySalt = rawChallengeId;
+      if (!challenge && rawChallengeId.startsWith('fp1.')) {
+        try {
+          const rawEnc = Buffer.from(rawChallengeId.slice(4), 'base64url').toString('utf8');
+          const parsed = JSON.parse(decryptSensitiveField(rawEnc)) as {
+            k?: string;
+            u?: string;
+            t?: string;
+            oh?: string;
+            r?: number;
+            e?: number;
           };
-          store.otpChallenges.set(rawChallengeId, challenge);
+          if (parsed.k && parsed.u && parsed.t && parsed.oh && parsed.e && parsed.e > Date.now()) {
+            otpVerifySalt = parsed.k;
+            challenge = {
+              id: rawChallengeId,
+              target: parsed.t,
+              purpose: 'PASSWORD_RESET',
+              otpHash: parsed.oh,
+              attempts: 0,
+              maxAttempts: 5,
+              resendAvailableAt: parsed.r ?? Date.now(),
+              expiresAt: parsed.e,
+              verified: false,
+              userId: parsed.u,
+            };
+            store.otpChallenges.set(rawChallengeId, challenge);
+          }
+        } catch {
+          challenge = undefined;
         }
-      } catch {
-        challenge = undefined;
-      }
-    } else if (challenge && rawChallengeId.startsWith('fp1.')) {
-      try {
-        const rawEnc = Buffer.from(rawChallengeId.slice(4), 'base64url').toString('utf8');
-        const parsed = JSON.parse(decryptSensitiveField(rawEnc)) as { k?: string };
-        if (parsed.k) otpVerifySalt = parsed.k;
-      } catch {
-        // Fallback to rawChallengeId
-      }
-    }
-
-    if (
-      !challenge ||
-      challenge.purpose !== 'PASSWORD_RESET' ||
-      challenge.expiresAt <= Date.now()
-    ) {
-      return apiError(res, 'Password reset OTP expired or invalid.', 400);
-    }
-
-    if (challenge.attempts >= challenge.maxAttempts) {
-      return apiError(res, 'Maximum OTP attempts exceeded.', 429);
-    }
-    challenge.attempts += 1;
-
-    if (!verifyTimingSafeHex(hmacOtp(cleanOtp, otpVerifySalt), challenge.otpHash)) {
-      return apiError(res, 'Invalid password reset OTP.', 401);
-    }
-
-    const user = challenge.userId ? store.findUserByUserId(challenge.userId) : undefined;
-    if (!user) {
-      return apiError(res, 'User account not found.', 404);
-    }
-
-    // Require Google Authenticator TOTP or single-use recovery code whenever TOTP is enrolled
-    const cleanTotpOrRecovery = typeof totpCode === 'string' ? totpCode.trim() : '';
-    if (user.totpEnabled && user.totpSecretEncrypted) {
-      if (!cleanTotpOrRecovery) {
-        return apiError(
-          res,
-          'Enter your 6-digit Google Authenticator code or unused recovery code.',
-          422,
-          { totpCode: ['Google Authenticator code or recovery code is required.'] }
-        );
-      }
-      const secret = decryptTotpSecret(user.totpSecretEncrypted);
-      const totp = createTotpInstance(user, secret);
-      const totpDelta = /^\d{6}$/.test(cleanTotpOrRecovery)
-        ? totp.validate({ token: cleanTotpOrRecovery, window: 1 })
-        : null;
-      const totpValid = totpDelta !== null;
-      let recoveryValid = false;
-      if (!totpValid && Array.isArray(user.recoveryCodeHashes) && user.recoveryCodeHashes.length > 0) {
-        const candidateHash = hashRecoveryCode(cleanTotpOrRecovery);
-        const matchIdx = user.recoveryCodeHashes.findIndex((h) => verifyTimingSafeHex(candidateHash, h));
-        if (matchIdx >= 0) {
-          recoveryValid = true;
-          user.recoveryCodeHashes.splice(matchIdx, 1);
+      } else if (challenge && rawChallengeId.startsWith('fp1.')) {
+        try {
+          const rawEnc = Buffer.from(rawChallengeId.slice(4), 'base64url').toString('utf8');
+          const parsed = JSON.parse(decryptSensitiveField(rawEnc)) as { k?: string };
+          if (parsed.k) otpVerifySalt = parsed.k;
+        } catch {
+          // Fallback to rawChallengeId
         }
       }
-      if (!totpValid && !recoveryValid) {
-        return apiError(res, 'Invalid 6-digit Google Authenticator or recovery code.', 401);
+
+      if (
+        !challenge ||
+        challenge.purpose !== 'PASSWORD_RESET' ||
+        challenge.expiresAt <= Date.now()
+      ) {
+        return apiError(res, 'Password reset OTP expired or invalid.', 400);
       }
-      if (totpValid && totpDelta !== null) {
-        const currentStep = Math.floor(Date.now() / 30_000) + totpDelta;
-        if (typeof user.lastTotpStepUsed === 'number' && currentStep <= user.lastTotpStepUsed) {
+
+      if (challenge.attempts >= challenge.maxAttempts) {
+        return apiError(res, 'Maximum OTP attempts exceeded.', 429);
+      }
+      challenge.attempts += 1;
+
+      if (!verifyTimingSafeHex(hmacOtp(cleanOtp, otpVerifySalt), challenge.otpHash)) {
+        return apiError(res, 'Invalid password reset OTP.', 401);
+      }
+
+      const user = challenge.userId ? store.findUserByUserId(challenge.userId) : undefined;
+      if (!user) {
+        return apiError(res, 'User account not found.', 404);
+      }
+
+      // Require Google Authenticator TOTP or single-use recovery code whenever TOTP is enrolled
+      const cleanTotpOrRecovery = typeof totpCode === 'string' ? totpCode.trim() : '';
+      if (user.totpEnabled && user.totpSecretEncrypted) {
+        if (!cleanTotpOrRecovery) {
           return apiError(
             res,
-            'This Google Authenticator code has already been used. Wait for the next 30-second code.',
-            401
+            'Enter your 6-digit Google Authenticator code or unused recovery code.',
+            422,
+            { totpCode: ['Google Authenticator code or recovery code is required.'] }
           );
         }
-        user.lastTotpStepUsed = currentStep;
+        let secret = '';
+        try {
+          secret = decryptTotpSecret(user.totpSecretEncrypted);
+        } catch {
+          secret = '';
+        }
+        const totp = secret ? createTotpInstance(user, secret) : null;
+        const totpDelta =
+          totp && /^\d{6}$/.test(cleanTotpOrRecovery)
+            ? totp.validate({ token: cleanTotpOrRecovery, window: 1 })
+            : null;
+        const totpValid = totpDelta !== null;
+        let recoveryValid = false;
+        if (!totpValid && Array.isArray(user.recoveryCodeHashes) && user.recoveryCodeHashes.length > 0) {
+          const candidateHash = hashRecoveryCode(cleanTotpOrRecovery);
+          const matchIdx = user.recoveryCodeHashes.findIndex((h) => verifyTimingSafeHex(candidateHash, h));
+          if (matchIdx >= 0) {
+            recoveryValid = true;
+            user.recoveryCodeHashes.splice(matchIdx, 1);
+          }
+        }
+        if (!totpValid && !recoveryValid) {
+          return apiError(res, 'Invalid 6-digit Google Authenticator or recovery code.', 401);
+        }
+        if (totpValid && totpDelta !== null) {
+          const currentStep = Math.floor(Date.now() / 30_000) + totpDelta;
+          if (typeof user.lastTotpStepUsed === 'number' && currentStep <= user.lastTotpStepUsed) {
+            return apiError(
+              res,
+              'This Google Authenticator code has already been used. Wait for the next 30-second code.',
+              401
+            );
+          }
+          user.lastTotpStepUsed = currentStep;
+        }
       }
-    }
 
-    if (isPredictableDefaultPasswordFormat(cleanNewPassword, user.userId, user.mobile)) {
-      return apiError(
-        res,
-        'Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.',
-        422,
-        { newPassword: ['Choose a unique permanent password instead of the predictable temporary format.'] }
-      );
-    }
-    if (verifyPassword(cleanNewPassword, user.passwordHash)) {
-      return apiError(
-        res,
-        'New password must be different from your current password.',
-        422,
-        { newPassword: ['New password cannot match your current password.'] }
-      );
-    }
-    const existingHistory = phase08Store.passwordHistory.get(user.userId) ?? [];
-    if (user.passwordHash && !existingHistory.includes(user.passwordHash)) {
-      phase08Store.pushPasswordHistory(user.userId, user.passwordHash);
-    }
-    if (phase08Store.checkPasswordAgainstHistory(user.userId, cleanNewPassword)) {
-      return apiError(
-        res,
-        `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
-        422,
-        { newPassword: ['Choose a password not previously used.'] }
-      );
-    }
-
-    const nextHash = hashPassword(cleanNewPassword);
-    user.passwordHash = nextHash;
-    user.passwordAlgo = 'bcrypt-12';
-    user.mustChangePassword = false;
-    user.passwordMigrationRequired = false;
-    user.isFirstLogin = false;
-    user.passwordChanged = true;
-    phase08Store.pushPasswordHistory(user.userId, nextHash);
-    user.passwordChangedAt = new Date().toISOString();
-    user.updatedAt = user.passwordChangedAt;
-    user.failedLoginAttempts = 0;
-    user.lockedUntil = null;
-    store.otpChallenges.delete(challenge.id);
-    store.revokedTokenHashes.add(sha256(`fp-used:${challenge.id}`));
-    store.otpStep1Cooldowns.delete(user.userId);
-
-    for (const [tokenHashKey, session] of store.sessions.entries()) {
-      if (session.userId === user.userId && session.status === 'ACTIVE') {
-        session.status = 'REVOKED';
-        store.revokedTokenHashes.add(tokenHashKey);
-        if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+      if (isPredictableDefaultPasswordFormat(cleanNewPassword, user.userId, user.mobile)) {
+        return apiError(
+          res,
+          'Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.',
+          422,
+          { newPassword: ['Choose a unique permanent password instead of the predictable temporary format.'] }
+        );
       }
-    }
-    store.saveSnapshot();
+      if (verifyPassword(cleanNewPassword, user.passwordHash)) {
+        return apiError(
+          res,
+          'New password must be different from your current password.',
+          422,
+          { newPassword: ['New password cannot match your current password.'] }
+        );
+      }
+      const existingHistory = phase08Store.passwordHistory.get(user.userId) ?? [];
+      if (user.passwordHash && !existingHistory.includes(user.passwordHash)) {
+        phase08Store.pushPasswordHistory(user.userId, user.passwordHash);
+      }
+      if (phase08Store.checkPasswordAgainstHistory(user.userId, cleanNewPassword)) {
+        return apiError(
+          res,
+          `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
+          422,
+          { newPassword: ['Choose a password not previously used.'] }
+        );
+      }
 
-    store.addSecurityLog({
-      actorUserId: user.userId,
-      eventType: 'PASSWORD_RESET',
-      result: 'SUCCESS',
-      ipAddress: getClientIp(req),
-      deviceInfo: getDeviceInfo(req),
-      summary: 'Password reset completed via Fast2SMS OTP; prior sessions invalidated.',
-    });
-    store.addPhase02Notification({
-      triggerType: 'PASSWORD_CHANGED',
-      recipientUserId: user.userId,
-      title: 'Password Reset Completed',
-      message: 'Your MUN COMPUTER password was reset with bcrypt-12 hashing and previous sessions were revoked.',
-      severity: 'INFO',
-    });
-    phase08Store.recordBeforeAfterAudit({
-      userId: user.userId,
-      userRole: user.role,
-      actionType: 'RESET_PASSWORD',
-      module: 'users',
-      recordId: user.userId,
-      beforeValues: null,
-      afterValues: { passwordChangedAt: user.passwordChangedAt },
-      ipAddress: getClientIp(req),
-      deviceInfo: getDeviceInfo(req),
-      actionResult: 'SUCCESS',
-    });
-    persistSecurityState?.();
-    persistRuntimeState?.();
-    await Promise.race([
-      Promise.allSettled([syncUserRecordToFirebase(user)]),
-      new Promise((resolve) => setTimeout(resolve, 4500)),
-    ]);
-    void sendFast2SmsTemplateMessage({
-      mobile: user.mobile,
-      purpose: 'PASSWORD_CHANGED',
-      variables: [user.userId],
-      fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
-      runtimeConfig: phase03Store.getSmsGatewayConfig(),
-    }).catch((err) => {
-      console.warn(
-        '[Auth Password Change SMS Warning]',
-        err instanceof Error ? err.message : String(err)
+      const nextHash = hashPassword(cleanNewPassword);
+      user.passwordHash = nextHash;
+      user.passwordAlgo = 'bcrypt-12';
+      user.mustChangePassword = false;
+      user.passwordMigrationRequired = false;
+      user.isFirstLogin = false;
+      user.passwordChanged = true;
+      phase08Store.pushPasswordHistory(user.userId, nextHash);
+      user.passwordChangedAt = new Date().toISOString();
+      user.updatedAt = user.passwordChangedAt;
+      user.failedLoginAttempts = 0;
+      user.lockedUntil = null;
+      store.otpChallenges.delete(challenge.id);
+      store.revokedTokenHashes.add(sha256(`fp-used:${challenge.id}`));
+      store.otpStep1Cooldowns.delete(user.userId);
+
+      for (const [tokenHashKey, session] of store.sessions.entries()) {
+        if (session.userId === user.userId && session.status === 'ACTIVE') {
+          session.status = 'REVOKED';
+          store.revokedTokenHashes.add(tokenHashKey);
+          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
+          trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+        }
+      }
+      store.saveSnapshot();
+
+      store.addSecurityLog({
+        actorUserId: user.userId,
+        eventType: 'PASSWORD_RESET',
+        result: 'SUCCESS',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: 'Password reset completed via Fast2SMS OTP; prior sessions invalidated.',
+      });
+      store.addPhase02Notification({
+        triggerType: 'PASSWORD_CHANGED',
+        recipientUserId: user.userId,
+        title: 'Password Reset Completed',
+        message: 'Your MUN COMPUTER password was reset with bcrypt-12 hashing and previous sessions were revoked.',
+        severity: 'INFO',
+      });
+      phase08Store.recordBeforeAfterAudit({
+        userId: user.userId,
+        userRole: user.role,
+        actionType: 'RESET_PASSWORD',
+        module: 'users',
+        recordId: user.userId,
+        beforeValues: null,
+        afterValues: { passwordChangedAt: user.passwordChangedAt },
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        actionResult: 'SUCCESS',
+      });
+      persistSecurityState?.();
+      persistRuntimeState?.();
+      await Promise.race([
+        Promise.allSettled([syncUserRecordToFirebase(user)]),
+        new Promise((resolve) => setTimeout(resolve, 4500)),
+      ]);
+      void sendFast2SmsTemplateMessage({
+        mobile: user.mobile,
+        purpose: 'PASSWORD_CHANGED',
+        variables: [user.userId],
+        fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
+        runtimeConfig: phase03Store.getSmsGatewayConfig(),
+      }).catch((err) => {
+        console.warn(
+          '[Auth Password Change SMS Warning]',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+
+      return apiSuccess(res, { reset: true }, 'Password has been reset. Please sign in.');
+    } catch (err) {
+      return respondWithAuthServerError(
+        req,
+        res,
+        'Auth Reset Password Error',
+        'Server error during password reset. Please retry',
+        err
       );
-    });
-
-    return apiSuccess(res, { reset: true }, 'Password has been reset. Please sign in.');
+    }
   });
 
   app.post('/api/auth/sync-firebase-password-reset', authRateLimiter, async (req, res) => {
-    const { firebaseIdToken, newPassword } = req.body ?? {};
-    const cleanToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
-    const cleanNew = typeof newPassword === 'string' ? newPassword.trim() : '';
-    if (!cleanToken || !cleanNew) {
-      return apiError(res, 'Verified Firebase token and new password are required.', 422);
-    }
-    const pwdErr = validateStrongPassword(cleanNew);
-    if (pwdErr) {
-      return apiError(res, pwdErr, 422);
-    }
-    if (isPredictableDefaultPasswordFormat(cleanNew)) {
-      return apiError(
+    try {
+      const { firebaseIdToken, newPassword } = req.body ?? {};
+      const cleanToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
+      const cleanNew = typeof newPassword === 'string' ? newPassword.trim() : '';
+      if (!cleanToken || !cleanNew) {
+        return apiError(res, 'Verified Firebase token and new password are required.', 422);
+      }
+      const pwdErr = validateStrongPassword(cleanNew);
+      if (pwdErr) {
+        return apiError(res, pwdErr, 422);
+      }
+      if (isPredictableDefaultPasswordFormat(cleanNew)) {
+        return apiError(
+          res,
+          'Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.',
+          422
+        );
+      }
+      const decoded = await verifyFbToken(cleanToken);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!decoded || typeof decoded.authTime !== 'number' || nowSec - decoded.authTime > 600) {
+        return apiError(res, 'Verified recent Firebase authentication token is required.', 401);
+      }
+
+      const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
+      const resetEmailLower = (decoded.email || '').trim().toLowerCase();
+      const user =
+        (resetEmailLower === CORE_MANAGER_EMAIL && decoded.emailVerified
+          ? store.findUserByUserId('MC2627110002')
+          : undefined) ||
+        (resetEmailLower === CORE_ADMIN_EMAIL && decoded.emailVerified
+          ? store.findUserByUserId('MC2627110001')
+          : undefined) ||
+        store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) ||
+        (resetEmailLower ? store.findUserByIdentifier(resetEmailLower) : undefined) ||
+        (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : undefined);
+
+      if (!user) {
+        return apiSuccess(res, { synced: false }, 'Firebase password reset recorded.');
+      }
+
+      const nextHash = hashPassword(cleanNew);
+      const nowIso = new Date().toISOString();
+      user.passwordHash = nextHash;
+      user.passwordAlgo = 'bcrypt-12';
+      user.firebaseUid = decoded.uid;
+      if (decoded.email && (!user.email || user.email.endsWith('.local'))) {
+        user.email = decoded.email;
+        user.emailVerified = decoded.emailVerified;
+      }
+      user.mustChangePassword = false;
+      user.passwordMigrationRequired = false;
+      user.isFirstLogin = false;
+      user.passwordChanged = true;
+      user.failedLoginAttempts = 0;
+      user.lockedUntil = null;
+      user.passwordChangedAt = nowIso;
+      user.updatedAt = nowIso;
+      phase08Store.pushPasswordHistory(user.userId, nextHash);
+      store.otpStep1Cooldowns.delete(user.userId);
+
+      for (const [tokenHashKey, session] of store.sessions.entries()) {
+        if (session.userId === user.userId && session.status === 'ACTIVE') {
+          session.status = 'REVOKED';
+          store.revokedTokenHashes.add(tokenHashKey);
+          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
+          trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+        }
+      }
+
+      store.addSecurityLog({
+        actorUserId: user.userId,
+        eventType: 'PASSWORD_RESET',
+        result: 'SUCCESS',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: 'Password reset via Firebase email link synced permanently.',
+      });
+      store.addPhase02Notification({
+        triggerType: 'PASSWORD_CHANGED',
+        recipientUserId: user.userId,
+        title: 'Password Reset Completed',
+        message: 'Your MUN COMPUTER password was reset via Firebase link and previous sessions were revoked.',
+        severity: 'INFO',
+      });
+      persistSecurityState?.();
+      persistRuntimeState?.();
+      await Promise.race([
+        Promise.allSettled([syncUserRecordToFirebase(user)]),
+        new Promise((resolve) => setTimeout(resolve, 4500)),
+      ]);
+      if (user.mobile) {
+        void sendFast2SmsTemplateMessage({
+          mobile: user.mobile,
+          purpose: 'PASSWORD_CHANGED',
+          variables: [user.userId],
+          fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
+          runtimeConfig: phase03Store.getSmsGatewayConfig(),
+        }).catch((err) => {
+          console.warn(
+            '[Auth Firebase Password Change SMS Warning]',
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+      }
+
+      return apiSuccess(
         res,
-        'Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.',
-        422
+        { synced: true, userId: user.userId, fullName: user.fullName, role: user.role },
+        'Password reset synchronized.'
+      );
+    } catch (err) {
+      return respondWithAuthServerError(
+        req,
+        res,
+        'Auth Firebase Password Sync Error',
+        'Server error while syncing password reset. Please retry',
+        err
       );
     }
-    const decoded = await verifyFbToken(cleanToken);
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (!decoded || typeof decoded.authTime !== 'number' || nowSec - decoded.authTime > 600) {
-      return apiError(res, 'Verified recent Firebase authentication token is required.', 401);
-    }
-
-    const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
-    const resetEmailLower = (decoded.email || '').trim().toLowerCase();
-    const user =
-      (resetEmailLower === CORE_MANAGER_EMAIL && decoded.emailVerified
-        ? store.findUserByUserId('MC2627110002')
-        : undefined) ||
-      (resetEmailLower === CORE_ADMIN_EMAIL && decoded.emailVerified
-        ? store.findUserByUserId('MC2627110001')
-        : undefined) ||
-      store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) ||
-      (resetEmailLower ? store.findUserByIdentifier(resetEmailLower) : undefined) ||
-      (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : undefined);
-
-    if (!user) {
-      return apiSuccess(res, { synced: false }, 'Firebase password reset recorded.');
-    }
-
-    const nextHash = hashPassword(cleanNew);
-    const nowIso = new Date().toISOString();
-    user.passwordHash = nextHash;
-    user.passwordAlgo = 'bcrypt-12';
-    user.firebaseUid = decoded.uid;
-    if (decoded.email && (!user.email || user.email.endsWith('.local'))) {
-      user.email = decoded.email;
-      user.emailVerified = decoded.emailVerified;
-    }
-    user.mustChangePassword = false;
-    user.passwordMigrationRequired = false;
-    user.isFirstLogin = false;
-    user.passwordChanged = true;
-    user.failedLoginAttempts = 0;
-    user.lockedUntil = null;
-    user.passwordChangedAt = nowIso;
-    user.updatedAt = nowIso;
-    phase08Store.pushPasswordHistory(user.userId, nextHash);
-    store.otpStep1Cooldowns.delete(user.userId);
-
-    for (const [tokenHashKey, session] of store.sessions.entries()) {
-      if (session.userId === user.userId && session.status === 'ACTIVE') {
-        session.status = 'REVOKED';
-        store.revokedTokenHashes.add(tokenHashKey);
-        if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
-      }
-    }
-
-    store.addSecurityLog({
-      actorUserId: user.userId,
-      eventType: 'PASSWORD_RESET',
-      result: 'SUCCESS',
-      ipAddress: getClientIp(req),
-      deviceInfo: getDeviceInfo(req),
-      summary: 'Password reset via Firebase email link synced permanently.',
-    });
-    persistSecurityState?.();
-    persistRuntimeState?.();
-    await Promise.race([
-      Promise.allSettled([syncUserRecordToFirebase(user)]),
-      new Promise((resolve) => setTimeout(resolve, 4500)),
-    ]);
-
-    return apiSuccess(
-      res,
-      { synced: true, userId: user.userId, fullName: user.fullName, role: user.role },
-      'Password reset synchronized.'
-    );
   });
 
   // =========================================================================

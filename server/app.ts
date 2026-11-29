@@ -1719,11 +1719,12 @@ export function createApp(
   });
 
   app.post('/api/users/:id/change-password', requireAuth, async (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    const target = store.findUserByUserId(req.params.id);
-    if (!target || target.userId !== actor.userId) {
-      return apiError(res, 'You may only change your own password here.', 403);
-    }
+    try {
+      const actor = req.authUser!;
+      const target = store.findUserByUserId(req.params.id);
+      if (!target || target.userId !== actor.userId) {
+        return apiError(res, 'You may only change your own password here.', 403);
+      }
 
     const {
       currentPassword,
@@ -1946,20 +1947,26 @@ export function createApp(
       console.warn('[Fast2SMS Warning] password change SMS:', err instanceof Error ? err.message : 'SMS dispatch failed');
     });
 
-    return apiSuccess(
-      res,
-      {
-        changed: true,
-        requiresRelogin: revokeCurrentSession,
-        ...(revokeCurrentSession
-          ? {}
-          : { csrfToken: refreshedCsrf, accessToken: refreshedRawToken }),
-        user: store.sanitizePublicUser(target, target.role),
-      },
-      revokeCurrentSession
-        ? 'Password successfully changed. Please log in again with your new password.'
-        : 'Password changed successfully.'
-    );
+      return apiSuccess(
+        res,
+        {
+          changed: true,
+          requiresRelogin: revokeCurrentSession,
+          ...(revokeCurrentSession
+            ? {}
+            : { csrfToken: refreshedCsrf, accessToken: refreshedRawToken }),
+          user: store.sanitizePublicUser(target, target.role),
+        },
+        revokeCurrentSession
+          ? 'Password successfully changed. Please log in again with your new password.'
+          : 'Password changed successfully.'
+      );
+    } catch (err) {
+      console.error('[Users Change Password Error]', err);
+      if (!res.headersSent) {
+        return apiError(res, 'Server error while changing password. Please retry.', 500);
+      }
+    }
   });
 
   app.post(
@@ -1967,7 +1974,8 @@ export function createApp(
     requireAuth,
     requirePermission('users', 'EDIT'),
     async (req: AuthedRequest, res) => {
-      const actor = req.authUser!;
+      try {
+        const actor = req.authUser!;
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
         return apiError(res, 'Forbidden: users.MANAGE or Master Admin authority required to set another user password.', 403);
       }
@@ -2103,15 +2111,21 @@ export function createApp(
         new Promise((resolve) => setTimeout(resolve, 4500)),
       ]);
 
-      return apiSuccess(
-        res,
-        {
-          updated: true,
-          revokedSessions,
-          user: store.sanitizePublicUser(target, actor.role),
-        },
-        `Password updated for ${target.userId}. ${revokedSessions} active session(s) revoked.`
-      );
+        return apiSuccess(
+          res,
+          {
+            updated: true,
+            revokedSessions,
+            user: store.sanitizePublicUser(target, actor.role),
+          },
+          `Password updated for ${target.userId}. ${revokedSessions} active session(s) revoked.`
+        );
+      } catch (err) {
+        console.error('[Admin Set Password Error]', err);
+        if (!res.headersSent) {
+          return apiError(res, 'Server error while setting user password. Please retry.', 500);
+        }
+      }
     }
   );
 

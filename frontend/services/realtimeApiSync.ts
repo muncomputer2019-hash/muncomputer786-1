@@ -58,8 +58,119 @@ export function emitApiSyncTopic(topicOrTopics: string | string[], detail?: unkn
   }
 }
 
+interface SseSubscriber {
+  topics: string[];
+  handler: () => void;
+}
+
+const sseSubscribers = new Set<SseSubscriber>();
 let sharedEventSource: EventSource | null = null;
-let sharedEventSourceRefCount = 0;
+let sharedEventSourceToken: string | null = null;
+let sseReconnectTimer: number | null = null;
+let sseConsecutiveErrors = 0;
+let sseReconnectAttempts = 0;
+let authExpiredListenerBound = false;
+
+const SSE_MAX_RECONNECT_ATTEMPTS = 5;
+
+function closeSharedEventSource(): void {
+  if (sseReconnectTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  if (sharedEventSource) {
+    try {
+      sharedEventSource.close();
+    } catch {
+      // Ignore close error
+    }
+    sharedEventSource = null;
+  }
+  sharedEventSourceToken = null;
+}
+
+function bindSubscriberToSource(source: EventSource, sub: SseSubscriber): void {
+  for (const topic of sub.topics) {
+    source.addEventListener(topic, sub.handler);
+  }
+  source.addEventListener('runtime_updated', sub.handler);
+}
+
+function unbindSubscriberFromSource(source: EventSource, sub: SseSubscriber): void {
+  for (const topic of sub.topics) {
+    source.removeEventListener(topic, sub.handler);
+  }
+  source.removeEventListener('runtime_updated', sub.handler);
+}
+
+function ensureSharedEventSource(): void {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+  if (!authExpiredListenerBound) {
+    authExpiredListenerBound = true;
+    window.addEventListener('mun:auth-expired', () => {
+      sseConsecutiveErrors = 0;
+      sseReconnectAttempts = 0;
+      closeSharedEventSource();
+    });
+  }
+  if (sseSubscribers.size === 0) {
+    closeSharedEventSource();
+    return;
+  }
+  const token = getAuthToken();
+  if (!token) {
+    closeSharedEventSource();
+    return;
+  }
+  if (
+    sharedEventSource &&
+    sharedEventSource.readyState !== EventSource.CLOSED &&
+    sharedEventSourceToken === token
+  ) {
+    return;
+  }
+
+  closeSharedEventSource();
+  try {
+    const url = `/api/events/stream?token=${encodeURIComponent(token)}`;
+    const source = new EventSource(url, { withCredentials: true });
+    sharedEventSource = source;
+    sharedEventSourceToken = token;
+
+    source.addEventListener('open', () => {
+      sseConsecutiveErrors = 0;
+      sseReconnectAttempts = 0;
+    });
+
+    source.addEventListener('error', () => {
+      sseConsecutiveErrors += 1;
+      if (sharedEventSource !== source) return;
+      if (source.readyState === EventSource.CLOSED || sseConsecutiveErrors >= 3) {
+        closeSharedEventSource();
+        if (
+          sseSubscribers.size > 0 &&
+          hasActiveApiSession() &&
+          sseReconnectAttempts < SSE_MAX_RECONNECT_ATTEMPTS
+        ) {
+          const delayMs = Math.min(60_000, 3_000 * 2 ** Math.min(sseReconnectAttempts, 4));
+          sseReconnectAttempts += 1;
+          sseReconnectTimer = window.setTimeout(() => {
+            sseReconnectTimer = null;
+            sseConsecutiveErrors = 0;
+            ensureSharedEventSource();
+          }, delayMs);
+        }
+      }
+    });
+
+    for (const sub of sseSubscribers) {
+      bindSubscriberToSource(source, sub);
+    }
+  } catch {
+    sharedEventSource = null;
+    sharedEventSourceToken = null;
+  }
+}
 
 function retainSseConnection(
   topics: string[],
@@ -68,42 +179,30 @@ function retainSseConnection(
   if (typeof window === 'undefined' || typeof EventSource === 'undefined' || !getAuthToken()) {
     return () => {};
   }
-  sharedEventSourceRefCount += 1;
-  if (!sharedEventSource) {
-    try {
-      const token = getAuthToken();
-      const url = token
-        ? `/api/events/stream?token=${encodeURIComponent(token)}`
-        : '/api/events/stream';
-      sharedEventSource = new EventSource(url, { withCredentials: true });
-    } catch {
-      sharedEventSource = null;
-    }
-  }
-  const source = sharedEventSource;
-  const handler = () => onSignal();
-  if (source) {
-    for (const topic of topics) {
-      source.addEventListener(topic, handler);
-    }
-    source.addEventListener('runtime_updated', handler);
+  const sub: SseSubscriber = {
+    topics: [...topics],
+    handler: () => onSignal(),
+  };
+  sseSubscribers.add(sub);
+  if (
+    sharedEventSource &&
+    sharedEventSource.readyState !== EventSource.CLOSED &&
+    sharedEventSourceToken === getAuthToken()
+  ) {
+    bindSubscriberToSource(sharedEventSource, sub);
+  } else {
+    ensureSharedEventSource();
   }
 
   return () => {
-    if (source) {
-      for (const topic of topics) {
-        source.removeEventListener(topic, handler);
-      }
-      source.removeEventListener('runtime_updated', handler);
+    sseSubscribers.delete(sub);
+    if (sharedEventSource) {
+      unbindSubscriberFromSource(sharedEventSource, sub);
     }
-    sharedEventSourceRefCount = Math.max(0, sharedEventSourceRefCount - 1);
-    if (sharedEventSourceRefCount === 0 && sharedEventSource) {
-      try {
-        sharedEventSource.close();
-      } catch {
-        // Ignore close error
-      }
-      sharedEventSource = null;
+    if (sseSubscribers.size === 0) {
+      sseConsecutiveErrors = 0;
+      sseReconnectAttempts = 0;
+      closeSharedEventSource();
     }
   };
 }
@@ -111,6 +210,7 @@ function retainSseConnection(
 export interface SubscribeApiResourceOptions {
   pollIntervalMs?: number;
   immediate?: boolean;
+  fetchTimeoutMs?: number;
 }
 
 /**
@@ -131,9 +231,19 @@ export function subscribeApiResource<T>(
 
   const topics = Array.isArray(topicOrTopics) ? topicOrTopics : [topicOrTopics];
   const pollMs = Math.max(5_000, options?.pollIntervalMs ?? 15_000);
+  const fetchTimeoutMs = Math.max(3_000, options?.fetchTimeoutMs ?? 20_000);
   let active = true;
   let inFlight = false;
   let pendingRefetch = false;
+  let consecutiveErrors = 0;
+  let retryTimer: number | null = null;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
 
   const runFetch = async () => {
     if (!active || !hasActiveApiSession()) return;
@@ -141,21 +251,45 @@ export function subscribeApiResource<T>(
       pendingRefetch = true;
       return;
     }
+    clearRetryTimer();
     inFlight = true;
+    let succeeded = false;
+    let timeoutId: number | null = null;
     try {
-      const result = await fetcher();
+      const result = await Promise.race([
+        fetcher(),
+        new Promise<never>((_, reject) => {
+          timeoutId = window.setTimeout(() => {
+            reject(new Error(`Sync request timed out after ${fetchTimeoutMs}ms.`));
+          }, fetchTimeoutMs);
+        }),
+      ]);
+      succeeded = true;
+      consecutiveErrors = 0;
       if (active) {
         onData(result);
       }
     } catch (err) {
+      consecutiveErrors += 1;
       if (active && onError) {
         onError(err);
       }
     } finally {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
       inFlight = false;
       if (active && pendingRefetch) {
         pendingRefetch = false;
-        void runFetch();
+        if (succeeded) {
+          void runFetch();
+        } else {
+          const backoffMs = Math.min(pollMs, 2_000 * 2 ** Math.min(consecutiveErrors - 1, 3));
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null;
+            void runFetch();
+          }, backoffMs);
+        }
       }
     }
   };
@@ -164,13 +298,35 @@ export function subscribeApiResource<T>(
     void runFetch();
   };
 
+  const handleReconnect = () => {
+    consecutiveErrors = 0;
+    clearRetryTimer();
+    ensureSharedEventSource();
+    void runFetch();
+  };
+
+  const handlePollTick = () => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    void runFetch();
+  };
+
+  const handleVisibilityChange = () => {
+    if (typeof document !== 'undefined' && !document.hidden && active && hasActiveApiSession()) {
+      ensureSharedEventSource();
+      void runFetch();
+    }
+  };
+
   for (const topic of topics) {
     window.addEventListener(topic, handleEvent);
   }
-  window.addEventListener('mun:cloud-reconnected', handleEvent);
+  window.addEventListener('mun:cloud-reconnected', handleReconnect);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
 
   const releaseSse = retainSseConnection(topics, handleEvent);
-  const timer = window.setInterval(handleEvent, pollMs);
+  const timer = window.setInterval(handlePollTick, pollMs);
 
   if (options?.immediate !== false) {
     void runFetch();
@@ -178,11 +334,15 @@ export function subscribeApiResource<T>(
 
   return () => {
     active = false;
+    clearRetryTimer();
     window.clearInterval(timer);
     releaseSse();
     for (const topic of topics) {
       window.removeEventListener(topic, handleEvent);
     }
-    window.removeEventListener('mun:cloud-reconnected', handleEvent);
+    window.removeEventListener('mun:cloud-reconnected', handleReconnect);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
   };
 }

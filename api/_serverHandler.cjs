@@ -37968,16 +37968,35 @@ function trackFirestoreSync(context, promise) {
     logSafeFirestoreSyncError(context, err);
   });
 }
+var FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8e3;
 async function assertRequiredAdminFirestoreWrite(context, writeFn) {
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return;
   }
+  let timeoutId;
   try {
-    await writeFn();
+    await Promise.race([
+      writeFn(),
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(() => {
+          reject(
+            new FirestorePersistenceError(
+              `Cloud Firestore ${context} timed out after ${FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS}ms.`,
+              504,
+              "FIRESTORE_TIMEOUT"
+            )
+          );
+        }, FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS);
+      })
+    ]);
   } catch (err) {
     logSafeFirestoreSyncError(context, err);
     if (err instanceof FirestorePersistenceError) throw err;
     throw formatAdminFirestoreError(context, err);
+  } finally {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+    }
   }
 }
 async function requireAdminFirestore(area = "operation") {
@@ -38319,13 +38338,13 @@ async function hydrateAuthStateFromFirebase(target) {
   if (!enabled || !firestore) return;
   hydrationPromise = (async () => {
     try {
-      const withTimeout2 = (p, label) => Promise.race([
+      const withTimeout3 = (p, label) => Promise.race([
         p,
         new Promise(
           (_, reject) => setTimeout(() => reject(new Error(`Firestore ${label} read timed out`)), 4500)
         )
       ]);
-      const [uSnap, sSnap, cSnap] = await withTimeout2(
+      const [uSnap, sSnap, cSnap] = await withTimeout3(
         Promise.all([
           firestore.collection("auth_users").get(),
           firestore.collection("auth_sessions").where("status", "==", "ACTIVE").get(),
@@ -39369,7 +39388,7 @@ var ROLE_PERMISSION_MATRIX = {
     products: ["VIEW", "ADD", "EDIT"],
     inventory: ["VIEW", "ADD", "EDIT"],
     documents: ["VIEW", "ADD", "PRINT", "APPROVE", "REJECT"],
-    notifications: ["VIEW"],
+    notifications: ["VIEW", "ADD"],
     reports: ["VIEW", "PRINT", "EXPORT"],
     users: ["VIEW", "ADD", "EDIT"],
     // Staff-only in assigned department (enforced in controller)
@@ -39395,12 +39414,12 @@ var ROLE_PERMISSION_MATRIX = {
     invoices: ["VIEW", "PRINT"],
     expenses: [],
     daily_cash: ["VIEW", "ADD"],
-    finance_engine: ["VIEW"],
+    finance_engine: [],
     employees: [],
     products: ["VIEW"],
     inventory: ["VIEW"],
     documents: ["VIEW", "ADD"],
-    notifications: ["VIEW"],
+    notifications: ["VIEW", "ADD"],
     reports: [],
     users: [],
     roles: [],
@@ -39953,7 +39972,7 @@ var SecurityStore = class {
   }
   hasPermission(user, moduleKey, permission) {
     if (user.status !== "ACTIVE") return false;
-    if (user.role === "ADMIN") {
+    if (this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -39961,7 +39980,7 @@ var SecurityStore = class {
   }
   hasReportPermission(user, permissionKey) {
     if (user.status !== "ACTIVE") return false;
-    if (user.role === "ADMIN") {
+    if (this.isMasterAdminUser(user)) {
       return true;
     }
     const effective = this.getEffectivePermissions(user);
@@ -40047,8 +40066,8 @@ var SecurityStore = class {
     return cascadedCount;
   }
   assignServiceToManager(params) {
-    if (params.actor.role !== "ADMIN") {
-      throw new Error("Only Admin can assign services to Managers.");
+    if (!this.isMasterAdminUser(params.actor)) {
+      throw new Error("Only Master Admin can assign services to Managers.");
     }
     const mgr = this.findUserByUserId(params.managerUserId);
     if (!mgr || mgr.role !== "MANAGER") {
@@ -40125,8 +40144,8 @@ var SecurityStore = class {
     return assignment;
   }
   updateManagerServiceAssignmentStatus(params) {
-    if (params.actor.role !== "ADMIN") {
-      throw new Error("Only Admin can modify Manager service assignments.");
+    if (!this.isMasterAdminUser(params.actor)) {
+      throw new Error("Only Master Admin can modify Manager service assignments.");
     }
     const msa = this.managerServiceAssignments.find(
       (a) => a.assignmentCode === params.assignmentCode
@@ -40160,8 +40179,8 @@ var SecurityStore = class {
     return { assignment: msa, cascadedStaffCount };
   }
   submitStaffServiceRequest(params) {
-    if (params.actor.role !== "MANAGER") {
-      throw new Error("Only a Manager can submit Staff service permission requests.");
+    if (params.actor.role !== "MANAGER" || !this.hasPermission(params.actor, "permissions", "ASSIGN")) {
+      throw new Error("Only an authorized Manager can submit Staff service permission requests.");
     }
     this.expireStaleServicePermissions();
     const staff = this.findUserByUserId(params.staffUserId);
@@ -40221,8 +40240,8 @@ var SecurityStore = class {
     return request;
   }
   decideStaffServiceRequest(params) {
-    if (params.actor.role !== "ADMIN") {
-      throw new Error("Only Admin can approve or reject Staff service permission requests.");
+    if (!this.isMasterAdminUser(params.actor)) {
+      throw new Error("Only Master Admin can approve or reject Staff service permission requests.");
     }
     const reqRecord = this.staffServiceRequests.find(
       (r) => r.requestCode === params.requestCode
@@ -40331,8 +40350,8 @@ var SecurityStore = class {
     return { request: reqRecord, permission: permRecord };
   }
   updateStaffServicePermissionStatus(params) {
-    if (params.actor.role !== "ADMIN") {
-      throw new Error("Only Admin can suspend, revoke, or reactivate Staff service permissions.");
+    if (!this.isMasterAdminUser(params.actor)) {
+      throw new Error("Only Master Admin can suspend, revoke, or reactivate Staff service permissions.");
     }
     const perm = this.staffServicePermissions.find(
       (p) => p.permissionCode === params.permissionCode
@@ -40385,10 +40404,22 @@ var SecurityStore = class {
         reason: `Account status is ${user.status}.`
       };
     }
-    if (user.role === "ADMIN") {
+    if (this.isMasterAdminUser(user)) {
       return {
         allowed: true,
-        reason: "Admin unrestricted service permission."
+        reason: "Master Admin unrestricted service permission."
+      };
+    }
+    if (user.role === "ADMIN") {
+      if (!this.hasPermission(user, "services", requiredPerm)) {
+        return {
+          allowed: false,
+          reason: `Default-Deny: Secondary Admin ${user.userId} lacks dynamic permission services.${requiredPerm}.`
+        };
+      }
+      return {
+        allowed: true,
+        reason: `Authorized via dynamic Secondary Admin services.${requiredPerm} permission.`
       };
     }
     const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
@@ -40530,7 +40561,62 @@ var SecurityStore = class {
     const num = this.nextRequestNumericId++;
     return `REQ-${year}-${String(num).padStart(4, "0")}`;
   }
+  clearExpiredLock(user, now = Date.now()) {
+    if (!user) return false;
+    let changed = false;
+    if (typeof user.lockedUntil === "number" && !Number.isFinite(user.lockedUntil)) {
+      user.lockedUntil = null;
+      changed = true;
+    }
+    if (user.lockedUntil && user.lockedUntil <= now) {
+      user.lockedUntil = null;
+      user.failedLoginAttempts = 0;
+      changed = true;
+    }
+    if (!Number.isFinite(user.failedLoginAttempts) || user.failedLoginAttempts < 0) {
+      user.failedLoginAttempts = 0;
+      changed = true;
+    }
+    return changed;
+  }
+  pruneExpiredSecurityState(now = Date.now()) {
+    let pruned = 0;
+    for (const [id, ch] of this.otpChallenges.entries()) {
+      if (!ch || ch.expiresAt <= now) {
+        this.otpChallenges.delete(id);
+        pruned += 1;
+      }
+    }
+    for (const [id, ch] of this.authChallenges.entries()) {
+      if (!ch || ch.expiresAt <= now) {
+        this.authChallenges.delete(id);
+        pruned += 1;
+      }
+    }
+    for (const [id, ch] of this.captchaChallenges.entries()) {
+      if (!ch || ch.expiresAt <= now) {
+        this.captchaChallenges.delete(id);
+        pruned += 1;
+      }
+    }
+    for (const [key, until] of this.otpStep1Cooldowns.entries()) {
+      if (!Number.isFinite(until) || until <= now) {
+        this.otpStep1Cooldowns.delete(key);
+        pruned += 1;
+      }
+    }
+    for (const [key, bucket] of this.rateLimitBuckets.entries()) {
+      if (!bucket || bucket.resetAt <= now) {
+        this.rateLimitBuckets.delete(key);
+        pruned += 1;
+      }
+    }
+    return pruned;
+  }
   sanitizePublicUser(user, viewerRole) {
+    const now = Date.now();
+    const hasActiveLock = Boolean(user.lockedUntil && user.lockedUntil > now);
+    const hasExpiredLock = Boolean(user.lockedUntil && user.lockedUntil <= now);
     return {
       id: user.id,
       userId: user.userId,
@@ -40561,9 +40647,9 @@ var SecurityStore = class {
         user.isFirstLogin ?? (user.mustChangePassword || user.passwordMigrationRequired)
       ),
       passwordChanged: typeof user.passwordChanged === "boolean" ? user.passwordChanged : !(user.mustChangePassword || user.passwordMigrationRequired || user.isFirstLogin),
-      failedLoginAttempts: user.failedLoginAttempts,
-      isLocked: Boolean(user.lockedUntil && user.lockedUntil > Date.now()),
-      lockedUntil: user.lockedUntil ? new Date(user.lockedUntil).toISOString() : null,
+      failedLoginAttempts: hasExpiredLock ? 0 : user.failedLoginAttempts,
+      isLocked: hasActiveLock,
+      lockedUntil: hasActiveLock && user.lockedUntil ? new Date(user.lockedUntil).toISOString() : null,
       createdBy: user.createdBy,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
@@ -40610,6 +40696,7 @@ var SecurityStore = class {
   }
   hydrateAuthSnapshot(snapshot) {
     if (!snapshot || typeof snapshot !== "object") return;
+    const hydrateNow = Date.now();
     if (Array.isArray(snapshot.users) && snapshot.users.length > 0) {
       const hydratedUsers = snapshot.users.filter((u) => u && typeof u.userId === "string" && typeof u.passwordHash === "string").map((u) => {
         const normalizedId = u.userId.trim();
@@ -40631,6 +40718,7 @@ var SecurityStore = class {
           lockedUntil: typeof u.lockedUntil === "number" ? u.lockedUntil : null,
           recoveryCodeHashes: Array.isArray(u.recoveryCodeHashes) ? [...u.recoveryCodeHashes] : void 0
         };
+        this.clearExpiredLock(candidate, hydrateNow);
         if (existing) {
           const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
           const candPwdTime = Date.parse(String(candidate.passwordChangedAt || ""));
@@ -40771,6 +40859,7 @@ var SecurityStore = class {
         this.nextSvcSeq = Math.max(this.nextSvcSeq, c.nextSvcSeq);
       }
     }
+    this.pruneExpiredSecurityState(hydrateNow);
     this.ensureCoreUsersIntegrity();
   }
 };
@@ -42555,6 +42644,7 @@ function registerAuthRoutes(deps) {
           user = recoveredUser;
         }
       }
+      store.pruneExpiredSecurityState();
       if (!user) {
         store.addSecurityLog({
           actorUserId: rawIdentifier,
@@ -42565,6 +42655,9 @@ function registerAuthRoutes(deps) {
           summary: "Step 1 credentials failed for unknown User ID."
         });
         return apiError2(res, "Invalid User ID or password.", 401);
+      }
+      if (store.clearExpiredLock(user)) {
+        persistSecurityState?.();
       }
       if (user.lockedUntil && user.lockedUntil > Date.now()) {
         const remainingMin = Math.ceil((user.lockedUntil - Date.now()) / 6e4);
@@ -42582,7 +42675,7 @@ function registerAuthRoutes(deps) {
           423
         );
       }
-      if (phase03Store.maintenanceSettings.maintenanceMode && user.role !== "ADMIN") {
+      if (phase03Store.maintenanceSettings.maintenanceMode && !store.isMasterAdminUser(user) && !store.hasPermission(user, "settings", "EDIT")) {
         return apiError2(
           res,
           phase03Store.maintenanceSettings.maintenanceMessage || "System is in Maintenance Mode. Only Admin sign-in is permitted.",
@@ -43794,284 +43887,331 @@ function registerAuthRoutes(deps) {
     }
   });
   app.post("/api/auth/reset-password", authRateLimiter, async (req, res) => {
-    const { challengeId, otp, totpCode, newPassword, confirmPassword } = req.body ?? {};
-    const cleanOtp = typeof otp === "string" ? otp.trim() : "";
-    const cleanNewPassword = typeof newPassword === "string" ? newPassword.trim() : "";
-    const cleanConfirmPassword = typeof confirmPassword === "string" ? confirmPassword.trim() : "";
-    const errors = {};
-    if (!challengeId) errors.challengeId = ["Reset challenge is missing."];
-    if (!cleanOtp) errors.otp = ["OTP is required."];
-    const pwdErr = validateStrongPassword3(cleanNewPassword);
-    if (pwdErr) errors.newPassword = [pwdErr];
-    if (cleanNewPassword !== cleanConfirmPassword) {
-      errors.confirmPassword = ["Passwords do not match."];
-    }
-    if (Object.keys(errors).length > 0) {
-      return apiError2(res, "Validation failed.", 422, errors);
-    }
-    const rawChallengeId = String(challengeId).trim();
-    if (store.revokedTokenHashes.has(sha256(`fp-used:${rawChallengeId}`))) {
-      return apiError2(res, "Password reset OTP has already been used. Request a new OTP.", 400);
-    }
-    let challenge = store.otpChallenges.get(rawChallengeId);
-    let otpVerifySalt = rawChallengeId;
-    if (!challenge && rawChallengeId.startsWith("fp1.")) {
-      try {
-        const rawEnc = Buffer.from(rawChallengeId.slice(4), "base64url").toString("utf8");
-        const parsed = JSON.parse(decryptSensitiveField(rawEnc));
-        if (parsed.k && parsed.u && parsed.t && parsed.oh && parsed.e && parsed.e > Date.now()) {
-          otpVerifySalt = parsed.k;
-          challenge = {
-            id: rawChallengeId,
-            target: parsed.t,
-            purpose: "PASSWORD_RESET",
-            otpHash: parsed.oh,
-            attempts: 0,
-            maxAttempts: 5,
-            resendAvailableAt: parsed.r ?? Date.now(),
-            expiresAt: parsed.e,
-            verified: false,
-            userId: parsed.u
-          };
-          store.otpChallenges.set(rawChallengeId, challenge);
+    try {
+      store.pruneExpiredSecurityState();
+      const { challengeId, otp, totpCode, newPassword, confirmPassword } = req.body ?? {};
+      const cleanOtp = typeof otp === "string" ? otp.trim() : "";
+      const cleanNewPassword = typeof newPassword === "string" ? newPassword.trim() : "";
+      const cleanConfirmPassword = typeof confirmPassword === "string" ? confirmPassword.trim() : "";
+      const errors = {};
+      if (!challengeId) errors.challengeId = ["Reset challenge is missing."];
+      if (!cleanOtp) errors.otp = ["OTP is required."];
+      const pwdErr = validateStrongPassword3(cleanNewPassword);
+      if (pwdErr) errors.newPassword = [pwdErr];
+      if (cleanNewPassword !== cleanConfirmPassword) {
+        errors.confirmPassword = ["Passwords do not match."];
+      }
+      if (Object.keys(errors).length > 0) {
+        return apiError2(res, "Validation failed.", 422, errors);
+      }
+      const rawChallengeId = String(challengeId).trim();
+      if (store.revokedTokenHashes.has(sha256(`fp-used:${rawChallengeId}`))) {
+        return apiError2(res, "Password reset OTP has already been used. Request a new OTP.", 400);
+      }
+      let challenge = store.otpChallenges.get(rawChallengeId);
+      let otpVerifySalt = rawChallengeId;
+      if (!challenge && rawChallengeId.startsWith("fp1.")) {
+        try {
+          const rawEnc = Buffer.from(rawChallengeId.slice(4), "base64url").toString("utf8");
+          const parsed = JSON.parse(decryptSensitiveField(rawEnc));
+          if (parsed.k && parsed.u && parsed.t && parsed.oh && parsed.e && parsed.e > Date.now()) {
+            otpVerifySalt = parsed.k;
+            challenge = {
+              id: rawChallengeId,
+              target: parsed.t,
+              purpose: "PASSWORD_RESET",
+              otpHash: parsed.oh,
+              attempts: 0,
+              maxAttempts: 5,
+              resendAvailableAt: parsed.r ?? Date.now(),
+              expiresAt: parsed.e,
+              verified: false,
+              userId: parsed.u
+            };
+            store.otpChallenges.set(rawChallengeId, challenge);
+          }
+        } catch {
+          challenge = void 0;
         }
-      } catch {
-        challenge = void 0;
-      }
-    } else if (challenge && rawChallengeId.startsWith("fp1.")) {
-      try {
-        const rawEnc = Buffer.from(rawChallengeId.slice(4), "base64url").toString("utf8");
-        const parsed = JSON.parse(decryptSensitiveField(rawEnc));
-        if (parsed.k) otpVerifySalt = parsed.k;
-      } catch {
-      }
-    }
-    if (!challenge || challenge.purpose !== "PASSWORD_RESET" || challenge.expiresAt <= Date.now()) {
-      return apiError2(res, "Password reset OTP expired or invalid.", 400);
-    }
-    if (challenge.attempts >= challenge.maxAttempts) {
-      return apiError2(res, "Maximum OTP attempts exceeded.", 429);
-    }
-    challenge.attempts += 1;
-    if (!verifyTimingSafeHex(hmacOtp(cleanOtp, otpVerifySalt), challenge.otpHash)) {
-      return apiError2(res, "Invalid password reset OTP.", 401);
-    }
-    const user = challenge.userId ? store.findUserByUserId(challenge.userId) : void 0;
-    if (!user) {
-      return apiError2(res, "User account not found.", 404);
-    }
-    const cleanTotpOrRecovery = typeof totpCode === "string" ? totpCode.trim() : "";
-    if (user.totpEnabled && user.totpSecretEncrypted) {
-      if (!cleanTotpOrRecovery) {
-        return apiError2(
-          res,
-          "Enter your 6-digit Google Authenticator code or unused recovery code.",
-          422,
-          { totpCode: ["Google Authenticator code or recovery code is required."] }
-        );
-      }
-      const secret = decryptTotpSecret(user.totpSecretEncrypted);
-      const totp = createTotpInstance(user, secret);
-      const totpDelta = /^\d{6}$/.test(cleanTotpOrRecovery) ? totp.validate({ token: cleanTotpOrRecovery, window: 1 }) : null;
-      const totpValid = totpDelta !== null;
-      let recoveryValid = false;
-      if (!totpValid && Array.isArray(user.recoveryCodeHashes) && user.recoveryCodeHashes.length > 0) {
-        const candidateHash = hashRecoveryCode(cleanTotpOrRecovery);
-        const matchIdx = user.recoveryCodeHashes.findIndex((h) => verifyTimingSafeHex(candidateHash, h));
-        if (matchIdx >= 0) {
-          recoveryValid = true;
-          user.recoveryCodeHashes.splice(matchIdx, 1);
+      } else if (challenge && rawChallengeId.startsWith("fp1.")) {
+        try {
+          const rawEnc = Buffer.from(rawChallengeId.slice(4), "base64url").toString("utf8");
+          const parsed = JSON.parse(decryptSensitiveField(rawEnc));
+          if (parsed.k) otpVerifySalt = parsed.k;
+        } catch {
         }
       }
-      if (!totpValid && !recoveryValid) {
-        return apiError2(res, "Invalid 6-digit Google Authenticator or recovery code.", 401);
+      if (!challenge || challenge.purpose !== "PASSWORD_RESET" || challenge.expiresAt <= Date.now()) {
+        return apiError2(res, "Password reset OTP expired or invalid.", 400);
       }
-      if (totpValid && totpDelta !== null) {
-        const currentStep = Math.floor(Date.now() / 3e4) + totpDelta;
-        if (typeof user.lastTotpStepUsed === "number" && currentStep <= user.lastTotpStepUsed) {
+      if (challenge.attempts >= challenge.maxAttempts) {
+        return apiError2(res, "Maximum OTP attempts exceeded.", 429);
+      }
+      challenge.attempts += 1;
+      if (!verifyTimingSafeHex(hmacOtp(cleanOtp, otpVerifySalt), challenge.otpHash)) {
+        return apiError2(res, "Invalid password reset OTP.", 401);
+      }
+      const user = challenge.userId ? store.findUserByUserId(challenge.userId) : void 0;
+      if (!user) {
+        return apiError2(res, "User account not found.", 404);
+      }
+      const cleanTotpOrRecovery = typeof totpCode === "string" ? totpCode.trim() : "";
+      if (user.totpEnabled && user.totpSecretEncrypted) {
+        if (!cleanTotpOrRecovery) {
           return apiError2(
             res,
-            "This Google Authenticator code has already been used. Wait for the next 30-second code.",
-            401
+            "Enter your 6-digit Google Authenticator code or unused recovery code.",
+            422,
+            { totpCode: ["Google Authenticator code or recovery code is required."] }
           );
         }
-        user.lastTotpStepUsed = currentStep;
+        let secret = "";
+        try {
+          secret = decryptTotpSecret(user.totpSecretEncrypted);
+        } catch {
+          secret = "";
+        }
+        const totp = secret ? createTotpInstance(user, secret) : null;
+        const totpDelta = totp && /^\d{6}$/.test(cleanTotpOrRecovery) ? totp.validate({ token: cleanTotpOrRecovery, window: 1 }) : null;
+        const totpValid = totpDelta !== null;
+        let recoveryValid = false;
+        if (!totpValid && Array.isArray(user.recoveryCodeHashes) && user.recoveryCodeHashes.length > 0) {
+          const candidateHash = hashRecoveryCode(cleanTotpOrRecovery);
+          const matchIdx = user.recoveryCodeHashes.findIndex((h) => verifyTimingSafeHex(candidateHash, h));
+          if (matchIdx >= 0) {
+            recoveryValid = true;
+            user.recoveryCodeHashes.splice(matchIdx, 1);
+          }
+        }
+        if (!totpValid && !recoveryValid) {
+          return apiError2(res, "Invalid 6-digit Google Authenticator or recovery code.", 401);
+        }
+        if (totpValid && totpDelta !== null) {
+          const currentStep = Math.floor(Date.now() / 3e4) + totpDelta;
+          if (typeof user.lastTotpStepUsed === "number" && currentStep <= user.lastTotpStepUsed) {
+            return apiError2(
+              res,
+              "This Google Authenticator code has already been used. Wait for the next 30-second code.",
+              401
+            );
+          }
+          user.lastTotpStepUsed = currentStep;
+        }
       }
-    }
-    if (isPredictableDefaultPasswordFormat(cleanNewPassword, user.userId, user.mobile)) {
-      return apiError2(
-        res,
-        "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
-        422,
-        { newPassword: ["Choose a unique permanent password instead of the predictable temporary format."] }
-      );
-    }
-    if (verifyPassword(cleanNewPassword, user.passwordHash)) {
-      return apiError2(
-        res,
-        "New password must be different from your current password.",
-        422,
-        { newPassword: ["New password cannot match your current password."] }
-      );
-    }
-    const existingHistory = phase08Store.passwordHistory.get(user.userId) ?? [];
-    if (user.passwordHash && !existingHistory.includes(user.passwordHash)) {
-      phase08Store.pushPasswordHistory(user.userId, user.passwordHash);
-    }
-    if (phase08Store.checkPasswordAgainstHistory(user.userId, cleanNewPassword)) {
-      return apiError2(
-        res,
-        `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
-        422,
-        { newPassword: ["Choose a password not previously used."] }
-      );
-    }
-    const nextHash = hashPassword(cleanNewPassword);
-    user.passwordHash = nextHash;
-    user.passwordAlgo = "bcrypt-12";
-    user.mustChangePassword = false;
-    user.passwordMigrationRequired = false;
-    user.isFirstLogin = false;
-    user.passwordChanged = true;
-    phase08Store.pushPasswordHistory(user.userId, nextHash);
-    user.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
-    user.updatedAt = user.passwordChangedAt;
-    user.failedLoginAttempts = 0;
-    user.lockedUntil = null;
-    store.otpChallenges.delete(challenge.id);
-    store.revokedTokenHashes.add(sha256(`fp-used:${challenge.id}`));
-    store.otpStep1Cooldowns.delete(user.userId);
-    for (const [tokenHashKey, session] of store.sessions.entries()) {
-      if (session.userId === user.userId && session.status === "ACTIVE") {
-        session.status = "REVOKED";
-        store.revokedTokenHashes.add(tokenHashKey);
-        if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+      if (isPredictableDefaultPasswordFormat(cleanNewPassword, user.userId, user.mobile)) {
+        return apiError2(
+          res,
+          "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
+          422,
+          { newPassword: ["Choose a unique permanent password instead of the predictable temporary format."] }
+        );
       }
-    }
-    store.saveSnapshot();
-    store.addSecurityLog({
-      actorUserId: user.userId,
-      eventType: "PASSWORD_RESET",
-      result: "SUCCESS",
-      ipAddress: getClientIp7(req),
-      deviceInfo: getDeviceInfo2(req),
-      summary: "Password reset completed via Fast2SMS OTP; prior sessions invalidated."
-    });
-    store.addPhase02Notification({
-      triggerType: "PASSWORD_CHANGED",
-      recipientUserId: user.userId,
-      title: "Password Reset Completed",
-      message: "Your MUN COMPUTER password was reset with bcrypt-12 hashing and previous sessions were revoked.",
-      severity: "INFO"
-    });
-    phase08Store.recordBeforeAfterAudit({
-      userId: user.userId,
-      userRole: user.role,
-      actionType: "RESET_PASSWORD",
-      module: "users",
-      recordId: user.userId,
-      beforeValues: null,
-      afterValues: { passwordChangedAt: user.passwordChangedAt },
-      ipAddress: getClientIp7(req),
-      deviceInfo: getDeviceInfo2(req),
-      actionResult: "SUCCESS"
-    });
-    persistSecurityState?.();
-    persistRuntimeState?.();
-    await Promise.race([
-      Promise.allSettled([syncUserRecordToFirebase(user)]),
-      new Promise((resolve) => setTimeout(resolve, 4500))
-    ]);
-    void sendFast2SmsTemplateMessage({
-      mobile: user.mobile,
-      purpose: "PASSWORD_CHANGED",
-      variables: [user.userId],
-      fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
-      runtimeConfig: phase03Store.getSmsGatewayConfig()
-    }).catch((err) => {
-      console.warn(
-        "[Auth Password Change SMS Warning]",
-        err instanceof Error ? err.message : String(err)
+      if (verifyPassword(cleanNewPassword, user.passwordHash)) {
+        return apiError2(
+          res,
+          "New password must be different from your current password.",
+          422,
+          { newPassword: ["New password cannot match your current password."] }
+        );
+      }
+      const existingHistory = phase08Store.passwordHistory.get(user.userId) ?? [];
+      if (user.passwordHash && !existingHistory.includes(user.passwordHash)) {
+        phase08Store.pushPasswordHistory(user.userId, user.passwordHash);
+      }
+      if (phase08Store.checkPasswordAgainstHistory(user.userId, cleanNewPassword)) {
+        return apiError2(
+          res,
+          `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
+          422,
+          { newPassword: ["Choose a password not previously used."] }
+        );
+      }
+      const nextHash = hashPassword(cleanNewPassword);
+      user.passwordHash = nextHash;
+      user.passwordAlgo = "bcrypt-12";
+      user.mustChangePassword = false;
+      user.passwordMigrationRequired = false;
+      user.isFirstLogin = false;
+      user.passwordChanged = true;
+      phase08Store.pushPasswordHistory(user.userId, nextHash);
+      user.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
+      user.updatedAt = user.passwordChangedAt;
+      user.failedLoginAttempts = 0;
+      user.lockedUntil = null;
+      store.otpChallenges.delete(challenge.id);
+      store.revokedTokenHashes.add(sha256(`fp-used:${challenge.id}`));
+      store.otpStep1Cooldowns.delete(user.userId);
+      for (const [tokenHashKey, session] of store.sessions.entries()) {
+        if (session.userId === user.userId && session.status === "ACTIVE") {
+          session.status = "REVOKED";
+          store.revokedTokenHashes.add(tokenHashKey);
+          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
+          trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+        }
+      }
+      store.saveSnapshot();
+      store.addSecurityLog({
+        actorUserId: user.userId,
+        eventType: "PASSWORD_RESET",
+        result: "SUCCESS",
+        ipAddress: getClientIp7(req),
+        deviceInfo: getDeviceInfo2(req),
+        summary: "Password reset completed via Fast2SMS OTP; prior sessions invalidated."
+      });
+      store.addPhase02Notification({
+        triggerType: "PASSWORD_CHANGED",
+        recipientUserId: user.userId,
+        title: "Password Reset Completed",
+        message: "Your MUN COMPUTER password was reset with bcrypt-12 hashing and previous sessions were revoked.",
+        severity: "INFO"
+      });
+      phase08Store.recordBeforeAfterAudit({
+        userId: user.userId,
+        userRole: user.role,
+        actionType: "RESET_PASSWORD",
+        module: "users",
+        recordId: user.userId,
+        beforeValues: null,
+        afterValues: { passwordChangedAt: user.passwordChangedAt },
+        ipAddress: getClientIp7(req),
+        deviceInfo: getDeviceInfo2(req),
+        actionResult: "SUCCESS"
+      });
+      persistSecurityState?.();
+      persistRuntimeState?.();
+      await Promise.race([
+        Promise.allSettled([syncUserRecordToFirebase(user)]),
+        new Promise((resolve) => setTimeout(resolve, 4500))
+      ]);
+      void sendFast2SmsTemplateMessage({
+        mobile: user.mobile,
+        purpose: "PASSWORD_CHANGED",
+        variables: [user.userId],
+        fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
+        runtimeConfig: phase03Store.getSmsGatewayConfig()
+      }).catch((err) => {
+        console.warn(
+          "[Auth Password Change SMS Warning]",
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+      return apiSuccess2(res, { reset: true }, "Password has been reset. Please sign in.");
+    } catch (err) {
+      return respondWithAuthServerError(
+        req,
+        res,
+        "Auth Reset Password Error",
+        "Server error during password reset. Please retry",
+        err
       );
-    });
-    return apiSuccess2(res, { reset: true }, "Password has been reset. Please sign in.");
+    }
   });
   app.post("/api/auth/sync-firebase-password-reset", authRateLimiter, async (req, res) => {
-    const { firebaseIdToken, newPassword } = req.body ?? {};
-    const cleanToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
-    const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
-    if (!cleanToken || !cleanNew) {
-      return apiError2(res, "Verified Firebase token and new password are required.", 422);
-    }
-    const pwdErr = validateStrongPassword3(cleanNew);
-    if (pwdErr) {
-      return apiError2(res, pwdErr, 422);
-    }
-    if (isPredictableDefaultPasswordFormat(cleanNew)) {
-      return apiError2(
+    try {
+      const { firebaseIdToken, newPassword } = req.body ?? {};
+      const cleanToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
+      const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
+      if (!cleanToken || !cleanNew) {
+        return apiError2(res, "Verified Firebase token and new password are required.", 422);
+      }
+      const pwdErr = validateStrongPassword3(cleanNew);
+      if (pwdErr) {
+        return apiError2(res, pwdErr, 422);
+      }
+      if (isPredictableDefaultPasswordFormat(cleanNew)) {
+        return apiError2(
+          res,
+          "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
+          422
+        );
+      }
+      const decoded = await verifyFbToken(cleanToken);
+      const nowSec = Math.floor(Date.now() / 1e3);
+      if (!decoded || typeof decoded.authTime !== "number" || nowSec - decoded.authTime > 600) {
+        return apiError2(res, "Verified recent Firebase authentication token is required.", 401);
+      }
+      const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
+      const resetEmailLower = (decoded.email || "").trim().toLowerCase();
+      const user = (resetEmailLower === CORE_MANAGER_EMAIL && decoded.emailVerified ? store.findUserByUserId("MC2627110002") : void 0) || (resetEmailLower === CORE_ADMIN_EMAIL && decoded.emailVerified ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) || (resetEmailLower ? store.findUserByIdentifier(resetEmailLower) : void 0) || (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : void 0);
+      if (!user) {
+        return apiSuccess2(res, { synced: false }, "Firebase password reset recorded.");
+      }
+      const nextHash = hashPassword(cleanNew);
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      user.passwordHash = nextHash;
+      user.passwordAlgo = "bcrypt-12";
+      user.firebaseUid = decoded.uid;
+      if (decoded.email && (!user.email || user.email.endsWith(".local"))) {
+        user.email = decoded.email;
+        user.emailVerified = decoded.emailVerified;
+      }
+      user.mustChangePassword = false;
+      user.passwordMigrationRequired = false;
+      user.isFirstLogin = false;
+      user.passwordChanged = true;
+      user.failedLoginAttempts = 0;
+      user.lockedUntil = null;
+      user.passwordChangedAt = nowIso;
+      user.updatedAt = nowIso;
+      phase08Store.pushPasswordHistory(user.userId, nextHash);
+      store.otpStep1Cooldowns.delete(user.userId);
+      for (const [tokenHashKey, session] of store.sessions.entries()) {
+        if (session.userId === user.userId && session.status === "ACTIVE") {
+          session.status = "REVOKED";
+          store.revokedTokenHashes.add(tokenHashKey);
+          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
+          trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
+        }
+      }
+      store.addSecurityLog({
+        actorUserId: user.userId,
+        eventType: "PASSWORD_RESET",
+        result: "SUCCESS",
+        ipAddress: getClientIp7(req),
+        deviceInfo: getDeviceInfo2(req),
+        summary: "Password reset via Firebase email link synced permanently."
+      });
+      store.addPhase02Notification({
+        triggerType: "PASSWORD_CHANGED",
+        recipientUserId: user.userId,
+        title: "Password Reset Completed",
+        message: "Your MUN COMPUTER password was reset via Firebase link and previous sessions were revoked.",
+        severity: "INFO"
+      });
+      persistSecurityState?.();
+      persistRuntimeState?.();
+      await Promise.race([
+        Promise.allSettled([syncUserRecordToFirebase(user)]),
+        new Promise((resolve) => setTimeout(resolve, 4500))
+      ]);
+      if (user.mobile) {
+        void sendFast2SmsTemplateMessage({
+          mobile: user.mobile,
+          purpose: "PASSWORD_CHANGED",
+          variables: [user.userId],
+          fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
+          runtimeConfig: phase03Store.getSmsGatewayConfig()
+        }).catch((err) => {
+          console.warn(
+            "[Auth Firebase Password Change SMS Warning]",
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+      }
+      return apiSuccess2(
         res,
-        "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
-        422
+        { synced: true, userId: user.userId, fullName: user.fullName, role: user.role },
+        "Password reset synchronized."
+      );
+    } catch (err) {
+      return respondWithAuthServerError(
+        req,
+        res,
+        "Auth Firebase Password Sync Error",
+        "Server error while syncing password reset. Please retry",
+        err
       );
     }
-    const decoded = await verifyFbToken(cleanToken);
-    const nowSec = Math.floor(Date.now() / 1e3);
-    if (!decoded || typeof decoded.authTime !== "number" || nowSec - decoded.authTime > 600) {
-      return apiError2(res, "Verified recent Firebase authentication token is required.", 401);
-    }
-    const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
-    const resetEmailLower = (decoded.email || "").trim().toLowerCase();
-    const user = (resetEmailLower === CORE_MANAGER_EMAIL && decoded.emailVerified ? store.findUserByUserId("MC2627110002") : void 0) || (resetEmailLower === CORE_ADMIN_EMAIL && decoded.emailVerified ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) || (resetEmailLower ? store.findUserByIdentifier(resetEmailLower) : void 0) || (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : void 0);
-    if (!user) {
-      return apiSuccess2(res, { synced: false }, "Firebase password reset recorded.");
-    }
-    const nextHash = hashPassword(cleanNew);
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    user.passwordHash = nextHash;
-    user.passwordAlgo = "bcrypt-12";
-    user.firebaseUid = decoded.uid;
-    if (decoded.email && (!user.email || user.email.endsWith(".local"))) {
-      user.email = decoded.email;
-      user.emailVerified = decoded.emailVerified;
-    }
-    user.mustChangePassword = false;
-    user.passwordMigrationRequired = false;
-    user.isFirstLogin = false;
-    user.passwordChanged = true;
-    user.failedLoginAttempts = 0;
-    user.lockedUntil = null;
-    user.passwordChangedAt = nowIso;
-    user.updatedAt = nowIso;
-    phase08Store.pushPasswordHistory(user.userId, nextHash);
-    store.otpStep1Cooldowns.delete(user.userId);
-    for (const [tokenHashKey, session] of store.sessions.entries()) {
-      if (session.userId === user.userId && session.status === "ACTIVE") {
-        session.status = "REVOKED";
-        store.revokedTokenHashes.add(tokenHashKey);
-        if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        trackFirestoreSync(`sessions ${session.id}`, syncSessionRecordToFirebase(session));
-      }
-    }
-    store.addSecurityLog({
-      actorUserId: user.userId,
-      eventType: "PASSWORD_RESET",
-      result: "SUCCESS",
-      ipAddress: getClientIp7(req),
-      deviceInfo: getDeviceInfo2(req),
-      summary: "Password reset via Firebase email link synced permanently."
-    });
-    persistSecurityState?.();
-    persistRuntimeState?.();
-    await Promise.race([
-      Promise.allSettled([syncUserRecordToFirebase(user)]),
-      new Promise((resolve) => setTimeout(resolve, 4500))
-    ]);
-    return apiSuccess2(
-      res,
-      { synced: true, userId: user.userId, fullName: user.fullName, role: user.role },
-      "Password reset synchronized."
-    );
   });
   app.get("/api/auth/totp/status", requireAuth, (req, res) => {
     const actor = req.authUser;
@@ -44199,10 +44339,10 @@ function registerAuthRoutes(deps) {
   });
   app.post("/api/auth/totp/disable", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
+    if (!store.isMasterAdminUser(actor)) {
       return apiError2(
         res,
-        "Google Authenticator is mandatory for operational accounts. Contact Admin for emergency authenticator reset.",
+        "Google Authenticator is mandatory for operational accounts. Contact Master Admin for emergency authenticator reset.",
         403
       );
     }
@@ -44264,12 +44404,15 @@ function registerAuthRoutes(deps) {
     requireAuth,
     (req, res) => {
       const actor = req.authUser;
-      if (actor.role !== "ADMIN") {
-        return apiError2(res, "Only ADMIN can reset another user authenticator.", 403);
+      if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
+        return apiError2(res, "Forbidden: Missing users.MANAGE permission to reset another user authenticator.", 403);
       }
       const target = store.findUserByUserId(req.params.userId);
       if (!target) {
         return apiError2(res, "Target user not found.", 404);
+      }
+      if ((target.role === "ADMIN" || store.isMasterAdminUser(target)) && !store.isMasterAdminUser(actor)) {
+        return apiError2(res, "Only Master Admin can reset an Admin authenticator.", 403);
       }
       target.totpSecretEncrypted = void 0;
       target.totpEnabled = false;
@@ -44812,7 +44955,8 @@ function registerAuthRoutes(deps) {
   app.get("/api/auth/sessions", requireAuth, (req, res) => {
     const actor = req.authUser;
     const currentSessionId = req.authSession.id;
-    const list = Array.from(store.sessions.values()).filter((s2) => actor.role === "ADMIN" ? true : s2.userId === actor.userId).map((s2) => ({
+    const canViewAllSessions = store.isMasterAdminUser(actor) || store.hasPermission(actor, "security_logs", "MANAGE");
+    const list = Array.from(store.sessions.values()).filter((s2) => canViewAllSessions ? true : s2.userId === actor.userId).map((s2) => ({
       id: s2.id,
       userId: s2.userId,
       role: s2.role,
@@ -44832,7 +44976,8 @@ function registerAuthRoutes(deps) {
       (s2) => s2.id === req.params.id
     );
     if (!targetSession) return apiError2(res, "Session not found.", 404);
-    if (actor.role !== "ADMIN" && targetSession.userId !== actor.userId) {
+    const canRevokeAnySession = store.isMasterAdminUser(actor) || store.hasPermission(actor, "security_logs", "MANAGE");
+    if (!canRevokeAnySession && targetSession.userId !== actor.userId) {
       return apiError2(res, "Forbidden: cannot revoke another user session.", 403);
     }
     targetSession.status = "REVOKED";
@@ -44859,7 +45004,8 @@ function registerAuthRoutes(deps) {
     requirePermission("security_logs", "VIEW"),
     (req, res) => {
       const actor = req.authUser;
-      const logs = actor.role === "ADMIN" || actor.role === "AUDITOR" ? store.securityLogs : store.securityLogs.filter(
+      const canViewAllLogs = store.isMasterAdminUser(actor) || store.hasPermission(actor, "security_logs", "MANAGE") || store.hasPermission(actor, "security_logs", "EXPORT");
+      const logs = canViewAllLogs ? store.securityLogs : store.securityLogs.filter(
         (l) => l.actorUserId === actor.userId || l.targetUserId === actor.userId
       );
       return apiSuccess2(res, logs);
@@ -45717,20 +45863,45 @@ function apiFail(res, message2, status = 400, errors) {
   });
 }
 function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecurityState) {
+  const logUnauthorized = (user, req) => {
+    securityStore.addSecurityLog({
+      actorUserId: user.userId,
+      eventType: "UNAUTHORIZED_ACCESS",
+      result: "BLOCKED",
+      ipAddress: req.socket?.remoteAddress || "127.0.0.1",
+      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+      summary: `Blocked unauthorized (${user.role}) Master Settings action: ${req.method} ${req.path}`
+    });
+  };
   const requireAdmin = (req, res, next) => {
     const user = req.authUser;
-    if (!user || user.role !== "ADMIN") {
-      if (user) {
-        securityStore.addSecurityLog({
-          actorUserId: user.userId,
-          eventType: "UNAUTHORIZED_ACCESS",
-          result: "BLOCKED",
-          ipAddress: req.socket?.remoteAddress || "127.0.0.1",
-          deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-          summary: `Blocked non-Admin (${user.role}) from Master Settings action: ${req.method} ${req.path}`
-        });
-      }
-      return apiFail(res, "Forbidden: Admin authorization is required.", 403);
+    if (!user || !securityStore.hasPermission(user, "settings", "EDIT")) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, "Forbidden: Missing settings.EDIT permission.", 403);
+    }
+    return next();
+  };
+  const requireMasterAdmin = (req, res, next) => {
+    const user = req.authUser;
+    if (!user || !securityStore.isMasterAdminUser(user)) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, "Forbidden: Only Master Admin is authorized for this configuration.", 403);
+    }
+    return next();
+  };
+  const requireProposalApprove = (req, res, next) => {
+    const user = req.authUser;
+    if (!user || !securityStore.hasPermission(user, "settings_proposal", "APPROVE")) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, "Forbidden: Missing settings_proposal.APPROVE permission.", 403);
+    }
+    return next();
+  };
+  const requireDailyCashApprove = (req, res, next) => {
+    const user = req.authUser;
+    if (!user || !securityStore.hasPermission(user, "daily_cash", "APPROVE")) {
+      if (user) logUnauthorized(user, req);
+      return apiFail(res, "Forbidden: Missing daily_cash.APPROVE permission.", 403);
     }
     return next();
   };
@@ -45759,11 +45930,11 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       paymentQrSettings: p3.paymentQrSettings,
       notificationTemplates: p3.notificationTemplates,
       branches: p3.branches,
-      counters: user.role === "ADMIN" ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId || user.role === "MANAGER"),
+      counters: securityStore.hasPermission(user, "settings", "VIEW") ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId),
       customerPrivacy: p3.customerPrivacy,
       dashboardPreferences: user.role === "AUDITOR" ? p3.dashboardPreferences.MANAGER : user.role === "EMPLOYEE" ? p3.dashboardPreferences.STAFF : p3.dashboardPreferences[user.role],
       reportSettings: p3.reportSettings,
-      maintenanceSettings: user.role === "ADMIN" ? p3.maintenanceSettings : {
+      maintenanceSettings: securityStore.isMasterAdminUser(user) || securityStore.hasPermission(user, "settings", "MANAGE") ? p3.maintenanceSettings : {
         maintenanceMode: p3.maintenanceSettings.maintenanceMode,
         maintenanceMessage: p3.maintenanceSettings.maintenanceMessage
       },
@@ -45785,7 +45956,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   app.put(
     "/api/master-settings/company-profile",
     requireAuth,
-    requireAdmin,
+    requireMasterAdmin,
     (req, res) => {
       const actor = req.authUser;
       const body = req.body ?? {};
@@ -46082,16 +46253,17 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   );
   app.get("/api/settings-proposals", requireAuth, (req, res) => {
     const user = req.authUser;
-    if (user.role === "STAFF") {
-      return apiFail(res, "Forbidden: Staff cannot access settings proposals.", 403);
+    if (!securityStore.hasPermission(user, "settings_proposal", "VIEW") && !securityStore.hasPermission(user, "settings", "VIEW")) {
+      return apiFail(res, "Forbidden: Missing settings_proposal.VIEW permission.", 403);
     }
-    const list = user.role === "ADMIN" ? p3.settingsProposals : p3.settingsProposals.filter((p) => p.proposedBy === user.userId);
+    const canSeeAll = securityStore.hasPermission(user, "settings_proposal", "APPROVE") || securityStore.hasPermission(user, "settings", "EDIT");
+    const list = canSeeAll ? p3.settingsProposals : p3.settingsProposals.filter((p) => p.proposedBy === user.userId);
     return apiOk(res, list);
   });
   app.post("/api/settings-proposals", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "MANAGER" && actor.role !== "ADMIN") {
-      return apiFail(res, "Forbidden: Only Managers or Admins can propose settings changes.", 403);
+    if (!securityStore.hasPermission(actor, "settings_proposal", "ADD")) {
+      return apiFail(res, "Forbidden: Missing settings_proposal.ADD permission.", 403);
     }
     const { settingModule, settingName, oldValue, proposedValue, changeReason } = req.body ?? {};
     if (!settingModule || !settingName || !proposedValue || !changeReason) {
@@ -46103,10 +46275,10 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       "Print Settings",
       "Customer Settings"
     ];
-    if (actor.role === "MANAGER" && !managerPermitted.includes(String(settingModule))) {
+    if (!securityStore.hasPermission(actor, "settings", "EDIT") && !managerPermitted.includes(String(settingModule))) {
       return apiFail(
         res,
-        `Managers cannot propose changes to restricted module: ${settingModule}.`,
+        `Cannot propose changes to restricted module without settings.EDIT permission: ${settingModule}.`,
         403
       );
     }
@@ -46144,7 +46316,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   app.post(
     "/api/settings-proposals/:id/approve",
     requireAuth,
-    requireAdmin,
+    requireProposalApprove,
     (req, res) => {
       const actor = req.authUser;
       const proposal = p3.settingsProposals.find(
@@ -46209,7 +46381,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   app.post(
     "/api/settings-proposals/:id/reject",
     requireAuth,
-    requireAdmin,
+    requireProposalApprove,
     (req, res) => {
       const actor = req.authUser;
       const proposal = p3.settingsProposals.find(
@@ -46238,10 +46410,13 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiOk(res, proposal, `Proposal ${proposal.proposalId} rejected.`);
     }
   );
-  app.get("/api/master-settings/history", requireAuth, requireAdmin, (_req, res) => {
+  app.get("/api/master-settings/history", requireAuth, (req, res) => {
+    if (!securityStore.hasPermission(req.authUser, "settings", "VIEW")) {
+      return apiFail(res, "Forbidden: Missing settings.VIEW permission.", 403);
+    }
     return apiOk(res, p3.settingsHistory);
   });
-  app.get("/api/backups", requireAuth, requireAdmin, (_req, res) => {
+  app.get("/api/backups", requireAuth, requireMasterAdmin, (_req, res) => {
     const safeBackups = p3.backupLogs.map(({ encryptedPayload: _omit, ...rest }) => rest);
     return apiOk(res, {
       backups: safeBackups,
@@ -46249,7 +46424,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       nextScheduledBackup: p3.nextScheduledBackupNote
     });
   });
-  app.post("/api/backups", requireAuth, requireAdmin, (req, res) => {
+  app.post("/api/backups", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const target = req.body?.storageTarget === "Computer Download" ? "Computer Download" : "Hosting Server";
     const record = p3.createEncryptedBackup(target, actor.userId);
@@ -46264,7 +46439,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     const { encryptedPayload: _omit, ...safeRecord } = record;
     return apiOk(res, safeRecord, `Encrypted backup ${record.backupCode} created.`, 201);
   });
-  app.get("/api/backups/:code/download", requireAuth, requireAdmin, (req, res) => {
+  app.get("/api/backups/:code/download", requireAuth, requireMasterAdmin, (req, res) => {
     const record = p3.backupLogs.find((b) => b.backupCode === req.params.code);
     if (!record || !record.encryptedPayload) {
       return apiFail(res, "Backup artifact not found.", 404);
@@ -46290,7 +46465,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   app.post(
     "/api/backups/:code/restore",
     requireAuth,
-    requireAdmin,
+    requireMasterAdmin,
     (req, res) => {
       const actor = req.authUser;
       const record = p3.backupLogs.find((b) => b.backupCode === req.params.code);
@@ -46436,15 +46611,46 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     p3.counters.push(created);
     return apiOk(res, created, `Counter ${created.counterCode} added.`, 201);
   });
+  app.get("/api/counters", requireAuth, (req, res) => {
+    const user = req.authUser;
+    if (user.role === "CUSTOMER") return apiFail(res, "Forbidden.", 403);
+    const list = securityStore.hasPermission(user, "settings", "VIEW") ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId);
+    return apiOk(res, list);
+  });
+  app.put("/api/counters/:counterCode", requireAuth, requireAdmin, (req, res) => {
+    const code = sanitizeText(String(req.params.counterCode || "")).toUpperCase();
+    const target = p3.counters.find((c) => c.counterCode === code);
+    if (!target) return apiFail(res, "Counter not found.", 404);
+    if (typeof req.body?.name === "string" && req.body.name.trim()) {
+      target.name = sanitizeText(req.body.name);
+    }
+    if (req.body?.assignedUserId !== void 0) {
+      target.assignedUserId = sanitizeText(String(req.body.assignedUserId || ""));
+    }
+    if (req.body?.status === "active" || req.body?.status === "inactive") {
+      target.status = req.body.status;
+    }
+    persistSecurityState?.();
+    return apiOk(res, target, `Counter ${target.counterCode} updated.`);
+  });
   app.get("/api/daily-cash", requireAuth, (req, res) => {
     const user = req.authUser;
-    if (user.role === "ADMIN") return apiOk(res, p3.dailyCashClosings);
+    if (!securityStore.hasPermission(user, "daily_cash", "VIEW")) {
+      return apiFail(res, "Forbidden: Missing daily_cash.VIEW permission.", 403);
+    }
+    const canViewAll = securityStore.hasPermission(user, "daily_cash", "APPROVE") || securityStore.hasPermission(user, "daily_cash", "EXPORT") || securityStore.hasPermission(user, "approvals", "VIEW");
+    if (canViewAll) return apiOk(res, p3.dailyCashClosings);
     const assignedCounters = p3.counters.filter((c) => c.assignedUserId === user.userId).map((c) => c.counterCode);
-    const filtered = user.role === "MANAGER" ? p3.dailyCashClosings : p3.dailyCashClosings.filter((c) => assignedCounters.includes(c.counterCode));
+    const filtered = p3.dailyCashClosings.filter(
+      (c) => assignedCounters.includes(c.counterCode) || c.submittedBy === user.userId
+    );
     return apiOk(res, filtered);
   });
   app.post("/api/daily-cash", requireAuth, (req, res) => {
     const actor = req.authUser;
+    if (!securityStore.hasPermission(actor, "daily_cash", "ADD")) {
+      return apiFail(res, "Forbidden: Missing daily_cash.ADD permission.", 403);
+    }
     const { counterCode, closingDate, openingCash, cashReceived, cashExpenses, actualCashCount, differenceReason } = req.body ?? {};
     const open = Number(openingCash);
     const received = Number(cashReceived);
@@ -46463,7 +46669,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         { differenceReason: ["Provide an explanation for the cash difference."] }
       );
     }
-    const requiresAdminApproval = diff !== 0 && actor.role !== "ADMIN";
+    const requiresAdminApproval = diff !== 0 && !securityStore.hasPermission(actor, "daily_cash", "APPROVE");
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
       id: p3.dailyCashClosings.length + 1,
@@ -46495,14 +46701,14 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     return apiOk(
       res,
       record,
-      requiresAdminApproval ? "Daily cash closing recorded; cash difference requires Admin approval." : "Daily cash closing recorded and approved.",
+      requiresAdminApproval ? "Daily cash closing recorded; cash difference requires approval." : "Daily cash closing recorded and approved.",
       201
     );
   });
   app.post(
     "/api/daily-cash/:code/approve",
     requireAuth,
-    requireAdmin,
+    requireDailyCashApprove,
     (req, res) => {
       const actor = req.authUser;
       const record = p3.dailyCashClosings.find((c) => c.closingCode === req.params.code);
@@ -46518,10 +46724,10 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiOk(res, record, `Closing ${record.closingCode} approved.`);
     }
   );
-  app.get("/api/integrations", requireAuth, requireAdmin, (_req, res) => {
+  app.get("/api/integrations", requireAuth, requireMasterAdmin, (_req, res) => {
     return apiOk(res, p3.apiIntegrations);
   });
-  app.put("/api/integrations/:channel", requireAuth, requireAdmin, (req, res) => {
+  app.put("/api/integrations/:channel", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const item = p3.apiIntegrations.find((i) => i.channel === req.params.channel);
     if (!item) return apiFail(res, "Integration channel not found.", 404);
@@ -46585,7 +46791,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     });
     return apiOk(res, item, `${item.channel} integration configuration updated.`);
   });
-  app.post("/api/integrations/:channel/test", requireAuth, requireAdmin, async (req, res) => {
+  app.post("/api/integrations/:channel/test", requireAuth, requireMasterAdmin, async (req, res) => {
     const item = p3.apiIntegrations.find((i) => i.channel === req.params.channel);
     if (!item) return apiFail(res, "Channel not found.", 404);
     item.lastTestedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -46834,7 +47040,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   app.put(
     "/api/master-settings/maintenance",
     requireAuth,
-    requireAdmin,
+    requireMasterAdmin,
     (req, res) => {
       p3.maintenanceSettings = {
         ...p3.maintenanceSettings,
@@ -46844,6 +47050,30 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiOk(res, p3.maintenanceSettings, "Maintenance settings saved.");
     }
   );
+  const uiPrefsByUser = /* @__PURE__ */ new Map();
+  app.get("/api/master-settings/ui-prefs", requireAuth, (req, res) => {
+    const user = req.authUser;
+    const prefs = uiPrefsByUser.get(user.userId) ?? {
+      lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
+      theme: p3.appearanceTheme
+    };
+    return apiOk(res, prefs);
+  });
+  app.put("/api/master-settings/ui-prefs", requireAuth, (req, res) => {
+    const user = req.authUser;
+    const existing = uiPrefsByUser.get(user.userId) ?? {
+      lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
+      theme: p3.appearanceTheme
+    };
+    const nextLang = ["en", "bn", "hi"].includes(String(req.body?.lang)) ? String(req.body.lang) : existing.lang;
+    const nextTheme = req.body?.theme === "dark" || req.body?.theme === "light" ? req.body.theme : existing.theme;
+    const updated = { lang: nextLang, theme: nextTheme };
+    uiPrefsByUser.set(user.userId, updated);
+    if (nextLang && ["en", "bn", "hi"].includes(nextLang)) {
+      p3.userLanguagePrefs.set(user.userId, nextLang);
+    }
+    return apiOk(res, updated, "UI preferences saved.");
+  });
 }
 
 // server/erpRoutes.ts
@@ -48396,8 +48626,79 @@ function isSafeRemoteHttpsUrl(val) {
 function round22(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
+function withTimeout(promise, timeoutMs, label = "ERP operation") {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`${label} timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+function safeAsyncHandler(handler2) {
+  return (req, res) => {
+    Promise.resolve(handler2(req, res)).catch((err) => {
+      console.error(`[ERP Async Route Error] ${req.method} ${req.originalUrl}`, err);
+      if (!res.headersSent) {
+        const msg = err instanceof Error && err.message ? err.message : "Internal server error while processing ERP request.";
+        fail(res, msg, 500);
+      }
+    });
+  };
+}
+function resolveErpMutationTopics(method, path9) {
+  const m = method.toUpperCase();
+  if (m !== "POST" && m !== "PUT" && m !== "PATCH" && m !== "DELETE") {
+    return [];
+  }
+  const cleanPath = path9.split("?")[0];
+  if (cleanPath === "/customers/reserve-id" || cleanPath === "/applications/check-duplicate" || cleanPath.startsWith("/storage/")) {
+    return [];
+  }
+  if (cleanPath.startsWith("/customers")) return ["mun:customers-changed"];
+  if (cleanPath.startsWith("/service") || cleanPath.startsWith("/reference-fields")) {
+    return ["mun:services-changed"];
+  }
+  if (cleanPath.startsWith("/applications") || cleanPath.startsWith("/cancellation-requests") || cleanPath.startsWith("/reassignment-requests") || cleanPath.startsWith("/follow-ups") || cleanPath.startsWith("/documents")) {
+    return ["mun:applications-changed"];
+  }
+  if (cleanPath.startsWith("/payments")) {
+    return ["mun:payments-changed", "mun:receipts-changed", "mun:applications-changed"];
+  }
+  if (cleanPath.startsWith("/refunds")) {
+    return ["mun:refunds-changed", "mun:payments-changed", "mun:applications-changed"];
+  }
+  if (cleanPath.startsWith("/expenses")) return ["mun:expenses-changed"];
+  if (cleanPath.startsWith("/income")) return ["mun:income-changed"];
+  if (cleanPath.startsWith("/feedback")) return ["mun:feedbacks-changed"];
+  if (cleanPath.startsWith("/notifications")) return ["mun:notifications-changed"];
+  return [];
+}
 function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStore, cscStore) {
   const reservedCustomerIds = /* @__PURE__ */ new Set();
+  app.use("/api/erp", (req, res, next) => {
+    const topics = resolveErpMutationTopics(req.method, req.path || "");
+    if (topics.length > 0) {
+      res.on("finish", () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          const emit = req.app?.locals?.emitServerEvent;
+          if (typeof emit === "function") {
+            for (const topic of topics) {
+              try {
+                emit(topic, { method: req.method, path: req.path });
+              } catch {
+              }
+            }
+          }
+        }
+      });
+    }
+    next();
+  });
   const dispatchPaymentReceivedNotifications = (params) => {
     const {
       customer,
@@ -48462,7 +48763,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return set;
   };
   const canAccessApplication = (actor, application) => {
-    if (actor.role === "ADMIN" || actor.role === "MANAGER") return true;
+    if (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "applications", "ASSIGN")) {
+      return true;
+    }
     const myCounters = getStaffAssignedCounterCodes(actor.userId);
     if (application.assignedStaffId === actor.userId) return true;
     if (application.createdBy === actor.userId) return true;
@@ -48631,7 +48934,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!base) return pinCode ? `${country} - ${pinCode}` : country;
     return pinCode && !base.includes(pinCode) ? `${base} - ${pinCode}` : base;
   };
-  app.get("/api/public/customers/verify/:customerId", async (req, res) => {
+  app.get("/api/public/customers/verify/:customerId", safeAsyncHandler(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     let rawId = "";
     try {
@@ -48650,11 +48953,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       const fsDb = getFirebaseAdminFirestore();
       if (fsDb) {
         const safeKey = rawId.replace(/[.#$/[\]]/g, "_");
-        const [pubDoc, erpDoc, tombDoc] = await Promise.all([
-          fsDb.collection("customers").doc(safeKey).get(),
-          fsDb.collection("erp_customers").doc(safeKey).get(),
-          fsDb.collection("erp_customer_tombstones").doc(safeKey).get()
-        ]);
+        const [pubDoc, erpDoc, tombDoc] = await withTimeout(
+          Promise.all([
+            fsDb.collection("customers").doc(safeKey).get(),
+            fsDb.collection("erp_customers").doc(safeKey).get(),
+            fsDb.collection("erp_customer_tombstones").doc(safeKey).get()
+          ]),
+          4500,
+          "Public customer verification lookup"
+        );
         if (tombDoc.exists) {
           isTombstonedInFs = true;
         }
@@ -48666,7 +48973,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           candidates.push({ customerId: erpDoc.id, ...erpDoc.data() });
         }
         if (candidates.length === 0) {
-          const qSnap = await fsDb.collection("customers").where("customerId", "==", rawId).limit(1).get();
+          const qSnap = await withTimeout(
+            fsDb.collection("customers").where("customerId", "==", rawId).limit(1).get(),
+            4500,
+            "Public customer verification query"
+          );
           if (!qSnap.empty) {
             candidates.push({ customerId: qSnap.docs[0].id, ...qSnap.docs[0].data() });
           }
@@ -48744,7 +49055,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       },
       "Customer verification record fetched."
     );
-  });
+  }));
   app.get("/api/erp/customers", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "customers", "VIEW");
     if (!actor) return;
@@ -48849,7 +49160,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
     });
   });
-  app.post("/api/erp/customers/reserve-id", requireAuth, async (req, res) => {
+  app.post("/api/erp/customers/reserve-id", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "ADD");
     if (!actor) return;
     const b = req.body ?? {};
@@ -48896,8 +49207,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           409
         );
       }
-      if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && actor.role === "STAFF") {
-        return fail(res, "Only Manager or Admin may authorize duplicate Customer override.", 403);
+      if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && !securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.isMasterAdminUser(actor)) {
+        return fail(res, "Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.", 403);
       }
     }
     const minSequence = Math.max(0, Math.floor(Number(b.minSequence) || 0));
@@ -48908,8 +49219,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     reservedCustomerIds.add(customerId);
     const referenceNo = `MCR-${customerId.replace(/^MCC-/, "")}`;
     return ok(res, { customerId, referenceNo }, `Reserved Customer ID ${customerId}.`);
-  });
-  app.post("/api/erp/customers", requireAuth, async (req, res) => {
+  }));
+  app.post("/api/erp/customers", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "ADD");
     if (!actor) return;
     const b = req.body ?? {};
@@ -48975,10 +49286,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         409
       );
     }
-    if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && actor.role === "STAFF") {
+    if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && !securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.isMasterAdminUser(actor)) {
       return fail(
         res,
-        "Only Manager or Admin may authorize duplicate Customer override.",
+        "Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.",
         403
       );
     }
@@ -49110,7 +49421,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       `Customer ${customerId} registered.`,
       201
     );
-  });
+  }));
   app.put("/api/erp/customers/:customerId", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
@@ -49273,10 +49584,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         return fail(res, "Mobile verification OTP token is invalid or not verified.", 422);
       }
       verifiedByOtp = true;
-    } else if (!adminOverrideReason || actor.role !== "ADMIN") {
+    } else if (!adminOverrideReason || !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "MANAGE")) {
       return fail(
         res,
-        "OTP verification token is required (only Admin may override with documented reason).",
+        "OTP verification token is required (only authorized Admin may override with documented reason).",
         422
       );
     }
@@ -49445,8 +49756,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.get("/api/erp/customers/:customerId/aadhaar", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN is authorized to decrypt customer Aadhaar numbers.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "MANAGE")) {
+      return fail(res, "Forbidden: Missing customers.MANAGE permission to decrypt customer Aadhaar numbers.", 403);
     }
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer || !customer.aadhaarEncrypted) {
@@ -49501,8 +49812,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.delete("/api/erp/customers/:customerId", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "customers", "DELETE");
     if (!actor) return;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can permanently delete customers.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "MANAGE")) {
+      return fail(res, "Forbidden: Missing customers.MANAGE permission to permanently delete customers.", 403);
     }
     const customerId = decodeURIComponent(req.params.customerId);
     const idx = erp.customers.findIndex((c) => c.customerId === customerId);
@@ -49549,7 +49860,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.get("/api/erp/tombstones", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const canView = actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "services", "VIEW") || securityStore.hasPermission(actor, "customers", "VIEW");
+    const canView = securityStore.hasPermission(actor, "services", "VIEW") || securityStore.hasPermission(actor, "customers", "VIEW");
     if (!canView) return fail(res, "Forbidden.", 403);
     return ok(res, erp.getTombstones());
   });
@@ -49568,7 +49879,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       const raw = item;
       const customerId = sanitizeText(String(raw.customerId ?? "")).slice(0, 64);
       if (!/^[A-Za-z0-9_-]{4,64}$/.test(customerId)) continue;
-      const allowUntombstone = raw.allowUntombstone === true && (actor.role === "ADMIN" || actor.role === "MANAGER");
+      const allowUntombstone = raw.allowUntombstone === true && (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "customers", "EDIT"));
       if (erp.deletedCustomerIds.has(customerId)) {
         if (allowUntombstone) {
           erp.deletedCustomerIds.delete(customerId);
@@ -49784,8 +50095,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.post("/api/erp/customers/recover-verified", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "customers", "VIEW");
     if (!actor) return;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail(res, "Only ADMIN or MANAGER can recover verified customer records.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "EDIT")) {
+      return fail(res, "Forbidden: Missing customers.EDIT permission to recover verified customer records.", 403);
     }
     const requestedIds = Array.isArray(req.body?.customerIds) ? req.body.customerIds.map((id) => sanitizeText(String(id ?? "")).slice(0, 64)).filter((id) => /^[A-Za-z0-9_-]{4,64}$/.test(id)) : [];
     let untombstonedCount = 0;
@@ -49889,10 +50200,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     );
   });
   app.post("/api/erp/customers/merge", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail(res, "Only ADMIN or MANAGER can merge duplicate Customer accounts.", 403);
-    }
+    const actor = checkPerm(req, res, "customers", "EDIT");
+    if (!actor) return;
     const {
       primaryCustomerId,
       duplicateCustomerId,
@@ -50069,7 +50378,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       `Merged ${duplicates.length} duplicate customer(s) into ${primary.customerId}.`
     );
   });
-  app.post("/api/erp/customers/bulk-import", requireAuth, async (req, res) => {
+  app.post("/api/erp/customers/bulk-import", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "ADD");
     if (!actor) return;
     const { rows, commit } = req.body ?? {};
@@ -50168,7 +50477,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       },
       commit === true ? `Imported ${createdIds.length} valid customer(s).` : "Bulk import validation preview ready."
     );
-  });
+  }));
   const parseNonNegativeAmount = (raw, fallback = 0) => {
     if (raw === void 0 || raw === null || raw === "") return fallback;
     const num = Number(raw);
@@ -50324,21 +50633,25 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const dur = sla.processingMode === "RANGE" ? `${sla.minDays}-${sla.maxDays}d` : `${sla.expectedDays}d`;
     return `${sla.processingMode} ${dur} (${sla.dayType}, ${sla.startEvent}, hol:${sla.excludeHolidays ? "excl" : "incl"})`;
   };
-  app.post("/api/erp/services/sync-catalog", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail(res, "Only ADMIN or MANAGER can sync the Master Services catalog.", 403);
-    }
+  app.post("/api/erp/services/sync-catalog", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = checkPerm(req, res, "services", "EDIT");
+    if (!actor) return;
     const restoreDeleted = Boolean(req.body?.restoreDeleted);
     erp.syncCatalog675(actor.userId, { restoreDeleted });
     if (restoreDeleted) {
       const firestore = getFirebaseAdminFirestore();
       if (firestore) {
         try {
-          const snap = await firestore.collection("deleted_services").get();
-          const batch = firestore.batch();
-          snap.forEach((d) => batch.delete(d.ref));
-          await batch.commit();
+          const snap = await withTimeout(
+            firestore.collection("deleted_services").get(),
+            4500,
+            "Catalog deleted_services read"
+          );
+          if (!snap.empty) {
+            const batch = firestore.batch();
+            snap.forEach((d) => batch.delete(d.ref));
+            await withTimeout(batch.commit(), 4500, "Catalog deleted_services batch delete");
+          }
         } catch (cleanupErr) {
           console.warn(
             "[Catalog Sync Warning] Failed to clear deleted_services:",
@@ -50376,12 +50689,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       },
       `Synced ${activeServices.length} services (${codeRange}) across ${erp.serviceCategories.length} categories.`
     );
-  });
+  }));
   app.post("/api/erp/services/cleanup-duplicates", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail(res, "Only ADMIN or MANAGER can clean up duplicate services.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "EDIT");
+    if (!actor) return;
     const result = erp.deduplicateServicesByName();
     if (result.removedCount > 0) {
       erp.addActivity({
@@ -50408,6 +50719,33 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       result.removedCount > 0 ? `Removed ${result.removedCount} duplicate service(s); ${result.keptCount} unique service(s) kept.` : "No duplicate service names found."
     );
   });
+  app.post("/api/erp/services/audit-log", requireAuth, (req, res) => {
+    const actor = checkPerm(req, res, "services", "VIEW");
+    if (!actor) return;
+    const summary = sanitizeText(String(req.body?.summary || "Service catalog audit")).slice(0, 400);
+    const rawEventType = sanitizeText(String(req.body?.eventType || "SERVICE_CATALOG_SYNCED")).slice(0, 80);
+    const allowedServiceEvents = /* @__PURE__ */ new Set([
+      "SERVICE_CREATED",
+      "SERVICE_UPDATED",
+      "SERVICE_DELETED",
+      "SERVICE_CATEGORY_CHANGED",
+      "SERVICE_FORM_PUBLISHED",
+      "SERVICE_CATALOG_SYNCED",
+      "SERVICE_DUPLICATES_CLEANED"
+    ]);
+    const eventType = allowedServiceEvents.has(
+      rawEventType
+    ) ? rawEventType : "SERVICE_CATALOG_SYNCED";
+    const logEntry = securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType,
+      result: "SUCCESS",
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+      summary
+    });
+    return ok(res, logEntry, "Service audit log recorded.", 201);
+  });
   app.get("/api/erp/service-categories", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "services", "VIEW");
     if (!actor) return;
@@ -50417,10 +50755,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, sorted);
   });
   app.post("/api/erp/service-categories", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can create Service Categories.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "ADD");
+    if (!actor) return;
     const { name, description, displayOrder } = req.body ?? {};
     if (!name || String(name).trim().length < 2) {
       return fail(res, "Category name must be at least 2 characters.", 422);
@@ -50473,10 +50809,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, cat, `Service Category "${cat.name}" created.`, 201);
   });
   app.put("/api/erp/service-categories/:id", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can edit Service Categories.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "EDIT");
+    if (!actor) return;
     const catId = Number(req.params.id);
     const cat = erp.serviceCategories.find((c) => c.id === catId);
     if (!cat) return fail(res, "Category not found.", 404);
@@ -50520,10 +50854,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, cat, `Service Category "${cat.name}" updated.`);
   });
   app.delete("/api/erp/service-categories/:id", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can delete Service Categories.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "DELETE");
+    if (!actor) return;
     const catId = Number(req.params.id);
     const idx = erp.serviceCategories.findIndex((c) => c.id === catId);
     if (idx === -1) return fail(res, "Category not found.", 404);
@@ -50556,10 +50888,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, { deleted: true, id: removed.id }, `Category "${removed.name}" deleted permanently.`);
   });
   app.post("/api/erp/service-categories/:id/approve", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can approve pending Service Categories.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "APPROVE");
+    if (!actor) return;
     const cat = erp.serviceCategories.find((c) => c.id === Number(req.params.id));
     if (!cat) return fail(res, "Category not found.", 404);
     cat.status = req.body?.action === "ARCHIVE" ? "archived" : "active";
@@ -50576,10 +50906,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, list);
   });
   app.post("/api/erp/service-subcategories", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can create Service Subcategories.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "ADD");
+    if (!actor) return;
     const b = req.body ?? {};
     const categoryId = Number(b.categoryId);
     const parentCat = erp.serviceCategories.find((c) => c.id === categoryId);
@@ -50628,10 +50956,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, created, `Subcategory "${created.name}" created.`, 201);
   });
   app.put("/api/erp/service-subcategories/:id", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can edit Service Subcategories.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "EDIT");
+    if (!actor) return;
     const subId = Number(req.params.id);
     const sub = erp.serviceSubcategories.find((sc) => sc.id === subId);
     if (!sub) return fail(res, "Subcategory not found.", 404);
@@ -50682,10 +51008,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, sub, `Subcategory "${sub.name}" updated.`);
   });
   app.delete("/api/erp/service-subcategories/:id", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can delete Service Subcategories.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "DELETE");
+    if (!actor) return;
     const subId = Number(req.params.id);
     const idx = erp.serviceSubcategories.findIndex((sc) => sc.id === subId);
     if (idx === -1) return fail(res, "Subcategory not found.", 404);
@@ -50740,12 +51064,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     });
     return ok(res, list);
   });
-  app.post("/api/erp/services", requireAuth, async (req, res) => {
+  app.post("/api/erp/services", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "services", "ADD");
     if (!actor) return;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can create master service offerings.", 403);
-    }
     const b = req.body ?? {};
     const name = sanitizeText(String(b.name ?? ""));
     if (name.length < 2) {
@@ -50918,13 +51239,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       summary: `Created Service ${created.serviceCode} (${created.serviceId}) \u2014 ${created.name} [S.No ${created.serialNumber}].`
     });
     return ok(res, erp.withServiceSerial(created), `Service ${created.serviceCode} created.`, 201);
-  });
+  }));
   app.put("/api/erp/services/:serviceId", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "services", "EDIT");
     if (!actor) return;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN may directly update master Service config.", 403);
-    }
     const svc = erp.services.find((s2) => s2.serviceId === req.params.serviceId);
     if (!svc) return fail(res, "Service not found.", 404);
     const b = req.body ?? {};
@@ -51079,9 +51397,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.patch("/api/erp/services/:serviceId/status", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "services", "EDIT");
     if (!actor) return;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN may activate or deactivate services.", 403);
-    }
     const svc = erp.services.find((s2) => s2.serviceId === decodeURIComponent(req.params.serviceId));
     if (!svc) return fail(res, "Service not found.", 404);
     const requested = String(req.body?.status ?? "");
@@ -51114,9 +51429,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.delete("/api/erp/services/:serviceId", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "services", "DELETE");
     if (!actor) return;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can delete services.", 403);
-    }
     const serviceId = decodeURIComponent(req.params.serviceId);
     const idx = erp.services.findIndex((s2) => s2.serviceId === serviceId || s2.serviceCode === serviceId);
     if (idx === -1) {
@@ -51177,9 +51489,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.post("/api/erp/services/:serviceId/form-versions", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "services", "EDIT");
     if (!actor) return;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN may publish Service Dynamic Form Versions.", 403);
-    }
     const svc = erp.services.find((s2) => s2.serviceId === req.params.serviceId);
     if (!svc) return fail(res, "Service not found.", 404);
     const { fields } = req.body ?? {};
@@ -51227,10 +51536,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, erp.referenceFields);
   });
   app.post("/api/erp/reference-fields", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN may configure dynamic reference number fields.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "EDIT");
+    if (!actor) return;
     const { fieldKey, label, inputType, serviceId, required, uniqueScope } = req.body ?? {};
     const cleanKey = sanitizeText(String(fieldKey ?? "")).replace(/\s+/g, "_").toLowerCase();
     if (!cleanKey || !label) {
@@ -51255,10 +51562,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, def, `Reference field "${def.label}" added.`, 201);
   });
   app.patch("/api/erp/reference-fields/:id", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN may modify reference field definitions.", 403);
-    }
+    const actor = checkPerm(req, res, "services", "EDIT");
+    if (!actor) return;
     const def = erp.referenceFields.find((r) => r.id === Number(req.params.id));
     if (!def) return fail(res, "Reference field not found.", 404);
     const b = req.body ?? {};
@@ -51418,7 +51723,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       customer: customer ? erp.sanitizePublicCustomer(customer) : null
     });
   });
-  app.post("/api/erp/applications", requireAuth, async (req, res) => {
+  app.post("/api/erp/applications", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "applications", "ADD");
     if (!actor) return;
     const b = req.body ?? {};
@@ -51877,8 +52182,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       `Application ${applicationNo} (${mode}) created.`,
       201
     );
-  });
-  app.post("/api/erp/applications/:appNo/status", requireAuth, async (req, res) => {
+  }));
+  app.post("/api/erp/applications/:appNo/status", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
     if (!actor) return;
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
@@ -51986,7 +52291,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       enrichApplication(application, true),
       `Application ${application.applicationNo} moved from ${prevStatus} to ${targetStatus}.`
     );
-  });
+  }));
   app.put("/api/erp/applications/:appNo/form-data", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
     if (!actor) return;
@@ -52123,10 +52428,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       });
       return ok(res, enrichApplication(application, true), `Claimed by ${actor.userId}.`);
     }
-    if (actor.role === "STAFF") {
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "applications", "ASSIGN") && !securityStore.hasPermission(actor, "applications", "APPROVE")) {
       return fail(
         res,
-        "Staff cannot directly assign or transfer applications to others. Submit a Reassignment Request instead.",
+        "Forbidden: Missing applications.ASSIGN permission to transfer applications. Submit a Reassignment Request instead.",
         403
       );
     }
@@ -52160,7 +52465,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.get("/api/erp/reassignment-requests", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "applications", "VIEW");
     if (!actor) return;
-    const list = actor.role === "STAFF" ? erp.reassignmentRequests.filter((r) => r.requestedBy === actor.userId) : erp.reassignmentRequests;
+    const canSeeAllReassign = securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "applications", "ASSIGN") || securityStore.hasPermission(actor, "applications", "APPROVE");
+    const list = canSeeAllReassign ? erp.reassignmentRequests : erp.reassignmentRequests.filter((r) => r.requestedBy === actor.userId);
     return ok(res, list);
   });
   app.post("/api/erp/applications/:appNo/reassignment-requests", requireAuth, (req, res) => {
@@ -52457,7 +52763,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.post("/api/erp/documents/:fileUuid/verify", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const canVerify = actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "documents", "EDIT");
+    const canVerify = securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "documents", "APPROVE") || securityStore.hasPermission(actor, "documents", "EDIT");
     if (!canVerify) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
@@ -52568,7 +52874,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     erp.notes.unshift(note);
     return ok(res, note, `${noteType === "INTERNAL" ? "Internal note" : "Customer remark"} added.`, 201);
   });
-  app.post("/api/erp/applications/:appNo/delivery", requireAuth, async (req, res) => {
+  app.post("/api/erp/applications/:appNo/delivery", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
     if (!actor) return;
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
@@ -52645,7 +52951,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       ipAddress: getIp(req)
     });
     return ok(res, existing, `Delivery ${existing.deliveryId} saved (${existing.status}).`, 201);
-  });
+  }));
   app.post("/api/erp/applications/:appNo/cancellation-requests", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "applications", "EDIT");
     if (!actor) return;
@@ -52671,7 +52977,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     erp.cancellationRequests.unshift(reqItem);
     return ok(res, reqItem, "Cancellation request submitted for Manager/Admin review.", 201);
   });
-  app.post("/api/erp/cancellation-requests/:requestCode/review", requireAuth, async (req, res) => {
+  app.post("/api/erp/cancellation-requests/:requestCode/review", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
     if (!securityStore.hasPermission(actor, "applications", "APPROVE")) {
       return fail(res, "Forbidden: only Manager or Admin may review cancellation requests.", 403);
@@ -52711,12 +53017,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
     }
     return ok(res, reqItem, `Cancellation request ${decision}.`);
-  });
+  }));
   app.post("/api/erp/applications/:appNo/archive", requireAuth, (req, res) => {
-    const actor = req.authUser;
+    const actor = checkPerm(req, res, "applications", "EDIT");
+    if (!actor) return;
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
     if (!application) return fail(res, "Application not found.", 404);
-    if (actor.role !== "ADMIN") {
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "applications", "DELETE")) {
       application.deletionProposalStatus = "Pending";
       erp.addActivity({
         actorUserId: actor.userId,
@@ -52736,9 +53043,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.delete("/api/erp/applications/:appNo", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "applications", "DELETE");
     if (!actor) return;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN can permanently delete applications.", 403);
-    }
     const appNo = decodeURIComponent(req.params.appNo);
     const idx = erp.applications.findIndex((a) => a.applicationNo === appNo);
     if (idx === -1) return fail(res, "Application not found.", 404);
@@ -52778,9 +53082,99 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       `Application ${removed.applicationNo} deleted permanently.`
     );
   });
+  app.get("/api/erp/deliveries", requireAuth, (req, res) => {
+    const actor = checkPerm(req, res, "applications", "VIEW");
+    if (!actor) return;
+    if (actor.role === "CUSTOMER") {
+      const custIds = new Set(
+        erp.customers.filter(
+          (c) => actor.mobile && c.mobile === actor.mobile || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase() || c.customerId === actor.userId
+        ).map((c) => c.customerId)
+      );
+      return ok(res, erp.deliveries.filter((d) => custIds.has(d.customerId)));
+    }
+    const items = erp.deliveries.filter((d) => {
+      const appItem = erp.applications.find((a) => a.applicationNo === d.applicationNo);
+      return appItem ? canAccessApplication(actor, appItem) : true;
+    });
+    return ok(res, items);
+  });
+  app.get("/api/erp/invoices", requireAuth, (req, res) => {
+    const actor = checkPerm(req, res, "invoices", "VIEW");
+    if (!actor) return;
+    const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
+    const byInvoiceNo = /* @__PURE__ */ new Map();
+    for (const appItem of erp.applications) {
+      if (appItem.archivedAt) continue;
+      if (actor.role === "CUSTOMER") {
+        const cust = erp.customers.find((c) => c.customerId === appItem.customerId);
+        const owns = actor.mobile && cust?.mobile === actor.mobile || actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase() || appItem.customerId === actor.userId;
+        if (!owns) continue;
+      }
+      const appPayments = erp.payments.filter(
+        (p) => p.applicationNo === appItem.applicationNo && p.verificationStatus === "Confirmed"
+      );
+      const paidAmount = round22(appPayments.reduce((s2, p) => s2 + p.amount, 0));
+      const subtotal = round22(appItem.subtotalAmount ?? appItem.serviceSnapshot.customerChargeSnapshot ?? 0);
+      const discountAmount = round22(Math.max(0, Number(appItem.discountAmount ?? 0) || 0));
+      const netTotal = round22(Math.max(0, subtotal - discountAmount));
+      const balanceDue = round22(Math.max(0, netTotal - paidAmount));
+      const invoiceNo = appPayments.find((p) => p.invoiceNo)?.invoiceNo || `INV-${appItem.applicationNo}`;
+      const status = appItem.status === "Cancelled" ? "Cancelled" : balanceDue <= 0 ? "Paid" : paidAmount > 0 ? "Partial" : "Unpaid";
+      byInvoiceNo.set(invoiceNo, {
+        invoiceNo,
+        applicationNo: appItem.applicationNo,
+        customerId: appItem.customerId,
+        customerName: appItem.customerSnapshot?.fullName || customerMap.get(appItem.customerId) || "Customer",
+        serviceId: appItem.serviceId,
+        serviceName: appItem.serviceSnapshot?.name || "CSC Service",
+        subtotal,
+        discountType: appItem.discountType || "FLAT",
+        discountValue: appItem.discountValue ?? discountAmount,
+        discountAmount,
+        discountReason: appItem.discountReason,
+        taxAmount: 0,
+        totalAmount: netTotal,
+        paidAmount,
+        balanceDue,
+        issuedDate: String(appItem.createdAt || (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10),
+        status,
+        createdAt: appItem.createdAt,
+        updatedAt: appItem.updatedAt || appItem.createdAt
+      });
+    }
+    return ok(res, Array.from(byInvoiceNo.values()));
+  });
+  app.get("/api/erp/receipts", requireAuth, (req, res) => {
+    const actor = checkPerm(req, res, "receipts", "VIEW");
+    if (!actor) return;
+    const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
+    const items = erp.payments.filter((p) => {
+      if (actor.role !== "CUSTOMER") return true;
+      const cust = erp.customers.find((c) => c.customerId === p.customerId);
+      return actor.mobile && cust?.mobile === actor.mobile || actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase() || p.customerId === actor.userId;
+    }).map((p) => ({
+      receiptNo: p.receiptNo || p.transactionId,
+      transactionId: p.transactionId,
+      invoiceNo: p.invoiceNo,
+      applicationNo: p.applicationNo,
+      customerId: p.customerId,
+      customerName: p.customerName || customerMap.get(p.customerId) || "Customer",
+      serviceName: p.serviceName || "CSC Service",
+      paymentMethod: p.paymentMethod || "Cash",
+      amount: p.amount,
+      collectedBy: p.collectedBy,
+      issuedAt: p.recordedAt,
+      status: p.verificationStatus === "Rejected" ? "Voided" : "Issued",
+      notes: p.notes,
+      createdAt: p.recordedAt,
+      updatedAt: p.editedAt || p.verifiedAt || p.recordedAt
+    }));
+    return ok(res, items);
+  });
   app.get("/api/erp/payments", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const canSeeFinance = actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW");
+    const canSeeFinance = securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW");
     if (!canSeeFinance) return fail(res, "Forbidden.", 403);
     return ok(res, {
       payments: erp.payments,
@@ -52788,7 +53182,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       expenses: erp.expenses
     });
   });
-  app.post("/api/erp/payments", requireAuth, async (req, res) => {
+  app.post("/api/erp/payments", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "receipts", "ADD");
     if (!actor) return;
     const { applicationNo, amount, paymentType, paymentMethod, upiReference, counterCode, notes } = req.body ?? {};
@@ -52887,11 +53281,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       ipAddress: getIp(req)
     });
     return ok(res, payment, `Payment recorded (${receiptNo}).`, 201);
-  });
-  app.post("/api/erp/payments/:transactionId/verify", requireAuth, async (req, res) => {
+  }));
+  app.post("/api/erp/payments/:transactionId/verify", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER" && !securityStore.hasPermission(actor, "transactions", "FINANCIAL")) {
-      return fail(res, "Forbidden: UPI settlement verification requires Manager/Admin.", 403);
+    if (!securityStore.hasPermission(actor, "transactions", "FINANCIAL") && !securityStore.hasPermission(actor, "approvals", "APPROVE")) {
+      return fail(res, "Forbidden: UPI settlement verification requires transactions.FINANCIAL or approvals.APPROVE permission.", 403);
     }
     const payment = erp.payments.find((p) => p.transactionId === req.params.transactionId);
     if (!payment) return fail(res, "Transaction not found.", 404);
@@ -52936,11 +53330,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       });
     }
     return ok(res, payment, `Transaction ${payment.transactionId} marked ${decision}.`);
-  });
-  app.put("/api/erp/payments/:transactionId", requireAuth, async (req, res) => {
+  }));
+  app.put("/api/erp/payments/:transactionId", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER" && !securityStore.hasPermission(actor, "transactions", "FINANCIAL")) {
-      return fail(res, "Forbidden: editing payment receipts requires Admin, Manager, or Financial permission.", 403);
+    if (!securityStore.hasPermission(actor, "transactions", "FINANCIAL") && !securityStore.hasPermission(actor, "approvals", "APPROVE")) {
+      return fail(res, "Forbidden: editing payment receipts requires transactions.FINANCIAL or approvals.APPROVE permission.", 403);
     }
     const txnId = decodeURIComponent(req.params.transactionId);
     const payment = erp.payments.find(
@@ -53179,12 +53573,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       },
       `Receipt ${payment.receiptNo} updated and synced across ledger.`
     );
-  });
-  app.post("/api/erp/refunds", requireAuth, async (req, res) => {
+  }));
+  app.post("/api/erp/refunds", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
-    const canRefund = actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "transactions", "FINANCIAL");
+    const canRefund = securityStore.hasPermission(actor, "transactions", "FINANCIAL") || securityStore.hasPermission(actor, "approvals", "APPROVE");
     if (!canRefund) {
-      return fail(res, "Forbidden: refund initiation requires Manager, Admin, or FINANCIAL permission.", 403);
+      return fail(res, "Forbidden: refund initiation requires transactions.FINANCIAL or approvals.APPROVE permission.", 403);
     }
     const { applicationNo, originalTransactionId, refundType, refundAmount, refundMethod, refundReason } = req.body ?? {};
     const application = erp.applications.find((a) => a.applicationNo === applicationNo);
@@ -53223,7 +53617,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const refundId = await p3.docSequence.allocateNext("REFUND", "MCRF");
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const isAdminDirect = actor.role === "ADMIN";
+    const isAdminDirect = securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "transactions", "FINANCIAL");
     const refundRecord = {
       id: erp.nextNumericId("refund"),
       refundId,
@@ -53274,11 +53668,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       isAdminDirect ? `Refund ${refundId} (\u20B9${amt}) processed.` : `Refund ${refundId} submitted for Admin approval.`,
       201
     );
-  });
-  app.post("/api/erp/refunds/:refundId/process", requireAuth, async (req, res) => {
+  }));
+  app.post("/api/erp/refunds/:refundId/process", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail(res, "Only ADMIN may finalize/process pending refunds.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "transactions", "FINANCIAL")) {
+      return fail(res, "Forbidden: Missing transactions.FINANCIAL permission to finalize/process pending refunds.", 403);
     }
     const refund = erp.refunds.find((r) => r.refundId === req.params.refundId);
     if (!refund) return fail(res, "Refund record not found.", 404);
@@ -53317,7 +53711,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       });
     }
     return ok(res, refund, `Refund ${refund.refundId} ${decision}.`);
-  });
+  }));
   app.post("/api/erp/expenses", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "expenses", "ADD");
     if (!actor) return;
@@ -53337,7 +53731,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       amount: amt,
       expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
       recordedBy: actor.userId,
-      status: actor.role === "ADMIN" ? "Approved" : "Pending",
+      status: securityStore.hasPermission(actor, "expenses", "APPROVE") ? "Approved" : "Pending",
       createdAt: now
     };
     erp.expenses.unshift(exp);
@@ -53353,7 +53747,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.get("/api/erp/income", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const canSeeFinance = actor.role === "ADMIN" || actor.role === "MANAGER" || securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW");
+    const canSeeFinance = securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW");
     if (!canSeeFinance) return fail(res, "Forbidden.", 403);
     return ok(res, erp.incomeVouchers);
   });
@@ -53463,7 +53857,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         (f) => invoiceNo && f.invoiceNo === invoiceNo || applicationNo && f.applicationNo === applicationNo || cscOrderId && f.cscOrderId === cscOrderId
       );
       if (existing) {
-        if (existing.allowAdminEdit || actor.role === "ADMIN") {
+        if (existing.allowAdminEdit || securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "customers", "MANAGE")) {
           existing.rating = ratingNum;
           existing.comments = comments;
           existing.serviceName = sanitizeText(String(b.serviceName || existing.serviceName || "General Service"));
@@ -53528,6 +53922,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       (f) => f.id === req.params.id || f.feedbackNo === req.params.id
     );
     if (!target) return fail(res, "Feedback record not found.", 404);
+    const canModerateFeedback = actor.role !== "CUSTOMER" && (securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "customers", "EDIT"));
     if (actor.role === "CUSTOMER") {
       const linked = resolveLinkedErpCustomerForActor(erp, actor);
       const isOwner = target.submittedBy === actor.userId || linked && target.customerId === linked.customerId || normalizePhone(target.mobile) === normalizePhone(actor.mobile);
@@ -53535,8 +53930,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       if (!target.allowAdminEdit) {
         return fail(res, "Feedback updates require Admin permission once submitted.", 403);
       }
-    } else if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail(res, "Forbidden: only Admin/Manager can modify feedback records.", 403);
+    } else if (!canModerateFeedback) {
+      return fail(res, "Forbidden: Missing permission to modify feedback records.", 403);
     }
     const b = req.body ?? {};
     if (b.rating !== void 0) {
@@ -53546,7 +53941,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (b.comments !== void 0) {
       target.comments = sanitizeText(String(b.comments || ""));
     }
-    if (actor.role === "ADMIN" || actor.role === "MANAGER") {
+    if (canModerateFeedback) {
       if (typeof b.allowAdminEdit === "boolean") target.allowAdminEdit = b.allowAdminEdit;
       if (typeof b.internalRemarks === "string") {
         target.internalRemarks = sanitizeText(b.internalRemarks);
@@ -53571,8 +53966,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.patch("/api/erp/feedback/:id/reviewed", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail(res, "Forbidden: Only Admin or Manager can update feedback review status.", 403);
+    if (actor.role === "CUSTOMER" || !securityStore.hasPermission(actor, "applications", "APPROVE") && !securityStore.hasPermission(actor, "customers", "EDIT")) {
+      return fail(res, "Forbidden: Missing permission to update feedback review status.", 403);
     }
     const target = erp.feedbacks.find(
       (f) => f.id === req.params.id || f.feedbackNo === req.params.id
@@ -53607,21 +54002,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     return ok(res, erp.notifications);
   });
-  app.post("/api/erp/notifications/send", requireAuth, async (req, res) => {
-    const actor = checkPerm(req, res, "notifications", "VIEW");
+  app.post("/api/erp/notifications/send", requireAuth, safeAsyncHandler(async (req, res) => {
+    const actor = checkPerm(req, res, "notifications", "ADD");
     if (!actor) return;
-    const isOperator = ["ADMIN", "MANAGER", "STAFF"].includes(actor.role);
-    if (!isOperator && !securityStore.hasPermission(actor, "notifications", "ADD")) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
-        summary: `Blocked ${actor.role} ${actor.userId} from sending ERP customer notifications.`
-      });
-      return fail(res, "Forbidden: only active operators may dispatch customer notifications.", 403);
-    }
     const { customerId, applicationNo, channel, eventKey, consentCategory, messagePreview } = req.body ?? {};
     const customer = erp.customers.find((c) => c.customerId === customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
@@ -53650,8 +54033,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Notification could not be persisted to Firestore.", 503);
     }
     return ok(res, dispatch, `Notification logged with status: ${dispatch.status}`, 201);
-  });
-  app.patch("/api/erp/notifications/:id/read", requireAuth, async (req, res) => {
+  }));
+  app.patch("/api/erp/notifications/:id/read", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "notifications", "VIEW");
     if (!actor) return;
     const rawId = sanitizeText(String(req.params.id || "")).trim();
@@ -53675,8 +54058,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Failed to update notification read status in Firestore.", 503);
     }
     return ok(res, { id: docId, isRead: true, readAt }, "Notification marked as read.");
-  });
-  app.post("/api/erp/notifications/mark-all-read", requireAuth, async (req, res) => {
+  }));
+  app.post("/api/erp/notifications/mark-all-read", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "notifications", "VIEW");
     if (!actor) return;
     const readAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -53696,7 +54079,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       return fail(res, "Failed to mark notifications as read in Firestore.", 503);
     }
     return ok(res, { updatedCount: ids.length, readAt }, "All notifications marked as read.");
-  });
+  }));
   app.get("/api/erp/reports/summary", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "reports", "VIEW");
     if (!actor) return;
@@ -53776,11 +54159,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!rootFolder || !allowedRoots.has(rootFolder)) {
       return fail(res, "Invalid or unpermitted storage folder.", 403);
     }
-    if (rootFolder === "financeAttachments" && !["ADMIN", "MANAGER"].includes(actor.role)) {
-      return fail(res, "Forbidden: financeAttachments requires Admin or Manager role.", 403);
+    if (rootFolder === "financeAttachments" && !securityStore.hasPermission(actor, "finance_engine", "ADD") && !securityStore.hasPermission(actor, "transactions", "FINANCIAL")) {
+      return fail(res, "Forbidden: financeAttachments requires finance_engine.ADD or transactions.FINANCIAL permission.", 403);
     }
-    if (rootFolder === "companyAssets" && actor.role !== "ADMIN") {
-      return fail(res, "Forbidden: companyAssets requires Master Admin role.", 403);
+    if (rootFolder === "companyAssets" && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail(res, "Forbidden: companyAssets requires Master Admin or settings.EDIT permission.", 403);
     }
     if (actor.role === "CUSTOMER" && rootFolder !== "documents" && rootFolder !== "customers") {
       return fail(res, "Forbidden: customers cannot upload to this folder.", 403);
@@ -53871,6 +54254,9 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
         }
       });
     }
+    if (!securityStore.hasPermission(actor, "customers", "VIEW") && !securityStore.hasPermission(actor, "applications", "VIEW") && !securityStore.hasPermission(actor, "receipts", "VIEW") && !securityStore.hasPermission(actor, "reports", "VIEW")) {
+      return fail2(res, "Forbidden: insufficient permissions to view rewards summary.", 403);
+    }
     expireDueScratchCardsForCustomer(erp, void 0, nowIso, "SYSTEM");
     const today = typeof req.query.date === "string" && req.query.date.trim() ? req.query.date.trim() : getTodayIstDateStr();
     const dailyPoolStats = getDailyScratchPoolStats(erp, today);
@@ -53924,8 +54310,8 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
       if (!linked || linked.customerId !== targetCustomerId) {
         return fail2(res, "Forbidden: customers can only inspect their own reward wallets.", 403);
       }
-    } else if (actor.role !== "ADMIN" && actor.role !== "MANAGER" && actor.role !== "AUDITOR" && !securityStore.hasPermission(actor, "customers", "VIEW") && !securityStore.hasPermission(actor, "applications", "VIEW")) {
-      return fail2(res, "Forbidden.", 403);
+    } else if (!securityStore.hasPermission(actor, "customers", "VIEW") && !securityStore.hasPermission(actor, "applications", "VIEW")) {
+      return fail2(res, "Forbidden: missing customers.VIEW or applications.VIEW permission.", 403);
     }
     const overview = getCustomerRewardsOverview(erp, targetCustomerId);
     if (!overview) return fail2(res, "Customer not found.", 404);
@@ -53965,8 +54351,8 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
       if (!linked || linked.customerId !== card.customerId) {
         return fail2(res, "Forbidden: you can only scratch cards issued to your account.", 403);
       }
-    } else if (actor.role !== "ADMIN" && actor.role !== "MANAGER" && !securityStore.hasPermission(actor, "applications", "VIEW")) {
-      return fail2(res, "Forbidden.", 403);
+    } else if (!securityStore.hasPermission(actor, "applications", "VIEW") && !securityStore.hasPermission(actor, "customers", "VIEW")) {
+      return fail2(res, "Forbidden: missing applications.VIEW permission.", 403);
     }
     try {
       const result = await revealScratchCard(erp, cardId, actor.userId);
@@ -53987,7 +54373,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
   });
   app.put("/api/erp/rewards/settings", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
+    if (!securityStore.isMasterAdminUser(actor)) {
       return fail2(res, "Forbidden: Only Master Admin can modify Scratch Card & Referral campaign settings.", 403);
     }
     try {
@@ -54018,14 +54404,14 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
   });
   app.post("/api/erp/rewards/adjust", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
+    if (!securityStore.isMasterAdminUser(actor)) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
         ipAddress: getIp2(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked non-Admin (${actor.role}) attempt to manually modify customer reward wallet.`
+        summary: `Blocked non-Master-Admin (${actor.role}) attempt to manually modify customer reward wallet.`
       });
       return fail2(res, "Forbidden: Only Master Admin can perform manual reward wallet adjustments.", 403);
     }
@@ -54067,8 +54453,8 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
   });
   app.get("/api/erp/rewards/reports", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (!["ADMIN", "MANAGER", "AUDITOR"].includes(actor.role)) {
-      return fail2(res, "Forbidden: Rewards analytics reports require Admin, Manager, or Auditor role.", 403);
+    if (actor.role === "CUSTOMER" || !securityStore.hasPermission(actor, "reports", "VIEW")) {
+      return fail2(res, "Forbidden: Rewards analytics reports require reports.VIEW permission.", 403);
     }
     const dateFrom = typeof req.query.dateFrom === "string" ? req.query.dateFrom.trim() : "";
     const dateTo = typeof req.query.dateTo === "string" ? req.query.dateTo.trim() : "";
@@ -55390,8 +55776,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
   });
   app.put("/api/appointments/settings", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail3(res, "Only Master Admin can modify appointment settings.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing settings.EDIT permission to modify appointment settings.", 403);
     }
     const cur = erp.appointmentSettings;
     const prevSnapshot = JSON.stringify(cur);
@@ -55508,8 +55894,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
   });
   app.put("/api/appointments/services/:serviceId/settings", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail3(res, "Only Admin or Manager can configure service-wise appointment settings.", 403);
+    if (!securityStore.hasPermission(actor, "appointments", "APPROVE") && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing appointments.APPROVE or settings.EDIT permission.", 403);
     }
     const service = erp.services.find((s2) => s2.serviceId === req.params.serviceId && !s2.deletedAt);
     if (!service) {
@@ -55583,8 +55969,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
   });
   app.post("/api/appointments/holidays", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail3(res, "Only Master Admin can manage office holidays and special working days.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing settings.EDIT permission to manage office holidays.", 403);
     }
     const date = String(req.body?.date || "").trim();
     const name = sanitizeText(String(req.body?.name || "")).slice(0, 140);
@@ -55679,8 +56065,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
   });
   app.put("/api/appointments/holidays/:holidayId", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail3(res, "Only Master Admin can edit holidays.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing settings.EDIT permission to edit holidays.", 403);
     }
     const list = erp.appointmentSettings.holidays || [];
     const target = list.find((h) => h.holidayId === req.params.holidayId);
@@ -55714,8 +56100,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
   });
   app.delete("/api/appointments/holidays/:holidayId", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return fail3(res, "Only Master Admin can delete holidays.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing settings.EDIT permission to delete holidays.", 403);
     }
     const list = erp.appointmentSettings.holidays || [];
     const idx = list.findIndex((h) => h.holidayId === req.params.holidayId);
@@ -55888,8 +56274,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
     }
     if (capacityOverride) {
-      if (actor.role !== "ADMIN") {
-        return fail3(res, "Only Master Admin can override appointment time, capacity, or schedule limits.", 403);
+      if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+        return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
       }
       if (!overrideReason || overrideReason.length < 5) {
         return fail3(res, "Time and capacity override requires a detailed justification reason (min 5 characters).", 422);
@@ -56074,8 +56460,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     const actor = req.authUser;
     const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
     const capacityOverride = Boolean(req.body?.capacityOverride);
-    if (capacityOverride && actor.role !== "ADMIN") {
-      return fail3(res, "Only Master Admin can apply capacity/time override while editing.", 403);
+    if (capacityOverride && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
     }
     const result = await erp.runAppointmentAtomic(async () => {
       const record2 = erp.appointments.find(
@@ -56284,8 +56670,8 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (!reason || reason.length < 3) {
       return fail3(res, "Reschedule reason is required.", 422);
     }
-    if (capacityOverride && actor.role !== "ADMIN") {
-      return fail3(res, "Only Master Admin can apply capacity override during reschedule.", 403);
+    if (capacityOverride && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
     }
     const result = await erp.runAppointmentAtomic(async () => {
       const record2 = erp.appointments.find(
@@ -56701,7 +57087,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     };
   };
   const isPortalAppointmentOwner = (record, actor) => {
-    if (actor.role === "ADMIN" || actor.role === "MANAGER" || actor.role === "STAFF") return true;
+    if (actor.role !== "CUSTOMER" && securityStore.hasPermission(actor, "appointments", "VIEW")) return true;
     const prof = resolvePortalActorProfile(actor);
     if (record.createdBy === actor.userId) return true;
     if (prof.resolvedMobile && record.mobile === prof.resolvedMobile) return true;
@@ -58603,19 +58989,34 @@ function fail4(res, message2, status = 400, errors) {
   });
 }
 function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
-  const requireWriteRole = (req, res, roles = ["ADMIN", "MANAGER"]) => {
+  const requireFinancePerm = (req, res, mod, perm, disallowReadOnly = true) => {
     const actor = req.authUser;
-    if (actor.role === "AUDITOR" || actor.role === "CUSTOMER") {
+    if (disallowReadOnly && (actor.role === "AUDITOR" || actor.role === "CUSTOMER")) {
       fail4(res, `Forbidden: ${actor.role} role cannot mutate accounting transactions.`, 403);
       return null;
     }
-    if (!roles.includes(actor.role)) {
-      fail4(res, `Forbidden: Requires ${roles.join(" or ")} authorization.`, 403);
+    if (!securityStore.hasPermission(actor, mod, perm)) {
+      fail4(res, `Forbidden: ${actor.role} lacks ${mod}.${perm} permission.`, 403);
+      return null;
+    }
+    return actor;
+  };
+  const requireFinanceAnyPerm = (req, res, checks, disallowReadOnly = true) => {
+    const actor = req.authUser;
+    if (disallowReadOnly && (actor.role === "AUDITOR" || actor.role === "CUSTOMER")) {
+      fail4(res, `Forbidden: ${actor.role} role cannot mutate accounting transactions.`, 403);
+      return null;
+    }
+    if (!checks.some(([mod, perm]) => securityStore.hasPermission(actor, mod, perm))) {
+      const label = checks.map(([m, p]) => `${m}.${p}`).join(" or ");
+      fail4(res, `Forbidden: ${actor.role} lacks ${label} permission.`, 403);
       return null;
     }
     return actor;
   };
   app.get("/api/finance/overview", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
+    if (!actor) return;
     const entityCode = String(req.query.entityCode || "ENT-MAIN");
     const eliminateIntercompany = String(req.query.eliminate || "true") !== "false";
     const statements = computeFinancialStatements({
@@ -58715,7 +59116,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     });
   });
   app.post("/api/finance/coa", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const { accountCode, accountName, accountType, subType, parentCode, entityScope, gstApplicable } = req.body ?? {};
     const code = sanitizeText(String(accountCode || "").trim());
@@ -58753,7 +59154,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, created, `Account ${created.accountCode} created.`, 201);
   });
   app.delete("/api/finance/coa/:code", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const acc = finance.chartOfAccounts.find((a) => a.accountCode === req.params.code);
     if (!acc) return fail4(res, "Account not found.", 404);
@@ -58768,13 +59169,15 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { archived: true }, `Account ${acc.accountCode} archived.`);
   });
   app.get("/api/finance/vouchers", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
+    if (!actor) return;
     const entityCode = typeof req.query.entityCode === "string" ? req.query.entityCode.trim() : "";
     const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
     const list = finance.vouchers.filter((v) => (!entityCode || v.entityCode === entityCode) && (!status || v.status === status)).slice().sort((a, b) => (b.createdAt || b.voucherDate).localeCompare(a.createdAt || a.voucherDate));
     return ok4(res, list);
   });
   app.post("/api/finance/vouchers", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { entityCode, costCenter, voucherDate, voucherType, narration, currencyCode, exchangeRate, lines } = req.body ?? {};
     if (!narration || !Array.isArray(lines)) {
@@ -58793,7 +59196,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
       description: l.description ? sanitizeText(String(l.description)) : void 0
     }));
     const grossAmount = normalizedLines.reduce((s2, l) => s2 + l.debitAmount, 0);
-    const requiresAdminApproval = actor.role !== "ADMIN" && grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
+    const requiresAdminApproval = !securityStore.hasPermission(actor, "finance_engine", "APPROVE") && grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
     try {
       const voucher = finance.postSystemVoucher({
         entityCode: String(entityCode || "ENT-MAIN"),
@@ -58821,7 +59224,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     }
   });
   app.post("/api/finance/vouchers/:voucherNo/approve", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const v = finance.vouchers.find((x) => x.voucherNo === req.params.voucherNo);
     if (!v) return fail4(res, "Voucher not found.", 404);
@@ -58831,8 +59234,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (v.createdBy === actor.userId) {
       return fail4(res, "Maker-Checker Enforcement: Voucher creator cannot self-approve.", 403);
     }
-    if (v.totalDebit >= finance.whiteLabelSettings.makerCheckerThresholdInr && actor.role !== "ADMIN") {
-      return fail4(res, "Vouchers >= \u20B95,000 require ADMIN approval.", 403);
+    if (v.totalDebit >= finance.whiteLabelSettings.makerCheckerThresholdInr && !securityStore.hasPermission(actor, "finance_engine", "APPROVE")) {
+      return fail4(res, "Vouchers >= \u20B95,000 require finance_engine.APPROVE permission.", 403);
     }
     v.status = "Posted";
     v.approvedBy = actor.userId;
@@ -58842,7 +59245,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, v, `Voucher ${v.voucherNo} approved and posted to GL.`);
   });
   app.post("/api/finance/vouchers/:voucherNo/reverse", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const orig = finance.vouchers.find((x) => x.voucherNo === req.params.voucherNo);
     if (!orig) return fail4(res, "Voucher not found.", 404);
@@ -58882,7 +59285,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     }
   });
   app.post("/api/finance/periods/:periodCode/status", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const period = finance.fiscalPeriods.find((p) => p.periodCode === req.params.periodCode);
     if (!period) return fail4(res, "Fiscal period not found.", 404);
@@ -58909,7 +59312,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, period, `Period ${period.periodCode} updated to ${status}.`);
   });
   app.post("/api/finance/cash-transfers", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { fromCounterCode, toTargetType, toTargetCode, amount, notes } = req.body ?? {};
     const amt = round24(Number(amount || 0));
@@ -58966,7 +59369,10 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, record, `Contra transfer ${record.transferId} posted (${v.voucherNo}).`, 201);
   });
   app.post("/api/finance/pnb-csp", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER", "STAFF"]);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "ADD"],
+      ["receipts", "ADD"]
+    ]);
     if (!actor) return;
     const { txnType, customerRef, principalAmount, commissionIncome, remarks } = req.body ?? {};
     if (!customerRef || Number(principalAmount || 0) < 0 || Number(commissionIncome || 0) < 0) {
@@ -58985,7 +59391,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, entry, `Recorded segregated PNB CSP entry ${entry.cspTxnId}.`, 201);
   });
   app.post("/api/finance/banking/statements", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { bankId, txnDate, utrOrRef, description, debitAmount, creditAmount } = req.body ?? {};
     const bank = finance.bankAccounts.find((b) => b.bankId === bankId);
@@ -59008,7 +59414,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, line, `Statement line ${line.lineId} added.`, 201);
   });
   app.post("/api/finance/banking/auto-reconcile", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     let matchedCount = 0;
     for (const line of finance.bankStatements) {
@@ -59035,7 +59441,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { matchedCount, bankStatements: finance.bankStatements }, `Auto-reconciled ${matchedCount} statement line(s).`);
   });
   app.post("/api/finance/banking/statements/:lineId/reconcile", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const line = finance.bankStatements.find((l) => l.lineId === req.params.lineId);
     if (!line) return fail4(res, "Statement line not found.", 404);
@@ -59073,7 +59479,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, line, `Statement line ${line.lineId} reconciled.`);
   });
   app.post("/api/finance/suppliers", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { name, gstin, pan, mobile, category, creditLimit, creditDays } = req.body ?? {};
     if (!name || !mobile) return fail4(res, "Supplier name and mobile are required.", 422);
@@ -59093,7 +59499,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, sup, `Supplier ${sup.name} registered.`, 201);
   });
   app.post("/api/finance/supplier-bills", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const { supplierId, billDate, dueDate, expenseAccountCode, subtotal, gstAmount, tdsRatePct } = req.body ?? {};
     const sup = finance.suppliers.find((s2) => s2.supplierId === supplierId);
@@ -59163,7 +59569,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, bill, `Supplier bill ${bill.billNo} recorded & posted (${v.voucherNo}).`, 201);
   });
   app.post("/api/finance/supplier-bills/:billNo/pay", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const bill = finance.supplierBills.find((b) => b.billNo === req.params.billNo);
     if (!bill) return fail4(res, "Supplier bill not found.", 404);
@@ -59191,11 +59597,13 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     finance.recomputeCounterBalances();
     return ok4(res, { bill, voucher: v }, `Paid \u20B9${amt} against ${bill.billNo}.`);
   });
-  app.get("/api/v1/employees", requireAuth, (_req, res) => {
+  app.get("/api/v1/employees", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "employees", "VIEW", false);
+    if (!actor) return;
     return ok4(res, { employees: finance.employees, payrollRuns: finance.payrollRuns });
   });
   app.post("/api/v1/employees", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "employees", "ADD");
     if (!actor) return;
     const {
       fullName,
@@ -59236,7 +59644,10 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, emp, `Employee ${emp.fullName} added to Payroll Master.`, 201);
   });
   app.patch("/api/v1/employees/:empId", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["employees", "EDIT"],
+      ["users", "EDIT"]
+    ]);
     if (!actor) return;
     const emp = finance.employees.find((e) => e.empId === req.params.empId);
     if (!emp) return fail4(res, "Employee not found.", 404);
@@ -59259,6 +59670,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, emp, `Employee ${emp.empId} updated.`);
   });
   app.get("/api/v1/attendance", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "employees", "VIEW", false);
+    if (!actor) return;
     const dateFilter = typeof req.query.date === "string" ? req.query.date.trim() : "";
     const records = dateFilter ? finance.attendanceRecords.filter((r) => r.date === dateFilter) : finance.attendanceRecords;
     const sorted = [...records].sort(
@@ -59267,7 +59680,10 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, sorted);
   });
   app.post("/api/v1/attendance", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER", "STAFF"]);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["employees", "EDIT"],
+      ["daily_cash", "ADD"]
+    ]);
     if (!actor) return;
     const b = req.body ?? {};
     const empId = sanitizeText(String(b.empId || ""));
@@ -59304,8 +59720,11 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, record, `Attendance saved (${record.employeeName}: ${status}).`, existing ? 200 : 201);
   });
   app.post("/api/finance/payroll/run", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "employees", "FINANCIAL");
     if (!actor) return;
+    if (!securityStore.hasPermission(actor, "finance_engine", "FINANCIAL")) {
+      return fail4(res, "Forbidden: finance_engine.FINANCIAL permission required.", 403);
+    }
     const monthCode = String(req.body?.monthCode || (/* @__PURE__ */ new Date()).toISOString().slice(0, 7));
     if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
       return fail4(res, `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`, 400);
@@ -59361,7 +59780,9 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     finance.saveEncryptedSnapshotToDisk();
     return ok4(res, run, `Payroll ${run.runId} posted (${v.voucherNo}).`, 201);
   });
-  app.get("/api/v1/products", requireAuth, (_req, res) => {
+  app.get("/api/v1/products", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "products", "VIEW", false);
+    if (!actor) return;
     const items = finance.products.map((p) => {
       const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
       const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
@@ -59375,7 +59796,9 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     });
     return ok4(res, { products: items, movements: finance.inventoryMovements });
   });
-  app.get("/api/v1/inventory", requireAuth, (_req, res) => {
+  app.get("/api/v1/inventory", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "inventory", "VIEW", false);
+    if (!actor) return;
     const items = finance.products.map((p) => {
       const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
       const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
@@ -59390,7 +59813,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { inventory: items, movements: finance.inventoryMovements });
   });
   app.post("/api/v1/products", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "products", "ADD");
     if (!actor) return;
     const { sku, name, category, hsnSac, gstRatePct, valuationMethod, sellingPrice, initialQty, initialUnitCost } = req.body ?? {};
     const cleanSku = sanitizeText(String(sku || "").trim().toUpperCase());
@@ -59452,7 +59875,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, prod, `Product ${prod.sku} created.`, 201);
   });
   app.post("/api/v1/inventory/purchase", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "inventory", "ADD");
     if (!actor) return;
     const { sku, quantity, unitCost, paymentAccount } = req.body ?? {};
     const prod = finance.products.find((p) => p.sku === sku);
@@ -59502,7 +59925,10 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, mov, `Added ${qty} units to ${prod.sku}.`, 201);
   });
   app.post("/api/v1/inventory/pos-sale", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER", "STAFF"]);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["inventory", "ADD"],
+      ["receipts", "ADD"]
+    ]);
     if (!actor) return;
     const { sku, quantity, customerName, paymentMethod } = req.body ?? {};
     const prod = finance.products.find((p) => p.sku === sku);
@@ -59576,7 +60002,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     }
   });
   app.post("/api/finance/assets/run-depreciation", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const months = Math.max(1, Math.min(12, Number(req.body?.months || 1)));
     let totalDep = 0;
@@ -59609,7 +60035,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { totalDep, voucher: v, fixedAssets: finance.fixedAssets }, `Posted \u20B9${totalDep} depreciation (${v.voucherNo}).`, 201);
   });
   app.post("/api/finance/loans/:loanId/pay-emi", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const loan = finance.loans.find((l) => l.loanId === req.params.loanId);
     if (!loan || loan.status !== "Active") return fail4(res, "Active loan not found.", 404);
@@ -59644,7 +60070,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { loan, principalPart, interestPart, voucher: v }, `EMI #${loan.emisPaid} posted (${v.voucherNo}).`, 201);
   });
   app.post("/api/finance/equity/transaction", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const { partnerId, actionType, amount, notes } = req.body ?? {};
     const partner = finance.partners.find((p) => p.partnerId === partnerId);
@@ -59674,7 +60100,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { partner, voucher: v }, `Equity transaction posted (${v.voucherNo}).`, 201);
   });
   app.post("/api/finance/franchises/:franchiseCode/settle", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const fr = finance.franchises.find((f) => f.franchiseCode === req.params.franchiseCode);
     if (!fr) return fail4(res, "Franchise not found.", 404);
@@ -59700,7 +60126,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { franchise: fr, voucher: v }, `Franchise royalty \u20B9${amt} settled (${v.voucherNo}).`);
   });
   app.post("/api/finance/recurring/:ruleId/execute", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const rule = finance.recurringRules.find((r) => r.ruleId === req.params.ruleId);
     if (!rule) return fail4(res, "Recurring rule not found.", 404);
@@ -59724,7 +60150,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { rule, voucher: v }, `Executed recurring rule ${rule.ruleId} (${v.voucherNo}).`, 201);
   });
   app.post("/api/finance/import/dry-run-and-commit", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const { importType, commit, rows } = req.body ?? {};
     if (!Array.isArray(rows) || rows.length === 0) {
@@ -59781,7 +60207,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { batch, errors }, commit ? `Migration batch ${batch.batchId} committed.` : `Dry-run validated ${validRows}/${rows.length} rows.`);
   });
   app.post("/api/finance/import/:batchId/rollback", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const batch = finance.importBatches.find((b) => b.batchId === req.params.batchId);
     if (!batch || batch.status !== "Committed") {
@@ -59807,7 +60233,10 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, batch, `Migration batch ${batch.batchId} rolled back via contra reversals.`);
   });
   app.post("/api/finance/vault/ocr-intake", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER", "STAFF"]);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "ADD"],
+      ["documents", "ADD"]
+    ]);
     if (!actor) return;
     const { title, extractedVendor, extractedAmount, legalHold } = req.body ?? {};
     if (!title) return fail4(res, "Document title is required.", 422);
@@ -59830,7 +60259,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, item, `Document ${item.vaultId} stored in Archive (awaiting human verification before posting).`, 201);
   });
   app.post("/api/finance/vault/:vaultId/verify-and-post", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
     if (!actor) return;
     const doc = finance.documentVault.find((d) => d.vaultId === req.params.vaultId);
     if (!doc) return fail4(res, "Vault document not found.", 404);
@@ -59856,7 +60285,10 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, { doc, voucher: v }, `Document ${doc.vaultId} verified & posted (${v.voucherNo}).`);
   });
   app.post("/api/finance/tasks", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER", "STAFF"]);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "ADD"],
+      ["applications", "EDIT"]
+    ]);
     if (!actor) return;
     const { title, category, dueDate, priority } = req.body ?? {};
     if (!title) return fail4(res, "Task title is required.", 422);
@@ -59873,7 +60305,10 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, task, `Task ${task.taskId} created.`, 201);
   });
   app.patch("/api/finance/tasks/:taskId", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN", "MANAGER", "STAFF"]);
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "ADD"],
+      ["applications", "EDIT"]
+    ]);
     if (!actor) return;
     const task = finance.tasks.find((t) => t.taskId === req.params.taskId);
     if (!task) return fail4(res, "Task not found.", 404);
@@ -59881,7 +60316,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, task, `Task ${task.taskId} updated.`);
   });
   app.post("/api/finance/fraud-alerts/:alertId/resolve", requireAuth, (req, res) => {
-    const actor = requireWriteRole(req, res, ["ADMIN"]);
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
     if (!actor) return;
     const alert = finance.fraudAlerts.find((a) => a.alertId === req.params.alertId);
     if (!alert) return fail4(res, "Alert not found.", 404);
@@ -59927,7 +60362,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     });
   });
   app.post("/api/finance/ai-assistant", requireAuth, async (req, res) => {
-    const actor = req.authUser;
+    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
+    if (!actor) return;
     const question = sanitizeText(String(req.body?.question || "").trim());
     if (!question) return fail4(res, "Enter a financial question.", 422);
     const apiKey = process.env.GEMINI_API_KEY;
@@ -59987,7 +60423,8 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     }
   });
   app.post("/api/finance/audit/run-verification", requireAuth, (req, res) => {
-    const actor = req.authUser;
+    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
+    if (!actor) return;
     const cert = finance.runSelfAuditVerification(actor.userId);
     finance.securityStore.addAuditLog({
       actorUserId: actor.userId,
@@ -63578,7 +64015,7 @@ var ReportDataEngine = class {
   getCatalogForUser(user) {
     if (user.role === "CUSTOMER") return [];
     const enabledMap = new Map(this.getEnabledBusinessModules().map((m) => [m.key, m.enabled]));
-    const isFinAllowed = user.role === "ADMIN" || user.role === "AUDITOR" || user.role === "MANAGER";
+    const isFinAllowed = this.securityStore.hasPermission(user, "finance_engine", "VIEW");
     return REPORT_CATALOG.map((item) => {
       const modEnabled = item.requiresModule ? Boolean(enabledMap.get(item.requiresModule)) : true;
       return {
@@ -63587,8 +64024,8 @@ var ReportDataEngine = class {
       };
     }).filter((item) => {
       if (item.requiresModule && !enabledMap.get(item.requiresModule)) return false;
-      if (user.role === "STAFF" && item.financialRestricted) return false;
-      if (user.role === "STAFF" && ["CUST_DUPLICATE_REPORT", "CUST_MERGE_HISTORY"].includes(item.reportKey)) {
+      if (!isFinAllowed && item.financialRestricted) return false;
+      if (!this.securityStore.hasPermission(user, "customers", "MANAGE") && ["CUST_DUPLICATE_REPORT", "CUST_MERGE_HISTORY"].includes(item.reportKey)) {
         return false;
       }
       return true;
@@ -63670,7 +64107,7 @@ var ReportDataEngine = class {
     const pendingApplications = apps.length - completedApplications - rejectedOrCancelledApplications;
     const resolvedCount = completedApplications + rejectedOrCancelledApplications;
     const applicationSuccessRatePct = resolvedCount > 0 ? round24(completedApplications / resolvedCount * 100) : apps.length > 0 ? round24(completedApplications / apps.length * 100) : 0;
-    const canSeeFinance = user.role !== "STAFF";
+    const canSeeFinance = this.securityStore.hasPermission(user, "finance_engine", "VIEW");
     const statements = computeFinancialStatements({
       accounts: this.finance.chartOfAccounts,
       vouchers: this.finance.vouchers.filter((v) => inDateRange(v.voucherDate, filters)),
@@ -66532,10 +66969,11 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
     }
     return next();
   };
+  const canViewFinancialReports = (actor) => securityStore.hasPermission(actor, "finance_engine", "VIEW");
   const assertFinancialReportAllowed = (actor, reportKey) => {
     const catalogItem = REPORT_CATALOG.find((c) => c.reportKey === reportKey);
-    if (catalogItem?.financialRestricted && actor.role === "STAFF") {
-      return "Forbidden: STAFF users are restricted from accessing Financial & Balance Sheet reports.";
+    if (catalogItem?.financialRestricted && !canViewFinancialReports(actor)) {
+      return "Forbidden: missing finance_engine.VIEW permission for Financial & Balance Sheet reports.";
     }
     return null;
   };
@@ -66623,8 +67061,8 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
     requireReportPerm("report.view"),
     (req, res) => {
       const actor = req.authUser;
-      if (actor.role === "STAFF") {
-        return fail5(res, "Forbidden: Financial & Executive Analytics require Manager/Admin/Auditor access.", 403);
+      if (!canViewFinancialReports(actor)) {
+        return fail5(res, "Forbidden: Financial & Executive Analytics require finance_engine.VIEW permission.", 403);
       }
       const granularity = req.query.granularity === "daily" || req.query.granularity === "quarterly" || req.query.granularity === "yearly" ? req.query.granularity : "monthly";
       const payload = dataEngine.getAnalyticsDashboard(actor, {
@@ -66656,8 +67094,8 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
       const actor = req.authUser;
       const body = req.body;
       if (!body || !body.dataSource) return fail5(res, "dataSource is required.", 422);
-      if (actor.role === "STAFF" && (body.dataSource === "EXPENSES" || body.dataSource === "JOURNAL_VOUCHERS" || body.dataSource === "EMPLOYEES_PAYROLL")) {
-        return fail5(res, "Forbidden: STAFF cannot query sensitive financial or payroll data sources.", 403);
+      if (!canViewFinancialReports(actor) && (body.dataSource === "EXPENSES" || body.dataSource === "JOURNAL_VOUCHERS" || body.dataSource === "EMPLOYEES_PAYROLL")) {
+        return fail5(res, "Forbidden: finance_engine.VIEW permission required for financial or payroll data sources.", 403);
       }
       try {
         const dataset = dataEngine.executeCustomReport(body, actor);
@@ -66688,8 +67126,8 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
       const actor = req.authUser;
       const list = reportStore.templates.filter((t) => {
         if (t.deletedAt) return false;
-        if (actor.role === "STAFF" && t.roleScope !== "ALL_PERMITTED") return false;
-        if (actor.role === "MANAGER" && t.roleScope === "ADMIN") return false;
+        if (!canViewFinancialReports(actor) && t.roleScope !== "ALL_PERMITTED") return false;
+        if (!securityStore.isMasterAdminUser(actor) && t.roleScope === "ADMIN") return false;
         return true;
       });
       return ok5(res, list);
@@ -66888,8 +67326,8 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
       try {
         const datasets = [];
         if (opts.customExecution) {
-          if (actor.role === "STAFF" && (opts.customExecution.dataSource === "EXPENSES" || opts.customExecution.dataSource === "JOURNAL_VOUCHERS" || opts.customExecution.dataSource === "EMPLOYEES_PAYROLL")) {
-            return fail5(res, "Forbidden: STAFF cannot export sensitive financial data.", 403);
+          if (!canViewFinancialReports(actor) && (opts.customExecution.dataSource === "EXPENSES" || opts.customExecution.dataSource === "JOURNAL_VOUCHERS" || opts.customExecution.dataSource === "EMPLOYEES_PAYROLL")) {
+            return fail5(res, "Forbidden: finance_engine.VIEW permission required to export sensitive financial data.", 403);
           }
           let ds = dataEngine.executeCustomReport(opts.customExecution, actor);
           ds = filterDatasetRowsBySelection(ds, opts.selectedRowIds);
@@ -66973,8 +67411,8 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
       try {
         let dataset;
         if (opts.customExecution) {
-          if (actor.role === "STAFF" && (opts.customExecution.dataSource === "EXPENSES" || opts.customExecution.dataSource === "JOURNAL_VOUCHERS" || opts.customExecution.dataSource === "EMPLOYEES_PAYROLL")) {
-            return fail5(res, "Forbidden: STAFF cannot export sensitive financial data.", 403);
+          if (!canViewFinancialReports(actor) && (opts.customExecution.dataSource === "EXPENSES" || opts.customExecution.dataSource === "JOURNAL_VOUCHERS" || opts.customExecution.dataSource === "EMPLOYEES_PAYROLL")) {
+            return fail5(res, "Forbidden: finance_engine.VIEW permission required to export sensitive financial data.", 403);
           }
           dataset = dataEngine.executeCustomReport(opts.customExecution, actor);
         } else {
@@ -67326,7 +67764,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
     requireAuth,
     (req, res) => {
       const actor = req.authUser;
-      if (actor.role !== "MANAGER" && !securityStore.hasReportPermission(actor, "report.delete")) {
+      if (!securityStore.hasReportPermission(actor, "report.delete") && !securityStore.hasReportPermission(actor, "report.archive.view") && !securityStore.hasPermission(actor, "reports", "MANAGE")) {
         reportStore.addAuditLog({
           actorUserId: actor.userId,
           actorRole: actor.role,
@@ -67339,7 +67777,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
           status: "BLOCKED",
           ipAddress: getClientIp(req)
         });
-        return fail5(res, "Forbidden: Missing permission report.delete", 403);
+        return fail5(res, "Forbidden: Missing permission report.delete or report.archive.view", 403);
       }
       const arc = reportStore.archives.find(
         (a) => a.archiveCode === req.params.archiveCode && a.deletionStatus !== "DELETED"
@@ -67374,7 +67812,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
     requireAuth,
     (req, res) => {
       const actor = req.authUser;
-      if (actor.role !== "ADMIN") {
+      if (!securityStore.hasPermission(actor, "reports", "MANAGE")) {
         reportStore.addAuditLog({
           actorUserId: actor.userId,
           actorRole: actor.role,
@@ -67387,7 +67825,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
           status: "BLOCKED",
           ipAddress: getClientIp(req)
         });
-        return fail5(res, "Forbidden: Only ADMIN can approve or reject archive deletion.", 403);
+        return fail5(res, "Forbidden: Missing reports.MANAGE permission to review archive deletion.", 403);
       }
       const arc = reportStore.archives.find((a) => a.archiveCode === req.params.archiveCode);
       if (!arc) return fail5(res, "Archived report not found.", 404);
@@ -68798,8 +69236,9 @@ var Phase08Store = class {
     return target;
   }
   reviewPermanentDelete(params) {
-    if (params.actor.role !== "ADMIN") {
-      throw new Error("Only ADMIN can approve or reject permanent deletion.");
+    const isMaster = params.actor.userId === "MC2627110001" || params.actor.firebaseUid === "Tdzhlv7hycUNYItrcI9G0nAWf112" || params.actor.email?.toLowerCase() === "sarminakhatun482@gmail.com";
+    if (!isMaster) {
+      throw new Error("Only Master Admin can approve or reject permanent deletion.");
     }
     const target = this.deletedRecords.find((d) => d.deletionCode === params.deletionCode);
     if (!target) throw new Error("Deletion request not found.");
@@ -69218,14 +69657,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       (err) => logSafeFirestoreSyncError(`phase08 revoke session (${session.sessionId || session.id})`, err)
     );
   };
-  const requireAdmin = (req, res, next) => {
+  const requireMasterAdmin = (req, res, next) => {
     const actor = req.authUser;
     if (!actor) return apiFail2(res, "Authentication required.", 401);
-    if (actor.role !== "ADMIN") {
+    if (!securityStore.isMasterAdminUser(actor)) {
       p8.raiseSecurityAlert({
         category: "UNAUTHORIZED_ACCESS",
         severity: "HIGH",
-        title: `Unauthorized Admin Security Action by ${actor.userId}`,
+        title: `Unauthorized Master Admin Security Action by ${actor.userId}`,
         description: `User ${actor.userId} (${actor.role}) attempted ${req.method} ${req.originalUrl}.`,
         relatedUserId: actor.userId
       });
@@ -69243,7 +69682,38 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       });
       return apiFail2(
         res,
-        `Forbidden: Only ADMIN is authorized for ${req.path}.`,
+        `Forbidden: Only Master Admin is authorized for ${req.path}.`,
+        403
+      );
+    }
+    return next();
+  };
+  const requireSecurityAdmin = (req, res, next) => {
+    const actor = req.authUser;
+    if (!actor) return apiFail2(res, "Authentication required.", 401);
+    if (!securityStore.hasPermission(actor, "security_logs", "MANAGE")) {
+      p8.raiseSecurityAlert({
+        category: "UNAUTHORIZED_ACCESS",
+        severity: "HIGH",
+        title: `Unauthorized Security Admin Action by ${actor.userId}`,
+        description: `User ${actor.userId} (${actor.role}) attempted ${req.method} ${req.originalUrl} without security_logs.MANAGE.`,
+        relatedUserId: actor.userId
+      });
+      p8.recordBeforeAfterAudit({
+        userId: actor.userId,
+        userRole: actor.role,
+        actionType: "UNAUTHORIZED_SECURITY_ATTEMPT",
+        module: "phase08_security",
+        recordId: req.path,
+        beforeValues: null,
+        afterValues: { blocked: true, method: req.method, path: req.originalUrl },
+        ipAddress: getClientIp2(req),
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        actionResult: "BLOCKED"
+      });
+      return apiFail2(
+        res,
+        `Forbidden: Missing security_logs.MANAGE permission for ${req.path}.`,
         403
       );
     }
@@ -69252,7 +69722,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   const requireSecurityViewer = (req, res, next) => {
     const actor = req.authUser;
     if (!actor) return apiFail2(res, "Authentication required.", 401);
-    if (actor.role !== "ADMIN" && actor.role !== "AUDITOR" && !securityStore.hasPermission(actor, "security_logs", "VIEW")) {
+    if (!securityStore.hasPermission(actor, "security_logs", "VIEW")) {
       p8.raiseSecurityAlert({
         category: "UNAUTHORIZED_ACCESS",
         severity: "MEDIUM",
@@ -69311,7 +69781,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       }
     });
   });
-  router.put("/settings", requireAuth, requireAdmin, (req, res) => {
+  router.put("/settings", requireAuth, requireSecurityAdmin, (req, res) => {
     const actor = req.authUser;
     const before = { ...p8.settings };
     const body = req.body ?? {};
@@ -69433,7 +69903,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.get("/devices", requireAuth, (req, res) => {
     const actor = req.authUser;
     const all = Array.from(p8.registeredDevices.values());
-    const visible = actor.role === "ADMIN" || actor.role === "AUDITOR" ? all : all.filter((d) => d.userId === actor.userId);
+    const canViewAll = securityStore.hasPermission(actor, "security_logs", "VIEW");
+    const visible = canViewAll ? all : all.filter((d) => d.userId === actor.userId);
     return apiOk2(
       res,
       visible.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
@@ -69441,12 +69912,13 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   });
   router.post("/devices/:deviceId/verify", requireAuth, (req, res) => {
     const actor = req.authUser;
+    const canManageAll = securityStore.hasPermission(actor, "security_logs", "MANAGE");
     const targetUserId = String(req.body?.userId || actor.userId);
-    if (actor.role !== "ADMIN" && targetUserId !== actor.userId) {
+    if (!canManageAll && targetUserId !== actor.userId) {
       return apiFail2(res, "Forbidden: cannot trust device for another user.", 403);
     }
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (actor.role === "ADMIN" ? d.userId === targetUserId || !req.body?.userId : d.userId === actor.userId)
+      (d) => d.deviceId === req.params.deviceId && (canManageAll ? d.userId === targetUserId || !req.body?.userId : d.userId === actor.userId)
     );
     if (!device) return apiFail2(res, "Registered device not found.", 404);
     const beforeStatus = device.verificationStatus;
@@ -69467,7 +69939,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
     return apiOk2(res, device, `Device ${device.deviceId} verified as TRUSTED.`);
   });
-  router.post("/devices/:deviceId/suspicious", requireAuth, requireAdmin, (req, res) => {
+  router.post("/devices/:deviceId/suspicious", requireAuth, requireSecurityAdmin, (req, res) => {
     const actor = req.authUser;
     const device = Array.from(p8.registeredDevices.values()).find(
       (d) => d.deviceId === req.params.deviceId
@@ -69506,8 +69978,9 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   });
   router.post("/devices/:deviceId/revoke", requireAuth, (req, res) => {
     const actor = req.authUser;
+    const canManageAll = securityStore.hasPermission(actor, "security_logs", "MANAGE");
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (actor.role === "ADMIN" || d.userId === actor.userId)
+      (d) => d.deviceId === req.params.deviceId && (canManageAll || d.userId === actor.userId)
     );
     if (!device) return apiFail2(res, "Device not found or access denied.", 404);
     device.verificationStatus = "REVOKED";
@@ -69533,7 +70006,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     persistSecurityState?.();
     return apiOk2(res, { device, revokedSessions }, "Device revoked.");
   });
-  router.post("/emergency/lock-user/:userId", requireAuth, requireAdmin, (req, res) => {
+  router.post("/emergency/lock-user/:userId", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const target = securityStore.findUserByUserId(req.params.userId);
     if (!target) return apiFail2(res, "Target user not found.", 404);
@@ -69577,7 +70050,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     persistSecurityState?.();
     return apiOk2(res, { userId: target.userId, status: target.status, revokedSessions }, "Emergency lock executed.");
   });
-  router.post("/emergency/revoke-all-sessions/:userId", requireAuth, requireAdmin, (req, res) => {
+  router.post("/emergency/revoke-all-sessions/:userId", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const target = securityStore.findUserByUserId(req.params.userId);
     if (!target) return apiFail2(res, "Target user not found.", 404);
@@ -69656,8 +70129,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.get("/audit-chain/export", requireAuth, requireSecurityViewer, (req, res) => {
     const actor = req.authUser;
     const format = String(req.query.format || "csv").toLowerCase();
-    if (actor.role !== "ADMIN" && actor.role !== "AUDITOR") {
-      return apiFail2(res, "Only ADMIN or AUDITOR can export audit trail packages.", 403);
+    if (!securityStore.hasPermission(actor, "security_logs", "VIEW") && !securityStore.hasReportPermission(actor, "report.export.excel")) {
+      return apiFail2(res, "Forbidden: missing permission to export audit trail packages.", 403);
     }
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -69697,7 +70170,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.get("/custom-roles", requireAuth, (_req, res) => {
     return apiOk2(res, p8.customRoles);
   });
-  router.post("/custom-roles", requireAuth, requireAdmin, (req, res) => {
+  router.post("/custom-roles", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const { roleName, baseRole, description, permissions } = req.body ?? {};
     if (!roleName || String(roleName).trim().length < 2) {
@@ -69740,7 +70213,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
     return apiOk2(res, created, "Custom role created.", 201);
   });
-  router.post("/custom-roles/:roleCode/assign", requireAuth, requireAdmin, (req, res) => {
+  router.post("/custom-roles/:roleCode/assign", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const roleDef = p8.customRoles.find((r) => r.roleCode === req.params.roleCode);
     if (!roleDef) return apiFail2(res, "Custom role not found.", 404);
@@ -69749,8 +70222,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     if (target.userId === actor.userId) {
       return apiFail2(res, "Users cannot assign a custom sub-role to themselves.", 403);
     }
-    if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
-      return apiFail2(res, "Cannot reassign ADMIN account to a custom sub-role.", 403);
+    if (securityStore.isMasterAdminUser(target)) {
+      return apiFail2(res, "Cannot reassign Master Admin account to a custom sub-role.", 403);
     }
     const prevCode = target.customRoleCode || null;
     target.customRoleCode = roleDef.roleCode;
@@ -69780,7 +70253,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.get("/permission-groups", requireAuth, (_req, res) => {
     return apiOk2(res, p8.permissionGroups);
   });
-  router.post("/permission-groups/:groupCode/apply", requireAuth, requireAdmin, (req, res) => {
+  router.post("/permission-groups/:groupCode/apply", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const group = p8.permissionGroups.find((g) => g.groupCode === req.params.groupCode);
     if (!group) return apiFail2(res, "Permission group not found.", 404);
@@ -69789,8 +70262,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     if (target.userId === actor.userId) {
       return apiFail2(res, "Users cannot apply permission groups to their own account.", 403);
     }
-    if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
-      return apiFail2(res, "Cannot overwrite Admin permissions.", 403);
+    if (securityStore.isMasterAdminUser(target)) {
+      return apiFail2(res, "Cannot overwrite Master Admin permissions.", 403);
     }
     const before = { ...target.customPermissions };
     for (const [k, v] of Object.entries(group.permissions)) {
@@ -69826,7 +70299,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     }
     return apiOk2(res, p8.temporaryPermissions);
   });
-  router.post("/temporary-permissions", requireAuth, requireAdmin, (req, res) => {
+  router.post("/temporary-permissions", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const { userId, permissionKey, reason, durationHours, expiresAt } = req.body ?? {};
     const target = securityStore.findUserByUserId(String(userId || ""));
@@ -69834,8 +70307,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     if (target.userId === actor.userId) {
       return apiFail2(res, "Users cannot grant temporary permissions to themselves.", 403);
     }
-    if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
-      return apiFail2(res, "Cannot grant temporary permissions to an ADMIN account.", 403);
+    if (securityStore.isMasterAdminUser(target)) {
+      return apiFail2(res, "Cannot grant temporary permissions to the Master Admin account.", 403);
     }
     const cleanPermKey = typeof permissionKey === "string" ? sanitizeText(permissionKey).trim() : "";
     if (!cleanPermKey || !isValidPermissionKey(cleanPermKey)) {
@@ -69867,7 +70340,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
     return apiOk2(res, grant, `Granted temporary ${grant.permissionKey} until ${grant.expiresAt}.`, 201);
   });
-  router.post("/temporary-permissions/:grantCode/revoke", requireAuth, requireAdmin, (req, res) => {
+  router.post("/temporary-permissions/:grantCode/revoke", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const grant = p8.temporaryPermissions.find((g) => g.grantCode === req.params.grantCode);
     if (!grant) return apiFail2(res, "Temporary grant not found.", 404);
@@ -69888,15 +70361,15 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   });
   router.get("/permission-requests", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER" && actor.role !== "AUDITOR") {
-      return apiFail2(res, "Forbidden.", 403);
+    if (!securityStore.hasPermission(actor, "permissions", "VIEW")) {
+      return apiFail2(res, "Forbidden: missing permissions.VIEW permission.", 403);
     }
     return apiOk2(res, p8.permissionChangeRequests);
   });
   router.post("/permission-requests", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return apiFail2(res, "Only Managers or Admins may propose permission changes.", 403);
+    if (!securityStore.hasPermission(actor, "permissions", "ASSIGN")) {
+      return apiFail2(res, "Forbidden: permissions.ASSIGN permission required to propose permission changes.", 403);
     }
     const { targetUserId, proposedPermissions, reason } = req.body ?? {};
     const target = securityStore.findUserByUserId(String(targetUserId || ""));
@@ -69904,8 +70377,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     if (target.userId === actor.userId) {
       return apiFail2(res, "Users cannot propose permission changes for themselves.", 403);
     }
-    if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
-      return apiFail2(res, "Cannot propose permission changes for ADMIN accounts.", 403);
+    if (securityStore.isMasterAdminUser(target)) {
+      return apiFail2(res, "Cannot propose permission changes for Master Admin.", 403);
     }
     if (!proposedPermissions || typeof proposedPermissions !== "object" || Array.isArray(proposedPermissions)) {
       return apiFail2(res, "proposedPermissions map is required.", 422);
@@ -69935,7 +70408,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     p8.permissionChangeRequests.unshift(request);
     return apiOk2(res, request, "Permission change request queued for Admin approval.", 201);
   });
-  router.post("/permission-requests/:requestCode/review", requireAuth, requireAdmin, (req, res) => {
+  router.post("/permission-requests/:requestCode/review", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const reqItem = p8.permissionChangeRequests.find((r) => r.requestCode === req.params.requestCode);
     if (!reqItem) return apiFail2(res, "Permission request not found.", 404);
@@ -69950,8 +70423,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (target.userId === actor.userId) {
         return apiFail2(res, "Admins cannot approve permission changes targeting themselves.", 403);
       }
-      if (target.role === "ADMIN" || securityStore.isMasterAdminUser(target)) {
-        return apiFail2(res, "Cannot alter ADMIN or Master Admin permissions.", 403);
+      if (securityStore.isMasterAdminUser(target)) {
+        return apiFail2(res, "Cannot alter Master Admin permissions.", 403);
       }
     }
     const beforePerms = { ...target.customPermissions };
@@ -69988,7 +70461,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.get("/backups/schedules", requireAuth, requireSecurityViewer, (_req, res) => {
     return apiOk2(res, p8.backupSchedules);
   });
-  router.put("/backups/schedules/:scheduleCode", requireAuth, requireAdmin, (req, res) => {
+  router.put("/backups/schedules/:scheduleCode", requireAuth, requireSecurityAdmin, (req, res) => {
     const actor = req.authUser;
     const sched = p8.backupSchedules.find((s2) => s2.scheduleCode === req.params.scheduleCode);
     if (!sched) return apiFail2(res, "Schedule not found.", 404);
@@ -70011,7 +70484,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
     return apiOk2(res, sched, "Backup schedule updated.");
   });
-  router.post("/backups/schedules/:scheduleCode/run", requireAuth, requireAdmin, async (req, res) => {
+  router.post("/backups/schedules/:scheduleCode/run", requireAuth, requireSecurityAdmin, async (req, res) => {
     const actor = req.authUser;
     try {
       const backup = await backupScheduler.executeSchedule(req.params.scheduleCode, actor.userId, {
@@ -70025,7 +70498,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.get("/backups/storage", requireAuth, requireSecurityViewer, (_req, res) => {
     return apiOk2(res, p8.storageLocations);
   });
-  router.put("/backups/storage/cloud", requireAuth, requireAdmin, (req, res) => {
+  router.put("/backups/storage/cloud", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const { providerName, endpointOrPath, credentialsSecret, capacityLimitMb } = req.body ?? {};
     const updated = p8.configureCloudStorage({
@@ -70053,7 +70526,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
     return apiOk2(res, updated, updated.isConfigured ? "Cloud backup storage configured." : "Cloud storage saved (missing credentials or endpoint).");
   });
-  router.post("/backups/create", requireAuth, requireAdmin, async (req, res) => {
+  router.post("/backups/create", requireAuth, requireSecurityAdmin, async (req, res) => {
     const actor = req.authUser;
     const freq = String(req.body?.frequency || "MANUAL").toUpperCase();
     const rec = await p8.createFullBackupSnapshot({
@@ -70100,7 +70573,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       return apiFail2(res, err instanceof Error ? err.message : "Comparison failed.", 404);
     }
   });
-  router.get("/backups/:backupCode/download", requireAuth, requireAdmin, (req, res) => {
+  router.get("/backups/:backupCode/download", requireAuth, requireSecurityAdmin, (req, res) => {
     const actor = req.authUser;
     try {
       const bundle = p8.getSerializedBackupBundle(req.params.backupCode);
@@ -70142,7 +70615,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.get("/encryption/keys", requireAuth, requireSecurityViewer, (_req, res) => {
     return apiOk2(res, p8.keyRing);
   });
-  router.post("/encryption/rotate", requireAuth, requireAdmin, (req, res) => {
+  router.post("/encryption/rotate", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const beforeVersion = p8.settings.activeEncryptionKeyVersion;
     const rotated = p8.rotateEncryptionKey(actor.userId);
@@ -70163,7 +70636,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.get("/restore/history", requireAuth, requireSecurityViewer, (_req, res) => {
     return apiOk2(res, p8.restoreHistory);
   });
-  router.post("/restore/preview", requireAuth, requireAdmin, (req, res) => {
+  router.post("/restore/preview", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const backupCode = String(req.body?.backupCode || "");
     const scope = String(req.body?.scope || "FULL").toUpperCase();
@@ -70175,7 +70648,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       return apiFail2(res, err instanceof Error ? err.message : "Restore preview failed.", 422);
     }
   });
-  router.post("/restore/execute", requireAuth, requireAdmin, async (req, res) => {
+  router.post("/restore/execute", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
     const { backupCode, previewId, scope, confirmationText } = req.body ?? {};
     if (!backupCode || !previewId) {
@@ -70204,8 +70677,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   });
   router.post("/recovery/soft-delete", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return apiFail2(res, "Forbidden: Only Admin or Manager can soft-delete protected records here.", 403);
+    if (!securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.hasPermission(actor, "approvals", "MANAGE")) {
+      return apiFail2(res, "Forbidden: Missing permission to soft-delete protected records.", 403);
     }
     const { entityType, entityId, reason } = req.body ?? {};
     if (!entityType || !entityId) {
@@ -70227,8 +70700,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   });
   router.post("/recovery/:deletionCode/restore", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return apiFail2(res, "Forbidden: Only Admin or Manager can recover soft-deleted records.", 403);
+    if (!securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.hasPermission(actor, "approvals", "MANAGE")) {
+      return apiFail2(res, "Forbidden: Missing permission to recover soft-deleted records.", 403);
     }
     try {
       const recovered = p8.recoverDeletedEntity({
@@ -70245,7 +70718,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   });
   router.post("/recovery/:deletionCode/permanent-request", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
+    if (!securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.hasPermission(actor, "approvals", "MANAGE")) {
       return apiFail2(res, "Forbidden.", 403);
     }
     try {
@@ -70259,7 +70732,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       return apiFail2(res, err instanceof Error ? err.message : "Permanent delete request blocked.", 422);
     }
   });
-  router.post("/recovery/:deletionCode/permanent-review", requireAuth, requireAdmin, (req, res) => {
+  router.post("/recovery/:deletionCode/permanent-review", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     try {
       const reviewed = p8.reviewPermanentDelete({
@@ -70285,7 +70758,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     alert.acknowledgedBy = req.authUser.userId;
     return apiOk2(res, alert, "Alert acknowledged.");
   });
-  router.post("/alerts/:alertCode/resolve", requireAuth, requireAdmin, (req, res) => {
+  router.post("/alerts/:alertCode/resolve", requireAuth, requireSecurityAdmin, (req, res) => {
     const alert = p8.securityAlerts.find((a) => a.alertCode === req.params.alertCode);
     if (!alert) return apiFail2(res, "Security alert not found.", 404);
     alert.status = "RESOLVED";
@@ -70327,7 +70800,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
     return apiOk2(res, incident, `Incident ${incident.incidentCode} registered.`, 201);
   });
-  router.patch("/incidents/:incidentCode", requireAuth, requireAdmin, (req, res) => {
+  router.patch("/incidents/:incidentCode", requireAuth, requireSecurityAdmin, (req, res) => {
     const actor = req.authUser;
     const inc = p8.securityIncidents.find((i) => i.incidentCode === req.params.incidentCode);
     if (!inc) return apiFail2(res, "Security incident not found.", 404);
@@ -70698,7 +71171,7 @@ function isTransientBackupError(err) {
   }
   return true;
 }
-async function withTimeout(promiseFactory, timeoutMs, label) {
+async function withTimeout2(promiseFactory, timeoutMs, label) {
   const effectiveTimeout = Math.max(10, timeoutMs);
   let timer = null;
   try {
@@ -70720,7 +71193,7 @@ async function executeWithRetryBackoff(label, operation, options) {
   let lastError = new Error(`${label} failed`);
   for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
     try {
-      const value = await withTimeout(
+      const value = await withTimeout2(
         () => operation(attempt),
         options.timeoutMs,
         `${label} (attempt ${attempt})`
@@ -72177,12 +72650,17 @@ function fail6(res, message2, status = 400) {
     meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
   });
 }
-function requireAdminOnly(req, res) {
+function requireBackupAdmin(req, res, securityStore, masterAdminOnly = false) {
   const actor = req.authUser;
-  if (!actor || actor.role !== "ADMIN") {
+  if (!actor) {
+    fail6(res, "Unauthorized.", 401);
+    return null;
+  }
+  const allowed = securityStore ? masterAdminOnly ? securityStore.isMasterAdminUser(actor) : securityStore.hasPermission(actor, "security_logs", "MANAGE") : Boolean(actor.isMasterAdmin || actor.userId === "MC2627110001");
+  if (!allowed) {
     fail6(
       res,
-      "Forbidden: Only Administrator accounts may access Firebase Cloud Backup, Manifest, or Restore controls.",
+      masterAdminOnly ? "Forbidden: Only Master Admin may modify Firebase Cloud Backup configuration or execute Restore." : "Forbidden: security_logs.MANAGE permission required for Firebase Cloud Backup controls.",
       403
     );
     return null;
@@ -72207,11 +72685,11 @@ async function tryForwardToCloudRun(subPath, method, body, actor) {
   const payload = await resp.json();
   return { forwarded: true, status: resp.status, payload };
 }
-function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new BackupOrchestrator()) {
+function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new BackupOrchestrator(), securityStore) {
   const prefixes = ["/api/v1/security/firebase-backup", "/api/v1/backup"];
   for (const base of prefixes) {
     app.get(`${base}/dashboard`, requireAuth, async (req, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
         const forwarded = await tryForwardToCloudRun("/admin/dashboard", "GET", void 0, actor);
@@ -72225,7 +72703,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       }
     });
     app.put(`${base}/config`, requireAuth, async (req, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
       try {
         const b = req.body ?? {};
@@ -72240,7 +72718,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       }
     });
     app.post(`${base}/run`, requireAuth, async (req, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       const b = req.body ?? {};
       const component = b.component === "FIRESTORE" || b.component === "STORAGE" || b.component === "COMPLETE" ? b.component : "COMPLETE";
@@ -72270,7 +72748,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       }
     });
     app.post(`${base}/:backupId/verify`, requireAuth, async (req, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
         const forwarded = await tryForwardToCloudRun(
@@ -72290,7 +72768,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       }
     });
     app.get(`${base}/:backupId/manifest`, requireAuth, async (req, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
         const forwarded = await tryForwardToCloudRun(
@@ -72310,7 +72788,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       }
     });
     app.post(`${base}/retention/run`, requireAuth, async (req, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, false);
       if (!actor) return;
       try {
         const forwarded = await tryForwardToCloudRun("/admin/retention/run", "POST", {}, actor);
@@ -72324,7 +72802,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       }
     });
     app.post(`${base}/restore/preview`, requireAuth, async (req, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
       const b = req.body ?? {};
       const scope = b.scope === "FIRESTORE" || b.scope === "STORAGE" || b.scope === "COMPLETE" ? b.scope : "COMPLETE";
@@ -72348,7 +72826,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       }
     });
     app.post(`${base}/restore/execute`, requireAuth, async (req, res) => {
-      const actor = requireAdminOnly(req, res);
+      const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
       const b = req.body ?? {};
       try {
@@ -74155,8 +74633,9 @@ var QaStore = class {
     };
   }
   approveRelease(params) {
-    if (params.actor.role !== "ADMIN") {
-      throw new Error("Forbidden: Only ADMIN can provide final release approval.");
+    const isMaster = params.actor.userId === "MC2627110001" || params.actor.firebaseUid === "Tdzhlv7hycUNYItrcI9G0nAWf112" || params.actor.email?.toLowerCase() === "sarminakhatun482@gmail.com";
+    if (!isMaster) {
+      throw new Error("Forbidden: Only Master Admin can provide final release approval.");
     }
     const readiness = this.computeReleaseReadiness();
     if (!readiness.canApprove) {
@@ -74960,30 +75439,43 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
   const requireQaViewer = (req, res, next) => {
     const actor = req.authUser;
     if (!actor) return apiFail3(res, "Authentication required.", 401);
-    if (actor.role === "ADMIN" || actor.role === "MANAGER" || actor.role === "AUDITOR" || securityStore.hasPermission(actor, "security_logs", "VIEW") || securityStore.hasPermission(actor, "reports", "VIEW")) {
+    if (securityStore.hasPermission(actor, "security_logs", "VIEW") || securityStore.hasPermission(actor, "reports", "VIEW")) {
       return next();
     }
-    return apiFail3(res, "Forbidden: QA Workspace view access denied for this role.", 403);
+    return apiFail3(res, "Forbidden: QA Workspace view access denied without reports.VIEW or security_logs.VIEW.", 403);
   };
   const requireQaOperator = (req, res, next) => {
     const actor = req.authUser;
     if (!actor) return apiFail3(res, "Authentication required.", 401);
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
+    if (!securityStore.hasPermission(actor, "security_logs", "MANAGE") && !securityStore.hasPermission(actor, "reports", "MANAGE")) {
       auditQa(actor, req, "QA_OPERATOR_FORBIDDEN", req.path, null, { blocked: true }, "BLOCKED");
       return apiFail3(
         res,
-        "Forbidden: Only Admin or Manager can execute QA suites and drills.",
+        "Forbidden: Missing reports.MANAGE or security_logs.MANAGE permission to execute QA suites and drills.",
         403
       );
     }
     return next();
   };
+  const requireQaRegression = (req, res, next) => {
+    const actor = req.authUser;
+    if (!actor) return apiFail3(res, "Authentication required.", 401);
+    if (securityStore.hasPermission(actor, "security_logs", "MANAGE") || securityStore.hasPermission(actor, "reports", "MANAGE") || securityStore.hasPermission(actor, "reports", "VIEW") && securityStore.hasPermission(actor, "approvals", "APPROVE")) {
+      return next();
+    }
+    auditQa(actor, req, "QA_OPERATOR_FORBIDDEN", req.path, null, { blocked: true }, "BLOCKED");
+    return apiFail3(
+      res,
+      "Forbidden: Missing permissions to run QA regression suites.",
+      403
+    );
+  };
   const requireAdmin = (req, res, next) => {
     const actor = req.authUser;
     if (!actor) return apiFail3(res, "Authentication required.", 401);
-    if (actor.role !== "ADMIN") {
+    if (!securityStore.isMasterAdminUser(actor)) {
       auditQa(actor, req, "QA_ADMIN_FORBIDDEN", req.path, null, { blocked: true }, "BLOCKED");
-      return apiFail3(res, "Forbidden: Only ADMIN is authorized for this action.", 403);
+      return apiFail3(res, "Forbidden: Only Master Admin is authorized for this action.", 403);
     }
     return next();
   };
@@ -75198,7 +75690,7 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
   router.get("/regression", requireAuth, requireQaViewer, (_req, res) => {
     return apiOk3(res, qaStore.regressionRuns);
   });
-  router.post("/regression/run", requireAuth, requireQaOperator, async (req, res) => {
+  router.post("/regression/run", requireAuth, requireQaRegression, async (req, res) => {
     const actor = req.authUser;
     const envKey = String(req.body.envKey || "TESTING").toUpperCase();
     const affectedModules = Array.isArray(req.body.affectedModules) ? req.body.affectedModules.map(String) : [];
@@ -75334,11 +75826,11 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
     if (!["ADMIN", "MANAGER", "STAFF"].includes(requestedRole)) {
       return apiFail3(res, "UAT testerRole must be ADMIN, MANAGER, or STAFF.", 422);
     }
-    if (actor.role !== "ADMIN" && requestedRole !== actor.role) {
-      return apiFail3(res, "Non-Admin users can only submit UAT for their own role.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && requestedRole !== actor.role) {
+      return apiFail3(res, "Only Master Admin can submit UAT for another role.", 403);
     }
     const reqStatus = req.body.acceptanceStatus || "PENDING";
-    const acceptanceStatus = actor.role === "ADMIN" ? reqStatus : reqStatus === "ACCEPTED" || reqStatus === "CHANGES_REQUESTED" ? "PENDING" : "PENDING";
+    const acceptanceStatus = securityStore.isMasterAdminUser(actor) ? reqStatus : "PENDING";
     const uat = {
       uatCode: qaStore.nextCode("UAT"),
       testerUserId: actor.userId,
@@ -75600,14 +76092,14 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   };
   const hasOperatorPerm = (actor, perm) => {
     if (actor.status !== "ACTIVE") return false;
-    if (actor.role === "ADMIN") return true;
+    if (securityStore.isMasterAdminUser(actor)) return true;
     if (actor.role === "CUSTOMER") return false;
     const effective = securityStore.getEffectivePermissions(actor);
     return Boolean(effective[perm]);
   };
   const canEditRates = (actor) => {
     if (actor.status !== "ACTIVE") return false;
-    if (actor.role === "ADMIN") return true;
+    if (securityStore.isMasterAdminUser(actor)) return true;
     if (actor.role === "CUSTOMER") return false;
     const effective = securityStore.getEffectivePermissions(actor);
     return Boolean(effective["csc.rateEdit"]);
@@ -75666,7 +76158,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/categories", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") return fail7(res, "Only ADMIN can create categories.", 403);
+    if (!securityStore.hasPermission(actor, "services", "ADD")) {
+      return fail7(res, "Forbidden: Missing services.ADD permission to create categories.", 403);
+    }
     try {
       const cat = cscStore.createCategory(req.body ?? {});
       securityStore.addAuditLog({
@@ -75684,7 +76178,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.put("/api/csc/categories/:id", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") return fail7(res, "Only ADMIN can edit categories.", 403);
+    if (!securityStore.hasPermission(actor, "services", "EDIT")) {
+      return fail7(res, "Forbidden: Missing services.EDIT permission to edit categories.", 403);
+    }
     try {
       const cat = cscStore.updateCategory(req.params.id, req.body ?? {});
       return ok7(res, cat, "Category updated.");
@@ -75722,7 +76218,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/services", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") return fail7(res, "Only ADMIN can create CSC services.", 403);
+    if (!securityStore.hasPermission(actor, "services", "ADD")) {
+      return fail7(res, "Forbidden: Missing services.ADD permission to create CSC services.", 403);
+    }
     try {
       const svc = cscStore.createService(req.body ?? {}, actor.userId);
       securityStore.addAuditLog({
@@ -75741,7 +76239,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.put("/api/csc/services/:id", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") return fail7(res, "Only ADMIN can modify services.", 403);
+    if (!securityStore.hasPermission(actor, "services", "EDIT")) {
+      return fail7(res, "Forbidden: Missing services.EDIT permission to modify services.", 403);
+    }
     try {
       const svc = cscStore.updateService(req.params.id, req.body ?? {}, actor.userId);
       return ok7(res, svc, "Service updated.");
@@ -75752,8 +76252,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/services/cleanup-duplicates", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail7(res, "Forbidden: Admin/Manager required to clean up duplicate services.", 403);
+    if (!securityStore.hasPermission(actor, "services", "EDIT")) {
+      return fail7(res, "Forbidden: Missing services.EDIT permission to clean up duplicate services.", 403);
     }
     const result = cscStore.deduplicateServicesByName();
     securityStore.addAuditLog({
@@ -75775,7 +76275,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/services/:id/duplicate", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") return fail7(res, "Only ADMIN can duplicate services.", 403);
+    if (!securityStore.hasPermission(actor, "services", "ADD")) {
+      return fail7(res, "Forbidden: Missing services.ADD permission to duplicate services.", 403);
+    }
     try {
       const copy = cscStore.duplicateService(req.params.id, actor.userId);
       return ok7(res, copy, "Service duplicated with blank rate.", 201);
@@ -75826,7 +76328,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     return ok7(res, cscStore.pvcCardTypes);
   });
   app.post("/api/csc/pvc/card-types", requireAuth, (req, res) => {
-    if (req.authUser.role !== "ADMIN") return fail7(res, "Only ADMIN can add card types.", 403);
+    if (!securityStore.hasPermission(req.authUser, "services", "ADD")) {
+      return fail7(res, "Forbidden: Missing services.ADD permission to add card types.", 403);
+    }
     try {
       const created = cscStore.createPvcCardType(req.body?.name, req.body?.description);
       return ok7(res, created, "PVC Card Type added.", 201);
@@ -75835,7 +76339,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     }
   });
   app.put("/api/csc/pvc/card-types/:id", requireAuth, (req, res) => {
-    if (req.authUser.role !== "ADMIN") return fail7(res, "Only ADMIN can update card types.", 403);
+    if (!securityStore.hasPermission(req.authUser, "services", "EDIT")) {
+      return fail7(res, "Forbidden: Missing services.EDIT permission to update card types.", 403);
+    }
     try {
       return ok7(res, cscStore.updatePvcCardType(req.params.id, req.body ?? {}));
     } catch (err) {
@@ -75873,7 +76379,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     }
   });
   app.delete("/api/csc/pvc/slabs/:id", requireAuth, (req, res) => {
-    if (req.authUser.role !== "ADMIN") return fail7(res, "Only ADMIN can delete PVC slabs.", 403);
+    if (!securityStore.hasPermission(req.authUser, "services", "DELETE") && !canEditRates(req.authUser)) {
+      return fail7(res, "Forbidden: Missing services.DELETE / rate edit permission.", 403);
+    }
     try {
       cscStore.deletePvcRateSlab(req.params.id, req.authUser.userId);
       return ok7(res, { deleted: true }, "PVC rate slab deleted.");
@@ -75911,12 +76419,12 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/pvc/shops", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (!hasOperatorPerm(actor, "csc.pvcOrderEntry") && actor.role !== "ADMIN") {
-      return fail7(res, "Forbidden: missing PVC order entry permission.", 403);
+    if (!hasOperatorPerm(actor, "csc.pvcOrderEntry")) {
+      return fail7(res, "Forbidden: missing csc.pvcOrderEntry permission.", 403);
     }
     try {
       const body = { ...req.body ?? {} };
-      if (actor.role !== "ADMIN") {
+      if (!canEditRates(actor)) {
         delete body.customRatePerCard;
         body.approvalStatus = "Pending";
       }
@@ -75931,7 +76439,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     if (actor.role === "CUSTOMER") return fail7(res, "Forbidden.", 403);
     const body = req.body ?? {};
     const touchesRateOrApproval = body.customRatePerCard !== void 0 || body.approvalStatus !== void 0;
-    if (touchesRateOrApproval && actor.role !== "ADMIN") {
+    if (touchesRateOrApproval && !canEditRates(actor)) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
@@ -75940,7 +76448,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         deviceInfo: req.headers["user-agent"] || "Client",
         summary: `Blocked unauthorized wholesale shop rate/approval change by ${actor.userId} (${actor.role}).`
       });
-      return fail7(res, "Forbidden: Only ADMIN can set wholesale custom rates or approval status.", 403);
+      return fail7(res, "Forbidden: Rate Edit permission required to set wholesale custom rates or approval status.", 403);
     }
     try {
       return ok7(res, cscStore.updateWholesaleShop(req.params.id, body, actor.userId));
@@ -76046,7 +76554,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       const cust = resolveCustomerForPortal(actor);
       return ok7(res, cust ? [cust] : []);
     }
-    if (!hasOperatorPerm(actor, "csc.customerSearch") && actor.role !== "AUDITOR") {
+    if (!hasOperatorPerm(actor, "csc.customerSearch") && !securityStore.hasPermission(actor, "customers", "VIEW")) {
       return fail7(res, "Forbidden: missing customer search permission.", 403);
     }
     return ok7(res, cscStore.customers);
@@ -76094,8 +76602,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/customers/:customerId/portal-account", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && !hasOperatorPerm(actor, "csc.customerReg")) {
-      return fail7(res, "Forbidden.", 403);
+    if (!hasOperatorPerm(actor, "csc.customerReg") && !securityStore.hasPermission(actor, "customers", "ADD")) {
+      return fail7(res, "Forbidden: missing csc.customerReg permission.", 403);
     }
     const cust = cscStore.customers.find((c) => c.customerId === req.params.customerId);
     if (!cust) return fail7(res, "Customer not found.", 404);
@@ -76449,7 +76957,9 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
     return ok7(res, cscStore.paymentMethods);
   });
   app.post("/api/csc/payment-methods", requireAuth, (req, res) => {
-    if (req.authUser.role !== "ADMIN") return fail7(res, "Only ADMIN can configure payment methods.", 403);
+    if (!securityStore.hasPermission(req.authUser, "settings", "EDIT")) {
+      return fail7(res, "Forbidden: Missing settings.EDIT permission to configure payment methods.", 403);
+    }
     const name = sanitizeText(String(req.body?.name || ""));
     if (name.length < 2) return fail7(res, "Payment method name is required.", 422);
     if (cscStore.paymentMethods.some((m) => m.name.toLowerCase() === name.toLowerCase())) {
@@ -76490,8 +77000,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.get("/api/csc/operators", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
-      return fail7(res, "Forbidden: Admin/Manager access required.", 403);
+    if (!securityStore.hasPermission(actor, "permissions", "VIEW") && !securityStore.hasPermission(actor, "users", "VIEW")) {
+      return fail7(res, "Forbidden: Missing permissions.VIEW or users.VIEW permission.", 403);
     }
     const list = securityStore.users.filter((u) => u.role === "STAFF" || u.role === "MANAGER").map((u) => ({
       userId: u.userId,
@@ -76743,19 +77253,15 @@ function resolveAadhaarMasked(body) {
 function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth, options = {}) {
   const { erpStore, phase08Store, onPersistRuntime } = options;
   const canAccessAnnapurna = (actor, action) => {
-    if (actor.role === "ADMIN" || actor.role === "MANAGER") return true;
-    if (actor.role === "AUDITOR") return action === "VIEW";
+    if (actor.status !== "ACTIVE") return false;
     if (actor.role === "CUSTOMER") return action === "VIEW";
-    if (actor.role === "STAFF" || actor.role === "EMPLOYEE") {
-      if (action === "VIEW") {
-        return securityStore.hasPermission(actor, "applications", "VIEW") || securityStore.hasPermission(actor, "services", "VIEW");
-      }
-      if (action === "ADD") {
-        return securityStore.hasPermission(actor, "applications", "ADD");
-      }
-      return securityStore.hasPermission(actor, "applications", "EDIT");
+    if (action === "VIEW") {
+      return securityStore.hasPermission(actor, "applications", "VIEW") || securityStore.hasPermission(actor, "services", "VIEW");
     }
-    return false;
+    if (action === "ADD") {
+      return securityStore.hasPermission(actor, "applications", "ADD");
+    }
+    return securityStore.hasPermission(actor, "applications", "EDIT");
   };
   const resolveCustomerOwnershipFilter = (actor, row) => {
     if (actor.role !== "CUSTOMER") return true;
@@ -76959,7 +77465,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
     if (!ALL_ANNAPURNA_CASE_STATUSES.includes(nextStatus)) {
       return fail8(res, "Invalid Annapurna Yojana case status.", 422);
     }
-    if (ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES.has(nextStatus) && !["ADMIN", "MANAGER"].includes(actor.role)) {
+    if (ADMIN_MANAGER_ONLY_ANNAPURNA_STATUSES.has(nextStatus) && !securityStore.hasPermission(actor, "applications", "APPROVE")) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
@@ -76970,7 +77476,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       });
       return fail8(
         res,
-        `Forbidden: only Master Admin or Manager can transition case to ${nextStatus}.`,
+        `Forbidden: missing applications.APPROVE permission to transition case to ${nextStatus}.`,
         403
       );
     }
@@ -77029,7 +77535,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
   });
   app.post("/api/annapurna/cases/:caseId/disburse", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (!["ADMIN", "MANAGER"].includes(actor.role)) {
+    if (!securityStore.hasPermission(actor, "applications", "APPROVE")) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
@@ -77040,7 +77546,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       });
       return fail8(
         res,
-        "Forbidden: only Master Admin or Manager may disburse Annapurna Yojana tranches.",
+        "Forbidden: missing applications.APPROVE permission to disburse Annapurna Yojana tranches.",
         403
       );
     }
@@ -78069,6 +78575,63 @@ function createApp(store = new SecurityStore(), options = {}) {
       runtime: getRuntimeMeta()
     });
   });
+  const sseClients = /* @__PURE__ */ new Map();
+  const emitServerEvent = (topic, payload = {}, targetUserIds) => {
+    const serialized = JSON.stringify({
+      topic,
+      payload,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+    for (const [clientId, client] of sseClients.entries()) {
+      if (targetUserIds && targetUserIds.length > 0 && !targetUserIds.includes(client.userId)) {
+        continue;
+      }
+      try {
+        client.res.write(`event: ${topic}
+data: ${serialized}
+
+`);
+      } catch {
+        sseClients.delete(clientId);
+      }
+    }
+  };
+  app.locals.emitServerEvent = emitServerEvent;
+  app.get("/api/events/stream", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    if (typeof res.flushHeaders === "function") {
+      res.flushHeaders();
+    }
+    const clientId = crypto.randomUUID();
+    sseClients.set(clientId, { res, userId: actor.userId, role: actor.role });
+    res.write(
+      `event: connected
+data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* @__PURE__ */ new Date()).toISOString() })}
+
+`
+    );
+    const keepalive = setInterval(() => {
+      try {
+        res.write(`: ping ${Date.now()}
+
+`);
+      } catch {
+        clearInterval(keepalive);
+        sseClients.delete(clientId);
+      }
+    }, 25e3);
+    if (typeof keepalive.unref === "function") {
+      keepalive.unref();
+    }
+    req.on("close", () => {
+      clearInterval(keepalive);
+      sseClients.delete(clientId);
+    });
+  });
   app.get("/api/system/runtime-status", requireAuth, (_req, res) => {
     return apiSuccess(res, getRuntimeMeta());
   });
@@ -78200,8 +78763,9 @@ function createApp(store = new SecurityStore(), options = {}) {
     requirePermission("users", "VIEW"),
     (req, res) => {
       const actor = req.authUser;
+      const canViewAdmins = store.isMasterAdminUser(actor) || store.hasPermission(actor, "users", "MANAGE");
       const visible = store.users.filter(
-        (u) => actor.role === "MANAGER" ? u.role !== "ADMIN" : true
+        (u) => u.role === "ADMIN" ? canViewAdmins || actor.userId === u.userId : true
       );
       return apiSuccess(
         res,
@@ -78225,7 +78789,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.get("/api/users/id-generation-history", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (!["ADMIN", "MANAGER", "AUDITOR"].includes(actor.role)) {
+    if (!store.hasPermission(actor, "users", "VIEW")) {
       return apiError(res, "Forbidden: cannot view User ID generation ledger.", 403);
     }
     return apiSuccess(res, store.sequenceService.getGenerationHistory());
@@ -78257,7 +78821,19 @@ function createApp(store = new SecurityStore(), options = {}) {
       if (!["ADMIN", "MANAGER", "STAFF", "AUDITOR", "CUSTOMER"].includes(targetRole)) {
         return apiError(res, "Invalid target role.", 422);
       }
-      if (actor.role === "ADMIN") {
+      if (store.isMasterAdminUser(actor)) {
+      } else if (actor.role === "ADMIN") {
+        if (targetRole === "ADMIN") {
+          store.addSecurityLog({
+            actorUserId: actor.userId,
+            eventType: "UNAUTHORIZED_ACCESS",
+            result: "BLOCKED",
+            ipAddress: getClientIp6(req),
+            deviceInfo: getDeviceInfo(req),
+            summary: `Secondary Admin ${actor.userId} blocked from creating ADMIN account.`
+          });
+          return apiError(res, "Only Master Admin can create ADMIN accounts.", 403);
+        }
       } else if (actor.role === "MANAGER") {
         if (!["STAFF", "EMPLOYEE"].includes(targetRole)) {
           store.addSecurityLog({
@@ -78493,8 +79069,8 @@ function createApp(store = new SecurityStore(), options = {}) {
     if (actor.userId !== target.userId && !store.hasPermission(actor, "users", "VIEW")) {
       return apiError(res, "Forbidden: cannot inspect another user profile.", 403);
     }
-    if (actor.role === "MANAGER" && target.role === "ADMIN") {
-      return apiError(res, "Forbidden: Managers cannot inspect Admin accounts.", 403);
+    if (target.role === "ADMIN" && actor.userId !== target.userId && !store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
+      return apiError(res, "Forbidden: insufficient permissions to inspect Admin accounts.", 403);
     }
     return apiSuccess(res, store.sanitizePublicUser(target, actor.role));
   });
@@ -78506,8 +79082,8 @@ function createApp(store = new SecurityStore(), options = {}) {
     if (!isSelf && !store.hasPermission(actor, "users", "EDIT")) {
       return apiError(res, "Forbidden: insufficient permissions to edit user.", 403);
     }
-    if (actor.role === "MANAGER" && target.role === "ADMIN") {
-      return apiError(res, "Forbidden: Managers cannot modify Admin accounts.", 403);
+    if (target.role === "ADMIN" && !isSelf && !store.isMasterAdminUser(actor)) {
+      return apiError(res, "Forbidden: only Master Admin can modify another Admin account.", 403);
     }
     const {
       fullName,
@@ -78539,7 +79115,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     if (typeof designation === "string" && designation.trim().length > 0 && !isSelf) {
       target.designation = sanitizeText(designation);
     }
-    if (typeof departmentCode === "string" && departmentCode.trim().length > 0 && !isSelf && actor.role === "ADMIN") {
+    if (typeof departmentCode === "string" && departmentCode.trim().length > 0 && !isSelf && (store.isMasterAdminUser(actor) || store.hasPermission(actor, "users", "MANAGE"))) {
       target.departmentCode = sanitizeText(departmentCode).toUpperCase();
     }
     if (typeof joiningDate === "string" && joiningDate.trim().length > 0 && !isSelf) {
@@ -78577,350 +79153,364 @@ function createApp(store = new SecurityStore(), options = {}) {
     return apiSuccess(res, store.sanitizePublicUser(target, actor.role), "Profile updated.");
   });
   app.post("/api/users/:id/change-password", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const target = store.findUserByUserId(req.params.id);
-    if (!target || target.userId !== actor.userId) {
-      return apiError(res, "You may only change your own password here.", 403);
-    }
-    const {
-      currentPassword,
-      newPassword,
-      confirmPassword,
-      firebaseIdToken,
-      firebaseAuthSyncStatus
-    } = req.body ?? {};
-    const cleanCurrent = typeof currentPassword === "string" ? currentPassword.trim() : "";
-    const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
-    const cleanConfirm = typeof confirmPassword === "string" ? confirmPassword.trim() : "";
-    const allowedFbSyncStatuses = /* @__PURE__ */ new Set(["SYNCED", "EMAIL_PASSWORD_DISABLED", "UNLINKED", "SKIPPED"]);
-    const normalizedFbSyncStatus = allowedFbSyncStatuses.has(String(firebaseAuthSyncStatus || "").toUpperCase()) ? String(firebaseAuthSyncStatus).toUpperCase() : "UNSPECIFIED";
-    let firebasePasswordVerified = false;
-    if (typeof firebaseIdToken === "string" && firebaseIdToken.trim().length > 0) {
-      try {
-        const decoded = await verifyFirebaseIdToken(firebaseIdToken.trim());
-        const matchesMasterAdmin = store.isMasterAdminUser(target) && decoded?.emailVerified === true && (decoded?.email || "").trim().toLowerCase() === "sarminakhatun482@gmail.com";
-        if (decoded && (target.firebaseUid && decoded.uid === target.firebaseUid || matchesMasterAdmin || decoded.email && target.email && decoded.email.toLowerCase() === target.email.toLowerCase())) {
-          target.firebaseUid = decoded.uid;
-          if (decoded.email && (!target.email || target.email.endsWith(".local"))) {
-            target.email = decoded.email;
-            target.emailVerified = decoded.emailVerified;
+    try {
+      const actor = req.authUser;
+      const target = store.findUserByUserId(req.params.id);
+      if (!target || target.userId !== actor.userId) {
+        return apiError(res, "You may only change your own password here.", 403);
+      }
+      const {
+        currentPassword,
+        newPassword,
+        confirmPassword,
+        firebaseIdToken,
+        firebaseAuthSyncStatus
+      } = req.body ?? {};
+      const cleanCurrent = typeof currentPassword === "string" ? currentPassword.trim() : "";
+      const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
+      const cleanConfirm = typeof confirmPassword === "string" ? confirmPassword.trim() : "";
+      const allowedFbSyncStatuses = /* @__PURE__ */ new Set(["SYNCED", "EMAIL_PASSWORD_DISABLED", "UNLINKED", "SKIPPED"]);
+      const normalizedFbSyncStatus = allowedFbSyncStatuses.has(String(firebaseAuthSyncStatus || "").toUpperCase()) ? String(firebaseAuthSyncStatus).toUpperCase() : "UNSPECIFIED";
+      let firebasePasswordVerified = false;
+      if (typeof firebaseIdToken === "string" && firebaseIdToken.trim().length > 0) {
+        try {
+          const decoded = await verifyFirebaseIdToken(firebaseIdToken.trim());
+          const matchesMasterAdmin = store.isMasterAdminUser(target) && decoded?.emailVerified === true && (decoded?.email || "").trim().toLowerCase() === "sarminakhatun482@gmail.com";
+          if (decoded && (target.firebaseUid && decoded.uid === target.firebaseUid || matchesMasterAdmin || decoded.email && target.email && decoded.email.toLowerCase() === target.email.toLowerCase())) {
+            target.firebaseUid = decoded.uid;
+            if (decoded.email && (!target.email || target.email.endsWith(".local"))) {
+              target.email = decoded.email;
+              target.emailVerified = decoded.emailVerified;
+            }
+            firebasePasswordVerified = true;
           }
-          firebasePasswordVerified = true;
+        } catch (fbTokenErr) {
+          console.warn("[change-password] Non-fatal Firebase ID token verification error:", fbTokenErr);
         }
-      } catch (fbTokenErr) {
-        console.warn("[change-password] Non-fatal Firebase ID token verification error:", fbTokenErr);
       }
-    }
-    if (!cleanCurrent || !verifyPassword(cleanCurrent, target.passwordHash) && !firebasePasswordVerified) {
-      return apiError(res, "Current password is incorrect.", 401, {
-        currentPassword: ["Current password did not match active credentials."]
+      if (!cleanCurrent || !verifyPassword(cleanCurrent, target.passwordHash) && !firebasePasswordVerified) {
+        return apiError(res, "Current password is incorrect.", 401, {
+          currentPassword: ["Current password did not match active credentials."]
+        });
+      }
+      const pwdErr = validateStrongPassword(cleanNew);
+      if (pwdErr) {
+        return apiError(res, pwdErr, 422, {
+          newPassword: [pwdErr]
+        });
+      }
+      if (isPredictableDefaultPasswordFormat(cleanNew, target.userId, target.mobile)) {
+        return apiError(
+          res,
+          "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
+          422,
+          {
+            newPassword: ["Choose a unique permanent password instead of the predictable temporary format."]
+          }
+        );
+      }
+      if (cleanNew !== cleanConfirm) {
+        return apiError(res, "New password and confirmation do not match.", 422, {
+          confirmPassword: ["New password and confirmation do not match."]
+        });
+      }
+      if (cleanNew === cleanCurrent || !firebasePasswordVerified && verifyPassword(cleanNew, target.passwordHash)) {
+        return apiError(
+          res,
+          "New password must be different from your current or default password.",
+          422,
+          {
+            newPassword: ["New password must be different from your current or default password."]
+          }
+        );
+      }
+      const existingHistory = phase08Store.passwordHistory.get(target.userId) ?? [];
+      if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
+        phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
+      }
+      if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+        return apiError(
+          res,
+          `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
+          422
+        );
+      }
+      const revokeCurrentSession = Boolean(req.body?.revokeCurrentSession);
+      const nextHash = hashPassword(cleanNew);
+      target.passwordHash = nextHash;
+      target.passwordAlgo = "bcrypt-12";
+      target.mustChangePassword = false;
+      target.passwordMigrationRequired = false;
+      target.isFirstLogin = false;
+      target.passwordChanged = true;
+      target.failedLoginAttempts = 0;
+      target.lockedUntil = null;
+      phase08Store.pushPasswordHistory(target.userId, nextHash);
+      target.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
+      target.updatedAt = target.passwordChangedAt;
+      store.saveSnapshot();
+      const currentSess = req.authSession;
+      for (const [tokenHashKey, session] of store.sessions.entries()) {
+        if (session.userId === target.userId && session.status === "ACTIVE" && (revokeCurrentSession || session.id !== currentSess.id)) {
+          session.status = "REVOKED";
+          store.revokedTokenHashes.add(tokenHashKey);
+          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
+          trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
+        }
+      }
+      let refreshedCsrf = "";
+      let refreshedRawToken = "";
+      if (revokeCurrentSession) {
+        currentSess.status = "REVOKED";
+        if (currentSess.tokenHash) {
+          store.revokedTokenHashes.add(currentSess.tokenHash);
+        }
+        trackFirestoreSync(`auth_sessions/${currentSess.id}`, syncSessionRecordToFirebase(currentSess));
+      } else {
+        const remainingTtlMs = Math.max(1e3, currentSess.maxAllowedExpiresAt - Date.now());
+        refreshedCsrf = generateToken(24);
+        const refreshedSealed = Buffer.from(
+          encryptSensitiveField(
+            JSON.stringify({
+              r: generateToken(6),
+              sid: currentSess.id,
+              u: target.userId,
+              role: target.role,
+              rm: Boolean(currentSess.rememberMe),
+              di: currentSess.deviceId,
+              ca: currentSess.createdAt,
+              ea: currentSess.expiresAt,
+              mea: currentSess.maxAllowedExpiresAt,
+              ra: currentSess.reauthenticatedUntil,
+              mcp: false,
+              pca: target.passwordChangedAt
+            })
+          )
+        ).toString("base64url");
+        refreshedRawToken = `sess1.${refreshedSealed}`;
+        const nextTokenHash = sha256(refreshedRawToken);
+        currentSess.tokenHash = nextTokenHash;
+        store.sessions.set(nextTokenHash, currentSess);
+      }
+      store.addSecurityLog({
+        actorUserId: actor.userId,
+        targetUserId: target.userId,
+        eventType: "PASSWORD_CHANGED",
+        result: "SUCCESS",
+        ipAddress: getClientIp6(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: `${revokeCurrentSession ? "Mandatory first-login password updated; all active sessions signed out for fresh login." : "User updated account password; other active sessions revoked."}${normalizedFbSyncStatus !== "UNSPECIFIED" ? ` (FirebaseAuth: ${normalizedFbSyncStatus})` : ""}`
       });
-    }
-    const pwdErr = validateStrongPassword(cleanNew);
-    if (pwdErr) {
-      return apiError(res, pwdErr, 422, {
-        newPassword: [pwdErr]
+      store.addPhase02Notification({
+        triggerType: "PASSWORD_CHANGED",
+        recipientUserId: target.userId,
+        title: "Password Changed",
+        message: revokeCurrentSession ? "Your first-login password was updated permanently. Sign in again using your new password." : "Your account password was changed and other active sessions were signed out.",
+        severity: "INFO"
       });
-    }
-    if (isPredictableDefaultPasswordFormat(cleanNew, target.userId, target.mobile)) {
-      return apiError(
+      phase08Store.recordBeforeAfterAudit({
+        userId: actor.userId,
+        userRole: actor.role,
+        actionType: "CHANGE_PASSWORD",
+        module: "users",
+        recordId: target.userId,
+        beforeValues: null,
+        afterValues: { passwordChangedAt: target.passwordChangedAt, revokeCurrentSession },
+        ipAddress: getClientIp6(req),
+        deviceInfo: getDeviceInfo(req),
+        actionResult: "SUCCESS"
+      });
+      store.otpStep1Cooldowns.delete(target.userId);
+      persistSecurityState();
+      persistRuntimeState(void 0, false);
+      if (isFirebaseAdminActive()) {
+        await Promise.race([
+          Promise.allSettled([
+            syncUserRecordToFirebase(target).catch((err) => {
+              logSafeFirestoreSyncError(`auth_users/${target.userId}`, err);
+            }),
+            syncSessionRecordToFirebase(currentSess).catch((err) => {
+              logSafeFirestoreSyncError(`auth_sessions/${currentSess.id}`, err);
+            })
+          ]),
+          new Promise((resolve) => setTimeout(resolve, 2500))
+        ]);
+      }
+      if (revokeCurrentSession) {
+        clearSessionCookies(res);
+      } else {
+        const remainingTtlMs = Math.max(1e3, currentSess.maxAllowedExpiresAt - Date.now());
+        setSessionCookies(res, refreshedRawToken, refreshedCsrf, remainingTtlMs);
+      }
+      void sendFast2SmsTemplateMessage({
+        mobile: target.mobile,
+        purpose: "PASSWORD_CHANGED",
+        variables: [target.userId],
+        fallbackText: `MUN COMPUTER: Your account password (${target.userId}) was changed successfully.`,
+        runtimeConfig: phase03Store.getSmsGatewayConfig()
+      }).catch((err) => {
+        console.warn("[Fast2SMS Warning] password change SMS:", err instanceof Error ? err.message : "SMS dispatch failed");
+      });
+      return apiSuccess(
         res,
-        "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
-        422,
         {
-          newPassword: ["Choose a unique permanent password instead of the predictable temporary format."]
-        }
+          changed: true,
+          requiresRelogin: revokeCurrentSession,
+          ...revokeCurrentSession ? {} : { csrfToken: refreshedCsrf, accessToken: refreshedRawToken },
+          user: store.sanitizePublicUser(target, target.role)
+        },
+        revokeCurrentSession ? "Password successfully changed. Please log in again with your new password." : "Password changed successfully."
       );
-    }
-    if (cleanNew !== cleanConfirm) {
-      return apiError(res, "New password and confirmation do not match.", 422, {
-        confirmPassword: ["New password and confirmation do not match."]
-      });
-    }
-    if (cleanNew === cleanCurrent || !firebasePasswordVerified && verifyPassword(cleanNew, target.passwordHash)) {
-      return apiError(
-        res,
-        "New password must be different from your current or default password.",
-        422,
-        {
-          newPassword: ["New password must be different from your current or default password."]
-        }
-      );
-    }
-    const existingHistory = phase08Store.passwordHistory.get(target.userId) ?? [];
-    if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
-      phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
-    }
-    if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
-      return apiError(
-        res,
-        `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
-        422
-      );
-    }
-    const revokeCurrentSession = Boolean(req.body?.revokeCurrentSession);
-    const nextHash = hashPassword(cleanNew);
-    target.passwordHash = nextHash;
-    target.passwordAlgo = "bcrypt-12";
-    target.mustChangePassword = false;
-    target.passwordMigrationRequired = false;
-    target.isFirstLogin = false;
-    target.passwordChanged = true;
-    target.failedLoginAttempts = 0;
-    target.lockedUntil = null;
-    phase08Store.pushPasswordHistory(target.userId, nextHash);
-    target.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
-    target.updatedAt = target.passwordChangedAt;
-    store.saveSnapshot();
-    const currentSess = req.authSession;
-    for (const [tokenHashKey, session] of store.sessions.entries()) {
-      if (session.userId === target.userId && session.status === "ACTIVE" && (revokeCurrentSession || session.id !== currentSess.id)) {
-        session.status = "REVOKED";
-        store.revokedTokenHashes.add(tokenHashKey);
-        if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-        trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
+    } catch (err) {
+      console.error("[Users Change Password Error]", err);
+      if (!res.headersSent) {
+        return apiError(res, "Server error while changing password. Please retry.", 500);
       }
     }
-    let refreshedCsrf = "";
-    let refreshedRawToken = "";
-    if (revokeCurrentSession) {
-      currentSess.status = "REVOKED";
-      if (currentSess.tokenHash) {
-        store.revokedTokenHashes.add(currentSess.tokenHash);
-      }
-      trackFirestoreSync(`auth_sessions/${currentSess.id}`, syncSessionRecordToFirebase(currentSess));
-    } else {
-      const remainingTtlMs = Math.max(1e3, currentSess.maxAllowedExpiresAt - Date.now());
-      refreshedCsrf = generateToken(24);
-      const refreshedSealed = Buffer.from(
-        encryptSensitiveField(
-          JSON.stringify({
-            r: generateToken(6),
-            sid: currentSess.id,
-            u: target.userId,
-            role: target.role,
-            rm: Boolean(currentSess.rememberMe),
-            di: currentSess.deviceId,
-            ca: currentSess.createdAt,
-            ea: currentSess.expiresAt,
-            mea: currentSess.maxAllowedExpiresAt,
-            ra: currentSess.reauthenticatedUntil,
-            mcp: false,
-            pca: target.passwordChangedAt
-          })
-        )
-      ).toString("base64url");
-      refreshedRawToken = `sess1.${refreshedSealed}`;
-      const nextTokenHash = sha256(refreshedRawToken);
-      currentSess.tokenHash = nextTokenHash;
-      store.sessions.set(nextTokenHash, currentSess);
-    }
-    store.addSecurityLog({
-      actorUserId: actor.userId,
-      targetUserId: target.userId,
-      eventType: "PASSWORD_CHANGED",
-      result: "SUCCESS",
-      ipAddress: getClientIp6(req),
-      deviceInfo: getDeviceInfo(req),
-      summary: `${revokeCurrentSession ? "Mandatory first-login password updated; all active sessions signed out for fresh login." : "User updated account password; other active sessions revoked."}${normalizedFbSyncStatus !== "UNSPECIFIED" ? ` (FirebaseAuth: ${normalizedFbSyncStatus})` : ""}`
-    });
-    store.addPhase02Notification({
-      triggerType: "PASSWORD_CHANGED",
-      recipientUserId: target.userId,
-      title: "Password Changed",
-      message: revokeCurrentSession ? "Your first-login password was updated permanently. Sign in again using your new password." : "Your account password was changed and other active sessions were signed out.",
-      severity: "INFO"
-    });
-    phase08Store.recordBeforeAfterAudit({
-      userId: actor.userId,
-      userRole: actor.role,
-      actionType: "CHANGE_PASSWORD",
-      module: "users",
-      recordId: target.userId,
-      beforeValues: null,
-      afterValues: { passwordChangedAt: target.passwordChangedAt, revokeCurrentSession },
-      ipAddress: getClientIp6(req),
-      deviceInfo: getDeviceInfo(req),
-      actionResult: "SUCCESS"
-    });
-    store.otpStep1Cooldowns.delete(target.userId);
-    persistSecurityState();
-    persistRuntimeState(void 0, false);
-    if (isFirebaseAdminActive()) {
-      await Promise.race([
-        Promise.allSettled([
-          syncUserRecordToFirebase(target).catch((err) => {
-            logSafeFirestoreSyncError(`auth_users/${target.userId}`, err);
-          }),
-          syncSessionRecordToFirebase(currentSess).catch((err) => {
-            logSafeFirestoreSyncError(`auth_sessions/${currentSess.id}`, err);
-          })
-        ]),
-        new Promise((resolve) => setTimeout(resolve, 2500))
-      ]);
-    }
-    if (revokeCurrentSession) {
-      clearSessionCookies(res);
-    } else {
-      const remainingTtlMs = Math.max(1e3, currentSess.maxAllowedExpiresAt - Date.now());
-      setSessionCookies(res, refreshedRawToken, refreshedCsrf, remainingTtlMs);
-    }
-    void sendFast2SmsTemplateMessage({
-      mobile: target.mobile,
-      purpose: "PASSWORD_CHANGED",
-      variables: [target.userId],
-      fallbackText: `MUN COMPUTER: Your account password (${target.userId}) was changed successfully.`,
-      runtimeConfig: phase03Store.getSmsGatewayConfig()
-    }).catch((err) => {
-      console.warn("[Fast2SMS Warning] password change SMS:", err instanceof Error ? err.message : "SMS dispatch failed");
-    });
-    return apiSuccess(
-      res,
-      {
-        changed: true,
-        requiresRelogin: revokeCurrentSession,
-        ...revokeCurrentSession ? {} : { csrfToken: refreshedCsrf, accessToken: refreshedRawToken },
-        user: store.sanitizePublicUser(target, target.role)
-      },
-      revokeCurrentSession ? "Password successfully changed. Please log in again with your new password." : "Password changed successfully."
-    );
   });
   app.post(
     "/api/users/:id/set-password",
     requireAuth,
     requirePermission("users", "EDIT"),
     async (req, res) => {
-      const actor = req.authUser;
-      if (actor.role !== "ADMIN") {
-        return apiError(res, "Only ADMIN can directly set or reset another user password.", 403);
-      }
-      const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
-      if (!target) return apiError(res, "User not found.", 404);
-      if (target.userId === actor.userId) {
-        return apiError(
-          res,
-          "Use self-service Change Password to update your own account password.",
-          400
-        );
-      }
-      if (store.isMasterAdminUser(target) && !store.isMasterAdminUser(actor)) {
-        return apiError(
-          res,
-          "Only Master Admin can update a Master Admin account password.",
-          403
-        );
-      }
-      const { newPassword, confirmPassword, requireChangeOnNextLogin, useStandardDefaultPassword } = req.body ?? {};
-      const useServerDefault = Boolean(useStandardDefaultPassword);
-      let effectiveNewPassword = "";
-      let effectiveRequireChange = Boolean(requireChangeOnNextLogin);
-      if (useServerDefault) {
-        effectiveNewPassword = buildStandardDefaultPassword(target.userId, target.mobile);
-        effectiveRequireChange = true;
-      } else {
-        const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
-        const cleanConfirm = typeof confirmPassword === "string" ? confirmPassword.trim() : "";
-        const pwdErr = validateStrongPassword(cleanNew);
-        if (pwdErr) {
-          return apiError(res, pwdErr, 422);
+      try {
+        const actor = req.authUser;
+        if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
+          return apiError(res, "Forbidden: users.MANAGE or Master Admin authority required to set another user password.", 403);
         }
-        if (cleanNew !== cleanConfirm) {
-          return apiError(res, "New password and confirmation do not match.", 422);
-        }
-        if (isPredictableDefaultPasswordFormat(cleanNew, target.userId, target.mobile) && !effectiveRequireChange) {
+        const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
+        if (!target) return apiError(res, "User not found.", 404);
+        if (target.userId === actor.userId) {
           return apiError(
             res,
-            "Predictable temporary password format (Mc#XXXX@XXXX#YY) cannot be saved as a permanent password. Enable password change on next login or choose a unique password.",
-            422
+            "Use self-service Change Password to update your own account password.",
+            400
           );
         }
-        if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+        if ((store.isMasterAdminUser(target) || target.role === "ADMIN") && !store.isMasterAdminUser(actor)) {
           return apiError(
             res,
-            `Password policy prohibits reusing any of the last ${phase08Store.settings.passwordHistoryCount} password(s).`,
-            422
+            "Only Master Admin can update an Admin or Master Admin account password.",
+            403
           );
         }
-        effectiveNewPassword = cleanNew;
-      }
-      const nextHash = hashPassword(effectiveNewPassword);
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      target.passwordHash = nextHash;
-      target.passwordAlgo = "bcrypt-12";
-      target.mustChangePassword = effectiveRequireChange;
-      target.passwordMigrationRequired = false;
-      target.isFirstLogin = effectiveRequireChange;
-      target.passwordChanged = !effectiveRequireChange;
-      target.failedLoginAttempts = 0;
-      target.lockedUntil = null;
-      target.passwordChangedAt = nowIso;
-      target.updatedAt = nowIso;
-      phase08Store.pushPasswordHistory(target.userId, nextHash);
-      let revokedSessions = 0;
-      for (const [tokenHashKey, session] of store.sessions.entries()) {
-        if (session.userId === target.userId && session.status === "ACTIVE") {
-          session.status = "REVOKED";
-          store.revokedTokenHashes.add(tokenHashKey);
-          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          revokedSessions += 1;
-          trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
+        const { newPassword, confirmPassword, requireChangeOnNextLogin, useStandardDefaultPassword } = req.body ?? {};
+        const useServerDefault = Boolean(useStandardDefaultPassword);
+        let effectiveNewPassword = "";
+        let effectiveRequireChange = Boolean(requireChangeOnNextLogin);
+        if (useServerDefault) {
+          effectiveNewPassword = buildStandardDefaultPassword(target.userId, target.mobile);
+          effectiveRequireChange = true;
+        } else {
+          const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
+          const cleanConfirm = typeof confirmPassword === "string" ? confirmPassword.trim() : "";
+          const pwdErr = validateStrongPassword(cleanNew);
+          if (pwdErr) {
+            return apiError(res, pwdErr, 422);
+          }
+          if (cleanNew !== cleanConfirm) {
+            return apiError(res, "New password and confirmation do not match.", 422);
+          }
+          if (isPredictableDefaultPasswordFormat(cleanNew, target.userId, target.mobile) && !effectiveRequireChange) {
+            return apiError(
+              res,
+              "Predictable temporary password format (Mc#XXXX@XXXX#YY) cannot be saved as a permanent password. Enable password change on next login or choose a unique password.",
+              422
+            );
+          }
+          if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+            return apiError(
+              res,
+              `Password policy prohibits reusing any of the last ${phase08Store.settings.passwordHistoryCount} password(s).`,
+              422
+            );
+          }
+          effectiveNewPassword = cleanNew;
+        }
+        const nextHash = hashPassword(effectiveNewPassword);
+        const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+        target.passwordHash = nextHash;
+        target.passwordAlgo = "bcrypt-12";
+        target.mustChangePassword = effectiveRequireChange;
+        target.passwordMigrationRequired = false;
+        target.isFirstLogin = effectiveRequireChange;
+        target.passwordChanged = !effectiveRequireChange;
+        target.failedLoginAttempts = 0;
+        target.lockedUntil = null;
+        target.passwordChangedAt = nowIso;
+        target.updatedAt = nowIso;
+        phase08Store.pushPasswordHistory(target.userId, nextHash);
+        let revokedSessions = 0;
+        for (const [tokenHashKey, session] of store.sessions.entries()) {
+          if (session.userId === target.userId && session.status === "ACTIVE") {
+            session.status = "REVOKED";
+            store.revokedTokenHashes.add(tokenHashKey);
+            if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
+            revokedSessions += 1;
+            trackFirestoreSync(`auth_sessions/${session.id}`, syncSessionRecordToFirebase(session));
+          }
+        }
+        store.addAuditLog({
+          actorUserId: actor.userId,
+          action: "ADMIN_SET_USER_PASSWORD",
+          targetType: "user",
+          targetId: target.userId,
+          details: `Admin set new password for ${target.userId} (mustChangePassword=${target.mustChangePassword}, revokedSessions=${revokedSessions}).`,
+          ipAddress: getClientIp6(req)
+        });
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          targetUserId: target.userId,
+          eventType: "PASSWORD_RESET",
+          result: "SUCCESS",
+          ipAddress: getClientIp6(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Admin ${actor.userId} set password for ${target.userId}; ${revokedSessions} session(s) revoked.`
+        });
+        store.addPhase02Notification({
+          triggerType: "PASSWORD_CHANGED",
+          recipientUserId: target.userId,
+          title: "Password Updated by Administrator",
+          message: target.mustChangePassword ? "Your password was reset by an Administrator. Please sign in and set your personal password." : "Your password was updated by an Administrator and previous sessions were signed out.",
+          severity: "WARNING"
+        });
+        phase08Store.recordBeforeAfterAudit({
+          userId: actor.userId,
+          userRole: actor.role,
+          actionType: "ADMIN_SET_PASSWORD",
+          module: "users",
+          recordId: target.userId,
+          beforeValues: null,
+          afterValues: {
+            passwordChangedAt: nowIso,
+            mustChangePassword: target.mustChangePassword,
+            revokedSessions
+          },
+          ipAddress: getClientIp6(req),
+          deviceInfo: getDeviceInfo(req),
+          actionResult: "SUCCESS"
+        });
+        persistSecurityState();
+        persistRuntimeState(void 0, false);
+        await Promise.race([
+          Promise.allSettled([syncUserRecordToFirebase(target)]),
+          new Promise((resolve) => setTimeout(resolve, 4500))
+        ]);
+        return apiSuccess(
+          res,
+          {
+            updated: true,
+            revokedSessions,
+            user: store.sanitizePublicUser(target, actor.role)
+          },
+          `Password updated for ${target.userId}. ${revokedSessions} active session(s) revoked.`
+        );
+      } catch (err) {
+        console.error("[Admin Set Password Error]", err);
+        if (!res.headersSent) {
+          return apiError(res, "Server error while setting user password. Please retry.", 500);
         }
       }
-      store.addAuditLog({
-        actorUserId: actor.userId,
-        action: "ADMIN_SET_USER_PASSWORD",
-        targetType: "user",
-        targetId: target.userId,
-        details: `Admin set new password for ${target.userId} (mustChangePassword=${target.mustChangePassword}, revokedSessions=${revokedSessions}).`,
-        ipAddress: getClientIp6(req)
-      });
-      store.addSecurityLog({
-        actorUserId: actor.userId,
-        targetUserId: target.userId,
-        eventType: "PASSWORD_RESET",
-        result: "SUCCESS",
-        ipAddress: getClientIp6(req),
-        deviceInfo: getDeviceInfo(req),
-        summary: `Admin ${actor.userId} set password for ${target.userId}; ${revokedSessions} session(s) revoked.`
-      });
-      store.addPhase02Notification({
-        triggerType: "PASSWORD_CHANGED",
-        recipientUserId: target.userId,
-        title: "Password Updated by Administrator",
-        message: target.mustChangePassword ? "Your password was reset by an Administrator. Please sign in and set your personal password." : "Your password was updated by an Administrator and previous sessions were signed out.",
-        severity: "WARNING"
-      });
-      phase08Store.recordBeforeAfterAudit({
-        userId: actor.userId,
-        userRole: actor.role,
-        actionType: "ADMIN_SET_PASSWORD",
-        module: "users",
-        recordId: target.userId,
-        beforeValues: null,
-        afterValues: {
-          passwordChangedAt: nowIso,
-          mustChangePassword: target.mustChangePassword,
-          revokedSessions
-        },
-        ipAddress: getClientIp6(req),
-        deviceInfo: getDeviceInfo(req),
-        actionResult: "SUCCESS"
-      });
-      persistSecurityState();
-      persistRuntimeState(void 0, false);
-      await Promise.race([
-        Promise.allSettled([syncUserRecordToFirebase(target)]),
-        new Promise((resolve) => setTimeout(resolve, 4500))
-      ]);
-      return apiSuccess(
-        res,
-        {
-          updated: true,
-          revokedSessions,
-          user: store.sanitizePublicUser(target, actor.role)
-        },
-        `Password updated for ${target.userId}. ${revokedSessions} active session(s) revoked.`
-      );
     }
   );
   app.patch(
@@ -78943,8 +79533,11 @@ function createApp(store = new SecurityStore(), options = {}) {
         });
         return apiError(res, "Master Admin account is protected and cannot be suspended, deactivated, or downgraded.", 403);
       }
-      if (actor.role === "MANAGER" && target.role !== "STAFF") {
-        return apiError(res, "Managers can only change status of STAFF accounts.", 403);
+      if (target.role === "ADMIN" && !store.isMasterAdminUser(actor)) {
+        return apiError(res, "Only Master Admin can change Admin account status.", 403);
+      }
+      if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE") && target.role !== "STAFF") {
+        return apiError(res, "You can only change status of STAFF accounts.", 403);
       }
       if (actor.userId === target.userId) {
         return apiError(res, "You cannot suspend or deactivate your own account.", 400);
@@ -79016,8 +79609,8 @@ function createApp(store = new SecurityStore(), options = {}) {
     requirePermission("users", "DELETE"),
     (req, res) => {
       const actor = req.authUser;
-      if (actor.role !== "ADMIN") {
-        return apiError(res, "Only ADMIN can deactivate/delete user accounts.", 403);
+      if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
+        return apiError(res, "Forbidden: users.MANAGE or Master Admin authority required to deactivate accounts.", 403);
       }
       const target = store.findUserByUserId(req.params.id) ?? store.findUserByNumericId(Number(req.params.id));
       if (!target) return apiError(res, "User not found.", 404);
@@ -79062,8 +79655,8 @@ function createApp(store = new SecurityStore(), options = {}) {
   );
   app.get("/api/users/:id/aadhaar", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return apiError(res, "Only ADMIN is authorized to decrypt sensitive Aadhaar records.", 403);
+    if (!store.isMasterAdminUser(actor) && !(store.hasPermission(actor, "users", "VIEW") && store.hasPermission(actor, "users", "MANAGE"))) {
+      return apiError(res, "Forbidden: users.MANAGE or Master Admin authority required to decrypt Aadhaar records.", 403);
     }
     const target = store.findUserByUserId(req.params.id);
     if (!target || !target.aadhaarEncrypted || !target.aadhaarLast4) {
@@ -79119,7 +79712,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   );
   app.post("/api/registration-requests", authRateLimiter, requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN" && actor.role !== "MANAGER") {
+    if (!store.hasPermission(actor, "users", "ADD")) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
@@ -79130,7 +79723,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       });
       return apiError(
         res,
-        "Public registration is disabled. Only Admin or Manager may initiate staff onboarding requests.",
+        "Forbidden: users.ADD permission required to initiate staff onboarding requests.",
         403
       );
     }
@@ -79266,8 +79859,8 @@ function createApp(store = new SecurityStore(), options = {}) {
       if (reqRecord.status !== "PENDING" && reqRecord.status !== "CORRECTION_REQUIRED") {
         return apiError(res, `Request is already ${reqRecord.status}.`, 400);
       }
-      if (reqRecord.requestedRole !== "STAFF" && actor.role !== "ADMIN") {
-        return apiError(res, "Only Admin can approve non-Staff requests.", 403);
+      if (reqRecord.requestedRole !== "STAFF" && !store.isMasterAdminUser(actor)) {
+        return apiError(res, "Only Master Admin can approve non-Staff requests.", 403);
       }
       const issuedUserId = await store.sequenceService.allocateNext(
         reqRecord.requestedRole,
@@ -79431,23 +80024,23 @@ function createApp(store = new SecurityStore(), options = {}) {
     requirePermission("permissions", "EDIT"),
     (req, res) => {
       const actor = req.authUser;
-      if (actor.role !== "ADMIN") {
+      if (!store.isMasterAdminUser(actor)) {
         store.addSecurityLog({
           actorUserId: actor.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
           ipAddress: getClientIp6(req),
           deviceInfo: getDeviceInfo(req),
-          summary: `${actor.role} attempted unauthorized permission modification.`
+          summary: `${actor.role} (${actor.userId}) attempted unauthorized permission modification.`
         });
-        return apiError(res, "Only ADMIN can modify user permissions.", 403);
+        return apiError(res, "Only Master Admin can modify user permissions.", 403);
       }
       const target = store.findUserByUserId(req.params.id);
       if (!target) return apiError(res, "Target user not found.", 404);
       if (target.userId === actor.userId) {
         return apiError(res, "Users cannot modify their own permissions.", 403);
       }
-      if (store.isMasterAdminUser(target) || target.role === "ADMIN") {
+      if (store.isMasterAdminUser(target)) {
         store.addSecurityLog({
           actorUserId: actor.userId,
           targetUserId: target.userId,
@@ -79457,7 +80050,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked attempt to alter protected Master Admin permissions on ${target.userId}.`
         });
-        return apiError(res, "Admin and Master Admin permissions cannot be downgraded.", 403);
+        return apiError(res, "Master Admin permissions cannot be downgraded.", 403);
       }
       const updates = req.body?.permissions;
       if (!updates || typeof updates !== "object") {
@@ -79547,7 +80140,8 @@ function createApp(store = new SecurityStore(), options = {}) {
     requirePermission("security_logs", "VIEW"),
     (req, res) => {
       const actor = req.authUser;
-      const logs = actor.role === "ADMIN" ? store.securityLogs : store.securityLogs.filter(
+      const canSeeAllLogs = store.isMasterAdminUser(actor) || store.hasPermission(actor, "security_logs", "MANAGE");
+      const logs = canSeeAllLogs ? store.securityLogs : store.securityLogs.filter(
         (l) => !l.actorUserId.startsWith("MC-AD-") && l.actorUserId !== "MC2627110001" && l.actorUserId !== "MC262711001"
       );
       return apiSuccess(res, logs);
@@ -79564,7 +80158,8 @@ function createApp(store = new SecurityStore(), options = {}) {
   app.get("/api/sessions", requireAuth, (req, res) => {
     const actor = req.authUser;
     const currentSessionId = req.authSession.id;
-    const list = Array.from(store.sessions.values()).filter((s2) => actor.role === "ADMIN" ? true : s2.userId === actor.userId).map((s2) => ({
+    const canManageAllSessions = store.isMasterAdminUser(actor) || store.hasPermission(actor, "security_logs", "MANAGE");
+    const list = Array.from(store.sessions.values()).filter((s2) => canManageAllSessions ? true : s2.userId === actor.userId).map((s2) => ({
       id: s2.id,
       userId: s2.userId,
       role: s2.role,
@@ -79584,7 +80179,8 @@ function createApp(store = new SecurityStore(), options = {}) {
       (s2) => s2.id === req.params.id
     );
     if (!targetSession) return apiError(res, "Session not found.", 404);
-    if (actor.role !== "ADMIN" && targetSession.userId !== actor.userId) {
+    const canManageAllSessions = store.isMasterAdminUser(actor) || store.hasPermission(actor, "security_logs", "MANAGE");
+    if (!canManageAllSessions && targetSession.userId !== actor.userId) {
       return apiError(res, "Forbidden: cannot revoke another user session.", 403);
     }
     targetSession.status = "REVOKED";
@@ -79617,8 +80213,8 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.post("/api/departments", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return apiError(res, "Only ADMIN can create or modify departments.", 403);
+    if (!store.hasPermission(actor, "settings", "EDIT")) {
+      return apiError(res, "Forbidden: settings.EDIT permission required to create or modify departments.", 403);
     }
     const { code, name, description, headUserId } = req.body ?? {};
     if (!code || !name) {
@@ -79644,11 +80240,15 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.get("/api/service-permissions/overview", requireAuth, (req, res) => {
     const actor = req.authUser;
+    if (actor.role !== "STAFF" && !store.isMasterAdminUser(actor) && !store.hasPermission(actor, "permissions", "VIEW")) {
+      return apiError(res, "Forbidden: permissions.VIEW permission required.", 403);
+    }
     store.expireStaleServicePermissions();
-    const managerAssignments = actor.role === "ADMIN" || actor.role === "AUDITOR" ? store.managerServiceAssignments : actor.role === "MANAGER" ? store.managerServiceAssignments.filter((a) => a.managerUserId === actor.userId) : [];
-    const staffRequests = actor.role === "ADMIN" || actor.role === "AUDITOR" ? store.staffServiceRequests : actor.role === "MANAGER" ? store.staffServiceRequests.filter((r) => r.managerUserId === actor.userId) : store.staffServiceRequests.filter((r) => r.staffUserId === actor.userId);
-    const staffPermissions = actor.role === "ADMIN" || actor.role === "AUDITOR" ? store.staffServicePermissions : actor.role === "MANAGER" ? store.staffServicePermissions.filter((p) => p.managerUserId === actor.userId) : store.staffServicePermissions.filter((p) => p.staffUserId === actor.userId);
-    const approvalLogs = actor.role === "ADMIN" || actor.role === "AUDITOR" ? store.serviceApprovalLogs : actor.role === "MANAGER" ? store.serviceApprovalLogs.filter(
+    const canViewAllScopes = store.isMasterAdminUser(actor) || store.hasPermission(actor, "permissions", "MANAGE") || actor.role === "AUDITOR" && store.hasPermission(actor, "permissions", "VIEW");
+    const managerAssignments = canViewAllScopes ? store.managerServiceAssignments : actor.role === "MANAGER" ? store.managerServiceAssignments.filter((a) => a.managerUserId === actor.userId) : [];
+    const staffRequests = canViewAllScopes ? store.staffServiceRequests : actor.role === "MANAGER" ? store.staffServiceRequests.filter((r) => r.managerUserId === actor.userId) : store.staffServiceRequests.filter((r) => r.staffUserId === actor.userId);
+    const staffPermissions = canViewAllScopes ? store.staffServicePermissions : actor.role === "MANAGER" ? store.staffServicePermissions.filter((p) => p.managerUserId === actor.userId) : store.staffServicePermissions.filter((p) => p.staffUserId === actor.userId);
+    const approvalLogs = canViewAllScopes ? store.serviceApprovalLogs : actor.role === "MANAGER" ? store.serviceApprovalLogs.filter(
       (l) => l.managerUserId === actor.userId || l.actorUserId === actor.userId
     ) : store.serviceApprovalLogs.filter((l) => l.staffUserId === actor.userId);
     return apiSuccess(res, {
@@ -79667,16 +80267,16 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.post("/api/service-permissions/manager-assignments", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
+    if (!store.isMasterAdminUser(actor)) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
         ipAddress: getClientIp6(req),
         deviceInfo: getDeviceInfo(req),
-        summary: `${actor.role} attempted unauthorized Admin manager-service assignment.`
+        summary: `${actor.role} (${actor.userId}) attempted unauthorized Master Admin manager-service assignment.`
       });
-      return apiError(res, "Only ADMIN can assign services to Managers.", 403);
+      return apiError(res, "Only Master Admin can assign services to Managers.", 403);
     }
     const {
       managerUserId,
@@ -79711,8 +80311,8 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.patch("/api/service-permissions/manager-assignments/:code/status", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return apiError(res, "Only ADMIN can suspend, revoke, or reactivate Manager service assignments.", 403);
+    if (!store.isMasterAdminUser(actor)) {
+      return apiError(res, "Only Master Admin can suspend, revoke, or reactivate Manager service assignments.", 403);
     }
     const status = String(req.body?.status ?? "").toUpperCase();
     if (!["ACTIVE", "SUSPENDED", "REVOKED"].includes(status)) {
@@ -79736,7 +80336,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.post("/api/service-permissions/staff-requests", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "MANAGER") {
+    if (actor.role !== "MANAGER" || !store.hasPermission(actor, "permissions", "ASSIGN")) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
@@ -79747,7 +80347,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       });
       return apiError(
         res,
-        "Only MANAGER may submit Staff service permission requests within Admin-assigned services.",
+        "Forbidden: active Manager with permissions.ASSIGN required to submit Staff service requests.",
         403
       );
     }
@@ -79777,7 +80377,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.post("/api/service-permissions/staff-requests/:code/decide", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
+    if (!store.isMasterAdminUser(actor)) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
@@ -79786,7 +80386,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} from approving/rejecting Staff service request ${req.params.code}.`
       });
-      return apiError(res, "Only ADMIN can approve or reject Staff service permission requests.", 403);
+      return apiError(res, "Only Master Admin can approve or reject Staff service permission requests.", 403);
     }
     const decision = String(req.body?.decision ?? "").toUpperCase();
     if (!["APPROVE", "REJECT"].includes(decision)) {
@@ -79811,8 +80411,8 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.patch("/api/service-permissions/staff-permissions/:code/status", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
-      return apiError(res, "Only ADMIN can modify active Staff service permission states.", 403);
+    if (!store.isMasterAdminUser(actor)) {
+      return apiError(res, "Only Master Admin can modify active Staff service permission states.", 403);
     }
     const status = String(req.body?.status ?? "").toUpperCase();
     if (!["ACTIVE", "SUSPENDED", "REVOKED"].includes(status)) {
@@ -79863,7 +80463,8 @@ function createApp(store = new SecurityStore(), options = {}) {
   });
   app.get("/api/notifications/security", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const list = actor.role === "ADMIN" ? store.phase02Notifications : store.phase02Notifications.filter((n) => n.recipientUserId === actor.userId);
+    const canManageNotifications = store.isMasterAdminUser(actor) || store.hasPermission(actor, "notifications", "MANAGE");
+    const list = canManageNotifications ? store.phase02Notifications : store.phase02Notifications.filter((n) => n.recipientUserId === actor.userId);
     return apiSuccess(res, list);
   });
   app.patch("/api/notifications/security/:code/read", requireAuth, async (req, res) => {
@@ -79950,7 +80551,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       logSafeFirestoreSyncError("firebaseBackupOrchestrator hydrateFromFirestore", err);
     });
   }
-  registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator);
+  registerFirebaseBackupRoutes(app, requireAuth, firebaseBackupOrchestrator, store);
   registerQaRoutes(
     app,
     store,
@@ -79970,7 +80571,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   }
   app.post("/api/v1/security/purge-demo-data", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (actor.role !== "ADMIN") {
+    if (!store.isMasterAdminUser(actor)) {
       return apiError(res, "Only Master Admin can trigger environment data purge.", 403);
     }
     const demoOnly = req.body?.mode === "demo_only";
