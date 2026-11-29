@@ -182,7 +182,8 @@ test('1-3. Admin mandatory password change, Manager login, 2-step auth, and demo
     assert.equal(changed.status, 200);
     assert.equal(changed.body.data.user.mustChangePassword, false);
 
-    const unlockedUsers = await requestJson(baseUrl, 'GET', '/api/users', undefined, firstAdmin.cookies);
+    const postChangeCookies = { ...firstAdmin.cookies, ...changed.cookies };
+    const unlockedUsers = await requestJson(baseUrl, 'GET', '/api/users', undefined, postChangeCookies);
     assert.equal(unlockedUsers.status, 200);
 
     const manager = await loginAs(baseUrl, store, 'MC2627110002', 'Manager@2026!');

@@ -145,7 +145,7 @@ export function subscribeFinanceCollectionFromFirestore<T extends Record<string,
       return rows.map((row) => ({
         ...row,
         docId: String(row.docId || row.recordId || row.voucherNo || row.code || row.id || ''),
-      })) as T[];
+      })) as unknown as T[];
     },
     (items) => {
       recordCloudSyncSuccess();

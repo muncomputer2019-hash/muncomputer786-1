@@ -22,6 +22,7 @@ import {
   clearActiveCloudUserContext,
   setActiveCloudUserContext,
 } from './firestoreAccess';
+import { API_SYNC_TOPICS, emitApiSyncTopic } from './realtimeApiSync';
 
 export type CloudSyncStatus =
   | 'disabled'
@@ -483,58 +484,15 @@ export async function ensureFirestoreUserProfile(
 
 export async function markPasswordChangedInFirestore(
   firebaseUser: User | null | undefined,
-  appUser?: UserProfile | null
+  _appUser?: UserProfile | null
 ): Promise<void> {
-  if (!db || !firebaseUser || firebaseUser.isAnonymous) return;
-  const userRef = doc(db, 'users', firebaseUser.uid);
-  const nowIso = new Date().toISOString();
-  const existing = await getDoc(userRef);
-
-  if (!existing.exists()) {
-    const email = (firebaseUser.email || '').trim().toLowerCase();
-    const canonical = resolveCanonicalCoreProfile(firebaseUser.uid, email, appUser?.userId);
-    if (!canonical || !firebaseUser.emailVerified) {
-      throw new Error(
-        '[permission-denied] Account profile is not provisioned by an Administrator.'
-      );
-    }
-    await setDoc(
-      userRef,
-      sanitizeFirestoreUserMetadata({
-        uid: firebaseUser.uid,
-        userId: canonical.userId,
-        fullName: canonical.fullName,
-        role: canonical.role,
-        status: 'ACTIVE',
-        branch: canonical.branch,
-        designation: canonical.designation,
-        isMasterAdmin: canonical.isMasterAdmin,
-        isFirstLogin: false,
-        passwordChanged: true,
-        mustChangePassword: false,
-        passwordChangedAt: nowIso,
-        mobileVerified: true,
-        emailVerified: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }),
-      { merge: true }
-    );
-    profileEnsuredForUid = firebaseUser.uid;
-    return;
-  }
-
-  await updateDoc(
-    userRef,
-    sanitizeFirestoreUserMetadata({
-      isFirstLogin: false,
-      passwordChanged: true,
-      mustChangePassword: false,
-      passwordChangedAt: nowIso,
-      updatedAt: serverTimestamp(),
-    })
-  );
+  if (!firebaseUser || firebaseUser.isAnonymous) return;
+  // Password change / first-login flags are strictly managed server-side via /api/users/me/change-password
+  // and /api/auth/sync-firebase-password-reset (Admin SDK). Emit user sync event without writing
+  // protected security metadata fields directly from the browser.
   profileEnsuredForUid = firebaseUser.uid;
+  recordCloudSyncSuccess();
+  emitApiSyncTopic(API_SYNC_TOPICS.users, { uid: firebaseUser.uid });
 }
 
 export function initCloudSyncMonitor(appUser?: UserProfile | null): () => void {

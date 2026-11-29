@@ -211,10 +211,12 @@ export async function performFourLayerLogin(
   assert.ok(step2.cookies.mun_session, 'Expected HttpOnly mun_session cookie');
   assert.ok(step2.cookies.mun_csrf, 'Expected mun_csrf cookie');
 
+  let finalCookies: Record<string, string> = { ...step2.cookies };
+  let finalVerifyData = step2.body.data;
   let finalUser = step2.body.data.user;
   if (!options?.preserveMustChangePassword && finalUser?.mustChangePassword) {
     const rotatedPassword = `${effectivePassword}_Rotated#26`;
-    const cookieHeader = Object.entries(step2.cookies)
+    const cookieHeader = Object.entries(finalCookies)
       .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
       .join('; ');
     const pwdRes = await postJson(
@@ -228,7 +230,7 @@ export async function performFourLayerLogin(
       {
         ...headers,
         Cookie: cookieHeader,
-        'X-CSRF-Token': step2.cookies.mun_csrf,
+        'X-CSRF-Token': finalCookies.mun_csrf,
       }
     );
     assert.equal(
@@ -237,6 +239,24 @@ export async function performFourLayerLogin(
       `Automatic first-login password update failed for ${canonicalUserId}: ${pwdRes.body?.message}`
     );
     storePwds.set(canonicalUserId.toUpperCase(), rotatedPassword);
+    finalCookies = {
+      ...finalCookies,
+      ...pwdRes.cookies,
+    };
+    if (pwdRes.body?.data?.csrfToken) {
+      finalCookies.mun_csrf = pwdRes.body.data.csrfToken;
+      finalVerifyData = {
+        ...finalVerifyData,
+        csrfToken: pwdRes.body.data.csrfToken,
+      };
+    }
+    if (pwdRes.body?.data?.accessToken) {
+      finalCookies.mun_session = finalCookies.mun_session || pwdRes.body.data.accessToken;
+      finalVerifyData = {
+        ...finalVerifyData,
+        accessToken: pwdRes.body.data.accessToken,
+      };
+    }
     if (pwdRes.body?.data?.user) {
       finalUser = pwdRes.body.data.user;
     } else {
@@ -246,13 +266,13 @@ export async function performFourLayerLogin(
   }
 
   return {
-    cookies: step2.cookies,
+    cookies: finalCookies,
     user: finalUser,
     session: step2.body.data.session,
     loginData: step1.body.data,
     smsData: step1.body.data,
     totpData: stepSms.body.data,
-    verifyData: step2.body.data,
+    verifyData: finalVerifyData,
   };
 }
 

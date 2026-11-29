@@ -227,7 +227,17 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 3. SERVICE RATE MANAGEMENT (PROFIT FORMULA, VERSIONING, SNAPSHOTS)
   // ==========================================================================
-  app.get('/api/service-rates', requireAuth, (_req, res) => {
+  app.get('/api/service-rates', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (
+      user.status !== 'ACTIVE' ||
+      user.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(user, 'services', 'VIEW') &&
+        !securityStore.hasPermission(user, 'settings', 'VIEW'))
+    ) {
+      logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: insufficient permissions to view internal service rates.', 403);
+    }
     return apiOk(res, {
       rates: p3.serviceRates,
       completedSnapshots: p3.completedRateSnapshots,
@@ -1406,12 +1416,31 @@ export function registerPhase03Routes(
     return apiOk(res, item, `${item.channel} configuration validated.`);
   });
 
-  app.get('/api/documents', requireAuth, (_req, res) => {
+  app.get('/api/documents', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (
+      user.status !== 'ACTIVE' ||
+      user.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(user, 'documents', 'VIEW') &&
+        !securityStore.hasPermission(user, 'settings', 'VIEW'))
+    ) {
+      logUnauthorized(user, req);
+      return apiFail(res, 'Forbidden: Missing documents.VIEW permission.', 403);
+    }
     return apiOk(res, p3.uploadedDocuments.filter((d) => d.status === 'active'));
   });
 
   app.post('/api/documents/validate-upload', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    if (
+      actor.status !== 'ACTIVE' ||
+      actor.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(actor, 'documents', 'ADD') &&
+        !securityStore.hasPermission(actor, 'settings', 'EDIT'))
+    ) {
+      logUnauthorized(actor, req);
+      return apiFail(res, 'Forbidden: Missing documents.ADD permission.', 403);
+    }
     const { originalName, mimeType, fileSizeBytes, category } = req.body ?? {};
     const allowedMimes = ['application/pdf', 'image/jpeg', 'image/png'];
     const maxBytes = 10 * 1024 * 1024; // 10 MB

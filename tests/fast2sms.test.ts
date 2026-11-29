@@ -421,7 +421,7 @@ test('Fast2SMS API key, Quick SMS route, and test status persist across server r
   }
 });
 
-test('Unconfigured Fast2SMS in production allows bootstrap OTP preview unless ALLOW_SANDBOX_OTP=false, and Test Connection auto-saves validated credentials', async () => {
+test('Unconfigured Fast2SMS strictly blocks sandbox OTP in production (even if ALLOW_SANDBOX_OTP=true), allows dev bootstrap unless ALLOW_SANDBOX_OTP=false, and Test Connection auto-saves validated credentials', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mun-f2s-prod-'));
   const secPath = path.join(tmpDir, 'security-state.json');
   const erpPath = path.join(tmpDir, 'erp-state.json');
@@ -436,20 +436,35 @@ test('Unconfigured Fast2SMS in production allows bootstrap OTP preview unless AL
   delete process.env.ALLOW_SANDBOX_OTP;
 
   try {
-    // 1. In production without any API key and without ALLOW_SANDBOX_OTP=false, bootstrap OTP works so Admin is never locked out
-    const bootstrapRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '135790' });
-    assert.equal(bootstrapRes.sent, true);
-    assert.equal(bootstrapRes.providerConfigured, false);
-    assert.equal(bootstrapRes.sandboxMode, true);
-    assert.equal(bootstrapRes.sandboxOtpPreview, '135790');
+    // 1. In production without any API key, sandbox OTP bypass is ALWAYS disabled (unset or ALLOW_SANDBOX_OTP=true)
+    const prodBlockedRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '135790' });
+    assert.equal(prodBlockedRes.sent, false);
+    assert.equal(prodBlockedRes.providerConfigured, false);
+    assert.equal(prodBlockedRes.sandboxMode, false);
+    assert.equal(prodBlockedRes.sandboxOtpPreview, undefined);
+    assert.match(prodBlockedRes.detail, /FAST2SMS_API_KEY/);
 
-    // 2. When ALLOW_SANDBOX_OTP=false is explicitly enforced, unconfigured key fails strictly
+    process.env.ALLOW_SANDBOX_OTP = 'true';
+    const prodOverrideBlockedRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '135790' });
+    assert.equal(prodOverrideBlockedRes.sent, false);
+    assert.equal(prodOverrideBlockedRes.sandboxMode, false);
+    assert.equal(prodOverrideBlockedRes.sandboxOtpPreview, undefined);
+
+    // 2. In non-production development mode, bootstrap OTP works unless ALLOW_SANDBOX_OTP=false
+    process.env.NODE_ENV = 'development';
+    delete process.env.ALLOW_SANDBOX_OTP;
+    const devBootstrapRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '135790' });
+    assert.equal(devBootstrapRes.sent, true);
+    assert.equal(devBootstrapRes.providerConfigured, false);
+    assert.equal(devBootstrapRes.sandboxMode, true);
+    assert.equal(devBootstrapRes.sandboxOtpPreview, '135790');
+
     process.env.ALLOW_SANDBOX_OTP = 'false';
     const strictRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '135790' });
     assert.equal(strictRes.sent, false);
     assert.match(strictRes.detail, /FAST2SMS_API_KEY/);
 
-    // 3. Test Connection with a valid unsaved key auto-saves & persists it across restart
+    // 3. Test Connection with a valid unsaved key auto-saves & persists it across restart into production
     delete process.env.ALLOW_SANDBOX_OTP;
     const realFetch = originalFetch;
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -521,7 +536,8 @@ test('Unconfigured Fast2SMS in production allows bootstrap OTP preview unless AL
       await new Promise<void>((r) => server1.close(() => r()));
     }
 
-    // Boot #2 verifies the key saved by Test Connection is active for live OTP via cloud snapshot hydration
+    // Boot #2 verifies in production mode that the key saved by Test Connection is active for live OTP
+    process.env.NODE_ENV = 'production';
     const store2 = new SecurityStore();
     const phase03_2 = new Phase03Store();
     store2.hydrateAuthSnapshot(secSnap2!);

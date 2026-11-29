@@ -4142,7 +4142,11 @@ export function registerErpRoutes(
   // 4. APPLICATION WORKFLOW, DUPLICATE CHECK, ASSIGNMENTS, DOCS & HANDOVER
   // ==========================================================================
   app.get('/api/erp/dashboard-summary', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
+    if (req.authUser?.role === 'CUSTOMER' || req.authUser?.role === 'EMPLOYEE') {
+      return fail(res, 'Forbidden: dashboard summary is restricted to authorized center operators.', 403);
+    }
+    const actor = checkPerm(req, res, 'dashboard', 'VIEW');
+    if (!actor) return;
     const visibleApps = erp.applications.filter(
       (a) => !a.archivedAt && canAccessApplication(actor, a)
     );
@@ -6266,6 +6270,9 @@ export function registerErpRoutes(
 
   app.get('/api/erp/payments', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
+      return fail(res, 'Forbidden.', 403);
+    }
     const canSeeFinance =
       securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
       securityStore.hasPermission(actor, 'receipts', 'VIEW');
@@ -7277,6 +7284,9 @@ export function registerErpRoutes(
 
   app.get('/api/erp/income', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
+      return fail(res, 'Forbidden.', 403);
+    }
     const canSeeFinance =
       securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
       securityStore.hasPermission(actor, 'receipts', 'VIEW');

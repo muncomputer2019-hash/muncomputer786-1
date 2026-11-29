@@ -454,7 +454,7 @@ test('Module 10 Notifications & Module 16 Disabled Storage: send/list/mark-read 
     assert.equal(sendDash.body.data.status, 'Delivered (Internal)');
     const notifId = sendDash.body.data.id;
 
-    // 4. SMS channel when customer SMS_CONSENT=false records SKIPPED_NO_CONSENT cleanly
+    // 4. SMS channel when customer SMS_CONSENT=false records 'Skipped (No Consent)' cleanly
     const sendSmsOptedOut = await apiJson(
       baseUrl,
       'POST',
@@ -469,7 +469,7 @@ test('Module 10 Notifications & Module 16 Disabled Storage: send/list/mark-read 
       admin.cookies
     );
     assert.equal(sendSmsOptedOut.status, 201);
-    assert.equal(sendSmsOptedOut.body.data.status, 'SKIPPED_NO_CONSENT');
+    assert.equal(sendSmsOptedOut.body.data.status, 'Skipped (No Consent)');
     assert.equal(sendSmsOptedOut.body.data.consentGranted, false);
 
     // 5. Mark individual notification as read & mark-all-read

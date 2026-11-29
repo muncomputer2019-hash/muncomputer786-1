@@ -1951,10 +1951,37 @@ export function registerFinanceRoutes(
   // 12. CUSTOMER SELF-SERVICE SCOPED PORTAL (Mod 58 - Strict Own-Record Isolation)
   // ==========================================================================
   app.post('/api/finance/customer-portal/lookup', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
     const { customerId, mobileLast4 } = req.body ?? {};
+    const norm10 = (m?: string) => String(m || '').replace(/\D/g, '').slice(-10);
+    const reqCustomerId = String(customerId || '').trim().toUpperCase();
+
+    if (actor.role === 'CUSTOMER') {
+      const ownCust = finance.erpStore.customers.find(
+        (c) =>
+          !c.deletedAt &&
+          (c.portalUid === actor.userId ||
+            c.customerId.toUpperCase() === actor.userId.toUpperCase() ||
+            (norm10(actor.mobile).length >= 6 && norm10(c.mobile) === norm10(actor.mobile)) ||
+            (actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase()))
+      );
+      if (!ownCust || !reqCustomerId || ownCust.customerId.toUpperCase() !== reqCustomerId) {
+        return fail(res, 'Forbidden: customers can only access their own portal records.', 403);
+      }
+    } else if (
+      actor.role === 'EMPLOYEE' ||
+      (!securityStore.isMasterAdminUser(actor) &&
+        !securityStore.hasPermission(actor, 'customers', 'VIEW') &&
+        !securityStore.hasPermission(actor, 'applications', 'VIEW') &&
+        !securityStore.hasPermission(actor, 'finance_engine', 'VIEW'))
+    ) {
+      return fail(res, 'Forbidden: missing permission to look up customer portal records.', 403);
+    }
+
     const cust = finance.erpStore.customers.find(
       (c) =>
-        c.customerId.toUpperCase() === String(customerId || '').trim().toUpperCase() &&
+        !c.deletedAt &&
+        c.customerId.toUpperCase() === reqCustomerId &&
         c.mobile.endsWith(String(mobileLast4 || '').trim())
     );
     if (!cust) {

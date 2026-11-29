@@ -1294,8 +1294,13 @@ export function registerCscRoutes(
 
   app.patch('/api/csc/documents/:docId/verify', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role === 'CUSTOMER') {
-      return fail(res, 'Forbidden: customers cannot verify documents.', 403);
+    if (
+      !hasOperatorPerm(actor, 'csc.docUpload') &&
+      !securityStore.hasPermission(actor, 'documents', 'EDIT') &&
+      !securityStore.hasPermission(actor, 'documents', 'APPROVE') &&
+      !securityStore.hasPermission(actor, 'applications', 'APPROVE')
+    ) {
+      return fail(res, 'Forbidden: missing document verification permission.', 403);
     }
     try {
       const updated = cscStore.verifyOrRejectDocument(

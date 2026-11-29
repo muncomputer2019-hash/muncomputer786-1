@@ -538,7 +538,11 @@ test('Task 6: Draft rules keep Storage disabled, protect sensitive fields, and l
   // Notification rules restrict read to team/recipient, create to operator, update to recipient read-state, delete to false
   assert.match(
     draftFirestore,
-    /match \/notifications\/\{notificationId\}[\s\S]*allow update:[\s\S]*affectedKeys\(\)\.hasOnly\(\['isRead', 'readAt', 'updatedAt'\]\)[\s\S]*allow delete: if false;/
+    /function isValidNotificationReadUpdate\(nextData, prevData\)[\s\S]*affectedKeys\(\)\.hasOnly\(\['isRead', 'readAt', 'updatedAt'\]\)/
+  );
+  assert.match(
+    draftFirestore,
+    /match \/notifications\/\{notificationId\}[\s\S]*allow create: if false;[\s\S]*allow update:[\s\S]*isValidNotificationReadUpdate\(incoming\(\), existing\(\)\);[\s\S]*allow delete: if false;/
   );
 
   // Live firestore.rules remains distinct from DRAFT_firestore.rules (live rules were not overwritten/deployed)

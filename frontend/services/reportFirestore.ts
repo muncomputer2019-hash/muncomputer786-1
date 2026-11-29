@@ -130,7 +130,7 @@ export function subscribeReportArchivesFromFirestore(
       const res = await reportApi.listArchives();
       const rows = Array.isArray(res.data) ? res.data : [];
       return [...rows].sort((a, b) =>
-        String(b.generatedAt || '').localeCompare(String(a.generatedAt || ''))
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
       );
     },
     (items) => {
@@ -227,7 +227,9 @@ export function subscribeReportScheduleRunsFromFirestore(
       const res = await reportApi.getSchedules();
       const rows = Array.isArray(res.data?.runs) ? res.data.runs : [];
       return [...rows].sort((a, b) =>
-        String(b.executedAt || '').localeCompare(String(a.executedAt || ''))
+        String(b.completedAt || b.startedAt || '').localeCompare(
+          String(a.completedAt || a.startedAt || '')
+        )
       );
     },
     (items) => {

@@ -748,7 +748,14 @@ export function registerPhase08Routes(
   // ============================================================================
   // 5. CUSTOM ROLES, PERMISSION GROUPS, TEMP PERMISSIONS & APPROVAL REQUESTS
   // ============================================================================
-  router.get('/custom-roles', requireAuth, (_req, res) => {
+  router.get('/custom-roles', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      !securityStore.hasPermission(actor, 'roles', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'security_logs', 'VIEW')
+    ) {
+      return apiFail(res, 'Forbidden: missing roles.VIEW permission.', 403);
+    }
     return apiOk(res, p8.customRoles);
   });
 
@@ -849,7 +856,14 @@ export function registerPhase08Routes(
     );
   });
 
-  router.get('/permission-groups', requireAuth, (_req, res) => {
+  router.get('/permission-groups', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      !securityStore.hasPermission(actor, 'permissions', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'security_logs', 'VIEW')
+    ) {
+      return apiFail(res, 'Forbidden: missing permissions.VIEW permission.', 403);
+    }
     return apiOk(res, p8.permissionGroups);
   });
 
@@ -906,7 +920,14 @@ export function registerPhase08Routes(
     return apiOk(res, { userId: target.userId, permissions: securityStore.getEffectivePermissions(target) }, `Applied ${group.groupName} to ${target.userId}.`);
   });
 
-  router.get('/temporary-permissions', requireAuth, (_req, res) => {
+  router.get('/temporary-permissions', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      !securityStore.hasPermission(actor, 'permissions', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'security_logs', 'VIEW')
+    ) {
+      return apiFail(res, 'Forbidden: missing permissions.VIEW permission.', 403);
+    }
     // Refresh expiration statuses dynamically
     const now = Date.now();
     for (const g of p8.temporaryPermissions) {

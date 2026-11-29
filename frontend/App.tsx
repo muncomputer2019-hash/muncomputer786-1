@@ -1228,20 +1228,20 @@ export function MunComputerApp() {
       setTheme(nextTheme);
       cacheUiPrefs({ theme: nextTheme });
       if (currentUser) {
-        try {
-          await securityRequest('/api/master-settings/appearance', {
-            method: 'PUT',
-            body: JSON.stringify({ theme: nextTheme }),
-          });
-        } catch {
-          // Keep UI theme responsive even if Express persistence request fails
+        if (currentUser.role === 'ADMIN' || currentUser.isMasterAdmin) {
+          try {
+            await securityRequest('/api/master-settings/appearance', {
+              method: 'PUT',
+              body: JSON.stringify({ theme: nextTheme }),
+            });
+          } catch {
+            // Keep UI theme responsive even if global persistence request fails
+          }
         }
-        if (cloudSync.userUid) {
-          void saveUserUiPrefsToFirestore({ appearanceTheme: nextTheme }).catch(() => {});
-        }
+        void saveUserUiPrefsToFirestore({ appearanceTheme: nextTheme }).catch(() => {});
       }
     },
-    [currentUser, cloudSync.userUid]
+    [currentUser]
   );
 
   const handleChangeLanguage = useCallback(
@@ -1471,12 +1471,7 @@ export function MunComputerApp() {
       prev.map((n) => (n.id === notifId ? { ...n, isRead: true, readAt: readAtIso } : n))
     );
     try {
-      if (cloudSync.userUid) {
-        await markNotificationReadInFirestore(docId, readAtIso);
-        void erpApi.markNotificationRead(docId).catch(() => {});
-      } else {
-        await erpApi.markNotificationRead(docId);
-      }
+      await markNotificationReadInFirestore(docId, readAtIso);
     } catch (err) {
       showToast(
         'error',
@@ -1495,15 +1490,12 @@ export function MunComputerApp() {
     setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
     setErpNotifications((prev) => prev.map((n) => ({ ...n, isRead: true, readAt: readAtIso })));
     try {
-      if (cloudSync.userUid) {
-        if (unreadDocIds.length > 0) {
-          await markAllNotificationsReadInFirestore(unreadDocIds, readAtIso);
-        }
-        void erpApi.markAllNotificationsRead().catch(() => {});
+      if (unreadDocIds.length > 0) {
+        await markAllNotificationsReadInFirestore(unreadDocIds, readAtIso);
       } else {
         await erpApi.markAllNotificationsRead();
       }
-      showToast('info', 'Notifications Cleared', 'All notifications marked as read in Cloud Firestore.');
+      showToast('info', 'Notifications Cleared', 'All notifications marked as read.');
     } catch (err) {
       showToast(
         'error',

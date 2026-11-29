@@ -21,12 +21,9 @@ import {
   IdVerificationBadgeLabel,
   resolveCustomerVerificationStatus,
 } from '../components/CustomerIdCard';
-import { doc, onSnapshot } from 'firebase/firestore';
 import { getAuthToken, resolveApiUrl } from '../services/authTokenStorage';
-import { db, hasVerifiedFirebaseUser, isFirebaseConfigured } from '../services/firebase';
 import { formatDateIST } from '../services/formatters';
 import { loadCachedCustomers } from '../services/customerLocalCache';
-import { resolveFirestoreListenerScope } from '../services/firestoreAccess';
 import { isSafeRemotePhotoUrl, resolveCustomerPhotoCandidate } from '../utils/customerValidation';
 
 export interface PublicVerifiedCustomerPayload {
@@ -268,76 +265,6 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
     window.addEventListener('focus', handleLiveRefresh);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    let unsubFirestore: (() => void) | undefined;
-    if (
-      isFirebaseConfigured() &&
-      db &&
-      hasVerifiedFirebaseUser() &&
-      resolveFirestoreListenerScope('customers').allowed
-    ) {
-      unsubFirestore = onSnapshot(
-        doc(db, 'customers', cleanId),
-        (snap) => {
-          if (!snap.exists()) return;
-          const data = snap.data() as Record<string, unknown>;
-          if (data.deletedAt || data.isArchived) {
-            setRecord(null);
-            setErrorMsg('Customer ID record not found or archived.');
-            return;
-          }
-          const resolvedPhoto = resolveCustomerPhotoCandidate({
-            photoDownloadURL: typeof data.photoDownloadURL === 'string' ? data.photoDownloadURL : undefined,
-            photoUrl: typeof data.photoUrl === 'string' ? data.photoUrl : undefined,
-          });
-          const safeRemotePhoto = resolvedPhoto && isSafeRemotePhotoUrl(resolvedPhoto) ? resolvedPhoto : null;
-          const verificationStatus = String(data.verificationStatus || 'Unverified');
-          const mobileOtpVerifiedAt =
-            typeof data.mobileOtpVerifiedAt === 'string' && data.mobileOtpVerifiedAt.trim()
-              ? data.mobileOtpVerifiedAt.trim()
-              : null;
-          const badge = resolveCustomerVerificationStatus(verificationStatus, mobileOtpVerifiedAt);
-          setPhotoFailed(false);
-          setErrorMsg(null);
-          setLoading(false);
-          setRecord((prev) => ({
-            customerId: String(data.customerId || snap.id),
-            referenceNo: String(
-              data.referenceNo || prev?.referenceNo || `MCR-${String(data.customerId || snap.id).replace(/^MCC-/, '')}`
-            ),
-            fullName: String(data.fullName || data.name || prev?.fullName || 'Customer'),
-            fatherOrHusbandName: String(data.fatherOrHusbandName || ''),
-            maskedMobile: maskMobileClient(typeof data.mobile === 'string' ? data.mobile : undefined),
-            village: String(data.village || ''),
-            district: String(data.district || ''),
-            pinCode: String(data.pinCode || ''),
-            addressDisplay: buildCustomerAddressDisplay({
-              village: String(data.village || ''),
-              postOffice: String(data.postOffice || ''),
-              policeStation: String(data.policeStation || ''),
-              district: String(data.district || ''),
-              pinCode: String(data.pinCode || ''),
-              presentAddress: String(data.presentAddress || ''),
-            }),
-            issuedDate:
-              typeof data.createdAt === 'string'
-                ? data.createdAt
-                : prev?.issuedDate || '',
-            accountStatus: String(data.status || 'Active'),
-            verificationStatus,
-            verificationBadge: badge,
-            mobileOtpVerifiedAt,
-            photoNicVerified: Boolean(data.photoNicVerified ?? safeRemotePhoto),
-            photoNicVerifiedAt:
-              typeof data.photoNicVerifiedAt === 'string' ? data.photoNicVerifiedAt : null,
-            photoUrl: safeRemotePhoto,
-          }));
-        },
-        () => {
-          // Silent fallback to server polling / API fetch
-        }
-      );
-    }
-
     const pollTimer = window.setInterval(handleLiveRefresh, 20000);
 
     return () => {
@@ -345,7 +272,6 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
       window.removeEventListener('focus', handleLiveRefresh);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.clearInterval(pollTimer);
-      unsubFirestore?.();
     };
   }, [activeId, fetchVerification]);
 
