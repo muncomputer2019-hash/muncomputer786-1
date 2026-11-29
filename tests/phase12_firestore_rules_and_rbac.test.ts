@@ -474,12 +474,12 @@ test('Phase 12 Role Matrix (Master Admin, Secondary Admin, Manager, Staff): Dyna
     const mgrUsersAfterRevoke = await reqApi(baseUrl, 'GET', '/api/users', undefined, manager.cookies);
     assert.equal(mgrUsersAfterRevoke.status, 403, 'Revoked users.VIEW blocks MANAGER on /api/users');
 
-    // Compatibility finding: GET /api/finance/overview currently checks requireAuth only (no hasPermission check)
+    // Verification: GET /api/finance/overview enforces finance_engine.VIEW check (403 for Staff)
     const staffFinanceOverview = await reqApi(baseUrl, 'GET', '/api/finance/overview', undefined, staff.cookies);
     assert.equal(
       staffFinanceOverview.status,
-      200,
-      'Documented backend compatibility gap: GET /api/finance/overview uses requireAuth without finance_engine.VIEW check'
+      403,
+      'Staff without finance_engine.VIEW blocked from GET /api/finance/overview'
     );
 
     // Restore Manager customers.VIEW
