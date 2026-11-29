@@ -1577,8 +1577,12 @@ export class Phase08Store {
     ipAddress: string;
     deviceInfo: string;
   }): DeletedRecordItem {
-    if (params.actor.role !== 'ADMIN') {
-      throw new Error('Only ADMIN can approve or reject permanent deletion.');
+    const isMaster =
+      params.actor.userId === 'MC2627110001' ||
+      params.actor.firebaseUid === 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
+      params.actor.email?.toLowerCase() === 'sarminakhatun482@gmail.com';
+    if (!isMaster) {
+      throw new Error('Only Master Admin can approve or reject permanent deletion.');
     }
     const target = this.deletedRecords.find((d) => d.deletionCode === params.deletionCode);
     if (!target) throw new Error('Deletion request not found.');

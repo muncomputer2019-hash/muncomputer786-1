@@ -134,7 +134,7 @@ export const ROLE_PERMISSION_MATRIX: Record<RoleName, Record<ModuleKey, Permissi
     products: ['VIEW', 'ADD', 'EDIT'],
     inventory: ['VIEW', 'ADD', 'EDIT'],
     documents: ['VIEW', 'ADD', 'PRINT', 'APPROVE', 'REJECT'],
-    notifications: ['VIEW'],
+    notifications: ['VIEW', 'ADD'],
     reports: ['VIEW', 'PRINT', 'EXPORT'],
     users: ['VIEW', 'ADD', 'EDIT'], // Staff-only in assigned department (enforced in controller)
     roles: ['VIEW'],
@@ -163,7 +163,7 @@ export const ROLE_PERMISSION_MATRIX: Record<RoleName, Record<ModuleKey, Permissi
     products: ['VIEW'],
     inventory: ['VIEW'],
     documents: ['VIEW', 'ADD'],
-    notifications: ['VIEW'],
+    notifications: ['VIEW', 'ADD'],
     reports: [],
     users: [],
     roles: [],

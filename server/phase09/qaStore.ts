@@ -1043,8 +1043,12 @@ export class QaStore {
     releaseNotes: string;
     markReleased?: boolean;
   }): QaReleaseReadinessSummary {
-    if (params.actor.role !== 'ADMIN') {
-      throw new Error('Forbidden: Only ADMIN can provide final release approval.');
+    const isMaster =
+      params.actor.userId === 'MC2627110001' ||
+      params.actor.firebaseUid === 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
+      params.actor.email?.toLowerCase() === 'sarminakhatun482@gmail.com';
+    if (!isMaster) {
+      throw new Error('Forbidden: Only Master Admin can provide final release approval.');
     }
     const readiness = this.computeReleaseReadiness();
     if (!readiness.canApprove) {

@@ -240,7 +240,13 @@ export function registerErpRoutes(
   };
 
   const canAccessApplication = (actor: ServerUser, application: ErpApplication): boolean => {
-    if (actor.role === 'ADMIN' || actor.role === 'MANAGER') return true;
+    if (
+      securityStore.isMasterAdminUser(actor) ||
+      securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
+      securityStore.hasPermission(actor, 'applications', 'ASSIGN')
+    ) {
+      return true;
+    }
     const myCounters = getStaffAssignedCounterCodes(actor.userId);
     if (application.assignedStaffId === actor.userId) return true;
     if (application.createdBy === actor.userId) return true;
@@ -787,8 +793,13 @@ export function registerErpRoutes(
           409
         );
       }
-      if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && actor.role === 'STAFF') {
-        return fail(res, 'Only Manager or Admin may authorize duplicate Customer override.', 403);
+      if (
+        (dupMob || dupAadhaar) &&
+        b.overrideDuplicateReason &&
+        !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+        !securityStore.isMasterAdminUser(actor)
+      ) {
+        return fail(res, 'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.', 403);
       }
     }
 
@@ -882,10 +893,15 @@ export function registerErpRoutes(
       );
     }
 
-    if ((dupMob || dupAadhaar) && b.overrideDuplicateReason && actor.role === 'STAFF') {
+    if (
+      (dupMob || dupAadhaar) &&
+      b.overrideDuplicateReason &&
+      !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+      !securityStore.isMasterAdminUser(actor)
+    ) {
       return fail(
         res,
-        'Only Manager or Admin may authorize duplicate Customer override.',
+        'Forbidden: Missing customers.EDIT permission to authorize duplicate Customer override.',
         403
       );
     }
@@ -1262,10 +1278,14 @@ export function registerErpRoutes(
         return fail(res, 'Mobile verification OTP token is invalid or not verified.', 422);
       }
       verifiedByOtp = true;
-    } else if (!adminOverrideReason || actor.role !== 'ADMIN') {
+    } else if (
+      !adminOverrideReason ||
+      (!securityStore.isMasterAdminUser(actor) &&
+        !securityStore.hasPermission(actor, 'customers', 'MANAGE'))
+    ) {
       return fail(
         res,
-        'OTP verification token is required (only Admin may override with documented reason).',
+        'OTP verification token is required (only authorized Admin may override with documented reason).',
         422
       );
     }
@@ -1461,8 +1481,11 @@ export function registerErpRoutes(
 
   app.get('/api/erp/customers/:customerId/aadhaar', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN is authorized to decrypt customer Aadhaar numbers.', 403);
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'customers', 'MANAGE')
+    ) {
+      return fail(res, 'Forbidden: Missing customers.MANAGE permission to decrypt customer Aadhaar numbers.', 403);
     }
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer || !customer.aadhaarEncrypted) {
@@ -1520,8 +1543,11 @@ export function registerErpRoutes(
   app.delete('/api/erp/customers/:customerId', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'DELETE');
     if (!actor) return;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can permanently delete customers.', 403);
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'customers', 'MANAGE')
+    ) {
+      return fail(res, 'Forbidden: Missing customers.MANAGE permission to permanently delete customers.', 403);
     }
     const customerId = decodeURIComponent(req.params.customerId);
     const idx = erp.customers.findIndex((c) => c.customerId === customerId);
@@ -1574,8 +1600,6 @@ export function registerErpRoutes(
   app.get('/api/erp/tombstones', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const canView =
-      actor.role === 'ADMIN' ||
-      actor.role === 'MANAGER' ||
       securityStore.hasPermission(actor, 'services', 'VIEW') ||
       securityStore.hasPermission(actor, 'customers', 'VIEW');
     if (!canView) return fail(res, 'Forbidden.', 403);
@@ -1603,7 +1627,8 @@ export function registerErpRoutes(
 
       const allowUntombstone =
         raw.allowUntombstone === true &&
-        (actor.role === 'ADMIN' || actor.role === 'MANAGER');
+        (securityStore.isMasterAdminUser(actor) ||
+          securityStore.hasPermission(actor, 'customers', 'EDIT'));
       if (erp.deletedCustomerIds.has(customerId)) {
         if (allowUntombstone) {
           erp.deletedCustomerIds.delete(customerId);
@@ -1927,8 +1952,11 @@ export function registerErpRoutes(
   app.post('/api/erp/customers/recover-verified', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'VIEW');
     if (!actor) return;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Only ADMIN or MANAGER can recover verified customer records.', 403);
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'customers', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: Missing customers.EDIT permission to recover verified customer records.', 403);
     }
 
     const requestedIds = Array.isArray(req.body?.customerIds)
@@ -2050,10 +2078,8 @@ export function registerErpRoutes(
 
   // Admin Customer Merge (supports multi-record merge, surviving field resolution, and CSC + ERP relinking)
   app.post('/api/erp/customers/merge', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Only ADMIN or MANAGER can merge duplicate Customer accounts.', 403);
-    }
+    const actor = checkPerm(req, res, 'customers', 'EDIT');
+    if (!actor) return;
     const {
       primaryCustomerId,
       duplicateCustomerId,
@@ -2587,10 +2613,8 @@ export function registerErpRoutes(
   };
 
   app.post('/api/erp/services/sync-catalog', requireAuth, async (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Only ADMIN or MANAGER can sync the Master Services catalog.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
     const restoreDeleted = Boolean(req.body?.restoreDeleted);
     erp.syncCatalog675(actor.userId, { restoreDeleted });
     if (restoreDeleted) {
@@ -2646,10 +2670,8 @@ export function registerErpRoutes(
   });
 
   app.post('/api/erp/services/cleanup-duplicates', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Only ADMIN or MANAGER can clean up duplicate services.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
     const result = erp.deduplicateServicesByName();
     if (result.removedCount > 0) {
       erp.addActivity({
@@ -2682,6 +2704,22 @@ export function registerErpRoutes(
     );
   });
 
+  app.post('/api/erp/services/audit-log', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'services', 'VIEW');
+    if (!actor) return;
+    const summary = sanitizeText(String(req.body?.summary || 'Service catalog audit')).slice(0, 400);
+    const eventType = sanitizeText(String(req.body?.eventType || 'CATALOG_AUDIT')).slice(0, 80);
+    const logEntry = securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType,
+      result: 'SUCCESS',
+      ipAddress: getIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary,
+    });
+    return ok(res, logEntry, 'Service audit log recorded.', 201);
+  });
+
   app.get('/api/erp/service-categories', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'VIEW');
     if (!actor) return;
@@ -2692,10 +2730,8 @@ export function registerErpRoutes(
   });
 
   app.post('/api/erp/service-categories', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can create Service Categories.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'ADD');
+    if (!actor) return;
     const { name, description, displayOrder } = req.body ?? {};
     if (!name || String(name).trim().length < 2) {
       return fail(res, 'Category name must be at least 2 characters.', 422);
@@ -2754,10 +2790,8 @@ export function registerErpRoutes(
   });
 
   app.put('/api/erp/service-categories/:id', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can edit Service Categories.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
     const catId = Number(req.params.id);
     const cat = erp.serviceCategories.find((c) => c.id === catId);
     if (!cat) return fail(res, 'Category not found.', 404);
@@ -2804,10 +2838,8 @@ export function registerErpRoutes(
   });
 
   app.delete('/api/erp/service-categories/:id', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can delete Service Categories.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'DELETE');
+    if (!actor) return;
     const catId = Number(req.params.id);
     const idx = erp.serviceCategories.findIndex((c) => c.id === catId);
     if (idx === -1) return fail(res, 'Category not found.', 404);
@@ -2843,10 +2875,8 @@ export function registerErpRoutes(
   });
 
   app.post('/api/erp/service-categories/:id/approve', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can approve pending Service Categories.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'APPROVE');
+    if (!actor) return;
     const cat = erp.serviceCategories.find((c) => c.id === Number(req.params.id));
     if (!cat) return fail(res, 'Category not found.', 404);
     cat.status = req.body?.action === 'ARCHIVE' ? 'archived' : 'active';
@@ -2867,10 +2897,8 @@ export function registerErpRoutes(
   });
 
   app.post('/api/erp/service-subcategories', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can create Service Subcategories.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'ADD');
+    if (!actor) return;
     const b = req.body ?? {};
     const categoryId = Number(b.categoryId);
     const parentCat = erp.serviceCategories.find((c) => c.id === categoryId);
@@ -2925,10 +2953,8 @@ export function registerErpRoutes(
   });
 
   app.put('/api/erp/service-subcategories/:id', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can edit Service Subcategories.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
     const subId = Number(req.params.id);
     const sub = erp.serviceSubcategories.find((sc) => sc.id === subId);
     if (!sub) return fail(res, 'Subcategory not found.', 404);
@@ -2988,10 +3014,8 @@ export function registerErpRoutes(
   });
 
   app.delete('/api/erp/service-subcategories/:id', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can delete Service Subcategories.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'DELETE');
+    if (!actor) return;
     const subId = Number(req.params.id);
     const idx = erp.serviceSubcategories.findIndex((sc) => sc.id === subId);
     if (idx === -1) return fail(res, 'Subcategory not found.', 404);
@@ -3071,9 +3095,6 @@ export function registerErpRoutes(
   app.post('/api/erp/services', requireAuth, async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'ADD');
     if (!actor) return;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can create master service offerings.', 403);
-    }
 
     const b = req.body ?? {};
     const name = sanitizeText(String(b.name ?? ''));
@@ -3297,9 +3318,6 @@ export function registerErpRoutes(
   app.put('/api/erp/services/:serviceId', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'EDIT');
     if (!actor) return;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN may directly update master Service config.', 403);
-    }
 
     const svc = erp.services.find((s) => s.serviceId === req.params.serviceId);
     if (!svc) return fail(res, 'Service not found.', 404);
@@ -3496,9 +3514,6 @@ export function registerErpRoutes(
   app.patch('/api/erp/services/:serviceId/status', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'EDIT');
     if (!actor) return;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN may activate or deactivate services.', 403);
-    }
     const svc = erp.services.find((s) => s.serviceId === decodeURIComponent(req.params.serviceId));
     if (!svc) return fail(res, 'Service not found.', 404);
 
@@ -3540,9 +3555,6 @@ export function registerErpRoutes(
   app.delete('/api/erp/services/:serviceId', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'DELETE');
     if (!actor) return;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can delete services.', 403);
-    }
     const serviceId = decodeURIComponent(req.params.serviceId);
     const idx = erp.services.findIndex((s) => s.serviceId === serviceId || s.serviceCode === serviceId);
     if (idx === -1) {
@@ -3614,9 +3626,6 @@ export function registerErpRoutes(
   app.post('/api/erp/services/:serviceId/form-versions', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'services', 'EDIT');
     if (!actor) return;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN may publish Service Dynamic Form Versions.', 403);
-    }
 
     const svc = erp.services.find((s) => s.serviceId === req.params.serviceId);
     if (!svc) return fail(res, 'Service not found.', 404);
@@ -3676,10 +3685,8 @@ export function registerErpRoutes(
   });
 
   app.post('/api/erp/reference-fields', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN may configure dynamic reference number fields.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
     const { fieldKey, label, inputType, serviceId, required, uniqueScope } = req.body ?? {};
     const cleanKey = sanitizeText(String(fieldKey ?? '')).replace(/\s+/g, '_').toLowerCase();
     if (!cleanKey || !label) {
@@ -3706,10 +3713,8 @@ export function registerErpRoutes(
   });
 
   app.patch('/api/erp/reference-fields/:id', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN may modify reference field definitions.', 403);
-    }
+    const actor = checkPerm(req, res, 'services', 'EDIT');
+    if (!actor) return;
     const def = erp.referenceFields.find((r) => r.id === Number(req.params.id));
     if (!def) return fail(res, 'Reference field not found.', 404);
     const b = req.body ?? {};
@@ -4781,11 +4786,15 @@ export function registerErpRoutes(
       return ok(res, enrichApplication(application, true), `Claimed by ${actor.userId}.`);
     }
 
-    // Direct Assign / Reassign requires Admin or Manager
-    if (actor.role === 'STAFF') {
+    // Direct Assign / Reassign requires applications.ASSIGN or applications.APPROVE permission
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'applications', 'ASSIGN') &&
+      !securityStore.hasPermission(actor, 'applications', 'APPROVE')
+    ) {
       return fail(
         res,
-        'Staff cannot directly assign or transfer applications to others. Submit a Reassignment Request instead.',
+        'Forbidden: Missing applications.ASSIGN permission to transfer applications. Submit a Reassignment Request instead.',
         403
       );
     }
@@ -4827,10 +4836,13 @@ export function registerErpRoutes(
   app.get('/api/erp/reassignment-requests', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'applications', 'VIEW');
     if (!actor) return;
-    const list =
-      actor.role === 'STAFF'
-        ? erp.reassignmentRequests.filter((r) => r.requestedBy === actor.userId)
-        : erp.reassignmentRequests;
+    const canSeeAllReassign =
+      securityStore.isMasterAdminUser(actor) ||
+      securityStore.hasPermission(actor, 'applications', 'ASSIGN') ||
+      securityStore.hasPermission(actor, 'applications', 'APPROVE');
+    const list = canSeeAllReassign
+      ? erp.reassignmentRequests
+      : erp.reassignmentRequests.filter((r) => r.requestedBy === actor.userId);
     return ok(res, list);
   });
 
@@ -5177,9 +5189,8 @@ export function registerErpRoutes(
   app.post('/api/erp/documents/:fileUuid/verify', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const canVerify =
-      actor.role === 'ADMIN' ||
-      actor.role === 'MANAGER' ||
       securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
+      securityStore.hasPermission(actor, 'documents', 'APPROVE') ||
       securityStore.hasPermission(actor, 'documents', 'EDIT');
     if (!canVerify) {
       securityStore.addSecurityLog({
@@ -5474,11 +5485,15 @@ export function registerErpRoutes(
 
   // Archive / Soft-Delete Application
   app.post('/api/erp/applications/:appNo/archive', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
+    const actor = checkPerm(req, res, 'applications', 'EDIT');
+    if (!actor) return;
     const application = erp.applications.find((a) => a.applicationNo === req.params.appNo);
     if (!application) return fail(res, 'Application not found.', 404);
 
-    if (actor.role !== 'ADMIN') {
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'applications', 'DELETE')
+    ) {
       application.deletionProposalStatus = 'Pending';
       erp.addActivity({
         actorUserId: actor.userId,
@@ -5500,9 +5515,6 @@ export function registerErpRoutes(
   app.delete('/api/erp/applications/:appNo', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'applications', 'DELETE');
     if (!actor) return;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN can permanently delete applications.', 403);
-    }
     const appNo = decodeURIComponent(req.params.appNo);
     const idx = erp.applications.findIndex((a) => a.applicationNo === appNo);
     if (idx === -1) return fail(res, 'Application not found.', 404);
@@ -5547,13 +5559,127 @@ export function registerErpRoutes(
   });
 
   // ==========================================================================
-  // 5. FINANCIAL LEDGER: PAYMENTS, UPI VERIFICATION, REFUNDS & EXPENSES
+  // 5. FINANCIAL LEDGER: PAYMENTS, UPI VERIFICATION, REFUNDS, DELIVERIES, INVOICES & RECEIPTS
   // ==========================================================================
+  app.get('/api/erp/deliveries', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'VIEW');
+    if (!actor) return;
+    if (actor.role === 'CUSTOMER') {
+      const custIds = new Set(
+        erp.customers
+          .filter(
+            (c) =>
+              (actor.mobile && c.mobile === actor.mobile) ||
+              (actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase()) ||
+              c.customerId === actor.userId
+          )
+          .map((c) => c.customerId)
+      );
+      return ok(res, erp.deliveries.filter((d) => custIds.has(d.customerId)));
+    }
+    const items = erp.deliveries.filter((d) => {
+      const appItem = erp.applications.find((a) => a.applicationNo === d.applicationNo);
+      return appItem ? canAccessApplication(actor, appItem) : true;
+    });
+    return ok(res, items);
+  });
+
+  app.get('/api/erp/invoices', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'invoices', 'VIEW');
+    if (!actor) return;
+    const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
+    const byInvoiceNo = new Map<string, Record<string, unknown>>();
+    for (const appItem of erp.applications) {
+      if (appItem.archivedAt) continue;
+      if (actor.role === 'CUSTOMER') {
+        const cust = erp.customers.find((c) => c.customerId === appItem.customerId);
+        const owns =
+          (actor.mobile && cust?.mobile === actor.mobile) ||
+          (actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase()) ||
+          appItem.customerId === actor.userId;
+        if (!owns) continue;
+      }
+      const appPayments = erp.payments.filter(
+        (p) => p.applicationNo === appItem.applicationNo && p.verificationStatus === 'Confirmed'
+      );
+      const paidAmount = round2(appPayments.reduce((s, p) => s + p.amount, 0));
+      const subtotal = round2(appItem.subtotalAmount ?? appItem.serviceSnapshot.customerChargeSnapshot ?? 0);
+      const discountAmount = round2(Math.max(0, Number(appItem.discountAmount ?? 0) || 0));
+      const netTotal = round2(Math.max(0, subtotal - discountAmount));
+      const balanceDue = round2(Math.max(0, netTotal - paidAmount));
+      const invoiceNo =
+        appPayments.find((p) => p.invoiceNo)?.invoiceNo ||
+        `INV-${appItem.applicationNo}`;
+      const status =
+        appItem.status === 'Cancelled'
+          ? 'Cancelled'
+          : balanceDue <= 0
+            ? 'Paid'
+            : paidAmount > 0
+              ? 'Partial'
+              : 'Unpaid';
+      byInvoiceNo.set(invoiceNo, {
+        invoiceNo,
+        applicationNo: appItem.applicationNo,
+        customerId: appItem.customerId,
+        customerName: appItem.customerSnapshot?.fullName || customerMap.get(appItem.customerId) || 'Customer',
+        serviceId: appItem.serviceId,
+        serviceName: appItem.serviceSnapshot?.name || 'CSC Service',
+        subtotal,
+        discountType: appItem.discountType || 'FLAT',
+        discountValue: appItem.discountValue ?? discountAmount,
+        discountAmount,
+        discountReason: appItem.discountReason,
+        taxAmount: 0,
+        totalAmount: netTotal,
+        paidAmount,
+        balanceDue,
+        issuedDate: String(appItem.createdAt || new Date().toISOString()).slice(0, 10),
+        status,
+        createdAt: appItem.createdAt,
+        updatedAt: appItem.updatedAt || appItem.createdAt,
+      });
+    }
+    return ok(res, Array.from(byInvoiceNo.values()));
+  });
+
+  app.get('/api/erp/receipts', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'receipts', 'VIEW');
+    if (!actor) return;
+    const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
+    const items = erp.payments
+      .filter((p) => {
+        if (actor.role !== 'CUSTOMER') return true;
+        const cust = erp.customers.find((c) => c.customerId === p.customerId);
+        return (
+          (actor.mobile && cust?.mobile === actor.mobile) ||
+          (actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase()) ||
+          p.customerId === actor.userId
+        );
+      })
+      .map((p) => ({
+        receiptNo: p.receiptNo || p.transactionId,
+        transactionId: p.transactionId,
+        invoiceNo: p.invoiceNo,
+        applicationNo: p.applicationNo,
+        customerId: p.customerId,
+        customerName: p.customerName || customerMap.get(p.customerId) || 'Customer',
+        serviceName: p.serviceName || 'CSC Service',
+        paymentMethod: p.paymentMethod || 'Cash',
+        amount: p.amount,
+        collectedBy: p.collectedBy,
+        issuedAt: p.recordedAt,
+        status: p.verificationStatus === 'Rejected' ? 'Voided' : 'Issued',
+        notes: p.notes,
+        createdAt: p.recordedAt,
+        updatedAt: p.editedAt || p.verifiedAt || p.recordedAt,
+      }));
+    return ok(res, items);
+  });
+
   app.get('/api/erp/payments', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const canSeeFinance =
-      actor.role === 'ADMIN' ||
-      actor.role === 'MANAGER' ||
       securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
       securityStore.hasPermission(actor, 'receipts', 'VIEW');
     if (!canSeeFinance) return fail(res, 'Forbidden.', 403);
@@ -5694,11 +5820,10 @@ export function registerErpRoutes(
   app.post('/api/erp/payments/:transactionId/verify', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
-      actor.role !== 'ADMIN' &&
-      actor.role !== 'MANAGER' &&
-      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL')
+      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') &&
+      !securityStore.hasPermission(actor, 'approvals', 'APPROVE')
     ) {
-      return fail(res, 'Forbidden: UPI settlement verification requires Manager/Admin.', 403);
+      return fail(res, 'Forbidden: UPI settlement verification requires transactions.FINANCIAL or approvals.APPROVE permission.', 403);
     }
 
     const payment = erp.payments.find((p) => p.transactionId === req.params.transactionId);
@@ -5750,11 +5875,10 @@ export function registerErpRoutes(
   app.put('/api/erp/payments/:transactionId', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
-      actor.role !== 'ADMIN' &&
-      actor.role !== 'MANAGER' &&
-      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL')
+      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') &&
+      !securityStore.hasPermission(actor, 'approvals', 'APPROVE')
     ) {
-      return fail(res, 'Forbidden: editing payment receipts requires Admin, Manager, or Financial permission.', 403);
+      return fail(res, 'Forbidden: editing payment receipts requires transactions.FINANCIAL or approvals.APPROVE permission.', 403);
     }
 
     const txnId = decodeURIComponent(req.params.transactionId);
@@ -6073,11 +6197,10 @@ export function registerErpRoutes(
   app.post('/api/erp/refunds', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const canRefund =
-      actor.role === 'ADMIN' ||
-      actor.role === 'MANAGER' ||
-      securityStore.hasPermission(actor, 'transactions', 'FINANCIAL');
+      securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') ||
+      securityStore.hasPermission(actor, 'approvals', 'APPROVE');
     if (!canRefund) {
-      return fail(res, 'Forbidden: refund initiation requires Manager, Admin, or FINANCIAL permission.', 403);
+      return fail(res, 'Forbidden: refund initiation requires transactions.FINANCIAL or approvals.APPROVE permission.', 403);
     }
 
     const { applicationNo, originalTransactionId, refundType, refundAmount, refundMethod, refundReason } =
@@ -6126,7 +6249,9 @@ export function registerErpRoutes(
 
     const refundId = await p3.docSequence.allocateNext('REFUND', 'MCRF');
     const now = new Date().toISOString();
-    const isAdminDirect = actor.role === 'ADMIN';
+    const isAdminDirect =
+      securityStore.isMasterAdminUser(actor) ||
+      securityStore.hasPermission(actor, 'transactions', 'FINANCIAL');
 
     const refundRecord = {
       id: erp.nextNumericId('refund'),
@@ -6192,8 +6317,11 @@ export function registerErpRoutes(
 
   app.post('/api/erp/refunds/:refundId/process', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only ADMIN may finalize/process pending refunds.', 403);
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL')
+    ) {
+      return fail(res, 'Forbidden: Missing transactions.FINANCIAL permission to finalize/process pending refunds.', 403);
     }
     const refund = erp.refunds.find((r) => r.refundId === req.params.refundId);
     if (!refund) return fail(res, 'Refund record not found.', 404);
@@ -6259,7 +6387,7 @@ export function registerErpRoutes(
       amount: amt,
       expenseDate: sanitizeText(String(expenseDate || now.slice(0, 10))),
       recordedBy: actor.userId,
-      status: (actor.role === 'ADMIN' ? 'Approved' : 'Pending') as 'Approved' | 'Pending',
+      status: (securityStore.hasPermission(actor, 'expenses', 'APPROVE') ? 'Approved' : 'Pending') as 'Approved' | 'Pending',
       createdAt: now,
     };
     erp.expenses.unshift(exp);
@@ -6277,8 +6405,6 @@ export function registerErpRoutes(
   app.get('/api/erp/income', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const canSeeFinance =
-      actor.role === 'ADMIN' ||
-      actor.role === 'MANAGER' ||
       securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
       securityStore.hasPermission(actor, 'receipts', 'VIEW');
     if (!canSeeFinance) return fail(res, 'Forbidden.', 403);
@@ -6411,7 +6537,11 @@ export function registerErpRoutes(
           (cscOrderId && f.cscOrderId === cscOrderId)
       );
       if (existing) {
-        if (existing.allowAdminEdit || actor.role === 'ADMIN') {
+        if (
+          existing.allowAdminEdit ||
+          securityStore.isMasterAdminUser(actor) ||
+          securityStore.hasPermission(actor, 'customers', 'MANAGE')
+        ) {
           existing.rating = ratingNum;
           existing.comments = comments;
           existing.serviceName = sanitizeText(String(b.serviceName || existing.serviceName || 'General Service'));
@@ -6484,6 +6614,10 @@ export function registerErpRoutes(
     );
     if (!target) return fail(res, 'Feedback record not found.', 404);
 
+    const canModerateFeedback =
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
+        securityStore.hasPermission(actor, 'customers', 'EDIT'));
     if (actor.role === 'CUSTOMER') {
       const linked = resolveLinkedErpCustomerForActor(erp, actor);
       const isOwner =
@@ -6494,8 +6628,8 @@ export function registerErpRoutes(
       if (!target.allowAdminEdit) {
         return fail(res, 'Feedback updates require Admin permission once submitted.', 403);
       }
-    } else if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Forbidden: only Admin/Manager can modify feedback records.', 403);
+    } else if (!canModerateFeedback) {
+      return fail(res, 'Forbidden: Missing permission to modify feedback records.', 403);
     }
 
     const b = req.body ?? {};
@@ -6506,7 +6640,7 @@ export function registerErpRoutes(
     if (b.comments !== undefined) {
       target.comments = sanitizeText(String(b.comments || ''));
     }
-    if (actor.role === 'ADMIN' || actor.role === 'MANAGER') {
+    if (canModerateFeedback) {
       if (typeof b.allowAdminEdit === 'boolean') target.allowAdminEdit = b.allowAdminEdit;
       if (typeof b.internalRemarks === 'string') {
         target.internalRemarks = sanitizeText(b.internalRemarks);
@@ -6532,8 +6666,12 @@ export function registerErpRoutes(
 
   app.patch('/api/erp/feedback/:id/reviewed', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Forbidden: Only Admin or Manager can update feedback review status.', 403);
+    if (
+      actor.role === 'CUSTOMER' ||
+      (!securityStore.hasPermission(actor, 'applications', 'APPROVE') &&
+        !securityStore.hasPermission(actor, 'customers', 'EDIT'))
+    ) {
+      return fail(res, 'Forbidden: Missing permission to update feedback review status.', 403);
     }
     const target = erp.feedbacks.find(
       (f) => f.id === req.params.id || f.feedbackNo === req.params.id
@@ -6580,20 +6718,8 @@ export function registerErpRoutes(
   });
 
   app.post('/api/erp/notifications/send', requireAuth, async (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'notifications', 'VIEW');
+    const actor = checkPerm(req, res, 'notifications', 'ADD');
     if (!actor) return;
-    const isOperator = ['ADMIN', 'MANAGER', 'STAFF'].includes(actor.role);
-    if (!isOperator && !securityStore.hasPermission(actor, 'notifications', 'ADD')) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Unknown Client').slice(0, 140),
-        summary: `Blocked ${actor.role} ${actor.userId} from sending ERP customer notifications.`,
-      });
-      return fail(res, 'Forbidden: only active operators may dispatch customer notifications.', 403);
-    }
 
     const { customerId, applicationNo, channel, eventKey, consentCategory, messagePreview } = req.body ?? {};
     const customer = erp.customers.find((c) => c.customerId === customerId);
@@ -6769,11 +6895,19 @@ export function registerErpRoutes(
     if (!rootFolder || !allowedRoots.has(rootFolder)) {
       return fail(res, 'Invalid or unpermitted storage folder.', 403);
     }
-    if (rootFolder === 'financeAttachments' && !['ADMIN', 'MANAGER'].includes(actor.role)) {
-      return fail(res, 'Forbidden: financeAttachments requires Admin or Manager role.', 403);
+    if (
+      rootFolder === 'financeAttachments' &&
+      !securityStore.hasPermission(actor, 'finance_engine', 'ADD') &&
+      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL')
+    ) {
+      return fail(res, 'Forbidden: financeAttachments requires finance_engine.ADD or transactions.FINANCIAL permission.', 403);
     }
-    if (rootFolder === 'companyAssets' && actor.role !== 'ADMIN') {
-      return fail(res, 'Forbidden: companyAssets requires Master Admin role.', 403);
+    if (
+      rootFolder === 'companyAssets' &&
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: companyAssets requires Master Admin or settings.EDIT permission.', 403);
     }
     if (actor.role === 'CUSTOMER' && rootFolder !== 'documents' && rootFolder !== 'customers') {
       return fail(res, 'Forbidden: customers cannot upload to this folder.', 403);

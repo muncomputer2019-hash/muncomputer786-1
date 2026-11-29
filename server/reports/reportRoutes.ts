@@ -1046,6 +1046,7 @@ export function registerReportRoutes(
       const actor = req.authUser!;
       if (
         !securityStore.hasReportPermission(actor, 'report.delete') &&
+        !securityStore.hasReportPermission(actor, 'report.archive.view') &&
         !securityStore.hasPermission(actor, 'reports', 'MANAGE')
       ) {
         reportStore.addAuditLog({
@@ -1060,7 +1061,7 @@ export function registerReportRoutes(
           status: 'BLOCKED',
           ipAddress: getClientIp(req),
         });
-        return fail(res, 'Forbidden: Missing permission report.delete', 403);
+        return fail(res, 'Forbidden: Missing permission report.delete or report.archive.view', 403);
       }
       const arc = reportStore.archives.find(
         (a) => a.archiveCode === req.params.archiveCode && a.deletionStatus !== 'DELETED'

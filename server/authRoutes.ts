@@ -527,7 +527,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         );
       }
 
-      if (phase03Store.maintenanceSettings.maintenanceMode && user.role !== 'ADMIN') {
+      if (
+        phase03Store.maintenanceSettings.maintenanceMode &&
+        !store.isMasterAdminUser(user) &&
+        !store.hasPermission(user, 'settings', 'EDIT')
+      ) {
         return apiError(
           res,
           phase03Store.maintenanceSettings.maintenanceMessage ||
@@ -2366,10 +2370,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
   app.post('/api/auth/totp/disable', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
+    if (!store.isMasterAdminUser(actor)) {
       return apiError(
         res,
-        'Google Authenticator is mandatory for operational accounts. Contact Admin for emergency authenticator reset.',
+        'Google Authenticator is mandatory for operational accounts. Contact Master Admin for emergency authenticator reset.',
         403
       );
     }
@@ -2437,12 +2441,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     requireAuth,
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      if (actor.role !== 'ADMIN') {
-        return apiError(res, 'Only ADMIN can reset another user authenticator.', 403);
+      if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
+        return apiError(res, 'Forbidden: Missing users.MANAGE permission to reset another user authenticator.', 403);
       }
       const target = store.findUserByUserId(req.params.userId);
       if (!target) {
         return apiError(res, 'Target user not found.', 404);
+      }
+      if ((target.role === 'ADMIN' || store.isMasterAdminUser(target)) && !store.isMasterAdminUser(actor)) {
+        return apiError(res, 'Only Master Admin can reset an Admin authenticator.', 403);
       }
 
       target.totpSecretEncrypted = undefined;
@@ -3072,8 +3079,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   app.get('/api/auth/sessions', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const currentSessionId = req.authSession!.id;
+    const canViewAllSessions =
+      store.isMasterAdminUser(actor) || store.hasPermission(actor, 'security_logs', 'MANAGE');
     const list = Array.from(store.sessions.values())
-      .filter((s) => (actor.role === 'ADMIN' ? true : s.userId === actor.userId))
+      .filter((s) => (canViewAllSessions ? true : s.userId === actor.userId))
       .map((s) => ({
         id: s.id,
         userId: s.userId,
@@ -3097,7 +3106,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       (s) => s.id === req.params.id
     );
     if (!targetSession) return apiError(res, 'Session not found.', 404);
-    if (actor.role !== 'ADMIN' && targetSession.userId !== actor.userId) {
+    const canRevokeAnySession =
+      store.isMasterAdminUser(actor) || store.hasPermission(actor, 'security_logs', 'MANAGE');
+    if (!canRevokeAnySession && targetSession.userId !== actor.userId) {
       return apiError(res, 'Forbidden: cannot revoke another user session.', 403);
     }
 
@@ -3128,12 +3139,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     requirePermission('security_logs', 'VIEW'),
     (req: AuthedRequest, res) => {
       const actor = req.authUser!;
-      const logs =
-        actor.role === 'ADMIN' || actor.role === 'AUDITOR'
-          ? store.securityLogs
-          : store.securityLogs.filter(
-              (l) => l.actorUserId === actor.userId || l.targetUserId === actor.userId
-            );
+      const canViewAllLogs =
+        store.isMasterAdminUser(actor) ||
+        store.hasPermission(actor, 'security_logs', 'MANAGE') ||
+        store.hasPermission(actor, 'security_logs', 'EXPORT');
+      const logs = canViewAllLogs
+        ? store.securityLogs
+        : store.securityLogs.filter(
+            (l) => l.actorUserId === actor.userId || l.targetUserId === actor.userId
+          );
       return apiSuccess(res, logs);
     }
   );

@@ -41,7 +41,7 @@ function requireBackupAdmin(
     ? masterAdminOnly
       ? securityStore.isMasterAdminUser(actor)
       : securityStore.hasPermission(actor, 'security_logs', 'MANAGE')
-    : Boolean(actor.isMasterAdmin || actor.role === 'ADMIN');
+    : Boolean(actor.isMasterAdmin || actor.userId === 'MC2627110001');
   if (!allowed) {
     fail(
       res,

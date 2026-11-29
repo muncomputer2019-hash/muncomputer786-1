@@ -1657,8 +1657,11 @@ export function registerAppointmentRoutes(
 
   app.put('/api/appointments/settings', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only Master Admin can modify appointment settings.', 403);
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: Missing settings.EDIT permission to modify appointment settings.', 403);
     }
 
     const cur = erp.appointmentSettings;
@@ -1840,8 +1843,11 @@ export function registerAppointmentRoutes(
 
   app.put('/api/appointments/services/:serviceId/settings', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN' && actor.role !== 'MANAGER') {
-      return fail(res, 'Only Admin or Manager can configure service-wise appointment settings.', 403);
+    if (
+      !securityStore.hasPermission(actor, 'appointments', 'APPROVE') &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: Missing appointments.APPROVE or settings.EDIT permission.', 403);
     }
     const service = erp.services.find((s) => s.serviceId === req.params.serviceId && !s.deletedAt);
     if (!service) {
@@ -1949,8 +1955,11 @@ export function registerAppointmentRoutes(
 
   app.post('/api/appointments/holidays', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only Master Admin can manage office holidays and special working days.', 403);
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: Missing settings.EDIT permission to manage office holidays.', 403);
     }
     const date = String(req.body?.date || '').trim();
     const name = sanitizeText(String(req.body?.name || '')).slice(0, 140);
@@ -2070,8 +2079,11 @@ export function registerAppointmentRoutes(
 
   app.put('/api/appointments/holidays/:holidayId', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only Master Admin can edit holidays.', 403);
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: Missing settings.EDIT permission to edit holidays.', 403);
     }
     const list = erp.appointmentSettings.holidays || [];
     const target = list.find((h) => h.holidayId === req.params.holidayId);
@@ -2105,8 +2117,11 @@ export function registerAppointmentRoutes(
 
   app.delete('/api/appointments/holidays/:holidayId', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (actor.role !== 'ADMIN') {
-      return fail(res, 'Only Master Admin can delete holidays.', 403);
+    if (
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: Missing settings.EDIT permission to delete holidays.', 403);
     }
     const list = erp.appointmentSettings.holidays || [];
     const idx = list.findIndex((h) => h.holidayId === req.params.holidayId);
@@ -2323,8 +2338,11 @@ export function registerAppointmentRoutes(
     }
 
     if (capacityOverride) {
-      if (actor.role !== 'ADMIN') {
-        return fail(res, 'Only Master Admin can override appointment time, capacity, or schedule limits.', 403);
+      if (
+        !securityStore.isMasterAdminUser(actor) &&
+        !securityStore.hasPermission(actor, 'settings', 'EDIT')
+      ) {
+        return fail(res, 'Forbidden: capacity override requires Master Admin or settings.EDIT permission.', 403);
       }
       if (!overrideReason || overrideReason.length < 5) {
         return fail(res, 'Time and capacity override requires a detailed justification reason (min 5 characters).', 422);
@@ -2541,8 +2559,12 @@ export function registerAppointmentRoutes(
     const actor = req.authUser!;
     const appointmentId = sanitizeText(String(req.params.appointmentId || '')).toUpperCase();
     const capacityOverride = Boolean(req.body?.capacityOverride);
-    if (capacityOverride && actor.role !== 'ADMIN') {
-      return fail(res, 'Only Master Admin can apply capacity/time override while editing.', 403);
+    if (
+      capacityOverride &&
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: capacity override requires Master Admin or settings.EDIT permission.', 403);
     }
 
     const result = await erp.runAppointmentAtomic(async () => {
@@ -2819,8 +2841,12 @@ export function registerAppointmentRoutes(
     if (!reason || reason.length < 3) {
       return fail(res, 'Reschedule reason is required.', 422);
     }
-    if (capacityOverride && actor.role !== 'ADMIN') {
-      return fail(res, 'Only Master Admin can apply capacity override during reschedule.', 403);
+    if (
+      capacityOverride &&
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: capacity override requires Master Admin or settings.EDIT permission.', 403);
     }
 
     const result = await erp.runAppointmentAtomic(async () => {
@@ -3322,7 +3348,7 @@ export function registerAppointmentRoutes(
   };
 
   const isPortalAppointmentOwner = (record: AppointmentRecord, actor: ServerUser): boolean => {
-    if (actor.role === 'ADMIN' || actor.role === 'MANAGER' || actor.role === 'STAFF') return true;
+    if (actor.role !== 'CUSTOMER' && securityStore.hasPermission(actor, 'appointments', 'VIEW')) return true;
     const prof = resolvePortalActorProfile(actor);
     if (record.createdBy === actor.userId) return true;
     if (prof.resolvedMobile && record.mobile === prof.resolvedMobile) return true;

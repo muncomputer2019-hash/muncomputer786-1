@@ -216,7 +216,7 @@ export function registerCscRoutes(
     if (securityStore.isMasterAdminUser(actor)) return true;
     if (actor.role === 'CUSTOMER') return false;
     const effective = securityStore.getEffectivePermissions(actor);
-    return Boolean(effective['csc.rateEdit']) && securityStore.hasPermission(actor, 'services', 'EDIT');
+    return Boolean(effective['csc.rateEdit']);
   };
 
   // Global middleware for /api/csc/* to reject any forbidden sensitive credentials (OTP/PIN/CVV/Password)

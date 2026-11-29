@@ -143,6 +143,25 @@ export function registerQaRoutes(
     return next();
   };
 
+  const requireQaRegression = (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const actor = req.authUser;
+    if (!actor) return apiFail(res, 'Authentication required.', 401);
+    if (
+      securityStore.hasPermission(actor, 'security_logs', 'MANAGE') ||
+      securityStore.hasPermission(actor, 'reports', 'MANAGE') ||
+      (securityStore.hasPermission(actor, 'reports', 'VIEW') &&
+        securityStore.hasPermission(actor, 'approvals', 'APPROVE'))
+    ) {
+      return next();
+    }
+    auditQa(actor, req, 'QA_OPERATOR_FORBIDDEN', req.path, null, { blocked: true }, 'BLOCKED');
+    return apiFail(
+      res,
+      'Forbidden: Missing permissions to run QA regression suites.',
+      403
+    );
+  };
+
   const requireAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
     const actor = req.authUser;
     if (!actor) return apiFail(res, 'Authentication required.', 401);
@@ -395,7 +414,7 @@ export function registerQaRoutes(
     return apiOk(res, qaStore.regressionRuns);
   });
 
-  router.post('/regression/run', requireAuth, requireQaOperator, async (req: AuthedRequest, res: Response) => {
+  router.post('/regression/run', requireAuth, requireQaRegression, async (req: AuthedRequest, res: Response) => {
     const actor = req.authUser!;
     const envKey = String(req.body.envKey || 'TESTING').toUpperCase() as QaEnvironmentKey;
     const affectedModules = Array.isArray(req.body.affectedModules)

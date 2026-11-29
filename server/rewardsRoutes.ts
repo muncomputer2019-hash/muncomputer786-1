@@ -92,6 +92,15 @@ export function registerRewardsRoutes(
       });
     }
 
+    if (
+      !securityStore.hasPermission(actor, 'customers', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'applications', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'receipts', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'reports', 'VIEW')
+    ) {
+      return fail(res, 'Forbidden: insufficient permissions to view rewards summary.', 403);
+    }
+
     expireDueScratchCardsForCustomer(erp, undefined, nowIso, 'SYSTEM');
     const today = typeof req.query.date === 'string' && req.query.date.trim()
       ? req.query.date.trim()
