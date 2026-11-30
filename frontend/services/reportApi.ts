@@ -345,6 +345,16 @@ async function fetchBinaryDownload(
   }
 
   const blob = await res.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('Downloaded report file is empty (0 bytes).');
+  }
+  const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
+  if (contentType.includes('application/pdf') || fallbackFilename.toLowerCase().endsWith('.pdf')) {
+    const header = await blob.slice(0, 5).text();
+    if (!header.startsWith('%PDF-')) {
+      throw new Error('Downloaded PDF failed integrity check (missing %PDF- signature).');
+    }
+  }
   const disposition = res.headers.get('Content-Disposition') || '';
   const match = /filename="([^"]+)"/.exec(disposition);
   const filename = match?.[1] || fallbackFilename;

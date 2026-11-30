@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -1878,22 +1879,25 @@ export async function hydrateDeletedServicesFromFirebase(target: {
 }
 
 const BLOB_CHUNK_CHAR_LIMIT = 400_000;
+const MAX_CHUNKED_BLOB_BYTES = 4_500_000;
 
 function splitUtf8Chunks(serialized: string, maxBytesPerChunk = BLOB_CHUNK_CHAR_LIMIT): string[] {
   if (!serialized) return [];
-  if (Buffer.byteLength(serialized, 'utf8') <= maxBytesPerChunk) {
+  const effectiveMax = Math.max(16, Math.floor(maxBytesPerChunk));
+  if (Buffer.byteLength(serialized, 'utf8') <= effectiveMax) {
     return [serialized];
   }
   const chunks: string[] = [];
   let cursor = 0;
   while (cursor < serialized.length) {
-    let end = Math.min(serialized.length, cursor + maxBytesPerChunk);
+    let end = Math.min(serialized.length, cursor + effectiveMax);
     while (
       end > cursor + 1 &&
-      Buffer.byteLength(serialized.slice(cursor, end), 'utf8') > maxBytesPerChunk
+      Buffer.byteLength(serialized.slice(cursor, end), 'utf8') > effectiveMax
     ) {
       end -= Math.max(1, Math.floor((end - cursor) / 8));
     }
+    if (end <= cursor) end = cursor + 1;
     chunks.push(serialized.slice(cursor, end));
     cursor = end;
   }
@@ -1910,6 +1914,14 @@ export async function syncReportArchiveBlobToFirebase(
   const safeId = sanitizeKey(storageFileName);
   const now = new Date().toISOString();
   const totalBytes = Buffer.byteLength(encryptedBlob, 'utf8');
+  if (totalBytes <= 0 || totalBytes > MAX_CHUNKED_BLOB_BYTES) {
+    throw new FirestorePersistenceError(
+      `Report archive ${storageFileName} (${totalBytes} bytes) exceeds ${MAX_CHUNKED_BLOB_BYTES} byte Firestore limit (STORAGE_NOT_ENABLED).`,
+      503,
+      'STORAGE_NOT_ENABLED'
+    );
+  }
+  const bundleSha256 = crypto.createHash('sha256').update(encryptedBlob, 'utf8').digest('hex');
   try {
     if (totalBytes <= BLOB_CHUNK_CHAR_LIMIT) {
       await firestore.collection('reportArchiveBlobs').doc(safeId).set({
@@ -1917,7 +1929,10 @@ export async function syncReportArchiveBlobToFirebase(
         storageFileName,
         encryptedBlob,
         sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
         totalBytes,
+        bundleSha256,
         updatedAt: now,
       });
       return;
@@ -1936,6 +1951,7 @@ export async function syncReportArchiveBlobToFirebase(
           storageFileName,
           chunkIndex,
           chunkCount: chunks.length,
+          bundleSha256,
           chunkData,
           updatedAt: now,
         });
@@ -1954,6 +1970,7 @@ export async function syncReportArchiveBlobToFirebase(
       chunkCount: chunks.length,
       chunkIds,
       totalBytes,
+      bundleSha256,
       updatedAt: now,
     });
   } catch (err) {
@@ -1976,16 +1993,46 @@ export async function readReportArchiveBlobFromFirebase(storageFileName: string)
           sharded?: boolean;
           chunkIds?: string[];
           chunkCount?: number;
+          totalBytes?: number;
+          bundleSha256?: string;
         }
       | undefined;
-    if (typeof data?.encryptedBlob === 'string' && data.encryptedBlob) {
+    if (typeof data?.encryptedBlob === 'string' && data.encryptedBlob && data.sharded !== true) {
+      if (
+        typeof data.totalBytes === 'number' &&
+        Buffer.byteLength(data.encryptedBlob, 'utf8') !== data.totalBytes
+      ) {
+        throw new FirestorePersistenceError(
+          `Archive byte length mismatch for ${storageFileName}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
+      }
+      if (typeof data.bundleSha256 === 'string' && data.bundleSha256) {
+        const actual = crypto.createHash('sha256').update(data.encryptedBlob, 'utf8').digest('hex');
+        if (actual !== data.bundleSha256) {
+          throw new FirestorePersistenceError(
+            `Archive SHA-256 verification failed for ${storageFileName}.`,
+            503,
+            'FIRESTORE_CHUNK_CORRUPT'
+          );
+        }
+      }
       return data.encryptedBlob;
     }
     if (data?.sharded === true && Array.isArray(data.chunkIds) && data.chunkIds.length > 0) {
+      if (typeof data.chunkCount === 'number' && data.chunkCount !== data.chunkIds.length) {
+        throw new FirestorePersistenceError(
+          `Archive chunkCount mismatch for ${storageFileName}.`,
+          503,
+          'FIRESTORE_CHUNK_ORDER_INVALID'
+        );
+      }
       const chunkSnaps = await Promise.all(
         data.chunkIds.map((cid) => firestore.collection('reportArchiveBlobChunks').doc(sanitizeKey(cid)).get())
       );
       const parts: string[] = [];
+      const seenIdx = new Set<number>();
       for (let i = 0; i < chunkSnaps.length; i++) {
         const cSnap = chunkSnaps[i];
         if (!cSnap.exists) {
@@ -1995,10 +2042,55 @@ export async function readReportArchiveBlobFromFirebase(storageFileName: string)
             'FIRESTORE_CHUNK_MISSING'
           );
         }
-        const cData = cSnap.data() as { chunkData?: string } | undefined;
-        parts.push(String(cData?.chunkData ?? ''));
+        const cData = cSnap.data() as { chunkData?: string; chunkIndex?: number; chunkCount?: number } | undefined;
+        if (!cData || typeof cData.chunkData !== 'string') {
+          throw new FirestorePersistenceError(
+            `Corrupt archive chunk ${data.chunkIds[i]} for ${storageFileName}.`,
+            503,
+            'FIRESTORE_CHUNK_CORRUPT'
+          );
+        }
+        if (typeof cData.chunkIndex === 'number') {
+          if (seenIdx.has(cData.chunkIndex) || cData.chunkIndex !== i) {
+            throw new FirestorePersistenceError(
+              `Invalid archive chunk order (${cData.chunkIndex} != ${i}) for ${storageFileName}.`,
+              503,
+              'FIRESTORE_CHUNK_ORDER_INVALID'
+            );
+          }
+          seenIdx.add(cData.chunkIndex);
+        }
+        if (typeof cData.chunkCount === 'number' && cData.chunkCount !== data.chunkIds.length) {
+          throw new FirestorePersistenceError(
+            `Archive chunk count metadata mismatch for ${storageFileName}.`,
+            503,
+            'FIRESTORE_CHUNK_ORDER_INVALID'
+          );
+        }
+        parts.push(cData.chunkData);
       }
-      return parts.join('');
+      const joined = parts.join('');
+      if (
+        typeof data.totalBytes === 'number' &&
+        Buffer.byteLength(joined, 'utf8') !== data.totalBytes
+      ) {
+        throw new FirestorePersistenceError(
+          `Reconstructed archive byte length mismatch for ${storageFileName}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
+      }
+      if (typeof data.bundleSha256 === 'string' && data.bundleSha256) {
+        const actual = crypto.createHash('sha256').update(joined, 'utf8').digest('hex');
+        if (actual !== data.bundleSha256) {
+          throw new FirestorePersistenceError(
+            `Reconstructed archive SHA-256 verification failed for ${storageFileName}.`,
+            503,
+            'FIRESTORE_CHUNK_CORRUPT'
+          );
+        }
+      }
+      return joined;
     }
     if (typeof data?.storageObjectPath === 'string' && data.storageObjectPath) {
       throw new FirestorePersistenceError(
@@ -2024,13 +2116,24 @@ export async function syncPhase08BackupBundleToFirebase(
   const safeId = sanitizeKey(backupCode);
   const now = new Date().toISOString();
   const totalBytes = Buffer.byteLength(serializedBundle, 'utf8');
+  if (totalBytes <= 0 || totalBytes > MAX_CHUNKED_BLOB_BYTES) {
+    throw new FirestorePersistenceError(
+      `Backup bundle ${backupCode} (${totalBytes} bytes) exceeds ${MAX_CHUNKED_BLOB_BYTES} byte Firestore limit (STORAGE_NOT_ENABLED).`,
+      503,
+      'STORAGE_NOT_ENABLED'
+    );
+  }
+  const bundleSha256 = crypto.createHash('sha256').update(serializedBundle, 'utf8').digest('hex');
   try {
     if (totalBytes <= BLOB_CHUNK_CHAR_LIMIT) {
       await firestore.collection('phase08_backup_bundles').doc(safeId).set({
         backupCode,
         serializedBundle,
         sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
         totalBytes,
+        bundleSha256,
         record,
         updatedAt: now,
       });
@@ -2050,6 +2153,7 @@ export async function syncPhase08BackupBundleToFirebase(
           backupCode,
           chunkIndex,
           chunkCount: chunks.length,
+          bundleSha256,
           chunkData,
           updatedAt: now,
         });
@@ -2065,6 +2169,7 @@ export async function syncPhase08BackupBundleToFirebase(
       chunkCount: chunks.length,
       chunkIds,
       totalBytes,
+      bundleSha256,
       record,
       updatedAt: now,
     });
@@ -2087,18 +2192,49 @@ export async function readPhase08BackupBundleFromFirebase(backupCode: string): P
           storageObjectPath?: string;
           sharded?: boolean;
           chunkIds?: string[];
+          chunkCount?: number;
+          totalBytes?: number;
+          bundleSha256?: string;
         }
       | undefined;
-    if (typeof data?.serializedBundle === 'string' && data.serializedBundle) {
+    if (typeof data?.serializedBundle === 'string' && data.serializedBundle && data.sharded !== true) {
+      if (
+        typeof data.totalBytes === 'number' &&
+        Buffer.byteLength(data.serializedBundle, 'utf8') !== data.totalBytes
+      ) {
+        throw new FirestorePersistenceError(
+          `Backup byte length mismatch for ${backupCode}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
+      }
+      if (typeof data.bundleSha256 === 'string' && data.bundleSha256) {
+        const actual = crypto.createHash('sha256').update(data.serializedBundle, 'utf8').digest('hex');
+        if (actual !== data.bundleSha256) {
+          throw new FirestorePersistenceError(
+            `Backup SHA-256 verification failed for ${backupCode}.`,
+            503,
+            'FIRESTORE_CHUNK_CORRUPT'
+          );
+        }
+      }
       return data.serializedBundle;
     }
     if (data?.sharded === true && Array.isArray(data.chunkIds) && data.chunkIds.length > 0) {
+      if (typeof data.chunkCount === 'number' && data.chunkCount !== data.chunkIds.length) {
+        throw new FirestorePersistenceError(
+          `Backup chunkCount mismatch for ${backupCode}.`,
+          503,
+          'FIRESTORE_CHUNK_ORDER_INVALID'
+        );
+      }
       const chunkSnaps = await Promise.all(
         data.chunkIds.map((cid) =>
           firestore.collection('phase08_backup_bundle_chunks').doc(sanitizeKey(cid)).get()
         )
       );
       const parts: string[] = [];
+      const seenIdx = new Set<number>();
       for (let i = 0; i < chunkSnaps.length; i++) {
         const cSnap = chunkSnaps[i];
         if (!cSnap.exists) {
@@ -2108,10 +2244,55 @@ export async function readPhase08BackupBundleFromFirebase(backupCode: string): P
             'FIRESTORE_CHUNK_MISSING'
           );
         }
-        const cData = cSnap.data() as { chunkData?: string } | undefined;
-        parts.push(String(cData?.chunkData ?? ''));
+        const cData = cSnap.data() as { chunkData?: string; chunkIndex?: number; chunkCount?: number } | undefined;
+        if (!cData || typeof cData.chunkData !== 'string') {
+          throw new FirestorePersistenceError(
+            `Corrupt encrypted backup chunk ${data.chunkIds[i]} for ${backupCode}.`,
+            503,
+            'FIRESTORE_CHUNK_CORRUPT'
+          );
+        }
+        if (typeof cData.chunkIndex === 'number') {
+          if (seenIdx.has(cData.chunkIndex) || cData.chunkIndex !== i) {
+            throw new FirestorePersistenceError(
+              `Invalid backup chunk order (${cData.chunkIndex} != ${i}) for ${backupCode}.`,
+              503,
+              'FIRESTORE_CHUNK_ORDER_INVALID'
+            );
+          }
+          seenIdx.add(cData.chunkIndex);
+        }
+        if (typeof cData.chunkCount === 'number' && cData.chunkCount !== data.chunkIds.length) {
+          throw new FirestorePersistenceError(
+            `Backup chunk count metadata mismatch for ${backupCode}.`,
+            503,
+            'FIRESTORE_CHUNK_ORDER_INVALID'
+          );
+        }
+        parts.push(cData.chunkData);
       }
-      return parts.join('');
+      const joined = parts.join('');
+      if (
+        typeof data.totalBytes === 'number' &&
+        Buffer.byteLength(joined, 'utf8') !== data.totalBytes
+      ) {
+        throw new FirestorePersistenceError(
+          `Reconstructed backup byte length mismatch for ${backupCode}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
+      }
+      if (typeof data.bundleSha256 === 'string' && data.bundleSha256) {
+        const actual = crypto.createHash('sha256').update(joined, 'utf8').digest('hex');
+        if (actual !== data.bundleSha256) {
+          throw new FirestorePersistenceError(
+            `Reconstructed backup SHA-256 verification failed for ${backupCode}.`,
+            503,
+            'FIRESTORE_CHUNK_CORRUPT'
+          );
+        }
+      }
+      return joined;
     }
     if (typeof data?.storageObjectPath === 'string' && data.storageObjectPath) {
       throw new FirestorePersistenceError(

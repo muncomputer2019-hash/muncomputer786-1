@@ -150,8 +150,8 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
       });
       onShowToast(
         'success',
-        'PDF Generated & Archived',
-        res.archiveCode ? `Archive ID: ${res.archiveCode}` : res.filename
+        res.archiveCode ? 'PDF Generated & Archived' : 'PDF Downloaded',
+        res.archiveCode ? `Archive ID: ${res.archiveCode}` : `${res.filename} downloaded locally`
       );
     } catch (err) {
       onShowToast('error', 'PDF Export Failed', err instanceof Error ? err.message : undefined);

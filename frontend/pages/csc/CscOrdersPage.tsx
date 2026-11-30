@@ -1018,12 +1018,20 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
                     onChange={(e) => {
                       const file = e.target.files?.[0];
                       if (!file) return;
+                      if (file.size === 0) {
+                        onShowToast('error', 'Empty File', 'The selected file has 0 bytes.');
+                        e.target.value = '';
+                        return;
+                      }
+                      if (file.size > 10 * 1024 * 1024) {
+                        onShowToast('error', 'File Too Large', 'Document must be 10 MB or smaller.');
+                        e.target.value = '';
+                        return;
+                      }
                       setDocFile(file);
                       if (!docName) setDocName(file.name);
                       setDocMime(file.type || 'application/pdf');
-                      const reader = new FileReader();
-                      reader.onload = () => setDocBase64(String(reader.result || '').slice(0, 65000));
-                      reader.readAsDataURL(file);
+                      setDocBase64('');
                     }}
                     className="flex-1 text-[11px]"
                   />

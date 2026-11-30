@@ -6,6 +6,16 @@ import { Phase03Store } from '../phase03Store.js';
 import { ErpStore } from '../erpStore.js';
 import { FinanceStore } from '../finance/financeStore.js';
 import { ReportStore } from '../reports/reportStore.js';
+import type { CscStore } from '../cscStore.js';
+import type { AnnapurnaStore } from '../annapurnaStore.js';
+import type { QaStore } from '../phase09/qaStore.js';
+import {
+  FirestorePersistenceError,
+  getFirebaseAdminFirestore,
+  isFirebaseAdminActive,
+  isTestRuntimeWithoutEmulator,
+  logSafeFirestoreSyncError,
+} from '../firebaseAdminDb.js';
 import { RoleName, ServerUser } from '../types.js';
 import { computeFinancialStatements } from '../finance/accountingEngine.js';
 import {
@@ -47,6 +57,88 @@ import {
 } from './phase08Types.js';
 
 const APP_BOOT_TIME = Date.now();
+
+export interface DistributedLockAdapter {
+  tryAcquireLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean>;
+  releaseLock(lockId: string, ownerId: string): Promise<void>;
+}
+
+export function createFirestoreDistributedLockAdapter(): DistributedLockAdapter {
+  const localLocks = new Map<string, { ownerId: string; expiresAtMs: number }>();
+  return {
+    async tryAcquireLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean> {
+      const now = Date.now();
+      if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+        const db = getFirebaseAdminFirestore();
+        if (!db) {
+          throw new FirestorePersistenceError(
+            `Firestore unavailable while acquiring distributed lock (${lockId}).`,
+            503,
+            'FIRESTORE_LOCK_FAILED'
+          );
+        }
+        try {
+          const ref = db.collection('system_backup_locks').doc(lockId);
+          return await db.runTransaction(async (tx) => {
+            const snap = await tx.get(ref);
+            if (snap.exists) {
+              const data = snap.data() as { ownerJobId?: string; expiresAt?: string } | undefined;
+              const expMs = data?.expiresAt ? Date.parse(data.expiresAt) : 0;
+              if (expMs > now && data?.ownerJobId !== ownerId) {
+                return false;
+              }
+            }
+            tx.set(ref, {
+              lockId,
+              ownerJobId: ownerId,
+              acquiredAt: new Date(now).toISOString(),
+              expiresAt: new Date(now + ttlMs).toISOString(),
+            });
+            return true;
+          });
+        } catch (err) {
+          logSafeFirestoreSyncError(`Phase08DistributedLock.tryAcquireLock(${lockId})`, err);
+          if (err instanceof FirestorePersistenceError) throw err;
+          throw new FirestorePersistenceError(
+            `Unable to acquire Firestore distributed backup lock (${lockId}).`,
+            503,
+            'FIRESTORE_LOCK_FAILED'
+          );
+        }
+      }
+      const existing = localLocks.get(lockId);
+      if (existing && existing.expiresAtMs > now && existing.ownerId !== ownerId) {
+        return false;
+      }
+      localLocks.set(lockId, { ownerId, expiresAtMs: now + ttlMs });
+      return true;
+    },
+    async releaseLock(lockId: string, ownerId: string): Promise<void> {
+      if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+        const db = getFirebaseAdminFirestore();
+        if (db) {
+          try {
+            const ref = db.collection('system_backup_locks').doc(lockId);
+            await db.runTransaction(async (tx) => {
+              const snap = await tx.get(ref);
+              const data = snap.data() as { ownerJobId?: string } | undefined;
+              if (snap.exists && data?.ownerJobId === ownerId) {
+                tx.delete(ref);
+              }
+            });
+          } catch (err) {
+            logSafeFirestoreSyncError(`Phase08DistributedLock.releaseLock(${lockId})`, err);
+          }
+          return;
+        }
+      }
+      const existing = localLocks.get(lockId);
+      if (existing && existing.ownerId === ownerId) {
+        localLocks.delete(lockId);
+      }
+    },
+  };
+}
 
 function getCurrentFinancialYear(date = new Date()): string {
   const ist = new Date(date.getTime() + 330 * 60_000);
@@ -139,6 +231,14 @@ export class Phase08Store {
 
   private nextSeq = 1;
   private backupVersionCounter = 1;
+  private backupOperationActive = false;
+  private restoreOperationActive = false;
+
+  public readonly cscStore?: CscStore;
+  public readonly annapurnaStore?: AnnapurnaStore;
+  public readonly qaStore?: QaStore;
+  private readonly distributedLock: DistributedLockAdapter;
+  private readonly testBeforeBackupCommitHook?: () => Promise<void>;
 
   constructor(
     public readonly securityStore: SecurityStore,
@@ -146,10 +246,26 @@ export class Phase08Store {
     public readonly erpStore: ErpStore,
     public readonly financeStore: FinanceStore,
     public readonly reportStore: ReportStore,
-    options?: { primaryBackupDir?: string; secondaryBackupDir?: string }
+    options?: {
+      primaryBackupDir?: string;
+      secondaryBackupDir?: string;
+      cscStore?: CscStore;
+      annapurnaStore?: AnnapurnaStore;
+      qaStore?: QaStore;
+      distributedLock?: DistributedLockAdapter;
+      testBeforeBackupCommitHook?: () => Promise<void>;
+    }
   ) {
     this.primaryBackupDir = options?.primaryBackupDir ?? null;
     this.secondaryBackupDir = options?.secondaryBackupDir ?? null;
+    this.cscStore = options?.cscStore;
+    this.annapurnaStore = options?.annapurnaStore;
+    this.qaStore = options?.qaStore;
+    this.distributedLock = options?.distributedLock ?? createFirestoreDistributedLockAdapter();
+    this.testBeforeBackupCommitHook =
+      process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT)
+        ? options?.testBeforeBackupCommitHook
+        : undefined;
     this.seedDefaults();
   }
 
@@ -653,6 +769,33 @@ export class Phase08Store {
     frequency: BackupScheduleFrequency;
     triggeredBy: string;
     simulateCloudFailure?: boolean;
+    simulatePrimaryFailure?: boolean;
+  }): Promise<Phase08BackupRecord> {
+    if (this.backupOperationActive) {
+      throw new Error('CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running.');
+    }
+    const lockOwner = `bkp_${process.pid}_${crypto.randomUUID()}`;
+    const lockAcquired = await this.distributedLock.tryAcquireLock('phase08_full_backup', lockOwner, 120_000);
+    if (!lockAcquired) {
+      throw new Error('CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running on an active instance.');
+    }
+    this.backupOperationActive = true;
+    try {
+      if (this.testBeforeBackupCommitHook) {
+        await this.testBeforeBackupCommitHook();
+      }
+      return await this._createFullBackupSnapshotUnlocked(params);
+    } finally {
+      this.backupOperationActive = false;
+      await this.distributedLock.releaseLock('phase08_full_backup', lockOwner).catch(() => {});
+    }
+  }
+
+  private async _createFullBackupSnapshotUnlocked(params: {
+    frequency: BackupScheduleFrequency;
+    triggeredBy: string;
+    simulateCloudFailure?: boolean;
+    simulatePrimaryFailure?: boolean;
   }): Promise<Phase08BackupRecord> {
     const startedAt = new Date().toISOString();
     const versionNo = this.backupVersionCounter++;
@@ -675,48 +818,27 @@ export class Phase08Store {
         customRoles: this.customRoles,
         permissionGroups: this.permissionGroups,
         tamperAuditLogs: this.tamperAuditLogs.slice(0, 500),
+        passwordHistory: Array.from(this.passwordHistory.entries()),
+        authSnapshot: structuredClone(this.securityStore.exportAuthSnapshot()),
       },
       phase03: {
-        companyProfile: this.phase03Store.companyProfile,
-        serviceRates: this.phase03Store.serviceRates,
-        globalConfig: this.phase03Store.globalConfig,
-        notificationTemplates: this.phase03Store.notificationTemplates,
-        printSettings: this.phase03Store.printSettings,
-        documentTemplates: this.phase03Store.documentTemplates,
-        paymentQrSettings: this.phase03Store.paymentQrSettings,
-        branches: this.phase03Store.branches,
-        counters: this.phase03Store.counters,
-        customerPrivacy: this.phase03Store.customerPrivacy,
-        uploadedDocuments: this.phase03Store.uploadedDocuments,
+        ...structuredClone(this.phase03Store.exportSnapshot()),
+        integrations: structuredClone(this.phase03Store.exportIntegrationsSnapshot()),
+        docSequence: structuredClone(this.phase03Store.docSequence.exportState()),
       },
-      erp: {
-        customers: this.erpStore.customers,
-        services: this.erpStore.services,
-        applications: this.erpStore.applications,
-        documents: this.erpStore.documents,
-        payments: this.erpStore.payments,
-        refunds: this.erpStore.refunds,
-        expenses: this.erpStore.expenses,
-      },
-      finance: {
-        chartOfAccounts: this.financeStore.chartOfAccounts,
-        vouchers: this.financeStore.vouchers,
-        suppliers: this.financeStore.suppliers,
-        supplierBills: this.financeStore.supplierBills,
-        pnbCspLedger: this.financeStore.pnbCspLedger,
-        products: this.financeStore.products,
-        employees: this.financeStore.employees,
-      },
-      reports: {
-        templates: this.reportStore.templates,
-        schedules: this.reportStore.schedules,
-        archives: this.reportStore.archives,
-      },
+      erp: structuredClone(this.erpStore.exportSnapshot()),
+      ...(this.cscStore ? { csc: structuredClone(this.cscStore.exportSnapshot()) } : {}),
+      ...(this.annapurnaStore ? { annapurna: structuredClone(this.annapurnaStore.exportSnapshot()) } : {}),
+      finance: structuredClone(this.financeStore.exportSnapshot()),
+      reports: structuredClone(this.reportStore.exportSnapshot()),
+      ...(this.qaStore ? { qa: structuredClone(this.qaStore.exportSnapshot()) } : {}),
     };
 
     const snapshotJson = JSON.stringify(snapshotObject);
     const { serializedBundle, envelope, fileSizeBytes } = encryptBackupSnapshot(snapshotJson, keyVersion);
-    this.encryptedBackupPayloads.set(backupCode, serializedBundle);
+
+    // Mandatory pre-commit round-trip verification before touching storage or marking SUCCESS
+    verifyAndDecryptBackupBundle(serializedBundle, this.keyRing, envelope.checksumSha256);
 
     const recordCounts = {
       users: this.securityStore.users.length,
@@ -740,12 +862,18 @@ export class Phase08Store {
     let anyConfiguredFailure = false;
 
     // 1. Primary Storage (In-memory encrypted vault or explicit test directory)
+    let primaryOk = false;
     try {
+      if (params.simulatePrimaryFailure) {
+        throw new Error('Simulated primary backup write failure.');
+      }
       const okDir = this.ensureDir(this.primaryBackupDir);
       if (okDir && this.primaryBackupDir) {
         primaryPath = path.join(this.primaryBackupDir, `${backupCode}.enc.json`);
         fs.writeFileSync(primaryPath, serializedBundle, 'utf8');
       }
+      this.encryptedBackupPayloads.set(backupCode, serializedBundle);
+      primaryOk = true;
       const primaryLoc = this.storageLocations.find((s) => s.storageCode === 'PRIMARY_DB')!;
       primaryLoc.usedMb = Number((primaryLoc.usedMb + sizeMb).toFixed(4));
       primaryLoc.lastVerifiedAt = new Date().toISOString();
@@ -758,6 +886,7 @@ export class Phase08Store {
       });
     } catch (err) {
       anyConfiguredFailure = true;
+      this.encryptedBackupPayloads.delete(backupCode);
       storageResults.push({
         storageCode: 'PRIMARY_DB',
         locationLabel: this.primaryBackupDir || 'Primary Encrypted Vault',
@@ -868,8 +997,9 @@ export class Phase08Store {
     }
 
     const completedAt = new Date().toISOString();
+    const hasUploadedReplica = storageResults.some((s) => s.status === 'UPLOADED');
     const status: Phase08BackupRecord['status'] = anyConfiguredFailure
-      ? storageResults.some((s) => s.status === 'UPLOADED')
+      ? primaryOk && hasUploadedReplica
         ? 'PARTIAL'
         : 'FAILED'
       : 'SUCCESS';
@@ -888,7 +1018,7 @@ export class Phase08Store {
       recordCounts,
       storageResults,
       status,
-      integrityStatus: 'VERIFIED',
+      integrityStatus: primaryOk ? 'VERIFIED' : 'FAILED',
       permanentRetention: true,
       failureReason: anyConfiguredFailure
         ? storageResults.filter((r) => r.status === 'FAILED').map((r) => `${r.storageCode}: ${r.detail}`).join('; ')
@@ -901,16 +1031,27 @@ export class Phase08Store {
       cloudObjectKey,
     };
 
+    if (!primaryOk) {
+      // Discard incomplete payload so a failed primary write never sits as a restorable artifact
+      this.encryptedBackupPayloads.delete(backupCode);
+      if (secondaryPath && fs.existsSync(secondaryPath)) {
+        try { fs.unlinkSync(secondaryPath); } catch { /* ignore */ }
+      }
+      rec.secondaryPath = undefined;
+    }
+
     this.backupHistory.unshift(rec);
     this.backupIntegrityLogs.unshift({
       id: this.nextSeq++,
       backupCode,
       checkType: 'CREATION',
-      checksumMatch: true,
-      signatureMatch: true,
-      decryptionOk: true,
+      checksumMatch: primaryOk,
+      signatureMatch: primaryOk,
+      decryptionOk: primaryOk,
       checkedBy: params.triggeredBy,
-      notes: `Initial AES-256-GCM + HMAC-SHA256 verification passed (${keyVersion}).`,
+      notes: primaryOk
+        ? `Initial AES-256-GCM + HMAC-SHA256 verification passed (${keyVersion}).`
+        : rec.failureReason || 'Primary backup write failed; partial payload discarded.',
       checkedAt: completedAt,
     });
 
@@ -924,7 +1065,7 @@ export class Phase08Store {
       });
     }
 
-    // Keep Phase03 lastSuccessfulBackupAt synchronized
+    // Keep Phase03 lastSuccessfulBackupAt synchronized ONLY when full backup succeeded
     if (status === 'SUCCESS') {
       this.phase03Store.lastSuccessfulBackupAt = completedAt;
     }
@@ -1073,177 +1214,326 @@ export class Phase08Store {
     actor: ServerUser;
     ipAddress: string;
     deviceInfo: string;
+    simulateMidRestoreFailure?: boolean;
+    simulateRollbackStepFailure?: 'security' | 'phase03' | 'erp' | 'csc' | 'annapurna' | 'finance' | 'reports' | 'qa';
   }): Promise<RestoreHistoryRecord> {
     if (params.confirmationText.trim().toUpperCase() !== 'CONFIRM RESTORE') {
       throw new Error('Explicit confirmation phrase "CONFIRM RESTORE" is required.');
     }
-    const preview = this.restorePreviews.get(params.previewId);
-    if (!preview || preview.backupCode !== params.backupCode || preview.expiresAt < Date.now()) {
-      throw new Error('Restore preview expired or invalid. Generate a fresh restore preview first.');
+    if (this.restoreOperationActive) {
+      throw new Error('CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already in progress.');
     }
-
-    this.raiseSecurityAlert({
-      category: 'RESTORE_OPERATION',
-      severity: 'HIGH',
-      title: `Restore Started: ${params.backupCode} (${params.scope})`,
-      description: `Admin ${params.actor.userId} initiated verified restore operation.`,
-      relatedUserId: params.actor.userId,
-    });
-
-    // Step 8: Create mandatory Pre-Restore Safety Backup
-    const safetyBackup = await this.createFullBackupSnapshot({
-      frequency: 'PRE_RESTORE_SAFETY',
-      triggeredBy: params.actor.userId,
-    });
-
-    const restoreCode = this.nextCode('RST');
-    const beforeSnapshot = {
-      customers: this.erpStore.customers.length,
-      applications: this.erpStore.applications.length,
-      vouchers: this.financeStore.vouchers.length,
-      companyName: this.phase03Store.companyProfile.companyName,
-    };
+    const lockOwner = `rst_${process.pid}_${crypto.randomUUID()}`;
+    const lockAcquired = await this.distributedLock.tryAcquireLock('phase08_restore', lockOwner, 180_000);
+    if (!lockAcquired) {
+      throw new Error('CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already active on another instance.');
+    }
+    this.restoreOperationActive = true;
 
     try {
+      const preview = this.restorePreviews.get(params.previewId);
+      if (
+        !preview ||
+        preview.backupCode !== params.backupCode ||
+        preview.scope !== params.scope ||
+        preview.expiresAt < Date.now()
+      ) {
+        throw new Error('Restore preview expired or invalid. Generate a fresh restore preview first.');
+      }
+      // Consume preview atomically under restore lock before proceeding
+      this.restorePreviews.delete(params.previewId);
+
+      // Verify target backup BEFORE creating safety backup or mutating live stores
       const { plaintextJson } = this.verifyBackupRecord(params.backupCode, params.actor.userId, 'PRE_RESTORE');
       const parsed = JSON.parse(plaintextJson);
 
-      if (params.scope === 'FULL' || params.scope === 'CUSTOMERS') {
-        if (Array.isArray(parsed.erp?.customers)) {
-          this.erpStore.customers.splice(0, this.erpStore.customers.length, ...parsed.erp.customers);
-        }
-      }
-      if (params.scope === 'FULL' || params.scope === 'APPLICATIONS') {
-        if (Array.isArray(parsed.erp?.applications)) {
-          this.erpStore.applications.splice(0, this.erpStore.applications.length, ...parsed.erp.applications);
-        }
-        if (Array.isArray(parsed.erp?.services)) {
-          this.erpStore.services.splice(0, this.erpStore.services.length, ...parsed.erp.services);
-        }
-      }
-      if (params.scope === 'FULL' || params.scope === 'FINANCE') {
-        // Merge without duplicating financial vouchers or CoA entries
-        const liveVoucherNos = new Set(this.financeStore.vouchers.map((v) => v.voucherNo));
-        if (Array.isArray(parsed.finance?.vouchers)) {
-          for (const v of parsed.finance.vouchers) {
-            if (!liveVoucherNos.has(v.voucherNo)) {
-              this.financeStore.vouchers.push(v);
-              liveVoucherNos.add(v.voucherNo);
-            }
-          }
-        }
-        const liveAccCodes = new Set(this.financeStore.chartOfAccounts.map((a) => a.accountCode));
-        if (Array.isArray(parsed.finance?.chartOfAccounts)) {
-          for (const acc of parsed.finance.chartOfAccounts) {
-            if (!liveAccCodes.has(acc.accountCode)) {
-              this.financeStore.chartOfAccounts.push(acc);
-            }
-          }
-        }
-      }
-      if (params.scope === 'FULL' || params.scope === 'CONFIGURATION') {
-        if (parsed.phase03?.companyProfile) {
-          this.phase03Store.companyProfile = parsed.phase03.companyProfile;
-        }
-        if (parsed.phase03?.globalConfig) {
-          this.phase03Store.globalConfig = parsed.phase03.globalConfig;
-        }
-        if (Array.isArray(parsed.phase03?.serviceRates)) {
-          this.phase03Store.serviceRates = parsed.phase03.serviceRates;
-        }
-      }
-      if (params.scope === 'FULL' || params.scope === 'DOCUMENTS') {
-        if (Array.isArray(parsed.phase03?.uploadedDocuments)) {
-          this.phase03Store.uploadedDocuments = parsed.phase03.uploadedDocuments;
-        }
-        if (Array.isArray(parsed.erp?.documents)) {
-          this.erpStore.documents.splice(0, this.erpStore.documents.length, ...parsed.erp.documents);
-        }
-      }
-      if (params.scope === 'FULL' || params.scope === 'REPORT_ARCHIVES') {
-        if (Array.isArray(parsed.reports?.templates)) {
-          this.reportStore.templates.splice(0, this.reportStore.templates.length, ...parsed.reports.templates);
-        }
-      }
-
-      // Post-restore Accounting Equation verification
-      const postStatements = computeFinancialStatements({
-        accounts: this.financeStore.chartOfAccounts,
-        vouchers: this.financeStore.vouchers,
-        entityCode: 'ENT-MAIN',
-        eliminateIntercompany: true,
+      this.raiseSecurityAlert({
+        category: 'RESTORE_OPERATION',
+        severity: 'HIGH',
+        title: `Restore Started: ${params.backupCode} (${params.scope})`,
+        description: `Admin ${params.actor.userId} initiated verified restore operation.`,
+        relatedUserId: params.actor.userId,
       });
-      if (Math.abs(postStatements.balanceSheet.equationDifference) > 0.01) {
-        throw new Error('Post-restore financial balance verification failed.');
-      }
 
-      const bRec = this.backupHistory.find((b) => b.backupCode === params.backupCode);
-      if (bRec) bRec.status = 'RESTORED';
-      this.restorePreviews.delete(params.previewId);
+      // Mandatory Pre-Restore Safety Backup (unlocked internal helper since restore lock is held)
+      const safetyBackup = await this._createFullBackupSnapshotUnlocked({
+        frequency: 'PRE_RESTORE_SAFETY',
+        triggeredBy: params.actor.userId,
+      });
 
-      const historyRec: RestoreHistoryRecord = {
-        restoreCode,
-        backupCode: params.backupCode,
-        scope: params.scope,
-        safetyBackupCode: safetyBackup.backupCode,
-        affectedSummary: preview.affectedRecords,
-        status: 'COMPLETED',
-        executedBy: params.actor.userId,
-        executedAt: new Date().toISOString(),
+      const restoreCode = this.nextCode('RST');
+      const beforeSnapshot = {
+        customers: this.erpStore.customers.length,
+        applications: this.erpStore.applications.length,
+        vouchers: this.financeStore.vouchers.length,
+        companyName: this.phase03Store.companyProfile.companyName,
       };
-      this.restoreHistory.unshift(historyRec);
 
-      this.recordBeforeAfterAudit({
-        userId: params.actor.userId,
-        userRole: params.actor.role,
-        actionType: 'EXECUTE_VERIFIED_RESTORE',
-        module: 'backup_restore',
-        recordId: restoreCode,
-        beforeValues: beforeSnapshot,
-        afterValues: {
-          customers: this.erpStore.customers.length,
-          applications: this.erpStore.applications.length,
-          vouchers: this.financeStore.vouchers.length,
+      // Capture FULL pre-restore snapshots across all stores for true atomic rollback
+      const rollbackSecurity = structuredClone(this.securityStore.exportAuthSnapshot());
+      const rollbackPasswordHistory = Array.from(this.passwordHistory.entries()).map(
+        ([k, v]) => [k, [...v]] as [string, string[]]
+      );
+      const rollbackPhase03 = structuredClone(this.phase03Store.exportSnapshot());
+      const rollbackPhase03Int = structuredClone(this.phase03Store.exportIntegrationsSnapshot());
+      const rollbackPhase03Seq = structuredClone(this.phase03Store.docSequence.exportState());
+      const rollbackErp = structuredClone(this.erpStore.exportSnapshot());
+      const rollbackCsc = this.cscStore ? structuredClone(this.cscStore.exportSnapshot()) : null;
+      const rollbackAnnapurna = this.annapurnaStore
+        ? structuredClone(this.annapurnaStore.exportSnapshot())
+        : null;
+      const rollbackFinance = structuredClone(this.financeStore.exportSnapshot());
+      const rollbackReports = structuredClone(this.reportStore.exportSnapshot());
+      const rollbackQa = this.qaStore ? structuredClone(this.qaStore.exportSnapshot()) : null;
+      const rollbackCustomRoles = structuredClone(this.customRoles);
+      const rollbackPermGroups = structuredClone(this.permissionGroups);
+
+      try {
+        if (params.scope === 'FULL') {
+          if (parsed.security?.authSnapshot) {
+            this.securityStore.restoreExactAuthSnapshot(structuredClone(parsed.security.authSnapshot));
+          }
+          if (Array.isArray(parsed.security?.passwordHistory)) {
+            this.passwordHistory.clear();
+            for (const [k, v] of parsed.security.passwordHistory) {
+              if (typeof k === 'string' && Array.isArray(v)) {
+                this.passwordHistory.set(k, v);
+              }
+            }
+          }
+          if (Array.isArray(parsed.security?.customRoles)) {
+            this.customRoles.splice(0, this.customRoles.length, ...structuredClone(parsed.security.customRoles));
+          }
+          if (Array.isArray(parsed.security?.permissionGroups)) {
+            this.permissionGroups.splice(0, this.permissionGroups.length, ...structuredClone(parsed.security.permissionGroups));
+          }
+          if (parsed.phase03) {
+            this.phase03Store.hydrateSnapshot(structuredClone(parsed.phase03));
+            if (parsed.phase03.integrations) {
+              this.phase03Store.hydrateIntegrationsSnapshot(structuredClone(parsed.phase03.integrations));
+            }
+            if (parsed.phase03.docSequence) {
+              this.phase03Store.docSequence.restoreState(structuredClone(parsed.phase03.docSequence));
+            }
+          }
+          if (parsed.erp) {
+            this.erpStore.hydrateSnapshot(structuredClone(parsed.erp));
+          }
+          if (parsed.csc && this.cscStore) {
+            this.cscStore.hydrateSnapshot(structuredClone(parsed.csc));
+          }
+          if (parsed.annapurna && this.annapurnaStore) {
+            this.annapurnaStore.hydrateSnapshot(structuredClone(parsed.annapurna));
+          }
+          if (parsed.finance) {
+            this.financeStore.hydrateSnapshot(structuredClone(parsed.finance));
+          }
+          if (parsed.reports) {
+            this.reportStore.hydrateSnapshot(structuredClone(parsed.reports));
+          }
+          if (parsed.qa && this.qaStore) {
+            this.qaStore.hydrateSnapshot(structuredClone(parsed.qa));
+          }
+        } else {
+          if (params.scope === 'CUSTOMERS' && Array.isArray(parsed.erp?.customers)) {
+            this.erpStore.customers.splice(0, this.erpStore.customers.length, ...structuredClone(parsed.erp.customers));
+          }
+          if (params.scope === 'APPLICATIONS') {
+            if (Array.isArray(parsed.erp?.applications)) {
+              this.erpStore.applications.splice(0, this.erpStore.applications.length, ...structuredClone(parsed.erp.applications));
+            }
+            if (Array.isArray(parsed.erp?.services)) {
+              this.erpStore.services.splice(0, this.erpStore.services.length, ...structuredClone(parsed.erp.services));
+            }
+          }
+          if (params.scope === 'FINANCE') {
+            const liveVoucherNos = new Set(this.financeStore.vouchers.map((v) => v.voucherNo));
+            if (Array.isArray(parsed.finance?.vouchers)) {
+              for (const v of parsed.finance.vouchers) {
+                if (!liveVoucherNos.has(v.voucherNo)) {
+                  this.financeStore.vouchers.push(structuredClone(v));
+                  liveVoucherNos.add(v.voucherNo);
+                }
+              }
+            }
+            const liveAccCodes = new Set(this.financeStore.chartOfAccounts.map((a) => a.accountCode));
+            if (Array.isArray(parsed.finance?.chartOfAccounts)) {
+              for (const acc of parsed.finance.chartOfAccounts) {
+                if (!liveAccCodes.has(acc.accountCode)) {
+                  this.financeStore.chartOfAccounts.push(structuredClone(acc));
+                }
+              }
+            }
+          }
+          if (params.scope === 'CONFIGURATION') {
+            if (parsed.phase03?.companyProfile) {
+              this.phase03Store.companyProfile = structuredClone(parsed.phase03.companyProfile);
+            }
+            if (parsed.phase03?.globalConfig) {
+              this.phase03Store.globalConfig = structuredClone(parsed.phase03.globalConfig);
+            }
+            if (Array.isArray(parsed.phase03?.serviceRates)) {
+              this.phase03Store.serviceRates = structuredClone(parsed.phase03.serviceRates);
+            }
+          }
+          if (params.scope === 'DOCUMENTS') {
+            if (Array.isArray(parsed.phase03?.uploadedDocuments)) {
+              this.phase03Store.uploadedDocuments = structuredClone(parsed.phase03.uploadedDocuments);
+            }
+            if (Array.isArray(parsed.erp?.documents)) {
+              this.erpStore.documents.splice(0, this.erpStore.documents.length, ...structuredClone(parsed.erp.documents));
+            }
+          }
+          if (params.scope === 'REPORT_ARCHIVES') {
+            if (parsed.reports) {
+              this.reportStore.hydrateSnapshot(structuredClone(parsed.reports));
+            }
+          }
+        }
+
+        if (params.simulateMidRestoreFailure) {
+          throw new Error('Simulated mid-restore failure to test atomic rollback.');
+        }
+
+        // Post-restore Accounting Equation verification
+        const postStatements = computeFinancialStatements({
+          accounts: this.financeStore.chartOfAccounts,
+          vouchers: this.financeStore.vouchers,
+          entityCode: 'ENT-MAIN',
+          eliminateIntercompany: true,
+        });
+        if (Math.abs(postStatements.balanceSheet.equationDifference) > 0.01) {
+          throw new Error('Post-restore financial balance verification failed.');
+        }
+
+        const bRec = this.backupHistory.find((b) => b.backupCode === params.backupCode);
+        if (bRec) bRec.status = 'RESTORED';
+
+        const historyRec: RestoreHistoryRecord = {
+          restoreCode,
+          backupCode: params.backupCode,
+          scope: params.scope,
           safetyBackupCode: safetyBackup.backupCode,
-        },
-        ipAddress: params.ipAddress,
-        deviceInfo: params.deviceInfo,
-        actionResult: 'SUCCESS',
-      });
+          affectedSummary: preview.affectedRecords,
+          status: 'COMPLETED',
+          executedBy: params.actor.userId,
+          executedAt: new Date().toISOString(),
+        };
+        this.restoreHistory.unshift(historyRec);
 
-      this.raiseSecurityAlert({
-        category: 'RESTORE_OPERATION',
-        severity: 'MEDIUM',
-        title: `Restore Completed: ${restoreCode}`,
-        description: `Verified ${params.scope} restore from ${params.backupCode} succeeded. Safety backup: ${safetyBackup.backupCode}.`,
-        relatedUserId: params.actor.userId,
-      });
+        this.recordBeforeAfterAudit({
+          userId: params.actor.userId,
+          userRole: params.actor.role,
+          actionType: 'EXECUTE_VERIFIED_RESTORE',
+          module: 'backup_restore',
+          recordId: restoreCode,
+          beforeValues: beforeSnapshot,
+          afterValues: {
+            customers: this.erpStore.customers.length,
+            applications: this.erpStore.applications.length,
+            vouchers: this.financeStore.vouchers.length,
+            safetyBackupCode: safetyBackup.backupCode,
+          },
+          ipAddress: params.ipAddress,
+          deviceInfo: params.deviceInfo,
+          actionResult: 'SUCCESS',
+        });
 
-      return historyRec;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Restore failed.';
-      const failedRec: RestoreHistoryRecord = {
-        restoreCode,
-        backupCode: params.backupCode,
-        scope: params.scope,
-        safetyBackupCode: safetyBackup.backupCode,
-        affectedSummary: preview.affectedRecords,
-        status: 'FAILED',
-        failureReason: msg,
-        executedBy: params.actor.userId,
-        executedAt: new Date().toISOString(),
-      };
-      this.restoreHistory.unshift(failedRec);
+        this.raiseSecurityAlert({
+          category: 'RESTORE_OPERATION',
+          severity: 'MEDIUM',
+          title: `Restore Completed: ${restoreCode}`,
+          description: `Verified ${params.scope} restore from ${params.backupCode} succeeded. Safety backup: ${safetyBackup.backupCode}.`,
+          relatedUserId: params.actor.userId,
+        });
 
-      this.raiseSecurityAlert({
-        category: 'RESTORE_OPERATION',
-        severity: 'CRITICAL',
-        title: `Restore Failed: ${restoreCode}`,
-        description: `${msg} Safety backup preserved at ${safetyBackup.backupCode}.`,
-        relatedUserId: params.actor.userId,
-      });
+        return historyRec;
+      } catch (err) {
+        // Isolated atomic rollback of ALL domain stores so a single store fault never halts remaining rollbacks
+        const isTestRuntime =
+          process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT);
+        const failStep = isTestRuntime ? params.simulateRollbackStepFailure : undefined;
+        const rollbackErrors: string[] = [];
+        const runRollbackStep = (stepName: string, fn: () => void) => {
+          try {
+            if (failStep === stepName) {
+              throw new Error(`Simulated rollback fault on '${stepName}' store.`);
+            }
+            fn();
+          } catch (rbErr) {
+            rollbackErrors.push(
+              `${stepName}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`
+            );
+          }
+        };
 
-      throw new Error(msg);
+        runRollbackStep('security', () => {
+          this.securityStore.restoreExactAuthSnapshot(rollbackSecurity);
+          this.passwordHistory.clear();
+          for (const [k, v] of rollbackPasswordHistory) {
+            this.passwordHistory.set(k, v);
+          }
+          this.customRoles.splice(0, this.customRoles.length, ...rollbackCustomRoles);
+          this.permissionGroups.splice(0, this.permissionGroups.length, ...rollbackPermGroups);
+        });
+        runRollbackStep('phase03', () => {
+          this.phase03Store.hydrateSnapshot(rollbackPhase03);
+          this.phase03Store.hydrateIntegrationsSnapshot(rollbackPhase03Int);
+          this.phase03Store.docSequence.restoreState(rollbackPhase03Seq);
+        });
+        runRollbackStep('erp', () => this.erpStore.hydrateSnapshot(rollbackErp));
+        if (rollbackCsc && this.cscStore) {
+          runRollbackStep('csc', () => this.cscStore!.hydrateSnapshot(rollbackCsc));
+        }
+        if (rollbackAnnapurna && this.annapurnaStore) {
+          runRollbackStep('annapurna', () => this.annapurnaStore!.hydrateSnapshot(rollbackAnnapurna));
+        }
+        runRollbackStep('finance', () => this.financeStore.hydrateSnapshot(rollbackFinance));
+        runRollbackStep('reports', () => this.reportStore.hydrateSnapshot(rollbackReports));
+        if (rollbackQa && this.qaStore) {
+          runRollbackStep('qa', () => this.qaStore!.hydrateSnapshot(rollbackQa));
+        }
+
+        const msg = err instanceof Error ? err.message : 'Restore failed.';
+        const fullFailureMsg =
+          rollbackErrors.length > 0
+            ? `RESTORE_ROLLBACK_PARTIAL: ${msg} | Rollback errors: ${rollbackErrors.join('; ')}`
+            : msg;
+        const failedRec: RestoreHistoryRecord = {
+          restoreCode,
+          backupCode: params.backupCode,
+          scope: params.scope,
+          safetyBackupCode: safetyBackup.backupCode,
+          affectedSummary: preview.affectedRecords,
+          status: 'FAILED',
+          failureReason:
+            rollbackErrors.length > 0
+              ? `${fullFailureMsg} (Remaining unaffected stores rolled back)`
+              : `${msg} (All stores rolled back cleanly)`,
+          executedBy: params.actor.userId,
+          executedAt: new Date().toISOString(),
+        };
+        this.restoreHistory.unshift(failedRec);
+
+        this.raiseSecurityAlert({
+          category: 'RESTORE_OPERATION',
+          severity: 'CRITICAL',
+          title:
+            rollbackErrors.length > 0
+              ? `Restore Rollback Partial Failure: ${restoreCode}`
+              : `Restore Failed & Rolled Back: ${restoreCode}`,
+          description:
+            rollbackErrors.length > 0
+              ? `${fullFailureMsg}. Safety backup preserved at ${safetyBackup.backupCode}.`
+              : `${msg} Pre-restore state restored cleanly; safety backup at ${safetyBackup.backupCode}.`,
+          relatedUserId: params.actor.userId,
+        });
+
+        throw new Error(fullFailureMsg);
+      }
+    } finally {
+      this.restoreOperationActive = false;
+      await this.distributedLock.releaseLock('phase08_restore', lockOwner).catch(() => {});
     }
   }
 
@@ -1792,10 +2082,15 @@ export class Phase08Store {
   }
 
   public exportSnapshot() {
+    const now = Date.now();
     return {
       settings: this.settings,
       keyRing: this.keyRing,
       otpLogs: this.otpLogs,
+      passwordHistory: Array.from(this.passwordHistory.entries()),
+      restorePreviews: Array.from(this.restorePreviews.entries()).filter(
+        ([, p]) => p && p.expiresAt > now
+      ),
       registeredDevices: Array.from(this.registeredDevices.entries()),
       customRoles: this.customRoles,
       permissionGroups: this.permissionGroups,
@@ -1827,6 +2122,23 @@ export class Phase08Store {
     if (snapshot.settings) this.settings = snapshot.settings;
     if (Array.isArray(snapshot.keyRing)) this.keyRing.splice(0, this.keyRing.length, ...snapshot.keyRing);
     if (Array.isArray(snapshot.otpLogs)) this.otpLogs.splice(0, this.otpLogs.length, ...snapshot.otpLogs);
+    if (Array.isArray(snapshot.passwordHistory)) {
+      this.passwordHistory.clear();
+      for (const [k, v] of snapshot.passwordHistory) {
+        if (typeof k === 'string' && Array.isArray(v)) {
+          this.passwordHistory.set(k, v.slice(0, this.settings.passwordHistoryCount));
+        }
+      }
+    }
+    if (Array.isArray(snapshot.restorePreviews)) {
+      const now = Date.now();
+      this.restorePreviews.clear();
+      for (const [k, v] of snapshot.restorePreviews) {
+        if (typeof k === 'string' && v && v.expiresAt > now) {
+          this.restorePreviews.set(k, v);
+        }
+      }
+    }
     if (Array.isArray(snapshot.registeredDevices)) {
       this.registeredDevices.clear();
       for (const [k, v] of snapshot.registeredDevices) {

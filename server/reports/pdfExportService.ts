@@ -71,13 +71,37 @@ function formatCellValue(col: ReportColumnDef, rawVal: unknown): string {
   return String(rawVal);
 }
 
+export const MAX_PDF_ROWS = 5000;
+
+export function assertValidPdfBuffer(buffer: Buffer, label = 'PDF document'): Buffer {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 32) {
+    throw new Error(`${label} failed binary integrity check: generated buffer is empty or truncated.`);
+  }
+  const head = buffer.subarray(0, 8).toString('ascii');
+  if (!head.startsWith('%PDF-')) {
+    throw new Error(`${label} failed binary integrity check: missing %PDF- header signature.`);
+  }
+  const tailWindow = buffer.subarray(Math.max(0, buffer.length - 64)).toString('ascii');
+  if (!tailWindow.includes('%%EOF')) {
+    throw new Error(`${label} failed binary integrity check: missing %%EOF trailer (incomplete PDF).`);
+  }
+  return buffer;
+}
+
 export async function generatePdfBuffer(
   datasets: ReportDataset[],
   company: CompanyProfileSettings,
-  options: PdfExportOptions = {}
+  options: PdfExportOptions & { maxRows?: number } = {}
 ): Promise<Buffer> {
   if (!datasets || datasets.length === 0) {
     throw new Error('At least one report dataset is required to generate PDF.');
+  }
+  const maxAllowedRows = Math.max(1, Number(options.maxRows ?? MAX_PDF_ROWS));
+  const totalRows = datasets.reduce((sum, ds) => sum + (Array.isArray(ds.rows) ? ds.rows.length : 0), 0);
+  if (totalRows > maxAllowedRows) {
+    throw new Error(
+      `PDF export row limit exceeded (${totalRows} rows > max ${maxAllowedRows} rows). Narrow filters or export in Excel/CSV format.`
+    );
   }
 
   const hasLatin = fs.existsSync(FONT_LATIN_REGULAR) && fs.existsSync(FONT_LATIN_BOLD);
@@ -511,5 +535,6 @@ export async function generatePdfBuffer(
   }
 
   doc.end();
-  return bufferPromise;
+  const finalBuffer = await bufferPromise;
+  return assertValidPdfBuffer(finalBuffer, 'Report PDF');
 }

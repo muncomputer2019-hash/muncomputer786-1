@@ -32,6 +32,7 @@ import {
   syncAppointmentToFirebase,
   syncNotificationToFirebase,
 } from './firebaseAdminDb.js';
+import { assertValidPdfBuffer } from './reports/pdfExportService.js';
 import {
   AppointmentHolidayRecord,
   DEFAULT_LUNCH_END_TIME,
@@ -673,7 +674,7 @@ async function generateAppointmentSlipPdfBuffer(
     errorCorrectionLevel: 'M',
   });
 
-  return new Promise<Buffer>((resolve, reject) => {
+  const rawPdf = await new Promise<Buffer>((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 40 });
     const chunks: Buffer[] = [];
     doc.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -826,6 +827,7 @@ async function generateAppointmentSlipPdfBuffer(
 
     doc.end();
   });
+  return assertValidPdfBuffer(rawPdf, 'Appointment confirmation slip PDF');
 }
 
 export function registerAppointmentRoutes(

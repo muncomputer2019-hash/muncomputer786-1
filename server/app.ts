@@ -227,7 +227,11 @@ export function createApp(
   );
   const reportScheduler = new ReportSchedulerService(store, phase03Store, reportStore, reportDataEngine);
   const phase08Store =
-    options.phase08Store ?? new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore);
+    options.phase08Store ??
+    new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
+      cscStore,
+      annapurnaStore,
+    });
 
   const qaStore = options.qaStore ?? new QaStore();
 

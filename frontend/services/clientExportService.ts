@@ -28,6 +28,17 @@ export function triggerClientBlobDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
+async function assertValidClientPdfBlob(blob: Blob, label: string): Promise<Blob> {
+  if (!blob || blob.size < 32) {
+    throw new Error(`${label} export failed: generated PDF blob is empty.`);
+  }
+  const head = await blob.slice(0, 5).text();
+  if (!head.startsWith('%PDF-')) {
+    throw new Error(`${label} export failed: invalid PDF header signature.`);
+  }
+  return blob;
+}
+
 function pdfSafeText(val: unknown): string {
   if (val === null || val === undefined) return '';
   const str = String(val);
@@ -147,7 +158,7 @@ export async function exportDatasetPdf(
     },
   });
 
-  const blob = doc.output('blob');
+  const blob = await assertValidClientPdfBlob(doc.output('blob'), dataset.title || 'Report');
   const filename = options.filename || `MUN_${dataset.reportKey}_${Date.now()}.pdf`;
   triggerClientBlobDownload(blob, filename);
   return { blob, filename, fileSizeBytes: blob.size };
@@ -189,7 +200,7 @@ export async function exportCombinedPdf(
     });
   });
 
-  const blob = doc.output('blob');
+  const blob = await assertValidClientPdfBlob(doc.output('blob'), 'Combined Executive Report');
   const filename = options.filename || `MUN_Executive_Bundle_${new Date().toISOString().slice(0, 10)}.pdf`;
   triggerClientBlobDownload(blob, filename);
   return { blob, filename, fileSizeBytes: blob.size };
@@ -374,6 +385,9 @@ export function exportQaPdfReport(payload: QaFullExportPayload, language: 'en' |
   });
 
   const blob = doc.output('blob');
+  if (!blob || blob.size < 32) {
+    throw new Error('QA PDF export failed: generated PDF blob is empty.');
+  }
   const filename = `MUN_Phase09_QA_Report_${language.toUpperCase()}_${new Date().toISOString().slice(0, 10)}.pdf`;
   triggerClientBlobDownload(blob, filename);
   return filename;

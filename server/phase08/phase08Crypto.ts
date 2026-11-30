@@ -102,7 +102,24 @@ export function verifyAndDecryptBackupBundle(
   envelope: EncryptedBackupEnvelope;
   plaintextJson: string;
 } {
-  const envelope = JSON.parse(serializedBundle) as EncryptedBackupEnvelope;
+  let envelope: EncryptedBackupEnvelope;
+  try {
+    envelope = JSON.parse(serializedBundle) as EncryptedBackupEnvelope;
+  } catch {
+    throw new Error('Backup integrity verification failed: corrupted backup envelope JSON.');
+  }
+  if (
+    !envelope ||
+    typeof envelope !== 'object' ||
+    typeof envelope.ciphertextBase64 !== 'string' ||
+    typeof envelope.keyVersion !== 'string' ||
+    typeof envelope.ivHex !== 'string' ||
+    typeof envelope.authTagHex !== 'string' ||
+    typeof envelope.checksumSha256 !== 'string'
+  ) {
+    throw new Error('Backup integrity verification failed: incomplete backup envelope metadata.');
+  }
+
   const computedSha = crypto
     .createHash('sha256')
     .update(String(envelope.ciphertextBase64 || ''), 'utf8')
@@ -124,10 +141,15 @@ export function verifyAndDecryptBackupBundle(
     )
     .digest('hex');
 
-  const signatureMatch = crypto.timingSafeEqual(
-    Buffer.from(expectedSig, 'hex'),
-    Buffer.from(String(envelope.signatureHmac || ''), 'hex')
-  );
+  const expectedSigBuf = Buffer.from(expectedSig, 'hex');
+  const providedSigStr = typeof envelope.signatureHmac === 'string' ? envelope.signatureHmac.trim() : '';
+  const providedSigBuf = /^[a-f0-9]+$/i.test(providedSigStr)
+    ? Buffer.from(providedSigStr, 'hex')
+    : Buffer.alloc(0);
+
+  const signatureMatch =
+    providedSigBuf.length === expectedSigBuf.length &&
+    crypto.timingSafeEqual(expectedSigBuf, providedSigBuf);
 
   if (!checksumMatch) {
     throw new Error('Backup integrity verification failed: SHA-256 checksum mismatch.');
@@ -136,12 +158,14 @@ export function verifyAndDecryptBackupBundle(
     throw new Error('Backup signature verification failed: HMAC-SHA256 mismatch.');
   }
 
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    encKey,
-    Buffer.from(envelope.ivHex, 'hex')
-  );
-  decipher.setAuthTag(Buffer.from(envelope.authTagHex, 'hex'));
+  const ivBuf = Buffer.from(envelope.ivHex, 'hex');
+  const authTagBuf = Buffer.from(envelope.authTagHex, 'hex');
+  if (ivBuf.length !== 12 || authTagBuf.length !== 16) {
+    throw new Error('Backup decryption failed: invalid AES-GCM IV or authentication tag length.');
+  }
+
+  const decipher = crypto.createDecipheriv('aes-256-gcm', encKey, ivBuf);
+  decipher.setAuthTag(authTagBuf);
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(envelope.ciphertextBase64, 'base64')),
     decipher.final(),

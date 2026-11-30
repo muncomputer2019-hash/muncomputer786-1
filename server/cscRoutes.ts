@@ -1394,9 +1394,18 @@ export function registerCscRoutes(
       return fail(res, 'Forbidden: missing csc.docUpload permission.', 403);
     }
     const rawBody = req.body ?? {};
+    const rawBase64 = String(rawBody.contentBase64 ?? '').replace(/^data:[^;]+;base64,/, '').trim();
+    if (rawBase64.length > 0) {
+      return res.status(503).json({
+        success: false,
+        message:
+          'Binary or Base64 uploads are disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Record file metadata only.',
+        data: { code: 'STORAGE_NOT_ENABLED' },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
     try {
-      const { contentBase64: _omitBase64, ...metadataOnly } = rawBody;
-      const doc = cscStore.uploadDocument(metadataOnly, actor.userId);
+      const doc = cscStore.uploadDocument(rawBody, actor.userId);
       return ok(res, doc, 'Document metadata recorded.', 201);
     } catch (err) {
       return fail(res, err instanceof Error ? err.message : 'Document metadata save failed.', 422);

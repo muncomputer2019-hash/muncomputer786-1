@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { decryptSensitiveField, encryptSensitiveField, sanitizeText, sha256 } from '../crypto.js';
 import { RoleName } from '../types.js';
+import { assertValidPdfBuffer } from './pdfExportService.js';
 import {
   CustomReportTemplate,
   ReportArchiveRecord,
@@ -12,6 +13,8 @@ import {
   ScheduleRunRecord,
   ScheduledReportRecord,
 } from './reportTypes.js';
+
+export const MAX_REPORT_ARCHIVE_BLOB_BYTES = 3_500_000;
 
 export class ReportStore {
   public templates: CustomReportTemplate[] = [];
@@ -227,6 +230,18 @@ export class ReportStore {
     generatedRole: RoleName;
     retentionDays?: number;
   }): ReportArchiveRecord {
+    if (!Buffer.isBuffer(params.fileBuffer) || params.fileBuffer.length === 0) {
+      throw new Error('Cannot archive an empty report file.');
+    }
+    if (params.fileBuffer.length > MAX_REPORT_ARCHIVE_BLOB_BYTES) {
+      throw new Error(
+        `Archive file size (${params.fileBuffer.length} bytes) exceeds maximum allowed Firestore archive size (${MAX_REPORT_ARCHIVE_BLOB_BYTES} bytes). Narrow report filters or export locally.`
+      );
+    }
+    if (params.exportFormat === 'PDF') {
+      assertValidPdfBuffer(params.fileBuffer, `Archived report ${params.reportKey}`);
+    }
+
     const existingVersions = this.archives.filter((a) => a.reportKey === params.reportKey);
     const versionNo =
       existingVersions.length > 0
@@ -304,9 +319,17 @@ export class ReportStore {
     }
     const base64Raw = decryptSensitiveField(encrypted);
     const buffer = Buffer.from(base64Raw, 'base64');
+    if (archive.fileSizeBytes > 0 && buffer.length !== archive.fileSizeBytes) {
+      throw new Error(
+        `Archive byte length mismatch (${buffer.length} != ${archive.fileSizeBytes}).`
+      );
+    }
     const actualChecksum = sha256(buffer.toString('hex'));
     if (actualChecksum !== archive.checksumSha256) {
       throw new Error('Archive SHA-256 integrity verification failed.');
+    }
+    if (archive.exportFormat === 'PDF') {
+      assertValidPdfBuffer(buffer, `Archived PDF ${archive.archiveCode}`);
     }
     return buffer;
   }

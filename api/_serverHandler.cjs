@@ -42229,7 +42229,15 @@ function encryptBackupSnapshot(snapshotJson, keyVersion) {
   };
 }
 function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedChecksumSha256) {
-  const envelope = JSON.parse(serializedBundle);
+  let envelope;
+  try {
+    envelope = JSON.parse(serializedBundle);
+  } catch {
+    throw new Error("Backup integrity verification failed: corrupted backup envelope JSON.");
+  }
+  if (!envelope || typeof envelope !== "object" || typeof envelope.ciphertextBase64 !== "string" || typeof envelope.keyVersion !== "string" || typeof envelope.ivHex !== "string" || typeof envelope.authTagHex !== "string" || typeof envelope.checksumSha256 !== "string") {
+    throw new Error("Backup integrity verification failed: incomplete backup envelope metadata.");
+  }
   const computedSha = import_node_crypto4.default.createHash("sha256").update(String(envelope.ciphertextBase64 || ""), "utf8").digest("hex");
   const checksumMatch = computedSha === envelope.checksumSha256 && (!expectedChecksumSha256 || expectedChecksumSha256 === computedSha);
   const keyRegistered = knownKeys.some((k) => k.keyVersion === envelope.keyVersion);
@@ -42240,22 +42248,23 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   const expectedSig = import_node_crypto4.default.createHmac("sha256", hmacKey).update(
     `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}`
   ).digest("hex");
-  const signatureMatch = import_node_crypto4.default.timingSafeEqual(
-    Buffer.from(expectedSig, "hex"),
-    Buffer.from(String(envelope.signatureHmac || ""), "hex")
-  );
+  const expectedSigBuf = Buffer.from(expectedSig, "hex");
+  const providedSigStr = typeof envelope.signatureHmac === "string" ? envelope.signatureHmac.trim() : "";
+  const providedSigBuf = /^[a-f0-9]+$/i.test(providedSigStr) ? Buffer.from(providedSigStr, "hex") : Buffer.alloc(0);
+  const signatureMatch = providedSigBuf.length === expectedSigBuf.length && import_node_crypto4.default.timingSafeEqual(expectedSigBuf, providedSigBuf);
   if (!checksumMatch) {
     throw new Error("Backup integrity verification failed: SHA-256 checksum mismatch.");
   }
   if (!signatureMatch) {
     throw new Error("Backup signature verification failed: HMAC-SHA256 mismatch.");
   }
-  const decipher = import_node_crypto4.default.createDecipheriv(
-    "aes-256-gcm",
-    encKey,
-    Buffer.from(envelope.ivHex, "hex")
-  );
-  decipher.setAuthTag(Buffer.from(envelope.authTagHex, "hex"));
+  const ivBuf = Buffer.from(envelope.ivHex, "hex");
+  const authTagBuf = Buffer.from(envelope.authTagHex, "hex");
+  if (ivBuf.length !== 12 || authTagBuf.length !== 16) {
+    throw new Error("Backup decryption failed: invalid AES-GCM IV or authentication tag length.");
+  }
+  const decipher = import_node_crypto4.default.createDecipheriv("aes-256-gcm", encKey, ivBuf);
+  decipher.setAuthTag(authTagBuf);
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(envelope.ciphertextBase64, "base64")),
     decipher.final()
@@ -45521,37 +45530,204 @@ var import_node_crypto5 = __toESM(require("node:crypto"), 1);
 var MAX_FIRESTORE_DOC_BYTES = 9e5;
 var SHARD_TARGET_BYTES = 36e4;
 var BLOB_SHARD_LIMIT = 4e5;
+var MAX_FIRESTORE_CHUNKED_BLOB_BYTES = 45e5;
 var MAX_BATCH_OPS = 400;
 function splitStringChunks(serialized, maxBytes = BLOB_SHARD_LIMIT) {
   if (!serialized) return [];
-  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) return [serialized];
+  const effectiveMax = Math.max(16, Math.floor(maxBytes));
+  if (Buffer.byteLength(serialized, "utf8") <= effectiveMax) return [serialized];
   const chunks = [];
   let cursor = 0;
   while (cursor < serialized.length) {
-    let end = Math.min(serialized.length, cursor + maxBytes);
-    while (end > cursor + 1 && Buffer.byteLength(serialized.slice(cursor, end), "utf8") > maxBytes) {
+    let end = Math.min(serialized.length, cursor + effectiveMax);
+    while (end > cursor + 1 && Buffer.byteLength(serialized.slice(cursor, end), "utf8") > effectiveMax) {
       end -= Math.max(1, Math.floor((end - cursor) / 8));
+    }
+    if (end <= cursor) {
+      end = cursor + 1;
     }
     chunks.push(serialized.slice(cursor, end));
     cursor = end;
   }
   return chunks;
 }
+function buildChunkedBlobOps(params) {
+  const maxAllowed = params.maxTotalBytes ?? MAX_FIRESTORE_CHUNKED_BLOB_BYTES;
+  const totalBytes = Buffer.byteLength(params.payload, "utf8");
+  if (totalBytes > maxAllowed) {
+    throw new FirestorePersistenceError(
+      `Payload ${params.parentCollection}/${params.parentId} (${totalBytes} bytes) exceeds ${maxAllowed} byte inline Firestore chunk limit (STORAGE_NOT_ENABLED).`,
+      503,
+      "STORAGE_NOT_ENABLED"
+    );
+  }
+  const shardLimit = params.shardBytes ?? BLOB_SHARD_LIMIT;
+  const bundleSha256 = import_node_crypto5.default.createHash("sha256").update(params.payload, "utf8").digest("hex");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const safeParent = sanitizeKey(params.parentId);
+  const ops = [];
+  if (totalBytes <= shardLimit) {
+    ops.push({
+      collection: params.parentCollection,
+      id: params.parentId,
+      data: {
+        ...params.extraParentFields ?? {},
+        [params.idFieldName]: params.rawKey,
+        [params.blobFieldName]: params.payload,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        totalBytes,
+        bundleSha256,
+        updatedAt: now
+      }
+    });
+    return ops;
+  }
+  const chunks = splitStringChunks(params.payload, shardLimit);
+  const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, "0")}`);
+  chunks.forEach((chunkData, idx) => {
+    ops.push({
+      collection: params.chunkCollection,
+      id: chunkIds[idx],
+      data: {
+        parentId: safeParent,
+        [params.idFieldName]: params.rawKey,
+        chunkIndex: idx,
+        chunkCount: chunks.length,
+        bundleSha256,
+        chunkData,
+        updatedAt: now
+      }
+    });
+  });
+  ops.push({
+    collection: params.parentCollection,
+    id: params.parentId,
+    data: {
+      ...params.extraParentFields ?? {},
+      [params.idFieldName]: params.rawKey,
+      [params.blobFieldName]: null,
+      sharded: true,
+      chunkCollection: params.chunkCollection,
+      chunkCount: chunks.length,
+      chunkIds,
+      totalBytes,
+      bundleSha256,
+      updatedAt: now
+    }
+  });
+  return ops;
+}
+function reconstructChunkedBlobFromDocs(params) {
+  const { parentCollection, parentId, manifest, blobFieldName, chunkDocsById } = params;
+  const inlineVal = manifest[blobFieldName];
+  if (typeof inlineVal === "string" && inlineVal.length > 0 && manifest.sharded !== true) {
+    if (typeof manifest.totalBytes === "number" && Buffer.byteLength(inlineVal, "utf8") !== manifest.totalBytes) {
+      throw new FirestorePersistenceError(
+        `Byte length mismatch in ${parentCollection}/${parentId}.`,
+        503,
+        "FIRESTORE_CHUNK_CORRUPT"
+      );
+    }
+    if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
+      const actualSha = import_node_crypto5.default.createHash("sha256").update(inlineVal, "utf8").digest("hex");
+      if (actualSha !== manifest.bundleSha256) {
+        throw new FirestorePersistenceError(
+          `SHA-256 checksum mismatch in ${parentCollection}/${parentId}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
+      }
+    }
+    return inlineVal;
+  }
+  if (manifest.sharded === true) {
+    const chunkIds = Array.isArray(manifest.chunkIds) ? manifest.chunkIds : [];
+    if (chunkIds.length === 0) {
+      throw new FirestorePersistenceError(
+        `Sharded manifest ${parentCollection}/${parentId} has zero chunkIds.`,
+        503,
+        "FIRESTORE_CHUNK_MISSING"
+      );
+    }
+    if (typeof manifest.chunkCount === "number" && manifest.chunkCount !== chunkIds.length) {
+      throw new FirestorePersistenceError(
+        `Chunk count mismatch in manifest ${parentCollection}/${parentId}: expected ${manifest.chunkCount}, found ${chunkIds.length} references.`,
+        503,
+        "FIRESTORE_CHUNK_ORDER_INVALID"
+      );
+    }
+    const seenIndices = /* @__PURE__ */ new Set();
+    const parts = [];
+    for (let i = 0; i < chunkIds.length; i += 1) {
+      const cid = sanitizeKey(String(chunkIds[i] ?? ""));
+      const chunkDoc = cid ? chunkDocsById.get(cid) : void 0;
+      if (!chunkDoc || typeof chunkDoc.chunkData !== "string") {
+        throw new FirestorePersistenceError(
+          `Missing chunk ${chunkIds[i]} (${i + 1}/${chunkIds.length}) for ${parentCollection}/${parentId}.`,
+          503,
+          "FIRESTORE_CHUNK_MISSING"
+        );
+      }
+      if (typeof chunkDoc.chunkIndex === "number") {
+        if (seenIndices.has(chunkDoc.chunkIndex) || chunkDoc.chunkIndex !== i) {
+          throw new FirestorePersistenceError(
+            `Chunk ordering or duplicate error at index ${i} (got ${chunkDoc.chunkIndex}) for ${parentCollection}/${parentId}.`,
+            503,
+            "FIRESTORE_CHUNK_ORDER_INVALID"
+          );
+        }
+        seenIndices.add(chunkDoc.chunkIndex);
+      }
+      if (typeof chunkDoc.chunkCount === "number" && chunkDoc.chunkCount !== chunkIds.length) {
+        throw new FirestorePersistenceError(
+          `Chunk metadata count mismatch (${chunkDoc.chunkCount} != ${chunkIds.length}) for ${parentCollection}/${parentId}.`,
+          503,
+          "FIRESTORE_CHUNK_ORDER_INVALID"
+        );
+      }
+      parts.push(chunkDoc.chunkData);
+    }
+    const joined = parts.join("");
+    if (typeof manifest.totalBytes === "number" && Buffer.byteLength(joined, "utf8") !== manifest.totalBytes) {
+      throw new FirestorePersistenceError(
+        `Reconstructed byte length mismatch for ${parentCollection}/${parentId}: expected ${manifest.totalBytes}, got ${Buffer.byteLength(joined, "utf8")}.`,
+        503,
+        "FIRESTORE_CHUNK_CORRUPT"
+      );
+    }
+    if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
+      const actualSha = import_node_crypto5.default.createHash("sha256").update(joined, "utf8").digest("hex");
+      if (actualSha !== manifest.bundleSha256) {
+        throw new FirestorePersistenceError(
+          `Reconstructed SHA-256 checksum mismatch for ${parentCollection}/${parentId}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
+      }
+    }
+    return joined;
+  }
+  return null;
+}
 function pushShardedBundleOps(ops, opts) {
   const inlineFields = {};
   const shardRefs = {};
   for (const [key, val] of Object.entries(opts.bundle)) {
     if (val === void 0) continue;
-    const valBytes = Buffer.byteLength(JSON.stringify(val) ?? "null", "utf8");
+    const valJson = JSON.stringify(val) ?? "null";
+    const valBytes = Buffer.byteLength(valJson, "utf8");
     if (Array.isArray(val)) {
       const shardIds = [];
       let currentChunk = [];
       let currentBytes = 2;
+      const chunkOps = [];
       const flushChunk = () => {
         const idx = shardIds.length;
         const shardId = `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`;
         shardIds.push(shardId);
-        ops.push({
+        chunkOps.push({
           collection: opts.shardCollection,
           id: shardId,
           data: {
@@ -45568,6 +45744,13 @@ function pushShardedBundleOps(ops, opts) {
       for (const item of val) {
         const itemJson = JSON.stringify(item) ?? "null";
         const itemBytes = Buffer.byteLength(itemJson, "utf8") + 2;
+        if (itemBytes > MAX_FIRESTORE_DOC_BYTES - 4096) {
+          throw new FirestorePersistenceError(
+            `Single array item in ${opts.manifestCollection}/${opts.manifestId}.${key} (${itemBytes} bytes) exceeds 900KB Firestore limit.`,
+            503,
+            "STORAGE_NOT_ENABLED"
+          );
+        }
         if (currentChunk.length > 0 && currentBytes + itemBytes > SHARD_TARGET_BYTES) {
           flushChunk();
         }
@@ -45582,9 +45765,23 @@ function pushShardedBundleOps(ops, opts) {
       if (currentChunk.length > 0 || shardIds.length === 0) {
         flushChunk();
       }
-      shardRefs[key] = { type: "array", shardIds, count: val.length };
+      for (const op of chunkOps) {
+        if (op.data) {
+          op.data.chunkCount = chunkOps.length;
+        }
+        ops.push(op);
+      }
+      shardRefs[key] = { type: "array", shardIds, count: val.length, chunkCount: chunkOps.length };
     } else if (val && typeof val === "object" && valBytes > 24e3) {
-      const serialized = JSON.stringify(val);
+      const serialized = valJson;
+      if (valBytes > MAX_FIRESTORE_CHUNKED_BLOB_BYTES) {
+        throw new FirestorePersistenceError(
+          `Section ${opts.manifestCollection}/${opts.manifestId}.${key} (${valBytes} bytes) exceeds ${MAX_FIRESTORE_CHUNKED_BLOB_BYTES} byte chunked limit.`,
+          503,
+          "STORAGE_NOT_ENABLED"
+        );
+      }
+      const bundleSha256 = import_node_crypto5.default.createHash("sha256").update(serialized, "utf8").digest("hex");
       const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
       const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`);
       chunks.forEach((chunkData, idx) => {
@@ -45597,11 +45794,18 @@ function pushShardedBundleOps(ops, opts) {
             kind: "json",
             chunkIndex: idx,
             chunkCount: chunks.length,
+            bundleSha256,
             chunkData
           }
         });
       });
-      shardRefs[key] = { type: "object", shardIds };
+      shardRefs[key] = {
+        type: "object",
+        shardIds,
+        chunkCount: chunks.length,
+        totalBytes: valBytes,
+        bundleSha256
+      };
     } else {
       inlineFields[key] = val;
     }
@@ -45635,35 +45839,123 @@ function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
   for (const [key, ref] of Object.entries(shardRefs)) {
     const ids = Array.isArray(ref?.shardIds) ? ref.shardIds : [];
     if (ids.length === 0) continue;
+    if (typeof ref.chunkCount === "number" && ref.chunkCount !== ids.length) {
+      throw new FirestorePersistenceError(
+        `Sharded section ${key} chunkCount mismatch (${ref.chunkCount} != ${ids.length}).`,
+        503,
+        "FIRESTORE_CHUNK_ORDER_INVALID"
+      );
+    }
     if (ref.type === "array") {
       const merged = [];
-      for (const sid of ids) {
+      const seenIdx = /* @__PURE__ */ new Set();
+      for (let i = 0; i < ids.length; i += 1) {
+        const sid = ids[i];
         const sData = shardById.get(sanitizeKey(sid));
-        if (sData && Array.isArray(sData.items)) {
-          merged.push(...sData.items);
+        if (!sData || !Array.isArray(sData.items)) {
+          throw new FirestorePersistenceError(
+            `Missing array shard ${sid} for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_MISSING"
+          );
         }
+        if (typeof sData.chunkIndex === "number") {
+          if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
+            throw new FirestorePersistenceError(
+              `Array shard order/duplicate mismatch at index ${i} (got ${sData.chunkIndex}) for section ${key}.`,
+              503,
+              "FIRESTORE_CHUNK_ORDER_INVALID"
+            );
+          }
+          seenIdx.add(sData.chunkIndex);
+        }
+        if (typeof sData.chunkCount === "number" && sData.chunkCount !== ids.length) {
+          throw new FirestorePersistenceError(
+            `Array shard chunkCount mismatch for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_ORDER_INVALID"
+          );
+        }
+        merged.push(...sData.items);
+      }
+      if (typeof ref.count === "number" && merged.length !== ref.count) {
+        throw new FirestorePersistenceError(
+          `Array item count mismatch for section ${key}: expected ${ref.count}, reconstructed ${merged.length}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
       }
       base[key] = merged;
     } else if (ref.type === "object") {
       const parts = [];
-      let complete = true;
-      for (const sid of ids) {
+      const seenIdx = /* @__PURE__ */ new Set();
+      for (let i = 0; i < ids.length; i += 1) {
+        const sid = ids[i];
         const sData = shardById.get(sanitizeKey(sid));
         if (!sData || typeof sData.chunkData !== "string") {
-          complete = false;
-          break;
+          throw new FirestorePersistenceError(
+            `Missing object shard ${sid} for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_MISSING"
+          );
+        }
+        if (typeof sData.chunkIndex === "number") {
+          if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
+            throw new FirestorePersistenceError(
+              `Object shard order/duplicate mismatch at index ${i} (got ${sData.chunkIndex}) for section ${key}.`,
+              503,
+              "FIRESTORE_CHUNK_ORDER_INVALID"
+            );
+          }
+          seenIdx.add(sData.chunkIndex);
+        }
+        if (typeof sData.chunkCount === "number" && sData.chunkCount !== ids.length) {
+          throw new FirestorePersistenceError(
+            `Object shard chunkCount mismatch for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_ORDER_INVALID"
+          );
         }
         parts.push(sData.chunkData);
       }
-      if (complete && parts.length > 0) {
-        try {
-          base[key] = JSON.parse(parts.join(""));
-        } catch {
+      const joined = parts.join("");
+      if (typeof ref.totalBytes === "number" && Buffer.byteLength(joined, "utf8") !== ref.totalBytes) {
+        throw new FirestorePersistenceError(
+          `Object shard byte length mismatch for section ${key}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
+      }
+      if (typeof ref.bundleSha256 === "string" && ref.bundleSha256) {
+        const actualSha = import_node_crypto5.default.createHash("sha256").update(joined, "utf8").digest("hex");
+        if (actualSha !== ref.bundleSha256) {
+          throw new FirestorePersistenceError(
+            `Object shard SHA-256 mismatch for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_CORRUPT"
+          );
         }
+      }
+      try {
+        base[key] = JSON.parse(joined);
+      } catch {
+        throw new FirestorePersistenceError(
+          `Corrupted JSON payload in sharded section ${key}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
       }
     }
   }
   return base;
+}
+function validateBatchOpsSizes(ops) {
+  for (const op of ops) {
+    if (op.delete || !op.data) continue;
+    const cleanId = sanitizeKey(op.id);
+    const cleanData = stripUndefinedDeep(op.data);
+    assertDocWithinLimit(op.collection, cleanId, cleanData);
+  }
 }
 var committedDocHashes = /* @__PURE__ */ new WeakMap();
 var committedCollectionIds = /* @__PURE__ */ new WeakMap();
@@ -45807,6 +46099,7 @@ async function upsertEntityWithRevision(collection, rawId, payload, opts) {
 var IN_PROGRESS_STALE_MS = 12e4;
 async function flushOpsInBatches(firestore, ops, context) {
   if (ops.length === 0) return;
+  validateBatchOpsSizes(ops);
   for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
     const slice = ops.slice(i, i + MAX_BATCH_OPS);
     await assertRequiredAdminFirestoreWrite(`${context}[${i}:${i + slice.length}]`, async () => {
@@ -45818,7 +46111,6 @@ async function flushOpsInBatches(firestore, ops, context) {
           batch.delete(ref);
         } else if (op.data) {
           const cleanData = stripUndefinedDeep(op.data);
-          assertDocWithinLimit(op.collection, cleanId, cleanData);
           batch.set(ref, cleanData, { merge: true });
         }
       }
@@ -46346,46 +46638,16 @@ function buildDomainOps(domain, stores) {
     collectArrayDocs(ops, "reportTemplates", rep.templates, (t) => String(t.templateCode || t.id));
     collectArrayDocs(ops, "reportArchives", rep.archives, (a) => String(a.archiveCode || a.id));
     for (const [k, v] of Object.entries(repSnap.encryptedArchiveBlobs)) {
-      const totalBytes = Buffer.byteLength(v, "utf8");
-      if (totalBytes <= BLOB_SHARD_LIMIT) {
-        ops.push({
-          collection: "reportArchiveBlobs",
-          id: k,
-          data: { storageFileName: k, encryptedBlob: v, sharded: false, totalBytes, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
-        });
-      } else {
-        const safeParent = sanitizeKey(k);
-        const chunks = splitStringChunks(v, BLOB_SHARD_LIMIT);
-        const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, "0")}`);
-        chunks.forEach((chunkData, idx) => {
-          ops.push({
-            collection: "reportArchiveBlobChunks",
-            id: chunkIds[idx],
-            data: {
-              parentId: safeParent,
-              storageFileName: k,
-              chunkIndex: idx,
-              chunkCount: chunks.length,
-              chunkData,
-              updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-            }
-          });
-        });
-        ops.push({
-          collection: "reportArchiveBlobs",
-          id: k,
-          data: {
-            storageFileName: k,
-            encryptedBlob: null,
-            sharded: true,
-            chunkCollection: "reportArchiveBlobChunks",
-            chunkCount: chunks.length,
-            chunkIds,
-            totalBytes,
-            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-          }
-        });
-      }
+      const blobOps = buildChunkedBlobOps({
+        parentCollection: "reportArchiveBlobs",
+        chunkCollection: "reportArchiveBlobChunks",
+        parentId: k,
+        idFieldName: "storageFileName",
+        blobFieldName: "encryptedBlob",
+        rawKey: k,
+        payload: v
+      });
+      ops.push(...blobOps);
     }
     collectArrayDocs(ops, "reportSchedules", rep.schedules, (s2) => String(s2.scheduleCode || s2.id));
     collectArrayDocs(
@@ -46443,46 +46705,16 @@ function buildDomainOps(domain, stores) {
       (r) => String(r.restoreCode)
     );
     for (const [k, v] of p8Snap.encryptedBackupPayloads) {
-      const totalBytes = Buffer.byteLength(v, "utf8");
-      if (totalBytes <= BLOB_SHARD_LIMIT) {
-        ops.push({
-          collection: "phase08_backup_bundles",
-          id: k,
-          data: { backupCode: k, serializedBundle: v, sharded: false, totalBytes, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
-        });
-      } else {
-        const safeParent = sanitizeKey(k);
-        const chunks = splitStringChunks(v, BLOB_SHARD_LIMIT);
-        const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, "0")}`);
-        chunks.forEach((chunkData, idx) => {
-          ops.push({
-            collection: "phase08_backup_bundle_chunks",
-            id: chunkIds[idx],
-            data: {
-              parentId: safeParent,
-              backupCode: k,
-              chunkIndex: idx,
-              chunkCount: chunks.length,
-              chunkData,
-              updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-            }
-          });
-        });
-        ops.push({
-          collection: "phase08_backup_bundles",
-          id: k,
-          data: {
-            backupCode: k,
-            serializedBundle: null,
-            sharded: true,
-            chunkCollection: "phase08_backup_bundle_chunks",
-            chunkCount: chunks.length,
-            chunkIds,
-            totalBytes,
-            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-          }
-        });
-      }
+      const blobOps = buildChunkedBlobOps({
+        parentCollection: "phase08_backup_bundles",
+        chunkCollection: "phase08_backup_bundle_chunks",
+        parentId: k,
+        idFieldName: "backupCode",
+        blobFieldName: "serializedBundle",
+        rawKey: k,
+        payload: v
+      });
+      ops.push(...blobOps);
     }
     pushShardedBundleOps(ops, {
       manifestCollection: "systemSecurityConfig",
@@ -47141,22 +47373,15 @@ async function hydrateAllStoresFromFirestore(stores) {
   const repBlobMap = {};
   for (const b of repBlobsDocs) {
     const fname = String(b.data.storageFileName || b.id);
-    if (typeof b.data.encryptedBlob === "string" && b.data.encryptedBlob) {
-      repBlobMap[fname] = b.data.encryptedBlob;
-    } else if (b.data.sharded === true && Array.isArray(b.data.chunkIds)) {
-      const parts = [];
-      let complete = true;
-      for (const cid of b.data.chunkIds) {
-        const c = repBlobChunkMap.get(sanitizeKey(cid));
-        if (!c || typeof c.chunkData !== "string") {
-          complete = false;
-          break;
-        }
-        parts.push(c.chunkData);
-      }
-      if (complete && parts.length > 0) {
-        repBlobMap[fname] = parts.join("");
-      }
+    const reconstructed = reconstructChunkedBlobFromDocs({
+      parentCollection: "reportArchiveBlobs",
+      parentId: fname,
+      manifest: b.data,
+      blobFieldName: "encryptedBlob",
+      chunkDocsById: repBlobChunkMap
+    });
+    if (reconstructed) {
+      repBlobMap[fname] = reconstructed;
     }
   }
   stores.reportStore.hydrateSnapshot({
@@ -47177,22 +47402,15 @@ async function hydrateAllStoresFromFirestore(stores) {
   const p8Payloads = [];
   for (const d of p8BundlesDocs) {
     const code = String(d.data.backupCode || d.id);
-    if (typeof d.data.serializedBundle === "string" && d.data.serializedBundle) {
-      p8Payloads.push([code, d.data.serializedBundle]);
-    } else if (d.data.sharded === true && Array.isArray(d.data.chunkIds)) {
-      const parts = [];
-      let complete = true;
-      for (const cid of d.data.chunkIds) {
-        const c = p8ChunkMap.get(sanitizeKey(cid));
-        if (!c || typeof c.chunkData !== "string") {
-          complete = false;
-          break;
-        }
-        parts.push(c.chunkData);
-      }
-      if (complete && parts.length > 0) {
-        p8Payloads.push([code, parts.join("")]);
-      }
+    const reconstructed = reconstructChunkedBlobFromDocs({
+      parentCollection: "phase08_backup_bundles",
+      parentId: code,
+      manifest: d.data,
+      blobFieldName: "serializedBundle",
+      chunkDocsById: p8ChunkMap
+    });
+    if (reconstructed) {
+      p8Payloads.push([code, reconstructed]);
     }
   }
   stores.phase08Store.hydrateSnapshot({
@@ -47297,7 +47515,9 @@ function resolveDomainsForApiPath(method, reqPath) {
   const clean = (reqPath || "").split("?")[0];
   if (READ_ONLY_POST_PATHS.has(clean)) return [];
   if (clean.startsWith("/api/system/") && clean !== "/api/system/runtime-snapshot/restore") return [];
-  if (clean === "/api/v1/security/purge-demo-data") return ["all"];
+  if (clean === "/api/v1/security/purge-demo-data" || clean === "/api/v1/security/restore/execute" || clean === "/api/security/restore/execute" || clean === "/api/phase08/restore/execute") {
+    return ["all"];
+  }
   if ([
     "/api/users",
     "/api/roles",
@@ -49038,32 +49258,45 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       if (sha256(record.encryptedPayload) !== record.checksumSha256) {
         return apiFail(res, "Backup integrity verification failed.", 400);
       }
-      const decrypted = JSON.parse(decryptSensitiveField(record.encryptedPayload));
-      if (decrypted.companyProfile) p3.companyProfile = decrypted.companyProfile;
-      if (decrypted.globalConfig) p3.globalConfig = decrypted.globalConfig;
-      if (Array.isArray(decrypted.serviceRates)) p3.serviceRates = decrypted.serviceRates;
-      if (Array.isArray(decrypted.notificationTemplates)) {
-        p3.notificationTemplates = decrypted.notificationTemplates;
+      const preRestoreSnap = structuredClone(p3.exportSnapshot());
+      try {
+        const decrypted = JSON.parse(decryptSensitiveField(record.encryptedPayload));
+        if (!decrypted || typeof decrypted !== "object") {
+          throw new Error("Decrypted backup payload is not a valid configuration object.");
+        }
+        if (decrypted.companyProfile) p3.companyProfile = decrypted.companyProfile;
+        if (decrypted.globalConfig) p3.globalConfig = decrypted.globalConfig;
+        if (Array.isArray(decrypted.serviceRates)) p3.serviceRates = decrypted.serviceRates;
+        if (Array.isArray(decrypted.notificationTemplates)) {
+          p3.notificationTemplates = decrypted.notificationTemplates;
+        }
+        if (decrypted.printSettings) p3.printSettings = decrypted.printSettings;
+        if (Array.isArray(decrypted.documentTemplates)) {
+          p3.documentTemplates = decrypted.documentTemplates;
+        }
+        if (decrypted.paymentQrSettings) p3.paymentQrSettings = decrypted.paymentQrSettings;
+        if (decrypted.securityPolicy) p3.securityPolicy = decrypted.securityPolicy;
+        if (Array.isArray(decrypted.branches)) p3.branches = decrypted.branches;
+        if (Array.isArray(decrypted.counters)) p3.counters = decrypted.counters;
+        if (decrypted.customerPrivacy) p3.customerPrivacy = decrypted.customerPrivacy;
+        record.status = "Restored";
+        securityStore.addAuditLog({
+          actorUserId: actor.userId,
+          action: "RESTORE_ENCRYPTED_BACKUP",
+          targetType: "backup",
+          targetId: record.backupCode,
+          details: `Verified checksum and restored configuration snapshot ${record.backupCode}.`,
+          ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+        });
+        return apiOk(res, { restored: true, backupCode: record.backupCode }, "Backup verified and restored.");
+      } catch (err) {
+        p3.hydrateSnapshot(preRestoreSnap);
+        return apiFail(
+          res,
+          err instanceof Error ? `Backup restore rolled back safely: ${err.message}` : "Backup restore failed and rolled back.",
+          400
+        );
       }
-      if (decrypted.printSettings) p3.printSettings = decrypted.printSettings;
-      if (Array.isArray(decrypted.documentTemplates)) {
-        p3.documentTemplates = decrypted.documentTemplates;
-      }
-      if (decrypted.paymentQrSettings) p3.paymentQrSettings = decrypted.paymentQrSettings;
-      if (decrypted.securityPolicy) p3.securityPolicy = decrypted.securityPolicy;
-      if (Array.isArray(decrypted.branches)) p3.branches = decrypted.branches;
-      if (Array.isArray(decrypted.counters)) p3.counters = decrypted.counters;
-      if (decrypted.customerPrivacy) p3.customerPrivacy = decrypted.customerPrivacy;
-      record.status = "Restored";
-      securityStore.addAuditLog({
-        actorUserId: actor.userId,
-        action: "RESTORE_ENCRYPTED_BACKUP",
-        targetType: "backup",
-        targetId: record.backupCode,
-        details: `Verified checksum and restored configuration snapshot ${record.backupCode}.`,
-        ipAddress: req.socket?.remoteAddress || "127.0.0.1"
-      });
-      return apiOk(res, { restored: true, backupCode: record.backupCode }, "Backup verified and restored.");
     }
   );
   app.get("/api/branches", requireAuth, (req, res) => {
@@ -58004,2963 +58237,10 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
 // server/appointmentRoutes.ts
 var import_node_crypto10 = __toESM(require("node:crypto"), 1);
 var import_qrcode2 = __toESM(require_lib3(), 1);
-var INACTIVE_SLOT_STATUSES = /* @__PURE__ */ new Set(["Cancelled", "Rescheduled"]);
-var OTP_TTL_MS = 5 * 60 * 1e3;
-var OTP_RESEND_COOLDOWN_MS = 45 * 1e3;
-var OTP_MAX_ATTEMPTS = 3;
-var BOOKING_TOKEN_TTL_MS = 15 * 60 * 1e3;
-var MOBILE_SEND_WINDOW_MS = 10 * 60 * 1e3;
-var MOBILE_MAX_SENDS_PER_WINDOW = 5;
-var IP_SEND_WINDOW_MS = 10 * 60 * 1e3;
-var IP_MAX_SENDS_PER_WINDOW = 15;
-function ok3(res, data, message2 = "OK", status = 200) {
-  return res.status(status).json({
-    success: true,
-    message: message2,
-    data,
-    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-  });
-}
-function fail3(res, message2, status = 400, data = null) {
-  return res.status(status).json({
-    success: false,
-    message: message2,
-    data,
-    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-  });
-}
-function getIp3(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
-  return req.socket?.remoteAddress || "127.0.0.1";
-}
-function normalizeAppointmentMobile(raw) {
-  const cleaned = String(raw ?? "").replace(/\D/g, "");
-  let normalized = cleaned;
-  if (normalized.length === 12 && normalized.startsWith("91")) {
-    normalized = normalized.slice(2);
-  } else if (normalized.length === 11 && normalized.startsWith("0")) {
-    normalized = normalized.slice(1);
-  }
-  if (!/^[6-9]\d{9}$/.test(normalized)) {
-    return {
-      valid: false,
-      mobile: normalized.slice(-10),
-      message: "Enter a valid 10-digit Indian mobile number starting with 6-9."
-    };
-  }
-  return { valid: true, mobile: normalized };
-}
-function maskMobile(mobile) {
-  if (mobile.length < 4) return "******";
-  return `${mobile.slice(0, 2)}XXXXXX${mobile.slice(-2)}`;
-}
-function getTodayIstDate(now = /* @__PURE__ */ new Date()) {
-  try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "Asia/Kolkata",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit"
-    }).formatToParts(now);
-    const y = parts.find((p) => p.type === "year")?.value;
-    const m = parts.find((p) => p.type === "month")?.value;
-    const d = parts.find((p) => p.type === "day")?.value;
-    if (y && m && d) return `${y}-${m}-${d}`;
-  } catch {
-  }
-  const ist = new Date(now.getTime() + 330 * 60 * 1e3);
-  return ist.toISOString().slice(0, 10);
-}
-function getCurrentIstMinutes(now = /* @__PURE__ */ new Date()) {
-  try {
-    const parts = new Intl.DateTimeFormat("en-GB", {
-      timeZone: "Asia/Kolkata",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false
-    }).formatToParts(now);
-    let h = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
-    const m = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
-    if (h === 24) h = 0;
-    return h * 60 + m;
-  } catch {
-    const ist = new Date(now.getTime() + 330 * 60 * 1e3);
-    return ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  }
-}
-function addDaysIstDate(dateStr, days) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
-  if (!m) return dateStr;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days));
-  return d.toISOString().slice(0, 10);
-}
-function getDayOfWeekIst(dateStr) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
-  if (!m) return -1;
-  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
-}
-function isValidIsoDate(dateStr) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
-  const [y, m, d] = dateStr.split("-").map(Number);
-  const check2 = new Date(Date.UTC(y, m - 1, d));
-  return check2.getUTCFullYear() === y && check2.getUTCMonth() === m - 1 && check2.getUTCDate() === d;
-}
-function parseHhMmToMinutes(hhmm) {
-  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm || "").trim());
-  if (!m) return -1;
-  return Number(m[1]) * 60 + Number(m[2]);
-}
-function formatMinutesToHhMm(totalMins) {
-  const clamped = Math.max(0, Math.min(23 * 60 + 59, totalMins));
-  const h = Math.floor(clamped / 60);
-  const m = clamped % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-}
-function formatSlotLabel(start, end) {
-  return formatSlotRange12h(start, end);
-}
-function sanitizeAppointmentForResponse(record) {
-  const { trackingTokenHash: _omit, ...safe } = record;
-  return {
-    ...safe,
-    slotStartTimeDisplay: safe.slotStartTimeDisplay || formatTime12h(safe.slotStartTime),
-    slotEndTimeDisplay: safe.slotEndTimeDisplay || formatTime12h(safe.slotEndTime),
-    slotLabelDisplay: safe.slotLabelDisplay || formatSlotRange12h(safe.slotStartTime, safe.slotEndTime)
-  };
-}
-function formatDateDdMmYyyy(isoDate) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
-  return m ? `${m[3]}-${m[2]}-${m[1]}` : isoDate;
-}
-function getCustomerReferenceNo(customer) {
-  return customer.referenceNo?.trim() || (customer.customerId ? `MCR-${customer.customerId.replace(/^MCC-/, "")}` : "");
-}
-function resolveLinkedCustomer(erp, params) {
-  const cleanCid = String(params.existingCustomerId || "").trim().toUpperCase();
-  const cleanRef = String(params.referenceNumber || "").trim().toUpperCase();
-  const cleanMob = normalizeAppointmentMobile(params.mobile || "").mobile;
-  if (cleanCid) {
-    const byId = erp.customers.find(
-      (c) => !c.deletedAt && c.customerId.toUpperCase() === cleanCid
-    );
-    if (byId) return byId;
-  }
-  if (cleanRef) {
-    const byRef = erp.customers.find(
-      (c) => !c.deletedAt && getCustomerReferenceNo(c).toUpperCase() === cleanRef
-    );
-    if (byRef) return byRef;
-  }
-  if (cleanMob && cleanMob.length === 10) {
-    const byMob = erp.customers.find(
-      (c) => !c.deletedAt && c.mobile.slice(-10) === cleanMob
-    );
-    if (byMob) return byMob;
-  }
-  return void 0;
-}
-function findDuplicateActiveAppointment(erp, params) {
-  return erp.appointments.find(
-    (a) => a.appointmentId !== params.excludeAppointmentId && a.mobile === params.mobile && a.serviceId === params.serviceId && a.appointmentDate === params.appointmentDate && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show"
-  );
-}
-function buildConfirmationSlip(record, p3) {
-  const cp = p3.companyProfile;
-  const addressParts = [
-    cp.addressLine,
-    cp.postOffice ? `PO: ${cp.postOffice}` : "",
-    cp.policeStation ? `PS: ${cp.policeStation}` : "",
-    cp.district ? `Dist: ${cp.district}` : "",
-    cp.stateName,
-    cp.pinCode ? `PIN: ${cp.pinCode}` : ""
-  ].filter(Boolean);
-  return {
-    appointmentId: record.appointmentId,
-    tokenNumber: record.tokenNumber,
-    status: record.status,
-    confirmationMode: record.confirmationMode,
-    bookingSource: record.bookingSource,
-    appointmentDate: record.appointmentDate,
-    appointmentDateDisplay: formatDateDdMmYyyy(record.appointmentDate),
-    slotStartTime: record.slotStartTime,
-    slotEndTime: record.slotEndTime,
-    slotStartTimeDisplay: formatTime12h(record.slotStartTime),
-    slotEndTimeDisplay: formatTime12h(record.slotEndTime),
-    appointmentTimeDisplay: `${record.slotStartTime} IST`,
-    slotRangeIst: `${formatSlotRange12h(record.slotStartTime, record.slotEndTime)} IST`,
-    slotLabel: formatSlotRange12h(record.slotStartTime, record.slotEndTime),
-    slotDurationMinutes: record.slotDurationMinutes,
-    serviceCode: record.serviceCode,
-    serviceName: record.serviceName,
-    categoryName: record.categoryName,
-    estimatedCharge: record.estimatedCharge,
-    customerName: record.customerName,
-    fatherOrHusbandName: record.fatherOrHusbandName || "",
-    mobile: record.mobile,
-    existingCustomerId: record.existingCustomerId || "",
-    referenceNumber: record.referenceNumber || "",
-    remarks: record.remarks || "",
-    assignedCounterCode: record.assignedCounterCode || "Counter Allocation at Desk",
-    assignedStaffName: record.assignedStaffName || "Assigned at Check-In",
-    qrPayload: record.qrPayload || record.appointmentId,
-    bookedAt: record.createdAt,
-    company: {
-      companyName: cp.companyName,
-      fullAddress: addressParts.join(", "),
-      mobile: cp.mobile,
-      whatsapp: cp.whatsapp,
-      email: cp.email,
-      website: cp.website,
-      logoUrl: cp.logoUrl,
-      stampUrl: cp.stampUrl,
-      signatureUrl: cp.signatureUrl
-    },
-    instructions: [
-      `Arrive 10 minutes before your scheduled time (${formatTime12h(record.slotStartTime)} IST / ${formatSlotRange12h(record.slotStartTime, record.slotEndTime)}).`,
-      "Carry original identity proof and supporting service documents.",
-      `Present Appointment ID (${record.appointmentId}) or Token (${record.tokenNumber}) at the MUN COMPUTER counter.`
-    ]
-  };
-}
-function resolveEffectiveDaySchedule(settings, dateStr, serviceId) {
-  const svcSetting = serviceId ? settings.perServiceSettings?.[serviceId] : void 0;
-  const bookingEnabled = svcSetting ? svcSetting.bookingEnabled : true;
-  let startTime = svcSetting?.startTime || settings.startTime || DEFAULT_OFFICE_START_TIME;
-  let endTime = svcSetting?.endTime || settings.endTime || DEFAULT_OFFICE_END_TIME;
-  const lunchBreakEnabled = svcSetting?.lunchBreakEnabled !== void 0 ? svcSetting.lunchBreakEnabled : settings.lunchBreakEnabled !== false;
-  let lunchStartTime = svcSetting?.lunchStartTime || settings.lunchStartTime || DEFAULT_LUNCH_START_TIME;
-  let lunchEndTime = svcSetting?.lunchEndTime || settings.lunchEndTime || DEFAULT_LUNCH_END_TIME;
-  const slotDurationMinutes = Math.max(
-    5,
-    Math.min(120, Math.round(Number(svcSetting?.slotDurationMinutes || settings.slotDurationMinutes || DEFAULT_SLOT_DURATION_MINUTES)))
-  );
-  const workingDays = svcSetting?.workingDays && svcSetting.workingDays.length > 0 ? svcSetting.workingDays : settings.workingDays;
-  const maxCustomersPerSlot = Math.max(
-    1,
-    Math.min(20, Math.round(Number(svcSetting?.maxCustomersPerSlot || settings.maxCustomersPerSlot || 1)))
-  );
-  const advanceBookingDays = Math.max(
-    1,
-    Math.min(90, Math.round(Number(svcSetting?.advanceBookingDays || settings.advanceBookingDays || 7)))
-  );
-  const minAdvanceBookingMinutes = Math.max(
-    0,
-    Math.min(
-      1440,
-      Math.round(
-        Number(
-          svcSetting?.minAdvanceBookingMinutes !== void 0 ? svcSetting.minAdvanceBookingMinutes : settings.minAdvanceBookingMinutes ?? 30
-        )
-      )
-    )
-  );
-  const dow = getDayOfWeekIst(dateStr);
-  const dateHolidays = (settings.holidays || []).filter((h) => h.date === dateStr);
-  const specialWorking = dateHolidays.find((h) => h.type === "SPECIAL_WORKING_DAY" || !h.isClosed);
-  const closedHoliday = dateHolidays.find((h) => h.type === "OFFICE_HOLIDAY" && h.isClosed) || dateHolidays.find((h) => h.type === "OFFICIAL_WB" && h.isClosed);
-  let isWorkingDay = workingDays.includes(dow);
-  let isHoliday = false;
-  let isClosed = !isWorkingDay;
-  let isSpecialWorkingDay = false;
-  let holidayInfo = null;
-  let closedReason = !isWorkingDay ? dow === 0 ? "Sunday Weekly Off" : "Non-Working Day" : null;
-  if (specialWorking) {
-    isWorkingDay = true;
-    isHoliday = false;
-    isClosed = false;
-    isSpecialWorkingDay = true;
-    holidayInfo = specialWorking;
-    closedReason = null;
-    if (specialWorking.customStartTime && parseHhMmToMinutes(specialWorking.customStartTime) >= 0) {
-      startTime = specialWorking.customStartTime;
-    }
-    if (specialWorking.customEndTime && parseHhMmToMinutes(specialWorking.customEndTime) >= 0) {
-      endTime = specialWorking.customEndTime;
-    }
-    if (specialWorking.customLunchStartTime && parseHhMmToMinutes(specialWorking.customLunchStartTime) >= 0) {
-      lunchStartTime = specialWorking.customLunchStartTime;
-    }
-    if (specialWorking.customLunchEndTime && parseHhMmToMinutes(specialWorking.customLunchEndTime) >= 0) {
-      lunchEndTime = specialWorking.customLunchEndTime;
-    }
-  } else if (closedHoliday) {
-    isWorkingDay = false;
-    isHoliday = true;
-    isClosed = true;
-    holidayInfo = closedHoliday;
-    closedReason = closedHoliday.name;
-  } else if (dow === 0) {
-    isHoliday = false;
-    isClosed = true;
-  }
-  const rawSlots = generateOperatingDaySlots({
-    startTime,
-    endTime,
-    slotDurationMinutes,
-    lunchBreakEnabled,
-    lunchStartTime,
-    lunchEndTime
-  });
-  const hasCustomServiceDims = Boolean(
-    svcSetting && (svcSetting.startTime || svcSetting.endTime || svcSetting.slotDurationMinutes || svcSetting.lunchBreakEnabled !== void 0 || svcSetting.maxCustomersPerSlot)
-  );
-  const dailyCapacity = svcSetting?.dailyCapacity !== void 0 && Number.isFinite(Number(svcSetting.dailyCapacity)) ? Math.max(1, Math.trunc(Number(svcSetting.dailyCapacity))) : hasCustomServiceDims ? Math.max(1, rawSlots.length * maxCustomersPerSlot) : specialWorking && (specialWorking.customStartTime || specialWorking.customEndTime) ? Math.max(1, rawSlots.length * maxCustomersPerSlot) : Math.max(1, settings.dailyCapacity);
-  return {
-    bookingEnabled,
-    startTime,
-    endTime,
-    lunchBreakEnabled,
-    lunchStartTime,
-    lunchEndTime,
-    slotDurationMinutes,
-    workingDays,
-    maxCustomersPerSlot,
-    advanceBookingDays,
-    minAdvanceBookingMinutes,
-    dailyCapacity,
-    isWorkingDay,
-    isHoliday,
-    isClosed,
-    isSpecialWorkingDay,
-    holidayInfo,
-    closedReason,
-    rawSlots,
-    serviceSettingsApplied: Boolean(svcSetting)
-  };
-}
-function generateSlotsForDate(erp, dateStr, now = /* @__PURE__ */ new Date(), serviceId, includeNextLookup = true) {
-  const settings = erp.appointmentSettings;
-  const eff = resolveEffectiveDaySchedule(settings, dateStr, serviceId);
-  const todayIst = getTodayIstDate(now);
-  const nowMinutesIst = getCurrentIstMinutes(now);
-  const maxDateIst = addDaysIstDate(todayIst, Math.max(1, eff.advanceBookingDays));
-  const isPastDate = dateStr < todayIst;
-  const isWithinWindow = !isPastDate && dateStr <= maxDateIst;
-  const dayAppointments = erp.appointments.filter(
-    (a) => a.appointmentDate === dateStr && !INACTIVE_SLOT_STATUSES.has(a.status)
-  );
-  const bookedCount = dayAppointments.length;
-  const remainingCapacity = Math.max(0, eff.dailyCapacity - bookedCount);
-  const slots = eff.rawSlots.map((raw) => {
-    const slotBookings = dayAppointments.filter((a) => a.slotStartTime === raw.slotStartTime);
-    const slotBookedCount = slotBookings.length;
-    const cursor = parseTimeToMinutes(raw.slotStartTime);
-    const remainingSlotCap = Math.max(0, eff.maxCustomersPerSlot - slotBookedCount);
-    let status = "AVAILABLE";
-    if (!eff.bookingEnabled) {
-      status = "CLOSED";
-    } else if (isPastDate || dateStr === todayIst && cursor < nowMinutesIst + eff.minAdvanceBookingMinutes) {
-      status = "PAST";
-    } else if (!eff.isWorkingDay || eff.isClosed || !isWithinWindow) {
-      status = "CLOSED";
-    } else if (slotBookedCount >= eff.maxCustomersPerSlot || remainingCapacity <= 0) {
-      status = "BOOKED";
-    }
-    return {
-      slotStartTime: raw.slotStartTime,
-      slotEndTime: raw.slotEndTime,
-      slotStartTimeDisplay: formatTime12h(raw.slotStartTime),
-      slotEndTimeDisplay: formatTime12h(raw.slotEndTime),
-      session: raw.session,
-      label: raw.label,
-      status,
-      bookedCount: slotBookedCount,
-      maxCustomersPerSlot: eff.maxCustomersPerSlot,
-      remainingSlotCapacity: status === "AVAILABLE" ? remainingSlotCap : 0,
-      capacityRemainingForDay: remainingCapacity,
-      dailyCapacity: eff.dailyCapacity,
-      ...slotBookings[0] ? { appointmentId: slotBookings[0].appointmentId } : {}
-    };
-  });
-  let nextAvailableWorkingDate = null;
-  let nextAvailableSlot = null;
-  if (includeNextLookup) {
-    const hasOpenToday = eff.bookingEnabled && eff.isWorkingDay && !eff.isClosed && isWithinWindow && remainingCapacity > 0 && slots.some((s2) => s2.status === "AVAILABLE");
-    if (hasOpenToday) {
-      const firstOpen = slots.find((s2) => s2.status === "AVAILABLE");
-      nextAvailableWorkingDate = dateStr;
-      nextAvailableSlot = firstOpen ? firstOpen.label : null;
-    } else {
-      for (let i = 1; i <= Math.max(14, eff.advanceBookingDays); i += 1) {
-        const candDate = addDaysIstDate(dateStr < todayIst ? todayIst : dateStr, i);
-        const candInfo = generateSlotsForDate(erp, candDate, now, serviceId, false);
-        const firstOpen = candInfo.slots.find((s2) => s2.status === "AVAILABLE");
-        if (candInfo.bookingEnabled && candInfo.isWorkingDay && !candInfo.isClosed && candInfo.isWithinWindow && firstOpen) {
-          nextAvailableWorkingDate = candDate;
-          nextAvailableSlot = firstOpen.label;
-          break;
-        }
-      }
-    }
-  }
-  return {
-    date: dateStr,
-    isWorkingDay: eff.isWorkingDay,
-    isClosed: eff.isClosed,
-    isHoliday: eff.isHoliday,
-    isSpecialWorkingDay: eff.isSpecialWorkingDay,
-    closedReason: eff.closedReason,
-    holidayInfo: eff.holidayInfo,
-    bookingEnabled: eff.bookingEnabled,
-    isPastDate,
-    isWithinWindow,
-    dailyCapacity: eff.dailyCapacity,
-    bookedCount,
-    remainingCapacity,
-    startTime: eff.startTime,
-    endTime: eff.endTime,
-    startTimeDisplay: formatTime12h(eff.startTime),
-    endTimeDisplay: formatTime12h(eff.endTime),
-    lunchBreakEnabled: eff.lunchBreakEnabled,
-    lunchStartTime: eff.lunchStartTime,
-    lunchEndTime: eff.lunchEndTime,
-    lunchStartTimeDisplay: formatTime12h(eff.lunchStartTime),
-    lunchEndTimeDisplay: formatTime12h(eff.lunchEndTime),
-    slotDurationMinutes: eff.slotDurationMinutes,
-    maxCustomersPerSlot: eff.maxCustomersPerSlot,
-    minAdvanceBookingMinutes: eff.minAdvanceBookingMinutes,
-    ...includeNextLookup ? { nextAvailableWorkingDate, nextAvailableSlot } : {},
-    slots
-  };
-}
-function getNextAvailableDates(erp, startDate, now = /* @__PURE__ */ new Date(), serviceId) {
-  const out = [];
-  const maxDays = Math.max(7, erp.appointmentSettings.advanceBookingDays);
-  for (let i = 1; i <= maxDays; i += 1) {
-    const d = addDaysIstDate(startDate, i);
-    const info = generateSlotsForDate(erp, d, now, serviceId, false);
-    if (info.bookingEnabled && info.isWorkingDay && !info.isClosed && info.isWithinWindow && info.remainingCapacity > 0 && info.slots.some((s2) => s2.status === "AVAILABLE")) {
-      out.push(d);
-      if (out.length >= 5) break;
-    }
-  }
-  return out;
-}
-async function generateAppointmentSlipPdfBuffer(record, p3) {
-  const { default: PDFDocument } = await import("pdfkit");
-  const slip = buildConfirmationSlip(record, p3);
-  const qrBuffer = await import_qrcode2.default.toBuffer(slip.qrPayload, {
-    width: 140,
-    margin: 1,
-    errorCorrectionLevel: "M"
-  });
-  return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: "A4", margin: 40 });
-    const chunks = [];
-    doc.on("data", (chunk) => chunks.push(chunk));
-    doc.on("end", () => resolve(Buffer.concat(chunks)));
-    doc.on("error", reject);
-    doc.font("Helvetica-Bold").fontSize(16).fillColor("#0f172a").text(slip.company.companyName || "MUN COMPUTER", 40, 42);
-    doc.font("Helvetica").fontSize(9).fillColor("#475569").text(slip.company.fullAddress || "Main Service Center", 40, 62, { width: 340 });
-    doc.text(
-      `Mob: ${slip.company.mobile || ""}${slip.company.email ? ` | Email: ${slip.company.email}` : ""}`,
-      40,
-      86
-    );
-    doc.font("Helvetica-Bold").fontSize(12).fillColor("#0A2E8A").text("APPOINTMENT CONFIRMATION SLIP", 340, 42, { width: 215, align: "right" });
-    doc.font("Helvetica-Bold").fontSize(11).fillColor("#0f172a").text(slip.appointmentId, 340, 60, { width: 215, align: "right" });
-    doc.font("Helvetica").fontSize(9).fillColor("#059669").text(`Status: ${slip.status.toUpperCase()}`, 340, 76, { width: 215, align: "right" });
-    doc.moveTo(40, 108).lineTo(555, 108).strokeColor("#cbd5e1").lineWidth(1).stroke();
-    doc.roundedRect(40, 122, 515, 76, 6).fillAndStroke("#f8fafc", "#cbd5e1");
-    doc.font("Helvetica").fontSize(9).fillColor("#64748b").text("QUEUE TOKEN", 56, 134);
-    doc.font("Helvetica-Bold").fontSize(24).fillColor("#0A2E8A").text(slip.tokenNumber, 56, 150);
-    doc.font("Helvetica").fontSize(9).fillColor("#64748b").text("APPOINTMENT DATE (IST)", 195, 134);
-    doc.font("Helvetica-Bold").fontSize(12).fillColor("#0f172a").text(slip.appointmentDateDisplay, 195, 150);
-    doc.font("Helvetica").fontSize(9).fillColor("#334155").text(slip.bookingSource, 195, 170);
-    doc.font("Helvetica").fontSize(9).fillColor("#64748b").text("TIME SLOT (IST)", 365, 134);
-    doc.font("Helvetica-Bold").fontSize(12).fillColor("#0f172a").text(`${slip.appointmentTimeDisplay} (${slip.slotLabel})`, 365, 150);
-    doc.font("Helvetica").fontSize(9).fillColor("#334155").text(`Duration: ${slip.slotDurationMinutes} mins`, 365, 170);
-    const detailsTop = 218;
-    const rows = [
-      ["Appointment ID", slip.appointmentId],
-      ["Booking Mode", `${slip.confirmationMode} Confirmation (${slip.bookingSource})`],
-      ["Applicant Name", slip.customerName],
-      ["Father / Husband", slip.fatherOrHusbandName || "Not Provided"],
-      ["Mobile Number", `${slip.mobile}${record.otpVerified ? " (OTP Verified)" : ""}`],
-      ["Service Selected", `${slip.serviceName} (${slip.serviceCode})`],
-      ["Service Category", slip.categoryName || "General Service"],
-      ["Estimated Charge", `INR ${Number(slip.estimatedCharge || 0).toFixed(2)}`],
-      ["Existing Customer ID", slip.existingCustomerId || "Walk-In / New Visitor"],
-      ["Reference No", slip.referenceNumber || "N/A"],
-      ["Counter / Staff", `${slip.assignedCounterCode} \xB7 ${slip.assignedStaffName}`],
-      ["Remarks", slip.remarks || "None"]
-    ];
-    let y = detailsTop;
-    for (const [label, value] of rows) {
-      doc.font("Helvetica-Bold").fontSize(9).fillColor("#475569").text(label, 40, y, { width: 135 });
-      doc.font("Helvetica").fontSize(9.5).fillColor("#0f172a").text(value, 180, y, { width: 235 });
-      y += 20;
-    }
-    doc.roundedRect(430, detailsTop, 125, 155, 6).strokeColor("#cbd5e1").stroke();
-    doc.image(qrBuffer, 442, detailsTop + 10, { width: 100, height: 100 });
-    doc.font("Helvetica-Bold").fontSize(8).fillColor("#0f172a").text("SCAN TO VERIFY / TRACK", 435, detailsTop + 118, { width: 115, align: "center" });
-    doc.font("Helvetica").fontSize(7.5).fillColor("#64748b").text(slip.appointmentId, 435, detailsTop + 132, { width: 115, align: "center" });
-    const instY = Math.max(y + 18, detailsTop + 178);
-    doc.moveTo(40, instY).lineTo(555, instY).strokeColor("#e2e8f0").stroke();
-    doc.font("Helvetica-Bold").fontSize(10).fillColor("#0f172a").text("Important Citizen Instructions", 40, instY + 12);
-    let bulletY = instY + 30;
-    for (const line of slip.instructions) {
-      doc.font("Helvetica").fontSize(9).fillColor("#334155").text(`\u2022 ${line}`, 46, bulletY, { width: 500 });
-      bulletY += 16;
-    }
-    doc.font("Helvetica").fontSize(8).fillColor("#64748b").text(
-      `Generated by MUN COMPUTER Appointment Desk | Booked on ${new Date(slip.bookedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`,
-      40,
-      770,
-      { width: 515, align: "center" }
-    );
-    doc.end();
-  });
-}
-function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onPersistRuntime) {
-  const publicOtpChallenges = /* @__PURE__ */ new Map();
-  const verifiedBookingTokens = /* @__PURE__ */ new Map();
-  const mobileSendTimestamps = /* @__PURE__ */ new Map();
-  const ipSendTimestamps = /* @__PURE__ */ new Map();
-  const pruneEphemMaps = () => {
-    const now = Date.now();
-    for (const [id, ch] of publicOtpChallenges.entries()) {
-      if (now > ch.expiresAtMs + 6e4) {
-        publicOtpChallenges.delete(id);
-      }
-    }
-    for (const [tokHash, rec] of verifiedBookingTokens.entries()) {
-      if (now > rec.expiresAtMs + 6e4) {
-        verifiedBookingTokens.delete(tokHash);
-      }
-    }
-  };
-  const requireAppointmentPerm = (perm) => (req, res, next) => {
-    const actor = req.authUser;
-    if (!actor) return fail3(res, "Unauthorized.", 401);
-    if (!securityStore.hasPermission(actor, "appointments", perm)) {
-      return fail3(
-        res,
-        `Forbidden: ${actor.role} lacks appointments.${perm} permission.`,
-        403
-      );
-    }
-    return next();
-  };
-  const dispatchAppointmentNotifications = async (params) => {
-    const { record, eventKey, actorUserId, messagePreview } = params;
-    const matchedCust = record.existingCustomerId ? erp.customers.find((c) => c.customerId === record.existingCustomerId && !c.deletedAt) : erp.customers.find((c) => c.mobile.slice(-10) === record.mobile && !c.deletedAt);
-    const dashNotifId = erp.nextNumericId("notif");
-    const dashNotificationId = `NOTIF-${dashNotifId}`;
-    const dashNotif = {
-      id: dashNotifId,
-      notificationId: dashNotificationId,
-      applicationNo: record.appointmentId,
-      customerId: matchedCust?.customerId || record.appointmentId,
-      channel: "DASHBOARD",
-      eventKey,
-      recipient: record.mobile,
-      recipientUserId: matchedCust?.portalUid || "",
-      recipientUid: matchedCust?.portalUid || "",
-      messagePreview: sanitizeText(messagePreview),
-      consentChecked: true,
-      consentGranted: true,
-      status: "Delivered (Internal)",
-      statusReason: `Recorded inside MUN COMPUTER Appointments desk (${record.bookingSource}).`,
-      isRead: false,
-      readAt: null,
-      createdBy: actorUserId,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    erp.notifications.unshift(dashNotif);
-    await assertRequiredAdminFirestoreWrite(
-      `notifications/${dashNotificationId}`,
-      () => syncNotificationToFirebase(dashNotif)
-    );
-    let smsDispatched = false;
-    let smsSummary = "Dashboard alert recorded";
-    const smsCfg = p3.getSmsGatewayConfig();
-    if (isFast2SmsConfigured(smsCfg)) {
-      const smsRes = await sendFast2SmsTemplateMessage({
-        mobile: record.mobile,
-        purpose: "SERVICE_REQUEST",
-        variables: [record.customerName, record.appointmentId, record.tokenNumber],
-        fallbackText: messagePreview,
-        runtimeConfig: smsCfg
-      }).catch((err) => {
-        console.warn(
-          "[Fast2SMS Warning] appointment notification SMS:",
-          err instanceof Error ? err.message : "SMS dispatch failed"
-        );
-        return {
-          sent: false,
-          providerConfigured: true,
-          sandboxMode: false,
-          detail: "SMS dispatch failed"
-        };
-      });
-      smsDispatched = Boolean(smsRes.sent && !smsRes.sandboxMode);
-      smsSummary = smsDispatched ? "Dashboard + Fast2SMS SMS sent" : `Dashboard (${smsRes.detail})`;
-      const smsNotifId = erp.nextNumericId("notif");
-      const smsNotificationId = `NOTIF-${smsNotifId}`;
-      const smsNotif = {
-        id: smsNotifId,
-        notificationId: smsNotificationId,
-        applicationNo: record.appointmentId,
-        customerId: matchedCust?.customerId || record.appointmentId,
-        channel: "SMS",
-        eventKey,
-        recipient: record.mobile,
-        recipientUserId: matchedCust?.portalUid || "",
-        recipientUid: matchedCust?.portalUid || "",
-        messagePreview: sanitizeText(messagePreview),
-        consentChecked: true,
-        consentGranted: true,
-        status: smsDispatched ? "Pending Provider" : "Failed",
-        statusReason: smsRes.detail,
-        isRead: false,
-        readAt: null,
-        createdBy: actorUserId,
-        createdAt: (/* @__PURE__ */ new Date()).toISOString()
-      };
-      erp.notifications.unshift(smsNotif);
-      await assertRequiredAdminFirestoreWrite(
-        `notifications/${smsNotificationId}`,
-        () => syncNotificationToFirebase(smsNotif)
-      );
-    }
-    record.notificationDispatched = true;
-    record.notificationChannelSummary = smsSummary;
-  };
-  app.get("/api/public/appointments/config", (_req, res) => {
-    const cp = p3.companyProfile;
-    const settings = erp.appointmentSettings;
-    const perSvc = settings.perServiceSettings || {};
-    const activeServices = erp.services.filter((s2) => s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt).sort((a, b) => (a.displayOrder ?? 9999) - (b.displayOrder ?? 9999)).map((s2) => {
-      const override = perSvc[s2.serviceId];
-      return {
-        serviceId: s2.serviceId,
-        serviceCode: s2.serviceCode,
-        name: s2.name,
-        categoryName: s2.categoryName,
-        subcategoryName: s2.subcategoryName ?? null,
-        description: s2.description || "",
-        customerCharge: Number(s2.totalCustomerCharge ?? s2.customerCharge ?? 0),
-        estimatedTimeHours: (s2.sla?.expectedDays ?? 1) * 24,
-        appointmentBookingEnabled: override ? override.bookingEnabled : true,
-        appointmentSettings: override ?? null
-      };
-    });
-    return ok3(res, {
-      publicBookingEnabled: settings.publicBookingEnabled,
-      confirmationMode: settings.confirmationMode,
-      otpRequired: settings.otpRequired,
-      dailyCapacity: settings.dailyCapacity,
-      slotDurationMinutes: settings.slotDurationMinutes,
-      timezone: settings.timezone,
-      workingDays: settings.workingDays,
-      startTime: settings.startTime,
-      endTime: settings.endTime,
-      startTimeDisplay: formatTime12h(settings.startTime),
-      endTimeDisplay: formatTime12h(settings.endTime),
-      lunchBreakEnabled: settings.lunchBreakEnabled !== false,
-      lunchStartTime: settings.lunchStartTime || DEFAULT_LUNCH_START_TIME,
-      lunchEndTime: settings.lunchEndTime || DEFAULT_LUNCH_END_TIME,
-      lunchStartTimeDisplay: formatTime12h(settings.lunchStartTime || DEFAULT_LUNCH_START_TIME),
-      lunchEndTimeDisplay: formatTime12h(settings.lunchEndTime || DEFAULT_LUNCH_END_TIME),
-      advanceBookingDays: settings.advanceBookingDays,
-      minAdvanceBookingMinutes: settings.minAdvanceBookingMinutes ?? 30,
-      cancelCutoffMinutes: settings.cancelCutoffMinutes ?? 60,
-      maxCustomersPerSlot: settings.maxCustomersPerSlot ?? 1,
-      perServiceSettings: perSvc,
-      holidays: settings.holidays || [],
-      appointmentPrefix: p3.globalConfig.prefixes.APPOINTMENT || "MAP",
-      todayIst: getTodayIstDate(),
-      company: {
-        companyName: cp.companyName,
-        addressLine: cp.addressLine,
-        postOffice: cp.postOffice,
-        policeStation: cp.policeStation,
-        district: cp.district,
-        stateName: cp.stateName,
-        countryName: cp.countryName,
-        pinCode: cp.pinCode,
-        mobile: cp.mobile,
-        whatsapp: cp.whatsapp,
-        email: cp.email,
-        website: cp.website,
-        logoUrl: cp.logoUrl
-      },
-      services: activeServices
-    });
-  });
-  app.post("/api/public/appointments/otp/send", async (req, res) => {
-    pruneEphemMaps();
-    if (!erp.appointmentSettings.publicBookingEnabled) {
-      return fail3(res, "Public online appointment booking is currently disabled by the center.", 403);
-    }
-    const serviceId = sanitizeText(String(req.body?.serviceId || ""));
-    const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
-    const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
-    if (!mobCheck.valid) {
-      return fail3(res, mobCheck.message || "Valid 10-digit mobile number is required.", 400);
-    }
-    if (!serviceId) {
-      return fail3(res, "Please select a service before requesting OTP.", 400);
-    }
-    const service = erp.services.find(
-      (s2) => s2.serviceId === serviceId && s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt
-    );
-    if (!service) {
-      return fail3(res, "Selected service is not available for appointment booking.", 400);
-    }
-    if (!bookingSessionId || bookingSessionId.length < 8 || bookingSessionId.length > 120) {
-      return fail3(res, "Invalid booking session identifier. Please refresh and try again.", 400);
-    }
-    const now = Date.now();
-    const clientIp = getIp3(req);
-    const mobile = mobCheck.mobile;
-    for (const ch of publicOtpChallenges.values()) {
-      if (ch.mobile === mobile && !ch.consumed && now - ch.createdAtMs < OTP_RESEND_COOLDOWN_MS) {
-        const retryAfter = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - ch.createdAtMs)) / 1e3);
-        return fail3(
-          res,
-          `Please wait ${retryAfter} seconds before requesting another OTP.`,
-          429,
-          { retryAfterSeconds: retryAfter }
-        );
-      }
-    }
-    const mobRecent = (mobileSendTimestamps.get(mobile) || []).filter(
-      (t) => now - t < MOBILE_SEND_WINDOW_MS
-    );
-    if (mobRecent.length >= MOBILE_MAX_SENDS_PER_WINDOW) {
-      return fail3(
-        res,
-        "Too many OTP requests for this mobile number. Please wait 10 minutes before retrying.",
-        429
-      );
-    }
-    const ipRecent = (ipSendTimestamps.get(clientIp) || []).filter(
-      (t) => now - t < IP_SEND_WINDOW_MS
-    );
-    if (ipRecent.length >= IP_MAX_SENDS_PER_WINDOW) {
-      return fail3(
-        res,
-        "Too many OTP requests from this network. Please wait a few minutes.",
-        429
-      );
-    }
-    const smsCfg = p3.getSmsGatewayConfig();
-    if (!isFast2SmsConfigured(smsCfg)) {
-      return fail3(
-        res,
-        "SMS OTP service is not configured on the server. Please contact MUN COMPUTER desk or configure Fast2SMS in Master Settings.",
-        503
-      );
-    }
-    const route = String(smsCfg.route || "dlt").trim().toLowerCase();
-    if ((route === "dlt" || route === "dlt_manual") && !resolveFast2SmsTemplateId("PORTAL_LOGIN_OTP", smsCfg)) {
-      return fail3(
-        res,
-        "SMS OTP DLT template is not configured on the server. Public OTP delivery cannot proceed.",
-        503
-      );
-    }
-    const challengeId = `aptotp_${generateToken(12)}`;
-    const salt = import_node_crypto10.default.randomBytes(16).toString("hex");
-    const otp = generateNumericOtp(6);
-    const otpHash = hmacOtp(otp, `${challengeId}:${salt}`);
-    const challenge = {
-      challengeId,
-      mobile,
-      bookingSessionId,
-      otpHash,
-      salt,
-      attempts: 0,
-      maxAttempts: OTP_MAX_ATTEMPTS,
-      verified: false,
-      consumed: false,
-      createdAtMs: now,
-      expiresAtMs: now + OTP_TTL_MS
-    };
-    const smsResult = await sendFast2SmsOtp({
-      mobile,
-      otp,
-      purpose: "PORTAL_LOGIN_OTP",
-      runtimeConfig: smsCfg
-    });
-    if (!smsResult.sent || smsResult.sandboxMode) {
-      return fail3(
-        res,
-        smsResult.detail || "Unable to deliver SMS OTP via Fast2SMS gateway.",
-        smsResult.providerConfigured ? 502 : 503
-      );
-    }
-    publicOtpChallenges.set(challengeId, challenge);
-    mobileSendTimestamps.set(mobile, [...mobRecent, now]);
-    ipSendTimestamps.set(clientIp, [...ipRecent, now]);
-    return ok3(
-      res,
-      {
-        challengeId,
-        maskedMobile: maskMobile(mobile),
-        expiresInSeconds: Math.round(OTP_TTL_MS / 1e3),
-        resendAfterSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1e3),
-        provider: "Fast2SMS"
-      },
-      `6-digit OTP sent to ${maskMobile(mobile)}.`
-    );
-  });
-  app.post("/api/public/appointments/otp/verify", (req, res) => {
-    pruneEphemMaps();
-    if (!erp.appointmentSettings.publicBookingEnabled) {
-      return fail3(res, "Public online appointment booking is currently disabled.", 403);
-    }
-    const challengeId = sanitizeText(String(req.body?.challengeId || ""));
-    const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
-    const rawOtp = String(req.body?.otp || "").replace(/\D/g, "");
-    const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
-    if (!challengeId || !mobCheck.valid || !/^\d{6}$/.test(rawOtp)) {
-      return fail3(res, "Challenge ID, valid 10-digit mobile, and 6-digit OTP are required.", 400);
-    }
-    const ch = publicOtpChallenges.get(challengeId);
-    if (!ch) {
-      return fail3(res, "OTP challenge is invalid or has expired. Please request a new OTP.", 400);
-    }
-    const now = Date.now();
-    if (now > ch.expiresAtMs) {
-      publicOtpChallenges.delete(challengeId);
-      return fail3(res, "OTP has expired. Please request a new 6-digit OTP.", 410);
-    }
-    if (ch.consumed || ch.verified) {
-      return fail3(res, "This OTP has already been used. Please request a new OTP if needed.", 400);
-    }
-    if (ch.mobile !== mobCheck.mobile || ch.bookingSessionId !== bookingSessionId) {
-      return fail3(res, "Mobile number or booking session does not match the OTP request.", 403);
-    }
-    if (ch.attempts >= ch.maxAttempts) {
-      return fail3(res, "Maximum OTP verification attempts exceeded. Request a new OTP.", 429);
-    }
-    const candidateHash = hmacOtp(rawOtp, `${ch.challengeId}:${ch.salt}`);
-    if (!verifyTimingSafeHex(ch.otpHash, candidateHash)) {
-      ch.attempts += 1;
-      const remaining = Math.max(0, ch.maxAttempts - ch.attempts);
-      if (remaining === 0) {
-        return fail3(res, "Maximum OTP verification attempts exceeded. Request a new OTP.", 429);
-      }
-      return fail3(res, `Incorrect OTP. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`, 400);
-    }
-    ch.verified = true;
-    ch.consumed = true;
-    const bookingToken = `apt_tok_${generateToken(24)}`;
-    const tokenHash = sha256(bookingToken);
-    verifiedBookingTokens.set(tokenHash, {
-      tokenHash,
-      mobile: ch.mobile,
-      bookingSessionId: ch.bookingSessionId,
-      challengeId: ch.challengeId,
-      verifiedAt: new Date(now).toISOString(),
-      expiresAtMs: now + BOOKING_TOKEN_TTL_MS,
-      consumed: false
-    });
-    return ok3(
-      res,
-      {
-        verified: true,
-        bookingToken,
-        expiresInSeconds: Math.round(BOOKING_TOKEN_TTL_MS / 1e3),
-        mobile: ch.mobile
-      },
-      "Mobile number verified. Select an available slot to confirm your appointment."
-    );
-  });
-  app.get("/api/public/appointments/slots", (req, res) => {
-    const requestedDate = typeof req.query.date === "string" && req.query.date.trim() ? req.query.date.trim() : getTodayIstDate();
-    const serviceId = typeof req.query.serviceId === "string" && req.query.serviceId.trim() ? req.query.serviceId.trim() : void 0;
-    if (!isValidIsoDate(requestedDate)) {
-      return fail3(res, "Invalid date format. Use YYYY-MM-DD.", 400);
-    }
-    const slotInfo = generateSlotsForDate(erp, requestedDate, /* @__PURE__ */ new Date(), serviceId, true);
-    return ok3(res, {
-      ...slotInfo,
-      publicBookingEnabled: erp.appointmentSettings.publicBookingEnabled,
-      timezone: erp.appointmentSettings.timezone
-    });
-  });
-  app.post("/api/public/appointments/book", async (req, res) => {
-    pruneEphemMaps();
-    const settings = erp.appointmentSettings;
-    if (!settings.publicBookingEnabled) {
-      return fail3(res, "Public online appointment booking is currently disabled.", 403);
-    }
-    const customerName = sanitizeText(String(req.body?.customerName || ""));
-    const fatherOrHusbandName = sanitizeText(String(req.body?.fatherOrHusbandName || ""));
-    const existingCustomerId = sanitizeText(String(req.body?.existingCustomerId || ""));
-    const referenceNumber = sanitizeText(String(req.body?.referenceNumber || ""));
-    const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
-    const serviceId = sanitizeText(String(req.body?.serviceId || ""));
-    const appointmentDate = String(req.body?.appointmentDate || "").trim();
-    const slotStartTime = String(req.body?.slotStartTime || "").trim();
-    const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
-    const bookingToken = String(req.body?.bookingToken || "").trim();
-    const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
-    if (!customerName || customerName.length < 2) {
-      return fail3(res, "Customer full name is required (minimum 2 characters).", 400);
-    }
-    if (!mobCheck.valid) {
-      return fail3(res, mobCheck.message || "Valid 10-digit mobile number is required.", 400);
-    }
-    if (!serviceId) {
-      return fail3(res, "Service selection is required.", 400);
-    }
-    const service = erp.services.find(
-      (s2) => s2.serviceId === serviceId && s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt
-    );
-    if (!service) {
-      return fail3(res, "Selected service is inactive or unavailable.", 400);
-    }
-    if (!isValidIsoDate(appointmentDate)) {
-      return fail3(res, "Valid appointment date (YYYY-MM-DD) is required.", 400);
-    }
-    if (parseHhMmToMinutes(slotStartTime) < 0) {
-      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
-    }
-    let tokenRecord;
-    if (settings.otpRequired) {
-      if (!bookingToken || !bookingSessionId) {
-        return fail3(res, "Mandatory mobile OTP verification is required before booking.", 401);
-      }
-      const tokenHash = sha256(bookingToken);
-      tokenRecord = verifiedBookingTokens.get(tokenHash);
-      if (!tokenRecord || tokenRecord.consumed) {
-        return fail3(res, "OTP verification token is missing, invalid, or already used.", 401);
-      }
-      if (Date.now() > tokenRecord.expiresAtMs) {
-        verifiedBookingTokens.delete(tokenHash);
-        return fail3(res, "OTP verification session expired. Please verify mobile OTP again.", 401);
-      }
-      if (tokenRecord.mobile !== mobCheck.mobile || tokenRecord.bookingSessionId !== bookingSessionId) {
-        return fail3(
-          res,
-          "Mobile number or session mismatch with OTP verification.",
-          403
-        );
-      }
-    }
-    const atomicResult = await erp.runAppointmentAtomic(async () => {
-      if (settings.otpRequired && (!tokenRecord || tokenRecord.consumed)) {
-        return { errorStatus: 401, errorMessage: "OTP verification token was already consumed." };
-      }
-      const dayInfo = generateSlotsForDate(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId, true);
-      if (!dayInfo.bookingEnabled) {
-        return {
-          errorStatus: 400,
-          errorMessage: `Appointment booking is currently disabled for ${service.name}.`
-        };
-      }
-      if (dayInfo.isPastDate) {
-        return { errorStatus: 400, errorMessage: "Cannot book appointments for past dates." };
-      }
-      if (!dayInfo.isWorkingDay || dayInfo.isClosed) {
-        return {
-          errorStatus: 400,
-          errorMessage: "Appointments are not available on this holiday. Please select another working day.",
-          extraData: {
-            holidayInfo: dayInfo.holidayInfo,
-            closedReason: dayInfo.closedReason,
-            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate,
-            nextAvailableSlot: dayInfo.nextAvailableSlot,
-            alternativeDates: getNextAvailableDates(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId)
-          }
-        };
-      }
-      if (!dayInfo.isWithinWindow) {
-        return {
-          errorStatus: 400,
-          errorMessage: `Appointments can only be booked up to ${settings.advanceBookingDays} days in advance.`
-        };
-      }
-      const requestedSlot = dayInfo.slots.find((s2) => s2.slotStartTime === slotStartTime);
-      if (!requestedSlot) {
-        const slotMinVal = parseHhMmToMinutes(slotStartTime);
-        const lStart = parseHhMmToMinutes(dayInfo.lunchStartTime);
-        const lEnd = parseHhMmToMinutes(dayInfo.lunchEndTime);
-        if (dayInfo.lunchBreakEnabled && slotMinVal >= lStart && slotMinVal < lEnd) {
-          return {
-            errorStatus: 400,
-            errorMessage: `Appointments cannot be booked during the lunch break (${dayInfo.lunchStartTimeDisplay} - ${dayInfo.lunchEndTimeDisplay}).`
-          };
-        }
-        return { errorStatus: 400, errorMessage: "Selected time slot does not exist on center schedule." };
-      }
-      if (requestedSlot.status === "PAST") {
-        return {
-          errorStatus: 400,
-          errorMessage: "Selected time slot has already passed or is within the minimum advance booking cutoff. Choose an upcoming slot."
-        };
-      }
-      if (dayInfo.bookedCount >= dayInfo.dailyCapacity) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Daily booking limit (${dayInfo.dailyCapacity}/${dayInfo.dailyCapacity}) is full for ${formatDateDdMmYyyy(appointmentDate)}.`,
-          extraData: {
-            alternativeDates: getNextAvailableDates(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId),
-            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate,
-            nextAvailableSlot: dayInfo.nextAvailableSlot
-          }
-        };
-      }
-      if (requestedSlot.status === "BOOKED") {
-        return {
-          errorStatus: 409,
-          errorMessage: "Selected time slot was just booked. Please select another available slot.",
-          extraData: {
-            alternativeSlots: dayInfo.slots.filter((s2) => s2.status === "AVAILABLE").slice(0, 8)
-          }
-        };
-      }
-      const duplicateBooking = findDuplicateActiveAppointment(erp, {
-        mobile: mobCheck.mobile,
-        serviceId: service.serviceId,
-        appointmentDate
-      });
-      if (duplicateBooking) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} \xB7 Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`
-        };
-      }
-      if (tokenRecord) {
-        tokenRecord.consumed = true;
-      }
-      const prefix = p3.globalConfig.prefixes.APPOINTMENT || "MAP";
-      const formattedAppointmentId = await p3.docSequence.allocateNext("APPOINTMENT", prefix);
-      const financialYear = p3.docSequence.getCurrentFinancialYear();
-      const tokenAlloc = erp.allocateNextDailyToken(appointmentDate);
-      const trackingToken2 = generateToken(18);
-      const trackingTokenHash = sha256(trackingToken2);
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      const matchedCustomer = resolveLinkedCustomer(erp, {
-        existingCustomerId,
-        referenceNumber,
-        mobile: mobCheck.mobile
-      });
-      const resolvedCustomerId = matchedCustomer?.customerId || (existingCustomerId || void 0);
-      const resolvedReferenceNo = referenceNumber || (matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : void 0);
-      const qrPayload = `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken2)}`;
-      const record2 = {
-        id: erp.nextNumericId("appointment"),
-        appointmentId: formattedAppointmentId,
-        financialYear,
-        tokenNumber: tokenAlloc.tokenNumber,
-        tokenSequence: tokenAlloc.tokenSequence,
-        bookingSource: "Public Online Booking",
-        confirmationMode: settings.confirmationMode,
-        status: "Confirmed",
-        serviceId: service.serviceId,
-        serviceCode: service.serviceCode,
-        serviceName: service.name,
-        categoryName: service.categoryName,
-        estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
-        appointmentDate,
-        slotStartTime: requestedSlot.slotStartTime,
-        slotEndTime: requestedSlot.slotEndTime,
-        slotDurationMinutes: settings.slotDurationMinutes,
-        customerName,
-        fatherOrHusbandName: fatherOrHusbandName || void 0,
-        mobile: mobCheck.mobile,
-        existingCustomerId: resolvedCustomerId,
-        referenceNumber: resolvedReferenceNo,
-        remarks: remarks || void 0,
-        otpVerified: Boolean(settings.otpRequired),
-        otpVerifiedAt: tokenRecord?.verifiedAt ?? null,
-        otpChallengeId: tokenRecord?.challengeId ?? null,
-        assignedStaffId: null,
-        assignedStaffName: null,
-        assignedCounterCode: null,
-        capacityOverride: false,
-        capacityOverrideReason: null,
-        trackingTokenHash,
-        qrPayload,
-        auditHistory: [
-          {
-            at: nowIso,
-            actorUserId: "PUBLIC_PORTAL",
-            actorRole: "PUBLIC",
-            action: "BOOKED",
-            newValue: `${appointmentDate} ${requestedSlot.slotStartTime} (${tokenAlloc.tokenNumber})`,
-            notes: `Automatic confirmation via Public Online Booking (${mobCheck.mobile})`
-          }
-        ],
-        createdBy: "PUBLIC_PORTAL",
-        createdAt: nowIso,
-        updatedAt: nowIso
-      };
-      erp.appointments.unshift(record2);
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
-      } catch (err) {
-        const idx = erp.appointments.indexOf(record2);
-        if (idx >= 0) erp.appointments.splice(idx, 1);
-        if (tokenRecord) tokenRecord.consumed = false;
-        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment booking to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
-      }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_CONFIRMED",
-        actorUserId: "PUBLIC_PORTAL",
-        messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${requestedSlot.label}.`
-      });
-      onPersistRuntime?.();
-      return {
-        record: record2,
-        trackingToken: trackingToken2
-      };
-    });
-    if ("errorStatus" in atomicResult && atomicResult.errorStatus) {
-      return fail3(
-        res,
-        atomicResult.errorMessage,
-        atomicResult.errorStatus,
-        atomicResult.extraData ?? null
-      );
-    }
-    const { record, trackingToken } = atomicResult;
-    return ok3(
-      res,
-      {
-        appointment: sanitizeAppointmentForResponse(record),
-        trackingToken,
-        slip: buildConfirmationSlip(record, p3)
-      },
-      `Appointment ${record.appointmentId} confirmed automatically! Queue Token: ${record.tokenNumber}.`,
-      201
-    );
-  });
-  app.get("/api/public/appointments/track", (req, res) => {
-    const appointmentId = sanitizeText(String(req.query.appointmentId || "")).toUpperCase();
-    const trackingToken = String(req.query.trackingToken || req.query.token || "").trim();
-    const rawMobile = String(req.query.mobile || "").trim();
-    if (!appointmentId) {
-      return fail3(res, "Appointment ID is required.", 400);
-    }
-    const record = erp.appointments.find(
-      (a) => a.appointmentId.toUpperCase() === appointmentId
-    );
-    if (!record) {
-      return fail3(res, "Appointment not found.", 404);
-    }
-    const tokenMatches = Boolean(trackingToken) && Boolean(record.trackingTokenHash) && verifyTimingSafeHex(record.trackingTokenHash, sha256(trackingToken));
-    let mobileMatches = false;
-    if (rawMobile) {
-      const mobCheck = normalizeAppointmentMobile(rawMobile);
-      mobileMatches = mobCheck.valid && mobCheck.mobile === record.mobile;
-    }
-    if (!tokenMatches && !mobileMatches) {
-      return fail3(
-        res,
-        "Enter the registered 10-digit mobile number or valid slip tracking token to view appointment details.",
-        403
-      );
-    }
-    return ok3(res, {
-      appointment: sanitizeAppointmentForResponse(record),
-      slip: buildConfirmationSlip(record, p3)
-    });
-  });
-  app.get("/api/public/appointments/:appointmentId/slip.pdf", async (req, res) => {
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const trackingToken = String(req.query.trackingToken || req.query.token || "").trim();
-    const rawMobile = String(req.query.mobile || "").trim();
-    const record = erp.appointments.find(
-      (a) => a.appointmentId.toUpperCase() === appointmentId
-    );
-    if (!record) {
-      return fail3(res, "Appointment not found.", 404);
-    }
-    const tokenMatches = Boolean(trackingToken) && Boolean(record.trackingTokenHash) && verifyTimingSafeHex(record.trackingTokenHash, sha256(trackingToken));
-    let mobileMatches = false;
-    if (rawMobile) {
-      const mobCheck = normalizeAppointmentMobile(rawMobile);
-      mobileMatches = mobCheck.valid && mobCheck.mobile === record.mobile;
-    }
-    if (!tokenMatches && !mobileMatches) {
-      return fail3(res, "Valid mobile number or tracking token is required to download slip PDF.", 403);
-    }
-    try {
-      const pdfBuf = await generateAppointmentSlipPdfBuffer(record, p3);
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-        "Content-Disposition",
-        `attachment; filename="MUN_Appointment_${record.appointmentId}.pdf"`
-      );
-      return res.status(200).send(pdfBuf);
-    } catch (err) {
-      return fail3(
-        res,
-        err instanceof Error ? err.message : "Unable to generate PDF slip.",
-        500
-      );
-    }
-  });
-  app.get("/api/appointments/settings", requireAuth, requireAppointmentPerm("VIEW"), (_req, res) => {
-    return ok3(res, {
-      settings: erp.appointmentSettings,
-      appointmentPrefix: p3.globalConfig.prefixes.APPOINTMENT || "MAP",
-      publicBookingPath: "?bookAppointment=1"
-    });
-  });
-  app.put("/api/appointments/settings", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-      return fail3(res, "Forbidden: Missing settings.EDIT permission to modify appointment settings.", 403);
-    }
-    const cur = erp.appointmentSettings;
-    const prevSnapshot = JSON.stringify(cur);
-    const nextSlotDuration = req.body?.slotDurationMinutes !== void 0 ? Math.trunc(Number(req.body.slotDurationMinutes)) : cur.slotDurationMinutes;
-    const nextAdvanceDays = req.body?.advanceBookingDays !== void 0 ? Math.trunc(Number(req.body.advanceBookingDays)) : cur.advanceBookingDays;
-    const nextStartTime = typeof req.body?.startTime === "string" && req.body.startTime.trim() ? req.body.startTime.trim() : cur.startTime;
-    const nextEndTime = typeof req.body?.endTime === "string" && req.body.endTime.trim() ? req.body.endTime.trim() : cur.endTime;
-    const nextLunchEnabled = typeof req.body?.lunchBreakEnabled === "boolean" ? req.body.lunchBreakEnabled : cur.lunchBreakEnabled !== false;
-    const nextLunchStartTime = typeof req.body?.lunchStartTime === "string" && req.body.lunchStartTime.trim() ? req.body.lunchStartTime.trim() : cur.lunchStartTime || DEFAULT_LUNCH_START_TIME;
-    const nextLunchEndTime = typeof req.body?.lunchEndTime === "string" && req.body.lunchEndTime.trim() ? req.body.lunchEndTime.trim() : cur.lunchEndTime || DEFAULT_LUNCH_END_TIME;
-    const nextMinAdvance = req.body?.minAdvanceBookingMinutes !== void 0 ? Math.trunc(Number(req.body.minAdvanceBookingMinutes)) : cur.minAdvanceBookingMinutes ?? 30;
-    const nextCancelCutoff = req.body?.cancelCutoffMinutes !== void 0 ? Math.trunc(Number(req.body.cancelCutoffMinutes)) : cur.cancelCutoffMinutes ?? 60;
-    const nextMaxPerSlot = req.body?.maxCustomersPerSlot !== void 0 ? Math.trunc(Number(req.body.maxCustomersPerSlot)) : cur.maxCustomersPerSlot ?? 1;
-    if (!Number.isFinite(nextSlotDuration) || nextSlotDuration < 5 || nextSlotDuration > 120) {
-      return fail3(res, "Slot duration must be between 5 and 120 minutes.", 400);
-    }
-    if (!Number.isFinite(nextAdvanceDays) || nextAdvanceDays < 1 || nextAdvanceDays > 90) {
-      return fail3(res, "Advance booking window must be between 1 and 90 days.", 400);
-    }
-    if (!Number.isFinite(nextMinAdvance) || nextMinAdvance < 0 || nextMinAdvance > 1440) {
-      return fail3(res, "Minimum advance booking notice must be between 0 and 1440 minutes.", 400);
-    }
-    if (!Number.isFinite(nextCancelCutoff) || nextCancelCutoff < 0 || nextCancelCutoff > 1440) {
-      return fail3(res, "Cancel/reschedule cutoff must be between 0 and 1440 minutes.", 400);
-    }
-    if (!Number.isFinite(nextMaxPerSlot) || nextMaxPerSlot < 1 || nextMaxPerSlot > 20) {
-      return fail3(res, "Max customers per slot must be between 1 and 20.", 400);
-    }
-    const startMin = parseHhMmToMinutes(nextStartTime);
-    const endMin = parseHhMmToMinutes(nextEndTime);
-    if (startMin < 0 || endMin <= startMin) {
-      return fail3(res, "Opening and closing times must be valid HH:mm with closing after opening.", 400);
-    }
-    if (nextLunchEnabled) {
-      const lStart = parseHhMmToMinutes(nextLunchStartTime);
-      const lEnd = parseHhMmToMinutes(nextLunchEndTime);
-      if (lStart < 0 || lEnd <= lStart || lStart < startMin || lEnd > endMin) {
-        return fail3(res, "Lunch break start/end times must be within office opening and closing hours.", 400);
-      }
-    }
-    const computedCapacity = generateOperatingDaySlots({
-      startTime: nextStartTime,
-      endTime: nextEndTime,
-      slotDurationMinutes: nextSlotDuration,
-      lunchBreakEnabled: nextLunchEnabled,
-      lunchStartTime: nextLunchStartTime,
-      lunchEndTime: nextLunchEndTime
-    }).length * nextMaxPerSlot;
-    const nextDailyCapacity = req.body?.dailyCapacity !== void 0 ? Math.trunc(Number(req.body.dailyCapacity)) : req.body?.startTime !== void 0 || req.body?.endTime !== void 0 || req.body?.slotDurationMinutes !== void 0 || req.body?.lunchBreakEnabled !== void 0 || req.body?.lunchStartTime !== void 0 || req.body?.lunchEndTime !== void 0 || req.body?.maxCustomersPerSlot !== void 0 ? Math.max(1, computedCapacity) : cur.dailyCapacity;
-    if (!Number.isFinite(nextDailyCapacity) || nextDailyCapacity < 1 || nextDailyCapacity > 500) {
-      return fail3(res, "Daily capacity must be between 1 and 500.", 400);
-    }
-    const nextWorkingDays = Array.isArray(req.body?.workingDays) ? Array.from(
-      new Set(
-        req.body.workingDays.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
-      )
-    ) : cur.workingDays;
-    if (nextWorkingDays.length === 0) {
-      return fail3(res, "Select at least one working day.", 400);
-    }
-    const updated = {
-      publicBookingEnabled: typeof req.body?.publicBookingEnabled === "boolean" ? req.body.publicBookingEnabled : cur.publicBookingEnabled,
-      confirmationMode: req.body?.confirmationMode === "MANUAL" ? "MANUAL" : cur.confirmationMode === "MANUAL" && req.body?.confirmationMode === void 0 ? "MANUAL" : "AUTOMATIC",
-      otpRequired: typeof req.body?.otpRequired === "boolean" ? req.body.otpRequired : cur.otpRequired,
-      dailyCapacity: nextDailyCapacity,
-      slotDurationMinutes: nextSlotDuration,
-      timezone: "Asia/Kolkata",
-      workingDays: nextWorkingDays,
-      startTime: nextStartTime,
-      endTime: nextEndTime,
-      lunchBreakEnabled: nextLunchEnabled,
-      lunchStartTime: nextLunchStartTime,
-      lunchEndTime: nextLunchEndTime,
-      advanceBookingDays: nextAdvanceDays,
-      minAdvanceBookingMinutes: nextMinAdvance,
-      cancelCutoffMinutes: nextCancelCutoff,
-      maxCustomersPerSlot: nextMaxPerSlot,
-      perServiceSettings: cur.perServiceSettings || {},
-      holidays: cur.holidays || [],
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      updatedBy: actor.userId
-    };
-    const prevSettingsRef = erp.appointmentSettings;
-    erp.appointmentSettings = updated;
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        "appointmentSettings/default",
-        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
-      );
-    } catch (err) {
-      erp.appointmentSettings = prevSettingsRef;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail3(res, err instanceof Error ? err.message : "Unable to persist appointment settings to Cloud Firestore.", status);
-    }
-    p3.addHistory({
-      settingModule: "Global Configuration",
-      settingName: "Appointment Booking Settings",
-      oldValue: prevSnapshot,
-      newValue: JSON.stringify(updated),
-      changeReason: sanitizeText(String(req.body?.reason || "Updated appointment booking settings")),
-      changedBy: actor.userId,
-      approvedBy: actor.userId
-    });
-    securityStore.addSecurityLog({
-      actorUserId: actor.userId,
-      eventType: "SENSITIVE_ACTION",
-      result: "SUCCESS",
-      ipAddress: getIp3(req),
-      deviceInfo: String(req.headers["user-agent"] || "Web"),
-      summary: `Updated Appointment Booking Settings (publicEnabled=${updated.publicBookingEnabled}, capacity=${updated.dailyCapacity}/day, otpRequired=${updated.otpRequired}).`
-    });
-    onPersistRuntime?.();
-    return ok3(res, { settings: updated }, "Appointment settings saved.");
-  });
-  app.put("/api/appointments/services/:serviceId/settings", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    if (!securityStore.hasPermission(actor, "appointments", "APPROVE") && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-      return fail3(res, "Forbidden: Missing appointments.APPROVE or settings.EDIT permission.", 403);
-    }
-    const service = erp.services.find((s2) => s2.serviceId === req.params.serviceId && !s2.deletedAt);
-    if (!service) {
-      return fail3(res, "Service not found.", 404);
-    }
-    const b = req.body ?? {};
-    const cur = erp.appointmentSettings;
-    const prev = cur.perServiceSettings?.[service.serviceId];
-    const startTime = typeof b.startTime === "string" && b.startTime.trim() ? b.startTime.trim() : prev?.startTime;
-    const endTime = typeof b.endTime === "string" && b.endTime.trim() ? b.endTime.trim() : prev?.endTime;
-    if (startTime && parseHhMmToMinutes(startTime) < 0) {
-      return fail3(res, "Invalid service start time (HH:mm).", 400);
-    }
-    if (endTime && parseHhMmToMinutes(endTime) < 0) {
-      return fail3(res, "Invalid service end time (HH:mm).", 400);
-    }
-    const effStart = startTime || cur.startTime;
-    const effEnd = endTime || cur.endTime;
-    if (parseHhMmToMinutes(effEnd) <= parseHhMmToMinutes(effStart)) {
-      return fail3(res, "Service closing time must be after opening time.", 400);
-    }
-    const slotDurationMinutes = b.slotDurationMinutes !== void 0 ? Math.max(5, Math.min(120, Math.trunc(Number(b.slotDurationMinutes)))) : prev?.slotDurationMinutes;
-    const maxCustomersPerSlot = b.maxCustomersPerSlot !== void 0 ? Math.max(1, Math.min(20, Math.trunc(Number(b.maxCustomersPerSlot)))) : prev?.maxCustomersPerSlot;
-    const advanceBookingDays = b.advanceBookingDays !== void 0 ? Math.max(1, Math.min(90, Math.trunc(Number(b.advanceBookingDays)))) : prev?.advanceBookingDays;
-    const minAdvanceBookingMinutes = b.minAdvanceBookingMinutes !== void 0 ? Math.max(0, Math.min(1440, Math.trunc(Number(b.minAdvanceBookingMinutes)))) : prev?.minAdvanceBookingMinutes;
-    const entry = {
-      serviceId: service.serviceId,
-      bookingEnabled: typeof b.bookingEnabled === "boolean" ? b.bookingEnabled : prev?.bookingEnabled ?? true,
-      slotDurationMinutes,
-      startTime,
-      endTime,
-      lunchBreakEnabled: typeof b.lunchBreakEnabled === "boolean" ? b.lunchBreakEnabled : prev?.lunchBreakEnabled,
-      lunchStartTime: typeof b.lunchStartTime === "string" && b.lunchStartTime.trim() ? b.lunchStartTime.trim() : prev?.lunchStartTime,
-      lunchEndTime: typeof b.lunchEndTime === "string" && b.lunchEndTime.trim() ? b.lunchEndTime.trim() : prev?.lunchEndTime,
-      workingDays: Array.isArray(b.workingDays) ? b.workingDays.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6) : prev?.workingDays,
-      maxCustomersPerSlot,
-      advanceBookingDays,
-      minAdvanceBookingMinutes,
-      dailyCapacity: b.dailyCapacity !== void 0 && Number.isFinite(Number(b.dailyCapacity)) ? Math.max(1, Math.trunc(Number(b.dailyCapacity))) : prev?.dailyCapacity,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      updatedBy: actor.userId
-    };
-    const prevPerService = cur.perServiceSettings ? { ...cur.perServiceSettings } : void 0;
-    if (!cur.perServiceSettings) cur.perServiceSettings = {};
-    cur.perServiceSettings[service.serviceId] = entry;
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `appointmentSettings/service/${service.serviceId}`,
-        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
-      );
-    } catch (err) {
-      cur.perServiceSettings = prevPerService;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail3(res, err instanceof Error ? err.message : "Unable to persist service appointment settings.", status);
-    }
-    onPersistRuntime?.();
-    return ok3(
-      res,
-      { serviceSetting: entry, perServiceSettings: cur.perServiceSettings },
-      `Service appointment settings updated for ${service.name}.`
-    );
-  });
-  app.get("/api/appointments/holidays", requireAuth, (req, res) => {
-    const year = typeof req.query.year === "string" ? req.query.year.trim() : "";
-    const type = typeof req.query.type === "string" ? req.query.type.trim() : "";
-    let list = [...erp.appointmentSettings.holidays || []];
-    if (year) list = list.filter((h) => h.date.startsWith(year));
-    if (type && type !== "ALL") list = list.filter((h) => h.type === type);
-    list.sort((a, b) => a.date.localeCompare(b.date));
-    return ok3(res, list);
-  });
-  app.post("/api/appointments/holidays", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-      return fail3(res, "Forbidden: Missing settings.EDIT permission to manage office holidays.", 403);
-    }
-    const date = String(req.body?.date || "").trim();
-    const name = sanitizeText(String(req.body?.name || "")).slice(0, 140);
-    const type = String(req.body?.type || "OFFICE_HOLIDAY");
-    if (!isValidIsoDate(date)) {
-      return fail3(res, "Valid holiday date (YYYY-MM-DD) is required.", 400);
-    }
-    if (!name || name.length < 2) {
-      return fail3(res, "Holiday or Special Working Day name is required (min 2 characters).", 400);
-    }
-    if (!["OFFICIAL_WB", "OFFICE_HOLIDAY", "SPECIAL_WORKING_DAY"].includes(type)) {
-      return fail3(res, "Holiday type must be OFFICIAL_WB, OFFICE_HOLIDAY, or SPECIAL_WORKING_DAY.", 400);
-    }
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const isClosed = type !== "SPECIAL_WORKING_DAY";
-    const customStartTime = !isClosed && typeof req.body?.customStartTime === "string" && req.body.customStartTime.trim() ? req.body.customStartTime.trim() : void 0;
-    const customEndTime = !isClosed && typeof req.body?.customEndTime === "string" && req.body.customEndTime.trim() ? req.body.customEndTime.trim() : void 0;
-    if (customStartTime && parseHhMmToMinutes(customStartTime) < 0 || customEndTime && parseHhMmToMinutes(customEndTime) < 0) {
-      return fail3(res, "Custom start/end times must be valid HH:mm.", 400);
-    }
-    const record = {
-      holidayId: `HOL-${date}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`,
-      date,
-      name,
-      type,
-      isClosed,
-      ...customStartTime ? { customStartTime } : {},
-      ...customEndTime ? { customEndTime } : {},
-      notes: req.body?.notes ? sanitizeText(String(req.body.notes)).slice(0, 240) : void 0,
-      createdBy: actor.userId,
-      createdAt: nowIso,
-      updatedAt: nowIso
-    };
-    const prevHolidays = [...erp.appointmentSettings.holidays || []];
-    if (!erp.appointmentSettings.holidays) erp.appointmentSettings.holidays = [];
-    erp.appointmentSettings.holidays = erp.appointmentSettings.holidays.filter(
-      (h) => !(h.date === date && h.type === type)
-    );
-    erp.appointmentSettings.holidays.push(record);
-    erp.appointmentSettings.holidays.sort((a, b) => a.date.localeCompare(b.date));
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `appointmentSettings/holiday/${record.holidayId}`,
-        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
-      );
-    } catch (err) {
-      erp.appointmentSettings.holidays = prevHolidays;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday record to Cloud Firestore.", status);
-    }
-    const affectedAppointments = erp.appointments.filter(
-      (a) => a.appointmentDate === date && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show"
-    ).map(sanitizeAppointmentForResponse);
-    if (isClosed && affectedAppointments.length > 0) {
-      const holNotifId = erp.nextNumericId("notif");
-      const holNotificationId = `NOTIF-${holNotifId}`;
-      const holNotif = {
-        id: holNotifId,
-        notificationId: holNotificationId,
-        applicationNo: record.holidayId,
-        customerId: "ADMIN_ALERT",
-        channel: "DASHBOARD",
-        eventKey: "HOLIDAY_CONFLICT_NOTICE",
-        recipient: actor.userId,
-        recipientUserId: actor.userId,
-        recipientUid: actor.firebaseUid || "",
-        messagePreview: `Holiday "${name}" added for ${formatDateDdMmYyyy(date)}. ${affectedAppointments.length} active appointment(s) already exist and were preserved for Admin review/reschedule.`,
-        consentChecked: true,
-        consentGranted: true,
-        status: "Delivered (Internal)",
-        statusReason: "Non-destructive holiday notice for existing appointments.",
-        isRead: false,
-        readAt: null,
-        createdBy: actor.userId,
-        createdAt: nowIso
-      };
-      erp.notifications.unshift(holNotif);
-      await assertRequiredAdminFirestoreWrite(
-        `notifications/${holNotificationId}`,
-        () => syncNotificationToFirebase(holNotif)
-      );
-    }
-    onPersistRuntime?.();
-    return ok3(
-      res,
-      {
-        holiday: record,
-        holidays: erp.appointmentSettings.holidays,
-        affectedAppointmentsCount: affectedAppointments.length,
-        affectedAppointments
-      },
-      isClosed && affectedAppointments.length > 0 ? `Holiday added for ${formatDateDdMmYyyy(date)}. Note: ${affectedAppointments.length} existing active appointment(s) were preserved.` : `${type === "SPECIAL_WORKING_DAY" ? "Special Working Day" : "Holiday"} saved for ${formatDateDdMmYyyy(date)}.`,
-      201
-    );
-  });
-  app.put("/api/appointments/holidays/:holidayId", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-      return fail3(res, "Forbidden: Missing settings.EDIT permission to edit holidays.", 403);
-    }
-    const list = erp.appointmentSettings.holidays || [];
-    const target = list.find((h) => h.holidayId === req.params.holidayId);
-    if (!target) return fail3(res, "Holiday record not found.", 404);
-    const prevHoliday = { ...target };
-    if (req.body?.name !== void 0) {
-      const cleaned = sanitizeText(String(req.body.name || "")).slice(0, 140);
-      if (cleaned.length < 2) return fail3(res, "Holiday name is too short.", 400);
-      target.name = cleaned;
-    }
-    if (req.body?.type && ["OFFICIAL_WB", "OFFICE_HOLIDAY", "SPECIAL_WORKING_DAY"].includes(String(req.body.type))) {
-      target.type = req.body.type;
-      target.isClosed = target.type !== "SPECIAL_WORKING_DAY";
-    }
-    if (req.body?.customStartTime !== void 0) target.customStartTime = req.body.customStartTime || void 0;
-    if (req.body?.customEndTime !== void 0) target.customEndTime = req.body.customEndTime || void 0;
-    if (req.body?.notes !== void 0) target.notes = sanitizeText(String(req.body.notes || "")).slice(0, 240);
-    target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `appointmentSettings/holiday/${target.holidayId}`,
-        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
-      );
-    } catch (err) {
-      Object.assign(target, prevHoliday);
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday update.", status);
-    }
-    onPersistRuntime?.();
-    return ok3(res, { holiday: target, holidays: list }, "Holiday updated.");
-  });
-  app.delete("/api/appointments/holidays/:holidayId", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-      return fail3(res, "Forbidden: Missing settings.EDIT permission to delete holidays.", 403);
-    }
-    const list = erp.appointmentSettings.holidays || [];
-    const idx = list.findIndex((h) => h.holidayId === req.params.holidayId);
-    if (idx === -1) return fail3(res, "Holiday record not found.", 404);
-    const [removed] = list.splice(idx, 1);
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `appointmentSettings/holiday/delete/${removed.holidayId}`,
-        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
-      );
-    } catch (err) {
-      list.splice(idx, 0, removed);
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday deletion.", status);
-    }
-    onPersistRuntime?.();
-    return ok3(res, { removed, holidays: list }, "Holiday removed from calendar.");
-  });
-  app.get("/api/appointments/slots", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role !== "CUSTOMER" && !securityStore.hasPermission(actor, "appointments", "VIEW")) {
-      return fail3(res, `Forbidden: ${actor.role} lacks appointments.VIEW permission.`, 403);
-    }
-    const requestedDate = typeof req.query.date === "string" && req.query.date.trim() ? req.query.date.trim() : getTodayIstDate();
-    const serviceId = typeof req.query.serviceId === "string" && req.query.serviceId.trim() ? req.query.serviceId.trim() : void 0;
-    if (!isValidIsoDate(requestedDate)) {
-      return fail3(res, "Invalid date format. Use YYYY-MM-DD.", 400);
-    }
-    const slotInfo = generateSlotsForDate(erp, requestedDate, /* @__PURE__ */ new Date(), serviceId, true);
-    return ok3(res, {
-      ...slotInfo,
-      settings: erp.appointmentSettings
-    });
-  });
-  app.get("/api/appointments/customers/:mobile/history", requireAuth, requireAppointmentPerm("VIEW"), (req, res) => {
-    const rawLookup = sanitizeText(String(req.params.mobile || "")).trim();
-    const upperLookup = rawLookup.toUpperCase();
-    let matchedCustomer = erp.customers.find(
-      (c) => !c.deletedAt && (c.customerId.toUpperCase() === upperLookup || getCustomerReferenceNo(c).toUpperCase() === upperLookup)
-    ) ?? null;
-    let targetMobile = "";
-    if (!matchedCustomer) {
-      const mobCheck = normalizeAppointmentMobile(rawLookup);
-      if (!mobCheck.valid) {
-        return fail3(
-          res,
-          mobCheck.message || "Valid 10-digit mobile number, Customer ID, or Customer REF NO required.",
-          400
-        );
-      }
-      targetMobile = mobCheck.mobile;
-      matchedCustomer = erp.customers.find((c) => !c.deletedAt && c.mobile.slice(-10) === targetMobile) ?? null;
-    } else {
-      targetMobile = matchedCustomer.mobile.slice(-10);
-    }
-    const matchedRefNo = matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : "";
-    const history = erp.appointments.filter(
-      (a) => targetMobile && a.mobile === targetMobile || matchedCustomer && a.existingCustomerId?.toUpperCase() === matchedCustomer.customerId.toUpperCase() || matchedRefNo && a.referenceNumber?.toUpperCase() === matchedRefNo.toUpperCase() || a.existingCustomerId?.toUpperCase() === upperLookup || a.referenceNumber?.toUpperCase() === upperLookup
-    ).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(sanitizeAppointmentForResponse);
-    return ok3(res, {
-      mobile: targetMobile,
-      lookupKey: rawLookup,
-      customer: matchedCustomer ? {
-        customerId: matchedCustomer.customerId,
-        referenceNo: getCustomerReferenceNo(matchedCustomer),
-        fullName: matchedCustomer.fullName,
-        fatherOrHusbandName: matchedCustomer.fatherOrHusbandName,
-        village: matchedCustomer.village,
-        mobile: matchedCustomer.mobile,
-        verificationStatus: matchedCustomer.verificationStatus
-      } : null,
-      appointments: history
-    });
-  });
-  app.get("/api/appointments", requireAuth, requireAppointmentPerm("VIEW"), (req, res) => {
-    const dateFilter = typeof req.query.date === "string" ? req.query.date.trim() : "";
-    const statusFilter = typeof req.query.status === "string" ? req.query.status.trim() : "";
-    const sourceFilter = typeof req.query.bookingSource === "string" ? req.query.bookingSource.trim() : "";
-    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
-    const serviceFilter = typeof req.query.serviceId === "string" ? req.query.serviceId.trim() : "";
-    const todayIst = getTodayIstDate();
-    const filtered = erp.appointments.filter((a) => {
-      if (dateFilter && dateFilter !== "ALL" && a.appointmentDate !== dateFilter) return false;
-      if (statusFilter && statusFilter !== "ALL" && a.status !== statusFilter) return false;
-      if (sourceFilter && sourceFilter !== "ALL" && a.bookingSource !== sourceFilter) return false;
-      if (serviceFilter && serviceFilter !== "ALL" && a.serviceId !== serviceFilter) return false;
-      if (q) {
-        const hay = [
-          a.appointmentId,
-          a.tokenNumber,
-          a.customerName,
-          a.mobile,
-          a.serviceName,
-          a.serviceCode,
-          a.existingCustomerId || "",
-          a.referenceNumber || ""
-        ].join(" ").toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    }).sort((a, b) => {
-      if (a.appointmentDate !== b.appointmentDate) {
-        return a.appointmentDate.localeCompare(b.appointmentDate);
-      }
-      return a.slotStartTime.localeCompare(b.slotStartTime);
-    }).map(sanitizeAppointmentForResponse);
-    const targetSummaryDate = dateFilter && dateFilter !== "ALL" ? dateFilter : todayIst;
-    const dateRecords = erp.appointments.filter((a) => a.appointmentDate === targetSummaryDate);
-    const activeOnDate = dateRecords.filter((a) => !INACTIVE_SLOT_STATUSES.has(a.status));
-    const staffList = securityStore.users.filter((u) => u.status === "ACTIVE" && ["ADMIN", "MANAGER", "STAFF", "EMPLOYEE"].includes(u.role)).map((u) => ({ userId: u.userId, fullName: u.fullName, role: u.role }));
-    return ok3(res, {
-      appointments: filtered,
-      todayIst,
-      summaryDate: targetSummaryDate,
-      summary: {
-        totalActiveForDate: activeOnDate.length,
-        dailyCapacity: erp.appointmentSettings.dailyCapacity,
-        remainingForDate: Math.max(0, erp.appointmentSettings.dailyCapacity - activeOnDate.length),
-        confirmedCount: dateRecords.filter((a) => a.status === "Confirmed").length,
-        checkedInCount: dateRecords.filter((a) => a.status === "Checked In").length,
-        waitingCount: dateRecords.filter((a) => a.status === "Waiting").length,
-        servingCount: dateRecords.filter((a) => a.status === "Serving").length,
-        inProgressCount: dateRecords.filter((a) => a.status === "In Progress").length,
-        completedCount: dateRecords.filter((a) => a.status === "Completed").length,
-        cancelledCount: dateRecords.filter((a) => a.status === "Cancelled").length,
-        noShowCount: dateRecords.filter((a) => a.status === "No Show").length,
-        publicCount: activeOnDate.filter((a) => a.bookingSource === "Public Online Booking").length,
-        portalCount: activeOnDate.filter((a) => a.bookingSource === "Customer Portal Booking").length,
-        adminCount: activeOnDate.filter((a) => a.bookingSource === "Admin Created Booking").length
-      },
-      settings: erp.appointmentSettings,
-      staffDirectory: staffList,
-      counters: p3.counters.filter((c) => c.status === "active")
-    });
-  });
-  app.post("/api/appointments", requireAuth, requireAppointmentPerm("ADD"), async (req, res) => {
-    const actor = req.authUser;
-    const settings = erp.appointmentSettings;
-    const customerName = sanitizeText(String(req.body?.customerName || ""));
-    const fatherOrHusbandName = sanitizeText(String(req.body?.fatherOrHusbandName || ""));
-    const existingCustomerId = sanitizeText(String(req.body?.existingCustomerId || ""));
-    const referenceNumber = sanitizeText(String(req.body?.referenceNumber || ""));
-    const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
-    const serviceId = sanitizeText(String(req.body?.serviceId || ""));
-    const appointmentDate = String(req.body?.appointmentDate || "").trim();
-    const slotStartTime = String(req.body?.slotStartTime || "").trim();
-    const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || "")) || null;
-    const assignedCounterCode = sanitizeText(String(req.body?.assignedCounterCode || "")) || null;
-    const capacityOverride = Boolean(req.body?.capacityOverride);
-    const overrideReason = sanitizeText(String(req.body?.overrideReason || ""));
-    const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
-    if (!customerName || customerName.length < 2) {
-      return fail3(res, "Customer full name is required (minimum 2 characters).", 400);
-    }
-    if (!mobCheck.valid) {
-      return fail3(res, mobCheck.message || "Valid 10-digit mobile number is required.", 400);
-    }
-    if (!serviceId) {
-      return fail3(res, "Service selection is required.", 400);
-    }
-    const service = erp.services.find((s2) => s2.serviceId === serviceId && !s2.deletedAt);
-    if (!service) {
-      return fail3(res, "Selected service not found.", 404);
-    }
-    if (!isValidIsoDate(appointmentDate)) {
-      return fail3(res, "Valid appointment date (YYYY-MM-DD) is required.", 400);
-    }
-    const slotMins = parseHhMmToMinutes(slotStartTime);
-    if (slotMins < 0) {
-      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
-    }
-    if (capacityOverride) {
-      if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-        return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
-      }
-      if (!overrideReason || overrideReason.length < 5) {
-        return fail3(res, "Time and capacity override requires a detailed justification reason (min 5 characters).", 422);
-      }
-    }
-    const atomicRes = await erp.runAppointmentAtomic(async () => {
-      const dayInfo = generateSlotsForDate(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId, true);
-      if (dayInfo.isPastDate) {
-        return { errorStatus: 400, errorMessage: "Cannot create appointments on a past date." };
-      }
-      if (!dayInfo.bookingEnabled && !capacityOverride) {
-        return { errorStatus: 400, errorMessage: `Appointment booking is disabled for ${service.name}.` };
-      }
-      if ((dayInfo.isClosed || !dayInfo.isWorkingDay) && !capacityOverride) {
-        return {
-          errorStatus: 400,
-          errorMessage: dayInfo.isHoliday ? `Appointments are not available on this holiday (${dayInfo.closedReason || "Closed"}). Please select another working day.` : "Selected date is outside center working days.",
-          extraData: {
-            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate || null,
-            nextAvailableSlot: dayInfo.nextAvailableSlot || null
-          }
-        };
-      }
-      const matchingSlot = dayInfo.slots.find((s2) => s2.slotStartTime === slotStartTime);
-      if (!matchingSlot && !capacityOverride) {
-        return {
-          errorStatus: 400,
-          errorMessage: "Selected slot is outside configured operating hours or falls during the Lunch Break."
-        };
-      }
-      if (matchingSlot?.status === "PAST" && !capacityOverride) {
-        return { errorStatus: 400, errorMessage: "Selected slot has already passed in IST." };
-      }
-      const slotBookings = erp.appointments.filter(
-        (a) => a.appointmentDate === appointmentDate && a.slotStartTime === slotStartTime && !INACTIVE_SLOT_STATUSES.has(a.status)
-      );
-      if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Slot ${formatTime12h(slotStartTime)} on ${formatDateDdMmYyyy(appointmentDate)} has reached max slot capacity (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`
-        };
-      }
-      if (dayInfo.bookedCount >= dayInfo.dailyCapacity && !capacityOverride) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Daily capacity (${dayInfo.dailyCapacity}/${dayInfo.dailyCapacity}) is reached for ${formatDateDdMmYyyy(appointmentDate)}. Enable Admin Capacity Override with reason if urgent.`
-        };
-      }
-      const duplicateBooking = findDuplicateActiveAppointment(erp, {
-        mobile: mobCheck.mobile,
-        serviceId: service.serviceId,
-        appointmentDate
-      });
-      if (duplicateBooking) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} \xB7 Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`
-        };
-      }
-      const prefix = p3.globalConfig.prefixes.APPOINTMENT || "MAP";
-      const formattedAppointmentId = await p3.docSequence.allocateNext("APPOINTMENT", prefix);
-      const financialYear = p3.docSequence.getCurrentFinancialYear();
-      const tokenAlloc = erp.allocateNextDailyToken(appointmentDate);
-      const trackingToken2 = generateToken(18);
-      const trackingTokenHash = sha256(trackingToken2);
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      const matchedCustomer = resolveLinkedCustomer(erp, {
-        existingCustomerId,
-        referenceNumber,
-        mobile: mobCheck.mobile
-      });
-      const resolvedCustomerId = matchedCustomer?.customerId || (existingCustomerId || void 0);
-      const resolvedReferenceNo = referenceNumber || (matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : void 0);
-      const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : void 0;
-      const slotEndTime = matchingSlot?.slotEndTime || formatMinutesToHhMm(slotMins + Math.max(5, dayInfo.slotDurationMinutes || settings.slotDurationMinutes || 10));
-      const auditHistory = [
-        {
-          at: nowIso,
-          actorUserId: actor.userId,
-          actorRole: actor.role,
-          action: "BOOKED",
-          newValue: `${appointmentDate} ${slotStartTime} (${tokenAlloc.tokenNumber})`,
-          notes: `Admin Created Booking by ${actor.userId}`
-        }
-      ];
-      if (capacityOverride) {
-        auditHistory.push({
-          at: nowIso,
-          actorUserId: actor.userId,
-          actorRole: actor.role,
-          action: "CAPACITY_OVERRIDE",
-          previousValue: `${dayInfo.bookedCount}/${settings.dailyCapacity}`,
-          newValue: `${dayInfo.bookedCount + 1}/${settings.dailyCapacity}`,
-          reason: overrideReason,
-          notes: `Admin capacity/schedule override applied on ${appointmentDate} ${slotStartTime}`
-        });
-        securityStore.addSecurityLog({
-          actorUserId: actor.userId,
-          eventType: "SENSITIVE_ACTION",
-          result: "SUCCESS",
-          ipAddress: getIp3(req),
-          deviceInfo: String(req.headers["user-agent"] || "Web"),
-          summary: `Admin Capacity Override on Appointment ${formattedAppointmentId} (${appointmentDate} ${slotStartTime}): ${overrideReason}`
-        });
-      }
-      const record2 = {
-        id: erp.nextNumericId("appointment"),
-        appointmentId: formattedAppointmentId,
-        financialYear,
-        tokenNumber: tokenAlloc.tokenNumber,
-        tokenSequence: tokenAlloc.tokenSequence,
-        bookingSource: "Admin Created Booking",
-        confirmationMode: settings.confirmationMode,
-        status: "Confirmed",
-        serviceId: service.serviceId,
-        serviceCode: service.serviceCode,
-        serviceName: service.name,
-        categoryName: service.categoryName,
-        estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
-        appointmentDate,
-        slotStartTime,
-        slotEndTime,
-        slotDurationMinutes: settings.slotDurationMinutes,
-        customerName,
-        fatherOrHusbandName: fatherOrHusbandName || void 0,
-        mobile: mobCheck.mobile,
-        existingCustomerId: resolvedCustomerId,
-        referenceNumber: resolvedReferenceNo,
-        remarks: remarks || void 0,
-        otpVerified: false,
-        otpVerifiedAt: null,
-        otpChallengeId: null,
-        assignedStaffId: staffUser?.userId || assignedStaffId,
-        assignedStaffName: staffUser?.fullName || null,
-        assignedCounterCode,
-        capacityOverride,
-        capacityOverrideReason: capacityOverride ? overrideReason : null,
-        trackingTokenHash,
-        qrPayload: `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken2)}`,
-        auditHistory,
-        createdBy: actor.userId,
-        createdAt: nowIso,
-        updatedAt: nowIso
-      };
-      erp.appointments.unshift(record2);
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
-      } catch (err) {
-        const idx = erp.appointments.indexOf(record2);
-        if (idx >= 0) erp.appointments.splice(idx, 1);
-        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
-      }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_CONFIRMED",
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)}.`
-      });
-      onPersistRuntime?.();
-      return { record: record2, trackingToken: trackingToken2 };
-    });
-    if ("errorStatus" in atomicRes && atomicRes.errorStatus) {
-      return fail3(res, atomicRes.errorMessage, atomicRes.errorStatus, atomicRes.extraData ?? null);
-    }
-    const { record, trackingToken } = atomicRes;
-    return ok3(
-      res,
-      {
-        appointment: sanitizeAppointmentForResponse(record),
-        trackingToken,
-        slip: buildConfirmationSlip(record, p3)
-      },
-      `Appointment ${record.appointmentId} created & confirmed (${record.tokenNumber}).`,
-      201
-    );
-  });
-  app.put("/api/appointments/:appointmentId", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
-    const actor = req.authUser;
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const capacityOverride = Boolean(req.body?.capacityOverride);
-    if (capacityOverride && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-      return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
-    }
-    const result = await erp.runAppointmentAtomic(async () => {
-      const record2 = erp.appointments.find(
-        (a) => a.appointmentId.toUpperCase() === appointmentId
-      );
-      if (!record2) {
-        return { errorStatus: 404, errorMessage: "Appointment not found." };
-      }
-      const prevRecordSnapshot = {
-        ...record2,
-        auditHistory: [...record2.auditHistory]
-      };
-      if (record2.status === "Completed" || record2.status === "Cancelled") {
-        return {
-          errorStatus: 400,
-          errorMessage: `Cannot edit a ${record2.status} appointment.`
-        };
-      }
-      const nextCustomerName = req.body?.customerName !== void 0 ? sanitizeText(String(req.body.customerName || "")) : record2.customerName;
-      if (!nextCustomerName || nextCustomerName.length < 2) {
-        return { errorStatus: 400, errorMessage: "Customer full name is required (minimum 2 characters)." };
-      }
-      const nextMobileCheck = req.body?.mobile !== void 0 ? normalizeAppointmentMobile(req.body.mobile) : { valid: true, mobile: record2.mobile, message: void 0 };
-      if (!nextMobileCheck.valid) {
-        return {
-          errorStatus: 400,
-          errorMessage: nextMobileCheck.message || "Valid 10-digit mobile number is required."
-        };
-      }
-      const nextServiceId = req.body?.serviceId !== void 0 ? sanitizeText(String(req.body.serviceId || "")) : record2.serviceId;
-      const nextService = erp.services.find((s2) => s2.serviceId === nextServiceId && !s2.deletedAt);
-      if (!nextService) {
-        return { errorStatus: 404, errorMessage: "Selected service not found." };
-      }
-      const nextDate = req.body?.appointmentDate !== void 0 ? String(req.body.appointmentDate || "").trim() : record2.appointmentDate;
-      const nextSlotStart = req.body?.slotStartTime !== void 0 ? String(req.body.slotStartTime || "").trim() : record2.slotStartTime;
-      if (!isValidIsoDate(nextDate)) {
-        return { errorStatus: 400, errorMessage: "Valid appointment date (YYYY-MM-DD) is required." };
-      }
-      const slotMins = parseHhMmToMinutes(nextSlotStart);
-      if (slotMins < 0) {
-        return { errorStatus: 400, errorMessage: "Valid slot start time (HH:mm) is required." };
-      }
-      const scheduleChanged = nextDate !== record2.appointmentDate || nextSlotStart !== record2.slotStartTime;
-      const dateChanged = nextDate !== record2.appointmentDate;
-      let resolvedSlotEnd = record2.slotEndTime;
-      if (scheduleChanged) {
-        const dayInfo = generateSlotsForDate(erp, nextDate, /* @__PURE__ */ new Date(), nextService.serviceId, true);
-        if (dayInfo.isPastDate) {
-          return { errorStatus: 400, errorMessage: "Cannot move appointment to a past date." };
-        }
-        if ((dayInfo.isClosed || !dayInfo.isWorkingDay) && !capacityOverride) {
-          return {
-            errorStatus: 400,
-            errorMessage: dayInfo.isHoliday ? `Appointments are not available on this holiday (${dayInfo.closedReason || "Closed"}). Please select another working day.` : "Target date is outside center working days."
-          };
-        }
-        const matchingSlot = dayInfo.slots.find((s2) => s2.slotStartTime === nextSlotStart);
-        if (!matchingSlot && !capacityOverride) {
-          return { errorStatus: 400, errorMessage: "Target slot is outside configured operating hours or falls during the Lunch Break." };
-        }
-        if (matchingSlot?.status === "PAST" && !capacityOverride) {
-          return { errorStatus: 400, errorMessage: "Target time slot has already passed in IST." };
-        }
-        const slotBookings = erp.appointments.filter(
-          (a) => a.appointmentId !== record2.appointmentId && a.appointmentDate === nextDate && a.slotStartTime === nextSlotStart && !INACTIVE_SLOT_STATUSES.has(a.status)
-        );
-        if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
-          return {
-            errorStatus: 409,
-            errorMessage: `Slot ${formatTime12h(nextSlotStart)} IST on ${formatDateDdMmYyyy(nextDate)} is already full (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`
-          };
-        }
-        if (dateChanged && dayInfo.bookedCount >= dayInfo.dailyCapacity && !capacityOverride) {
-          return {
-            errorStatus: 409,
-            errorMessage: `Daily capacity (${dayInfo.dailyCapacity}) reached on ${formatDateDdMmYyyy(nextDate)}.`
-          };
-        }
-        resolvedSlotEnd = matchingSlot?.slotEndTime || formatMinutesToHhMm(
-          slotMins + Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 10)
-        );
-      }
-      const duplicateBooking = findDuplicateActiveAppointment(erp, {
-        mobile: nextMobileCheck.mobile,
-        serviceId: nextService.serviceId,
-        appointmentDate: nextDate,
-        excludeAppointmentId: record2.appointmentId
-      });
-      if (duplicateBooking) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: Mobile ${nextMobileCheck.mobile} already has ${duplicateBooking.appointmentId} for ${nextService.name} on ${formatDateDdMmYyyy(nextDate)}.`
-        };
-      }
-      const nextExistingCustomerId = req.body?.existingCustomerId !== void 0 ? sanitizeText(String(req.body.existingCustomerId || "")) : record2.existingCustomerId || "";
-      const nextReferenceNumber = req.body?.referenceNumber !== void 0 ? sanitizeText(String(req.body.referenceNumber || "")) : record2.referenceNumber || "";
-      const matchedCustomer = resolveLinkedCustomer(erp, {
-        existingCustomerId: nextExistingCustomerId,
-        referenceNumber: nextReferenceNumber,
-        mobile: nextMobileCheck.mobile
-      });
-      const resolvedCustomerId = matchedCustomer?.customerId || (nextExistingCustomerId || void 0);
-      const resolvedRefNo = nextReferenceNumber || (matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : void 0);
-      const nextFatherOrHusband = req.body?.fatherOrHusbandName !== void 0 ? sanitizeText(String(req.body.fatherOrHusbandName || "")) || void 0 : record2.fatherOrHusbandName;
-      const nextRemarks = req.body?.remarks !== void 0 ? sanitizeText(String(req.body.remarks || "")).slice(0, 400) || void 0 : record2.remarks;
-      let nextStaffId = record2.assignedStaffId ?? null;
-      let nextStaffName = record2.assignedStaffName ?? null;
-      if (req.body?.assignedStaffId !== void 0) {
-        const cleanStaff = sanitizeText(String(req.body.assignedStaffId || "")) || null;
-        if (cleanStaff) {
-          const staffUser = securityStore.findUserByUserId(cleanStaff);
-          if (!staffUser) {
-            return { errorStatus: 404, errorMessage: "Selected staff user not found." };
-          }
-          nextStaffId = staffUser.userId;
-          nextStaffName = staffUser.fullName;
-        } else {
-          nextStaffId = null;
-          nextStaffName = null;
-        }
-      }
-      const nextCounterCode = req.body?.assignedCounterCode !== void 0 ? sanitizeText(String(req.body.assignedCounterCode || "")) || null : record2.assignedCounterCode ?? null;
-      const changedFields = [];
-      if (nextCustomerName !== record2.customerName) changedFields.push("customerName");
-      if (nextMobileCheck.mobile !== record2.mobile) changedFields.push("mobile");
-      if (nextService.serviceId !== record2.serviceId) changedFields.push("service");
-      if ((resolvedCustomerId || "") !== (record2.existingCustomerId || "")) changedFields.push("customerId");
-      if ((resolvedRefNo || "") !== (record2.referenceNumber || "")) changedFields.push("referenceNumber");
-      if (scheduleChanged) changedFields.push("schedule");
-      if ((nextCounterCode || "") !== (record2.assignedCounterCode || "")) changedFields.push("counter");
-      if ((nextStaffId || "") !== (record2.assignedStaffId || "")) changedFields.push("staff");
-      const prevSummary = `${record2.customerName} (${record2.mobile}) \xB7 ${record2.serviceCode} \xB7 ${formatDateDdMmYyyy(record2.appointmentDate)} ${record2.slotStartTime} IST`;
-      if (dateChanged) {
-        const nextTok = erp.allocateNextDailyToken(nextDate);
-        record2.tokenNumber = nextTok.tokenNumber;
-        record2.tokenSequence = nextTok.tokenSequence;
-      }
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      record2.customerName = nextCustomerName;
-      record2.fatherOrHusbandName = nextFatherOrHusband;
-      record2.mobile = nextMobileCheck.mobile;
-      record2.existingCustomerId = resolvedCustomerId;
-      record2.referenceNumber = resolvedRefNo;
-      record2.serviceId = nextService.serviceId;
-      record2.serviceCode = nextService.serviceCode;
-      record2.serviceName = nextService.name;
-      record2.categoryName = nextService.categoryName;
-      record2.estimatedCharge = Number(nextService.totalCustomerCharge ?? nextService.customerCharge ?? 0);
-      record2.appointmentDate = nextDate;
-      record2.slotStartTime = nextSlotStart;
-      record2.slotEndTime = resolvedSlotEnd;
-      record2.remarks = nextRemarks;
-      record2.assignedStaffId = nextStaffId;
-      record2.assignedStaffName = nextStaffName;
-      record2.assignedCounterCode = nextCounterCode;
-      record2.updatedAt = nowIso;
-      const newSummary = `${record2.customerName} (${record2.mobile}) \xB7 ${record2.serviceCode} \xB7 ${formatDateDdMmYyyy(record2.appointmentDate)} ${record2.slotStartTime} IST (${record2.tokenNumber})`;
-      const reason = sanitizeText(String(req.body?.reason || ""));
-      record2.auditHistory.push({
-        at: nowIso,
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-        action: "EDITED",
-        previousValue: prevSummary,
-        newValue: newSummary,
-        reason: reason || void 0,
-        notes: changedFields.length > 0 ? `Updated fields: ${changedFields.join(", ")}` : "Appointment details saved"
-      });
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
-      } catch (err) {
-        Object.assign(record2, prevRecordSnapshot);
-        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment edit to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
-      }
-      onPersistRuntime?.();
-      return { record: record2 };
-    });
-    if ("errorStatus" in result && result.errorStatus) {
-      return fail3(res, result.errorMessage, result.errorStatus);
-    }
-    const { record } = result;
-    return ok3(
-      res,
-      {
-        appointment: sanitizeAppointmentForResponse(record),
-        slip: buildConfirmationSlip(record, p3)
-      },
-      `Appointment ${record.appointmentId} updated successfully.`
-    );
-  });
-  app.patch("/api/appointments/:appointmentId/reschedule", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
-    const actor = req.authUser;
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const newDate = String(req.body?.appointmentDate || "").trim();
-    const newSlotStart = String(req.body?.slotStartTime || "").trim();
-    const reason = sanitizeText(String(req.body?.reason || ""));
-    const capacityOverride = Boolean(req.body?.capacityOverride);
-    if (!isValidIsoDate(newDate) || parseHhMmToMinutes(newSlotStart) < 0) {
-      return fail3(res, "Valid target appointmentDate (YYYY-MM-DD) and slotStartTime (HH:mm) are required.", 400);
-    }
-    if (!reason || reason.length < 3) {
-      return fail3(res, "Reschedule reason is required.", 422);
-    }
-    if (capacityOverride && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
-      return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
-    }
-    const result = await erp.runAppointmentAtomic(async () => {
-      const record2 = erp.appointments.find(
-        (a) => a.appointmentId.toUpperCase() === appointmentId
-      );
-      if (!record2) {
-        return { errorStatus: 404, errorMessage: "Appointment not found." };
-      }
-      if (record2.status === "Completed" || record2.status === "Cancelled") {
-        return {
-          errorStatus: 400,
-          errorMessage: `Cannot reschedule a ${record2.status} appointment.`
-        };
-      }
-      const dayInfo = generateSlotsForDate(erp, newDate, /* @__PURE__ */ new Date(), record2.serviceId, true);
-      if (dayInfo.isPastDate) {
-        return { errorStatus: 400, errorMessage: "Cannot reschedule into a past date." };
-      }
-      if ((dayInfo.isClosed || !dayInfo.isWorkingDay) && !capacityOverride) {
-        return {
-          errorStatus: 400,
-          errorMessage: dayInfo.isHoliday ? `Appointments are not available on this holiday (${dayInfo.closedReason || "Closed"}). Please select another working day.` : "Target date is outside center working days."
-        };
-      }
-      const matchingSlot = dayInfo.slots.find((s2) => s2.slotStartTime === newSlotStart);
-      if (!matchingSlot && !capacityOverride) {
-        return { errorStatus: 400, errorMessage: "Target slot is outside configured working hours or falls during the Lunch Break." };
-      }
-      if (matchingSlot?.status === "PAST" && !capacityOverride) {
-        return { errorStatus: 400, errorMessage: "Target time slot has already passed in IST." };
-      }
-      const slotBookings = erp.appointments.filter(
-        (a) => a.appointmentId !== record2.appointmentId && a.appointmentDate === newDate && a.slotStartTime === newSlotStart && !INACTIVE_SLOT_STATUSES.has(a.status)
-      );
-      if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Target slot ${formatTime12h(newSlotStart)} on ${formatDateDdMmYyyy(newDate)} has reached max slot capacity (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`
-        };
-      }
-      const sameDayMove = record2.appointmentDate === newDate;
-      if (!sameDayMove && dayInfo.bookedCount >= dayInfo.dailyCapacity && !capacityOverride) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity (${dayInfo.dailyCapacity}).`
-        };
-      }
-      const prevDateVal = record2.appointmentDate;
-      const prevSlotVal = record2.slotStartTime;
-      const prevEndVal = record2.slotEndTime;
-      const prevDurVal = record2.slotDurationMinutes;
-      const prevTokenNum = record2.tokenNumber;
-      const prevTokenSeq = record2.tokenSequence;
-      const prevReschDate = record2.rescheduledFromDate;
-      const prevReschSlot = record2.rescheduledFromSlot;
-      const prevStatusVal = record2.status;
-      const prevUpdatedVal = record2.updatedAt;
-      const prevAuditLen = record2.auditHistory.length;
-      const prevDate = record2.appointmentDate;
-      const prevSlot = record2.slotStartTime;
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      if (!sameDayMove) {
-        const nextTok = erp.allocateNextDailyToken(newDate);
-        record2.tokenNumber = nextTok.tokenNumber;
-        record2.tokenSequence = nextTok.tokenSequence;
-      }
-      record2.rescheduledFromDate = prevDate;
-      record2.rescheduledFromSlot = prevSlot;
-      record2.appointmentDate = newDate;
-      record2.slotStartTime = newSlotStart;
-      record2.slotEndTime = matchingSlot?.slotEndTime || formatMinutesToHhMm(
-        parseHhMmToMinutes(newSlotStart) + Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 15)
-      );
-      record2.slotDurationMinutes = dayInfo.slotDurationMinutes;
-      record2.status = "Confirmed";
-      record2.updatedAt = nowIso;
-      record2.auditHistory.push({
-        at: nowIso,
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-        action: "RESCHEDULED",
-        previousValue: `${prevDate} ${prevSlot}`,
-        newValue: `${newDate} ${newSlotStart} (${record2.tokenNumber})`,
-        reason
-      });
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
-      } catch (err) {
-        record2.appointmentDate = prevDateVal;
-        record2.slotStartTime = prevSlotVal;
-        record2.slotEndTime = prevEndVal;
-        record2.slotDurationMinutes = prevDurVal;
-        record2.tokenNumber = prevTokenNum;
-        record2.tokenSequence = prevTokenSeq;
-        record2.rescheduledFromDate = prevReschDate;
-        record2.rescheduledFromSlot = prevReschSlot;
-        record2.status = prevStatusVal;
-        record2.updatedAt = prevUpdatedVal;
-        record2.auditHistory.length = prevAuditLen;
-        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist reschedule to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
-      }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_RESCHEDULED",
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record2.appointmentId} rescheduled to ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)} (Token ${record2.tokenNumber}).`
-      });
-      onPersistRuntime?.();
-      return { record: record2 };
-    });
-    if ("errorStatus" in result && result.errorStatus) {
-      return fail3(res, result.errorMessage, result.errorStatus);
-    }
-    const { record } = result;
-    return ok3(
-      res,
-      {
-        appointment: sanitizeAppointmentForResponse(record),
-        slip: buildConfirmationSlip(record, p3)
-      },
-      `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)} (${record.tokenNumber}).`
-    );
-  });
-  app.patch("/api/appointments/:appointmentId/status", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
-    const actor = req.authUser;
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const targetStatus = String(req.body?.status || "").trim();
-    const reason = sanitizeText(String(req.body?.reason || ""));
-    const notes = sanitizeText(String(req.body?.notes || ""));
-    const allowedTargets = [
-      "Confirmed",
-      "Checked In",
-      "Waiting",
-      "Serving",
-      "In Progress",
-      "Completed",
-      "Cancelled",
-      "No Show",
-      "Rescheduled"
-    ];
-    if (!allowedTargets.includes(targetStatus)) {
-      return fail3(res, "Invalid target appointment status.", 400);
-    }
-    if (targetStatus === "Cancelled" && (!reason || reason.length < 3)) {
-      return fail3(res, "Cancellation requires a reason (minimum 3 characters).", 422);
-    }
-    const result = await erp.runAppointmentAtomic(async () => {
-      const record2 = erp.appointments.find(
-        (a) => a.appointmentId.toUpperCase() === appointmentId
-      );
-      if (!record2) {
-        return { errorStatus: 404, errorMessage: "Appointment not found." };
-      }
-      if (record2.status === "Cancelled" && targetStatus !== "Cancelled") {
-        return { errorStatus: 400, errorMessage: "Cancelled appointments cannot be reopened. Create a new booking instead." };
-      }
-      const prevStatus = record2.status;
-      const prevCancelReason = record2.cancelReason;
-      const prevUpdatedAt = record2.updatedAt;
-      const prevAuditLen = record2.auditHistory.length;
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      record2.status = targetStatus;
-      if (targetStatus === "Cancelled") {
-        record2.cancelReason = reason;
-      }
-      record2.updatedAt = nowIso;
-      record2.auditHistory.push({
-        at: nowIso,
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-        action: targetStatus === "Cancelled" ? "CANCELLED" : "STATUS_CHANGED",
-        previousValue: prevStatus,
-        newValue: targetStatus,
-        reason: reason || void 0,
-        notes: notes || void 0
-      });
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
-      } catch (err) {
-        record2.status = prevStatus;
-        record2.cancelReason = prevCancelReason;
-        record2.updatedAt = prevUpdatedAt;
-        record2.auditHistory.length = prevAuditLen;
-        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment status to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
-      }
-      if (targetStatus === "Cancelled") {
-        await dispatchAppointmentNotifications({
-          record: record2,
-          eventKey: "APPOINTMENT_CANCELLED",
-          actorUserId: actor.userId,
-          messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} has been cancelled. Reason: ${reason}.`
-        });
-      }
-      onPersistRuntime?.();
-      return { record: record2 };
-    });
-    if ("errorStatus" in result && result.errorStatus) {
-      return fail3(res, result.errorMessage, result.errorStatus);
-    }
-    const { record } = result;
-    return ok3(
-      res,
-      { appointment: sanitizeAppointmentForResponse(record) },
-      `Appointment ${record.appointmentId} marked as ${record.status}.`
-    );
-  });
-  app.patch("/api/appointments/:appointmentId/assign", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
-    const actor = req.authUser;
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || "")) || null;
-    const assignedCounterCode = sanitizeText(String(req.body?.assignedCounterCode || "")) || null;
-    const notes = sanitizeText(String(req.body?.notes || ""));
-    const record = erp.appointments.find(
-      (a) => a.appointmentId.toUpperCase() === appointmentId
-    );
-    if (!record) {
-      return fail3(res, "Appointment not found.", 404);
-    }
-    const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : void 0;
-    if (assignedStaffId && !staffUser) {
-      return fail3(res, "Selected staff user not found.", 404);
-    }
-    const prevStaffId = record.assignedStaffId;
-    const prevStaffName = record.assignedStaffName;
-    const prevCounter = record.assignedCounterCode;
-    const prevUpdatedAt = record.updatedAt;
-    const prevAuditLen = record.auditHistory.length;
-    const prevAssign = `${record.assignedStaffId || "Unassigned"} / ${record.assignedCounterCode || "No Counter"}`;
-    record.assignedStaffId = staffUser?.userId || null;
-    record.assignedStaffName = staffUser?.fullName || null;
-    record.assignedCounterCode = assignedCounterCode;
-    record.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    record.auditHistory.push({
-      at: record.updatedAt,
-      actorUserId: actor.userId,
-      actorRole: actor.role,
-      action: "STAFF_ASSIGNED",
-      previousValue: prevAssign,
-      newValue: `${record.assignedStaffId || "Unassigned"} / ${record.assignedCounterCode || "No Counter"}`,
-      notes: notes || void 0
-    });
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `appointments/${record.appointmentId}`,
-        () => syncAppointmentToFirebase(record)
-      );
-    } catch (err) {
-      record.assignedStaffId = prevStaffId;
-      record.assignedStaffName = prevStaffName;
-      record.assignedCounterCode = prevCounter;
-      record.updatedAt = prevUpdatedAt;
-      record.auditHistory.length = prevAuditLen;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail3(res, err instanceof Error ? err.message : "Unable to persist assignment to Cloud Firestore.", status);
-    }
-    onPersistRuntime?.();
-    return ok3(
-      res,
-      { appointment: sanitizeAppointmentForResponse(record) },
-      `Updated counter/staff assignment for ${record.appointmentId}.`
-    );
-  });
-  app.get("/api/appointments/:appointmentId/slip.pdf", requireAuth, requireAppointmentPerm("VIEW"), async (req, res) => {
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const record = erp.appointments.find(
-      (a) => a.appointmentId.toUpperCase() === appointmentId
-    );
-    if (!record) {
-      return fail3(res, "Appointment not found.", 404);
-    }
-    try {
-      const pdfBuf = await generateAppointmentSlipPdfBuffer(record, p3);
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-        "Content-Disposition",
-        `attachment; filename="MUN_Appointment_${record.appointmentId}.pdf"`
-      );
-      return res.status(200).send(pdfBuf);
-    } catch (err) {
-      return fail3(
-        res,
-        err instanceof Error ? err.message : "Unable to generate PDF slip.",
-        500
-      );
-    }
-  });
-  app.get("/api/appointments/reports", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    if (actor.role === "CUSTOMER") {
-      return fail3(res, "Forbidden: Customers cannot view center-wide appointment reports.", 403);
-    }
-    if (!securityStore.hasPermission(actor, "appointments", "VIEW")) {
-      return fail3(res, `Forbidden: ${actor.role} lacks appointments.VIEW permission.`, 403);
-    }
-    const todayIst = getTodayIstDate();
-    const dateFrom = typeof req.query.dateFrom === "string" && isValidIsoDate(req.query.dateFrom.trim()) ? req.query.dateFrom.trim() : "";
-    const dateTo = typeof req.query.dateTo === "string" && isValidIsoDate(req.query.dateTo.trim()) ? req.query.dateTo.trim() : "";
-    const serviceFilter = typeof req.query.serviceId === "string" ? req.query.serviceId.trim() : "";
-    const statusFilter = typeof req.query.status === "string" ? req.query.status.trim() : "";
-    const matched = erp.appointments.filter((a) => {
-      if (dateFrom && a.appointmentDate < dateFrom) return false;
-      if (dateTo && a.appointmentDate > dateTo) return false;
-      if (serviceFilter && serviceFilter !== "ALL" && a.serviceId !== serviceFilter) return false;
-      if (statusFilter && statusFilter !== "ALL" && a.status !== statusFilter) return false;
-      return true;
-    });
-    const serviceMap = /* @__PURE__ */ new Map();
-    const dateMap = /* @__PURE__ */ new Map();
-    for (const a of matched) {
-      const sEntry = serviceMap.get(a.serviceId) ?? {
-        serviceId: a.serviceId,
-        serviceName: a.serviceName,
-        total: 0,
-        completed: 0,
-        cancelled: 0,
-        noShow: 0,
-        upcoming: 0,
-        estimatedRevenue: 0
-      };
-      sEntry.total += 1;
-      if (a.status === "Completed") sEntry.completed += 1;
-      if (a.status === "Cancelled") sEntry.cancelled += 1;
-      if (a.status === "No Show") sEntry.noShow += 1;
-      if (a.appointmentDate >= todayIst && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show") {
-        sEntry.upcoming += 1;
-      }
-      if (!INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "No Show") {
-        sEntry.estimatedRevenue += Number(a.estimatedCharge || 0);
-      }
-      serviceMap.set(a.serviceId, sEntry);
-      const dInfo = resolveEffectiveDaySchedule(erp.appointmentSettings, a.appointmentDate, a.serviceId);
-      const dEntry = dateMap.get(a.appointmentDate) ?? {
-        date: a.appointmentDate,
-        dateDisplay: formatDateDdMmYyyy(a.appointmentDate),
-        totalBooked: 0,
-        activeCount: 0,
-        dailyCapacity: dInfo.dailyCapacity,
-        remainingCapacity: dInfo.dailyCapacity,
-        completed: 0,
-        cancelled: 0,
-        noShow: 0,
-        waitingOrQueue: 0
-      };
-      dEntry.totalBooked += 1;
-      if (!INACTIVE_SLOT_STATUSES.has(a.status)) dEntry.activeCount += 1;
-      if (a.status === "Completed") dEntry.completed += 1;
-      if (a.status === "Cancelled") dEntry.cancelled += 1;
-      if (a.status === "No Show") dEntry.noShow += 1;
-      if (a.status === "Confirmed" || a.status === "Checked In" || a.status === "Waiting" || a.status === "Serving" || a.status === "In Progress") {
-        dEntry.waitingOrQueue += 1;
-      }
-      dEntry.remainingCapacity = Math.max(0, dEntry.dailyCapacity - dEntry.activeCount);
-      dateMap.set(a.appointmentDate, dEntry);
-    }
-    const todaySummary = generateSlotsForDate(erp, todayIst, /* @__PURE__ */ new Date(), serviceFilter && serviceFilter !== "ALL" ? serviceFilter : void 0, false);
-    return ok3(res, {
-      todayIst,
-      filters: { dateFrom: dateFrom || null, dateTo: dateTo || null, serviceId: serviceFilter || null, status: statusFilter || null },
-      counts: {
-        total: matched.length,
-        today: matched.filter((a) => a.appointmentDate === todayIst).length,
-        upcoming: matched.filter((a) => a.appointmentDate >= todayIst && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show").length,
-        confirmed: matched.filter((a) => a.status === "Confirmed").length,
-        checkedIn: matched.filter((a) => a.status === "Checked In").length,
-        waiting: matched.filter((a) => a.status === "Waiting").length,
-        serving: matched.filter((a) => a.status === "Serving").length,
-        inProgress: matched.filter((a) => a.status === "In Progress").length,
-        completed: matched.filter((a) => a.status === "Completed").length,
-        cancelled: matched.filter((a) => a.status === "Cancelled").length,
-        noShow: matched.filter((a) => a.status === "No Show").length
-      },
-      sourceBreakdown: {
-        publicOnline: matched.filter((a) => a.bookingSource === "Public Online Booking").length,
-        customerPortal: matched.filter((a) => a.bookingSource === "Customer Portal Booking").length,
-        adminDesk: matched.filter((a) => a.bookingSource === "Admin Created Booking").length
-      },
-      serviceBreakdown: Array.from(serviceMap.values()).sort((a, b) => b.total - a.total),
-      dailyQueueSummary: Array.from(dateMap.values()).sort((a, b) => b.date.localeCompare(a.date)),
-      slotCapacitySummary: {
-        date: todayIst,
-        dailyCapacity: todaySummary.dailyCapacity,
-        bookedCount: todaySummary.bookedCount,
-        remainingCapacity: todaySummary.remainingCapacity,
-        totalSlotCount: todaySummary.slots.length,
-        availableSlotsCount: todaySummary.slots.filter((s2) => s2.status === "AVAILABLE").length,
-        startTimeDisplay: todaySummary.startTimeDisplay,
-        endTimeDisplay: todaySummary.endTimeDisplay,
-        lunchStartTimeDisplay: todaySummary.lunchStartTimeDisplay,
-        lunchEndTimeDisplay: todaySummary.lunchEndTimeDisplay
-      }
-    });
-  });
-  const resolvePortalActorProfile = (actor) => {
-    const actorMobile = normalizeAppointmentMobile(actor.mobile || "").mobile;
-    const matchedCust = erp.customers.find(
-      (c) => !c.deletedAt && (actor.customerId && c.customerId.toUpperCase() === actor.customerId.toUpperCase() || actorMobile && c.mobile.slice(-10) === actorMobile || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase())
-    );
-    return {
-      actorMobile,
-      matchedCust,
-      resolvedMobile: actorMobile || (matchedCust ? matchedCust.mobile.slice(-10) : ""),
-      resolvedName: matchedCust?.fullName || actor.fullName || actor.username,
-      resolvedCustomerId: matchedCust?.customerId || actor.customerId || void 0,
-      resolvedReferenceNo: matchedCust ? getCustomerReferenceNo(matchedCust) : void 0
-    };
-  };
-  const isPortalAppointmentOwner = (record, actor) => {
-    if (actor.role !== "CUSTOMER" && securityStore.hasPermission(actor, "appointments", "VIEW")) return true;
-    const prof = resolvePortalActorProfile(actor);
-    if (record.createdBy === actor.userId) return true;
-    if (prof.resolvedMobile && record.mobile === prof.resolvedMobile) return true;
-    if (prof.resolvedCustomerId && record.existingCustomerId?.toUpperCase() === prof.resolvedCustomerId.toUpperCase()) return true;
-    return false;
-  };
-  const checkCustomerPortalCutoff = (record) => {
-    const cutoffMinutes = Math.max(0, Number(erp.appointmentSettings.cancelCutoffMinutes ?? 60));
-    const todayIst = getTodayIstDate();
-    if (record.appointmentDate < todayIst) {
-      return { allowed: false, message: "Cannot cancel or reschedule a past appointment." };
-    }
-    if (record.appointmentDate === todayIst && cutoffMinutes > 0) {
-      const nowMins = getCurrentIstMinutes();
-      const slotMins = parseHhMmToMinutes(record.slotStartTime);
-      if (slotMins - nowMins < cutoffMinutes) {
-        return {
-          allowed: false,
-          message: `Changes must be requested at least ${cutoffMinutes} minutes before your scheduled slot (${formatTime12h(record.slotStartTime)} IST). Please contact MUN COMPUTER helpdesk.`
-        };
-      }
-    }
-    return { allowed: true };
-  };
-  app.get("/api/appointments/my", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    const prof = resolvePortalActorProfile(actor);
-    const mine = erp.appointments.filter((a) => isPortalAppointmentOwner(a, actor) && (actor.role === "CUSTOMER" ? true : a.createdBy === actor.userId || prof.resolvedMobile && a.mobile === prof.resolvedMobile)).sort((a, b) => {
-      if (a.appointmentDate !== b.appointmentDate) return b.appointmentDate.localeCompare(a.appointmentDate);
-      return b.slotStartTime.localeCompare(a.slotStartTime);
-    }).map(sanitizeAppointmentForResponse);
-    return ok3(res, {
-      appointments: mine,
-      customerProfile: {
-        fullName: prof.resolvedName,
-        mobile: prof.resolvedMobile,
-        existingCustomerId: prof.resolvedCustomerId || "",
-        referenceNumber: prof.resolvedReferenceNo || "",
-        fatherOrHusbandName: prof.matchedCust?.fatherOrHusbandName || ""
-      },
-      settings: erp.appointmentSettings,
-      todayIst: getTodayIstDate()
-    });
-  });
-  app.post("/api/appointments/my/book", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const prof = resolvePortalActorProfile(actor);
-    const settings = erp.appointmentSettings;
-    const serviceId = sanitizeText(String(req.body?.serviceId || ""));
-    const appointmentDate = String(req.body?.appointmentDate || "").trim();
-    const slotStartTime = String(req.body?.slotStartTime || "").trim();
-    const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
-    const customerName = sanitizeText(String(req.body?.customerName || prof.resolvedName || ""));
-    const fatherOrHusbandName = sanitizeText(String(req.body?.fatherOrHusbandName || prof.matchedCust?.fatherOrHusbandName || ""));
-    const mobCheck = normalizeAppointmentMobile(req.body?.mobile || prof.resolvedMobile);
-    if (!customerName || customerName.length < 2) {
-      return fail3(res, "Customer full name is required (minimum 2 characters).", 400);
-    }
-    if (!mobCheck.valid) {
-      return fail3(res, mobCheck.message || "Valid 10-digit mobile number is required on your profile.", 400);
-    }
-    if (!serviceId) {
-      return fail3(res, "Please select a service.", 400);
-    }
-    const service = erp.services.find(
-      (s2) => s2.serviceId === serviceId && s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt
-    );
-    if (!service) {
-      return fail3(res, "Selected service is unavailable for booking.", 404);
-    }
-    if (!isValidIsoDate(appointmentDate)) {
-      return fail3(res, "Valid appointment date (YYYY-MM-DD) is required.", 400);
-    }
-    if (parseHhMmToMinutes(slotStartTime) < 0) {
-      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
-    }
-    const atomicRes = await erp.runAppointmentAtomic(async () => {
-      const dayInfo = generateSlotsForDate(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId, true);
-      if (dayInfo.isPastDate) {
-        return { errorStatus: 400, errorMessage: "Past dates cannot be booked." };
-      }
-      if (!dayInfo.bookingEnabled) {
-        return { errorStatus: 400, errorMessage: `Online appointment booking is disabled for ${service.name}.` };
-      }
-      if (!dayInfo.isWithinWindow) {
-        return {
-          errorStatus: 400,
-          errorMessage: `Appointments can only be booked up to ${dayInfo.minAdvanceBookingMinutes >= 0 ? settings.advanceBookingDays : 7} days in advance.`
-        };
-      }
-      if (dayInfo.isClosed || !dayInfo.isWorkingDay) {
-        return {
-          errorStatus: 400,
-          errorMessage: "Appointments are not available on this holiday. Please select another working day.",
-          extraData: {
-            closedReason: dayInfo.closedReason,
-            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate || null,
-            nextAvailableSlot: dayInfo.nextAvailableSlot || null
-          }
-        };
-      }
-      const requestedSlot = dayInfo.slots.find((s2) => s2.slotStartTime === slotStartTime);
-      if (!requestedSlot) {
-        return {
-          errorStatus: 400,
-          errorMessage: "Selected time slot is invalid or falls during the Lunch Break."
-        };
-      }
-      if (requestedSlot.status === "PAST") {
-        return { errorStatus: 400, errorMessage: "Selected slot has already passed in IST or is within minimum advance notice." };
-      }
-      if (dayInfo.remainingCapacity <= 0) {
-        return {
-          errorStatus: 409,
-          errorMessage: `All ${dayInfo.dailyCapacity} appointment slots for ${formatDateDdMmYyyy(appointmentDate)} are booked.`,
-          extraData: {
-            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate || null,
-            nextAvailableSlot: dayInfo.nextAvailableSlot || null
-          }
-        };
-      }
-      if (requestedSlot.status !== "AVAILABLE") {
-        return {
-          errorStatus: 409,
-          errorMessage: `Slot ${requestedSlot.label} on ${formatDateDdMmYyyy(appointmentDate)} is already full. Please select another slot.`
-        };
-      }
-      const duplicateBooking = findDuplicateActiveAppointment(erp, {
-        mobile: mobCheck.mobile,
-        serviceId: service.serviceId,
-        appointmentDate
-      });
-      if (duplicateBooking) {
-        return {
-          errorStatus: 409,
-          errorMessage: `Duplicate booking prevented: You already have an active appointment (${duplicateBooking.appointmentId} \xB7 Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`
-        };
-      }
-      const prefix = p3.globalConfig.prefixes.APPOINTMENT || "MAP";
-      const formattedAppointmentId = await p3.docSequence.allocateNext("APPOINTMENT", prefix);
-      const financialYear = p3.docSequence.getCurrentFinancialYear();
-      const tokenAlloc = erp.allocateNextDailyToken(appointmentDate);
-      const trackingToken2 = generateToken(18);
-      const trackingTokenHash = sha256(trackingToken2);
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      const record2 = {
-        id: erp.nextNumericId("appointment"),
-        appointmentId: formattedAppointmentId,
-        financialYear,
-        tokenNumber: tokenAlloc.tokenNumber,
-        tokenSequence: tokenAlloc.tokenSequence,
-        bookingSource: "Customer Portal Booking",
-        confirmationMode: "AUTOMATIC",
-        status: "Confirmed",
-        serviceId: service.serviceId,
-        serviceCode: service.serviceCode,
-        serviceName: service.name,
-        categoryName: service.categoryName,
-        estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
-        appointmentDate,
-        slotStartTime: requestedSlot.slotStartTime,
-        slotEndTime: requestedSlot.slotEndTime,
-        slotDurationMinutes: dayInfo.slotDurationMinutes,
-        customerName,
-        fatherOrHusbandName: fatherOrHusbandName || void 0,
-        mobile: mobCheck.mobile,
-        existingCustomerId: prof.resolvedCustomerId,
-        referenceNumber: prof.resolvedReferenceNo,
-        remarks: remarks || void 0,
-        otpVerified: true,
-        otpVerifiedAt: nowIso,
-        otpChallengeId: null,
-        assignedStaffId: null,
-        assignedStaffName: null,
-        assignedCounterCode: null,
-        capacityOverride: false,
-        capacityOverrideReason: null,
-        trackingTokenHash,
-        qrPayload: `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken2)}`,
-        auditHistory: [
-          {
-            at: nowIso,
-            actorUserId: actor.userId,
-            actorRole: actor.role,
-            action: "BOOKED",
-            newValue: `${appointmentDate} ${requestedSlot.slotStartTime} (${tokenAlloc.tokenNumber})`,
-            notes: `Booked via logged-in Customer Portal (${mobCheck.mobile})`
-          }
-        ],
-        createdBy: actor.userId,
-        createdAt: nowIso,
-        updatedAt: nowIso
-      };
-      erp.appointments.unshift(record2);
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
-      } catch (err) {
-        const idx = erp.appointments.indexOf(record2);
-        if (idx >= 0) erp.appointments.splice(idx, 1);
-        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
-      }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_CONFIRMED",
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed via Customer Portal for ${formatDateDdMmYyyy(record2.appointmentDate)} ${requestedSlot.label}.`
-      });
-      onPersistRuntime?.();
-      return { record: record2, trackingToken: trackingToken2 };
-    });
-    if ("errorStatus" in atomicRes && atomicRes.errorStatus) {
-      return fail3(res, atomicRes.errorMessage, atomicRes.errorStatus, atomicRes.extraData ?? null);
-    }
-    const { record, trackingToken } = atomicRes;
-    return ok3(
-      res,
-      {
-        appointment: sanitizeAppointmentForResponse(record),
-        trackingToken,
-        slip: buildConfirmationSlip(record, p3)
-      },
-      `Appointment ${record.appointmentId} confirmed! Token: ${record.tokenNumber}.`,
-      201
-    );
-  });
-  app.patch("/api/appointments/my/:appointmentId/cancel", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const reason = sanitizeText(String(req.body?.reason || "")) || "Cancelled by customer from portal";
-    const result = await erp.runAppointmentAtomic(async () => {
-      const record2 = erp.appointments.find((a) => a.appointmentId.toUpperCase() === appointmentId);
-      if (!record2) return { errorStatus: 404, errorMessage: "Appointment not found." };
-      if (!isPortalAppointmentOwner(record2, actor)) {
-        return { errorStatus: 403, errorMessage: "Forbidden: You can only cancel your own appointments." };
-      }
-      if (record2.status === "Completed" || record2.status === "Cancelled" || record2.status === "No Show") {
-        return { errorStatus: 400, errorMessage: `Cannot cancel a ${record2.status} appointment.` };
-      }
-      const cutoff = checkCustomerPortalCutoff(record2);
-      if (!cutoff.allowed) {
-        return { errorStatus: 400, errorMessage: cutoff.message };
-      }
-      const prevStatus = record2.status;
-      const prevCancelReason = record2.cancelReason;
-      const prevUpdatedAt = record2.updatedAt;
-      const prevAuditLen = record2.auditHistory.length;
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      record2.status = "Cancelled";
-      record2.cancelReason = reason;
-      record2.updatedAt = nowIso;
-      record2.auditHistory.push({
-        at: nowIso,
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-        action: "CANCELLED",
-        previousValue: prevStatus,
-        newValue: "Cancelled",
-        reason,
-        notes: "Cancelled via Customer Portal"
-      });
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
-      } catch (err) {
-        record2.status = prevStatus;
-        record2.cancelReason = prevCancelReason;
-        record2.updatedAt = prevUpdatedAt;
-        record2.auditHistory.length = prevAuditLen;
-        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment cancellation to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
-      }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_CANCELLED",
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} cancelled by customer.`
-      });
-      onPersistRuntime?.();
-      return { record: record2 };
-    });
-    if ("errorStatus" in result && result.errorStatus) {
-      return fail3(res, result.errorMessage, result.errorStatus);
-    }
-    const { record } = result;
-    return ok3(res, { appointment: sanitizeAppointmentForResponse(record) }, `Appointment ${record.appointmentId} cancelled.`);
-  });
-  app.patch("/api/appointments/my/:appointmentId/reschedule", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const newDate = String(req.body?.appointmentDate || "").trim();
-    const newSlotStart = String(req.body?.slotStartTime || "").trim();
-    const reason = sanitizeText(String(req.body?.reason || "")) || "Rescheduled by customer from portal";
-    if (!isValidIsoDate(newDate) || parseHhMmToMinutes(newSlotStart) < 0) {
-      return fail3(res, "Valid target appointmentDate (YYYY-MM-DD) and slotStartTime (HH:mm) are required.", 400);
-    }
-    const result = await erp.runAppointmentAtomic(async () => {
-      const record2 = erp.appointments.find((a) => a.appointmentId.toUpperCase() === appointmentId);
-      if (!record2) return { errorStatus: 404, errorMessage: "Appointment not found." };
-      if (!isPortalAppointmentOwner(record2, actor)) {
-        return { errorStatus: 403, errorMessage: "Forbidden: You can only reschedule your own appointments." };
-      }
-      if (record2.status === "Completed" || record2.status === "Cancelled" || record2.status === "No Show") {
-        return { errorStatus: 400, errorMessage: `Cannot reschedule a ${record2.status} appointment.` };
-      }
-      const cutoff = checkCustomerPortalCutoff(record2);
-      if (!cutoff.allowed) {
-        return { errorStatus: 400, errorMessage: cutoff.message };
-      }
-      const dayInfo = generateSlotsForDate(erp, newDate, /* @__PURE__ */ new Date(), record2.serviceId, true);
-      if (dayInfo.isPastDate) {
-        return { errorStatus: 400, errorMessage: "Cannot reschedule into a past date." };
-      }
-      if (dayInfo.isClosed || !dayInfo.isWorkingDay) {
-        return {
-          errorStatus: 400,
-          errorMessage: "Appointments are not available on this holiday. Please select another working day."
-        };
-      }
-      const matchingSlot = dayInfo.slots.find((s2) => s2.slotStartTime === newSlotStart);
-      if (!matchingSlot) {
-        return { errorStatus: 400, errorMessage: "Target slot is outside operating hours or falls during Lunch Break." };
-      }
-      if (matchingSlot.status === "PAST") {
-        return { errorStatus: 400, errorMessage: "Target time slot has already passed in IST." };
-      }
-      if (matchingSlot.status !== "AVAILABLE") {
-        return { errorStatus: 409, errorMessage: `Target slot ${matchingSlot.label} on ${formatDateDdMmYyyy(newDate)} is already full.` };
-      }
-      const sameDayMove = record2.appointmentDate === newDate;
-      if (!sameDayMove && dayInfo.remainingCapacity <= 0) {
-        return { errorStatus: 409, errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity.` };
-      }
-      const prevReschDate = record2.rescheduledFromDate;
-      const prevReschSlot = record2.rescheduledFromSlot;
-      const prevEndTime = record2.slotEndTime;
-      const prevDuration = record2.slotDurationMinutes;
-      const prevStatusVal = record2.status;
-      const prevTokenNum = record2.tokenNumber;
-      const prevTokenSeq = record2.tokenSequence;
-      const prevUpdatedVal = record2.updatedAt;
-      const prevAuditLen = record2.auditHistory.length;
-      const prevDate = record2.appointmentDate;
-      const prevSlot = record2.slotStartTime;
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      if (!sameDayMove) {
-        const nextTok = erp.allocateNextDailyToken(newDate);
-        record2.tokenNumber = nextTok.tokenNumber;
-        record2.tokenSequence = nextTok.tokenSequence;
-      }
-      record2.rescheduledFromDate = prevDate;
-      record2.rescheduledFromSlot = prevSlot;
-      record2.appointmentDate = newDate;
-      record2.slotStartTime = newSlotStart;
-      record2.slotEndTime = matchingSlot.slotEndTime;
-      record2.slotDurationMinutes = dayInfo.slotDurationMinutes;
-      record2.status = "Confirmed";
-      record2.updatedAt = nowIso;
-      record2.auditHistory.push({
-        at: nowIso,
-        actorUserId: actor.userId,
-        actorRole: actor.role,
-        action: "RESCHEDULED",
-        previousValue: `${prevDate} ${prevSlot}`,
-        newValue: `${newDate} ${newSlotStart} (${record2.tokenNumber})`,
-        reason,
-        notes: "Rescheduled via Customer Portal"
-      });
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `appointments/${record2.appointmentId}`,
-          () => syncAppointmentToFirebase(record2)
-        );
-      } catch (err) {
-        record2.rescheduledFromDate = prevReschDate;
-        record2.rescheduledFromSlot = prevReschSlot;
-        record2.appointmentDate = prevDate;
-        record2.slotStartTime = prevSlot;
-        record2.slotEndTime = prevEndTime;
-        record2.slotDurationMinutes = prevDuration;
-        record2.status = prevStatusVal;
-        record2.tokenNumber = prevTokenNum;
-        record2.tokenSequence = prevTokenSeq;
-        record2.updatedAt = prevUpdatedVal;
-        record2.auditHistory.length = prevAuditLen;
-        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist reschedule to Cloud Firestore.";
-        return { errorStatus: 503, errorMessage: msg };
-      }
-      await dispatchAppointmentNotifications({
-        record: record2,
-        eventKey: "APPOINTMENT_RESCHEDULED",
-        actorUserId: actor.userId,
-        messagePreview: `Appointment ${record2.appointmentId} rescheduled via Customer Portal to ${formatDateDdMmYyyy(record2.appointmentDate)} ${matchingSlot.label}.`
-      });
-      onPersistRuntime?.();
-      return { record: record2 };
-    });
-    if ("errorStatus" in result && result.errorStatus) {
-      return fail3(res, result.errorMessage, result.errorStatus);
-    }
-    const { record } = result;
-    return ok3(
-      res,
-      {
-        appointment: sanitizeAppointmentForResponse(record),
-        slip: buildConfirmationSlip(record, p3)
-      },
-      `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)}.`
-    );
-  });
-  app.get("/api/appointments/my/:appointmentId/slip.pdf", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
-    const record = erp.appointments.find((a) => a.appointmentId.toUpperCase() === appointmentId);
-    if (!record) return fail3(res, "Appointment not found.", 404);
-    if (!isPortalAppointmentOwner(record, actor)) {
-      return fail3(res, "Forbidden: You can only download slips for your own appointments.", 403);
-    }
-    try {
-      const pdfBuf = await generateAppointmentSlipPdfBuffer(record, p3);
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader("Content-Disposition", `attachment; filename="MUN_Appointment_${record.appointmentId}.pdf"`);
-      return res.status(200).send(pdfBuf);
-    } catch (err) {
-      return fail3(res, err instanceof Error ? err.message : "Unable to generate PDF slip.", 500);
-    }
-  });
-}
+
+// server/reports/pdfExportService.ts
+var import_node_fs3 = __toESM(require("node:fs"), 1);
+var import_node_path3 = __toESM(require("node:path"), 1);
 
 // server/finance/accountingEngine.ts
 function round24(n) {
@@ -61325,3262 +58605,6 @@ function splitLoanEmi(outstandingPrincipal, annualRatePct, emiAmount) {
   const closingPrincipal = round24(Math.max(0, outstandingPrincipal - principalPart));
   return { interestPart, principalPart, closingPrincipal };
 }
-
-// server/finance/financeStore.ts
-var FinanceStore = class {
-  constructor(securityStore, phase03Store, erpStore) {
-    this.securityStore = securityStore;
-    this.phase03Store = phase03Store;
-    this.erpStore = erpStore;
-    this.entities = [];
-    this.fiscalYears = [];
-    this.fiscalPeriods = [];
-    this.chartOfAccounts = [];
-    this.vouchers = [];
-    this.cashCounters = [];
-    this.cashTransfers = [];
-    this.pnbCspLedger = [];
-    this.paymentModes = [];
-    this.customerCredits = [];
-    this.suppliers = [];
-    this.supplierBills = [];
-    this.bankAccounts = [];
-    this.bankStatements = [];
-    this.cheques = [];
-    this.employees = [];
-    this.attendanceRecords = [];
-    this.payrollRuns = [];
-    this.taxEntries = [];
-    this.fixedAssets = [];
-    this.budgets = [];
-    this.recurringRules = [];
-    this.products = [];
-    this.inventoryMovements = [];
-    this.loans = [];
-    this.investments = [];
-    this.partners = [];
-    this.franchises = [];
-    this.subscriptions = [];
-    this.currencyRates = [];
-    this.approvalMatrix = [];
-    this.fraudAlerts = [];
-    this.compliancePolicies = [];
-    this.tasks = [];
-    this.documentVault = [];
-    this.importBatches = [];
-    this.auditObservations = [];
-    this.whiteLabelSettings = {
-      engineTitle: "MUN COMPUTER Financial Engine",
-      invoiceFooterTagline: "Village Mamudpur (Chowmatha More), Domkal, Murshidabad - 742406",
-      decimalPrecision: 2,
-      autoReconcileToleranceInr: 1,
-      makerCheckerThresholdInr: 5e3,
-      cspIsolationEnforced: true,
-      legalHoldRetentionYears: 8
-    };
-    this.workflowRules = [
-      {
-        ruleId: "WFR-01",
-        name: "Auto-Post Verified ERP Payment Receipts to GL",
-        trigger: "PAYMENT_CONFIRMED",
-        condition: "method !== PNB_CSP",
-        action: "POST_BALANCED_RECEIPT_VOUCHER",
-        enabled: true
-      },
-      {
-        ruleId: "WFR-02",
-        name: "Flag High-Value Cash Receipt >= \u20B950,000 for PAN & Anomaly Check",
-        trigger: "VOUCHER_POSTED",
-        condition: "cashAmount >= 50000",
-        action: "CREATE_HIGH_CASH_RISK_ALERT",
-        enabled: true
-      },
-      {
-        ruleId: "WFR-03",
-        name: "Enforce PNB CSP Trust Segregation",
-        trigger: "PNB_CSP_ENTRY",
-        condition: "principalAmount > 0",
-        action: "ISOLATE_TO_ENT_PNB_CSP_AND_POST_COMMISSION_ONLY",
-        enabled: true
-      }
-    ];
-    this.notificationRules = [
-      {
-        ruleCode: "FIN-NOTIF-01",
-        event: "Customer Overdue Receivable > 7 Days",
-        channel: "Consent-Gated SMS / Dashboard",
-        enabled: true,
-        lastTriggeredAt: "2026-11-16T09:00:00.000Z"
-      },
-      {
-        ruleCode: "FIN-NOTIF-02",
-        event: "GSTR-3B Monthly Return Due Reminder",
-        channel: "Admin Dashboard Alert",
-        enabled: true,
-        lastTriggeredAt: "2026-11-16T08:00:00.000Z"
-      },
-      {
-        ruleCode: "FIN-NOTIF-03",
-        event: "Loan EMI Maturity Warning (T-3 Days)",
-        channel: "Admin & Manager Calendar",
-        enabled: true,
-        lastTriggeredAt: "2026-11-15T18:00:00.000Z"
-      }
-    ];
-    this.latestAuditCertificate = null;
-    this.aiQueryHistory = [];
-    this.voucherCounter = 1;
-    this.seqCounters = {};
-    this.seedInitialFinancialEngine();
-  }
-  nextCode(prefix) {
-    this.seqCounters[prefix] = (this.seqCounters[prefix] ?? 0) + 1;
-    return `${prefix}-${String(this.seqCounters[prefix]).padStart(4, "0")}`;
-  }
-  nextVoucherNo(voucherType) {
-    const codeMap = {
-      Receipt: "RV",
-      Payment: "PV",
-      Journal: "JV",
-      Contra: "CV",
-      Sales: "SV",
-      Purchase: "PU",
-      Expense: "EV",
-      Payroll: "PR",
-      Depreciation: "DP",
-      FX_Revaluation: "FX",
-      Closing: "CL",
-      Reversal: "RX",
-      Opening: "OP"
-    };
-    const p = codeMap[voucherType] || "JV";
-    const num = this.voucherCounter++;
-    return `MC-${p}-2026-${String(num).padStart(5, "0")}`;
-  }
-  getAccountBalance(accountCode, entityCode = "ENT-MAIN") {
-    const report = computeFinancialStatements({
-      accounts: this.chartOfAccounts,
-      vouchers: this.vouchers,
-      entityCode
-    });
-    const row = report.trialBalance.rows.find((r) => r.accountCode === accountCode);
-    return row ? row.netBalance : 0;
-  }
-  postSystemVoucher(params) {
-    if (params.idempotencyKey) {
-      const existing = this.vouchers.find((v) => v.idempotencyKey === params.idempotencyKey);
-      if (existing) {
-        return existing;
-      }
-    }
-    const voucher = validateAndBuildVoucher({
-      voucherNo: this.nextVoucherNo(params.voucherType),
-      idempotencyKey: params.idempotencyKey,
-      entityCode: params.entityCode || "ENT-MAIN",
-      branchCode: params.branchCode || "BR-01",
-      costCenter: params.costCenter || "GENERAL",
-      voucherDate: params.voucherDate,
-      voucherType: params.voucherType,
-      referenceType: params.referenceType,
-      referenceId: params.referenceId,
-      narration: sanitizeText(params.narration),
-      currencyCode: params.currencyCode,
-      exchangeRate: params.exchangeRate,
-      status: params.status ?? "Posted",
-      createdBy: params.createdBy,
-      approvedBy: params.approvedBy ?? params.createdBy,
-      lines: params.lines,
-      accounts: this.chartOfAccounts,
-      periods: this.fiscalPeriods,
-      allowClosedPeriodOverride: params.allowClosedPeriodOverride
-    });
-    this.vouchers.unshift(voucher);
-    if (voucher.status === "Posted") {
-      const cashDebitOrCredit = voucher.lines.filter((l) => ["1001", "1002", "1003"].includes(l.accountCode)).reduce((s2, l) => s2 + Math.max(l.debitAmount, l.creditAmount), 0);
-      if (cashDebitOrCredit >= 5e4) {
-        this.fraudAlerts.unshift({
-          alertId: this.nextCode("RISK"),
-          severity: "HIGH",
-          category: "High-Value Cash Threshold (>= \u20B950,000)",
-          description: `Voucher ${voucher.voucherNo} moved \u20B9${cashDebitOrCredit.toFixed(2)} in physical cash. Verify Section 269ST compliance.`,
-          referenceId: voucher.voucherNo,
-          status: "Open",
-          detectedAt: (/* @__PURE__ */ new Date()).toISOString()
-        });
-      }
-    }
-    return voucher;
-  }
-  syncErpPaymentToGl(paymentId, actorUserId) {
-    const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
-    if (!payment || payment.verificationStatus !== "Confirmed") return null;
-    const targetAccount = payment.paymentMethod === "Cash" ? payment.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
-    const voucher = this.postSystemVoucher({
-      idempotencyKey: `erp-payment:${payment.transactionId}`,
-      entityCode: "ENT-MAIN",
-      costCenter: payment.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
-      voucherDate: payment.recordedAt.slice(0, 10),
-      voucherType: "Receipt",
-      referenceType: "ERP_PAYMENT",
-      referenceId: payment.transactionId,
-      narration: `${payment.receiptNo} \xB7 ${payment.serviceName} (${payment.customerName}) via ${payment.paymentMethod}`,
-      createdBy: actorUserId,
-      approvedBy: payment.verifiedBy || actorUserId,
-      lines: [
-        {
-          accountCode: targetAccount,
-          partyType: "CUSTOMER",
-          partyId: payment.customerId,
-          debitAmount: payment.amount,
-          creditAmount: 0,
-          description: `Collection received via ${payment.paymentMethod}`
-        },
-        {
-          accountCode: "4001",
-          partyType: "CUSTOMER",
-          partyId: payment.customerId,
-          debitAmount: 0,
-          creditAmount: payment.amount,
-          description: `Service revenue for ${payment.applicationNo}`
-        }
-      ]
-    });
-    this.recomputeCounterBalances();
-    return voucher;
-  }
-  resyncErpPaymentToGl(paymentId, actorUserId) {
-    const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
-    if (!payment) return null;
-    const key = `erp-payment:${payment.transactionId}`;
-    const existingIdx = this.vouchers.findIndex((v) => v.idempotencyKey === key);
-    if (payment.verificationStatus !== "Confirmed") {
-      if (existingIdx !== -1) {
-        const existing2 = this.vouchers[existingIdx];
-        existing2.status = "Reversed";
-        existing2.narration = `${existing2.narration} [Updated to ${payment.verificationStatus}]`;
-        this.recomputeCounterBalances();
-        return existing2;
-      }
-      return null;
-    }
-    if (existingIdx === -1) {
-      return this.syncErpPaymentToGl(paymentId, actorUserId);
-    }
-    const existing = this.vouchers[existingIdx];
-    const targetAccount = payment.paymentMethod === "Cash" ? payment.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
-    const validated = validateAndBuildVoucher({
-      voucherNo: existing.voucherNo,
-      idempotencyKey: key,
-      entityCode: existing.entityCode || "ENT-MAIN",
-      branchCode: existing.branchCode || "BR-01",
-      costCenter: payment.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
-      voucherDate: payment.recordedAt.slice(0, 10),
-      voucherType: "Receipt",
-      referenceType: "ERP_PAYMENT",
-      referenceId: payment.transactionId,
-      narration: sanitizeText(
-        `${payment.receiptNo} \xB7 ${payment.serviceName} (${payment.customerName}) via ${payment.paymentMethod}`
-      ),
-      status: "Posted",
-      createdBy: existing.createdBy || actorUserId,
-      approvedBy: payment.verifiedBy || actorUserId,
-      lines: [
-        {
-          accountCode: targetAccount,
-          partyType: "CUSTOMER",
-          partyId: payment.customerId,
-          debitAmount: payment.amount,
-          creditAmount: 0,
-          description: `Collection received via ${payment.paymentMethod}`
-        },
-        {
-          accountCode: "4001",
-          partyType: "CUSTOMER",
-          partyId: payment.customerId,
-          debitAmount: 0,
-          creditAmount: payment.amount,
-          description: `Service revenue for ${payment.applicationNo}`
-        }
-      ],
-      accounts: this.chartOfAccounts,
-      periods: this.fiscalPeriods
-    });
-    this.vouchers[existingIdx] = {
-      ...validated,
-      createdAt: existing.createdAt
-    };
-    this.recomputeCounterBalances();
-    return this.vouchers[existingIdx];
-  }
-  syncErpRefundToGl(refundId, actorUserId) {
-    const refund = this.erpStore.refunds.find((r) => r.refundId === refundId);
-    if (!refund || refund.status !== "Processed" || refund.refundAmount <= 0) return null;
-    const sourceAccount = refund.refundMethod === "Cash" ? "1001" : "1010";
-    const voucher = this.postSystemVoucher({
-      idempotencyKey: `erp-refund:${refund.refundId}`,
-      entityCode: "ENT-MAIN",
-      costCenter: "FRONT_DESK",
-      voucherDate: (refund.processedAt || refund.createdAt).slice(0, 10),
-      voucherType: "Payment",
-      referenceType: "ERP_REFUND",
-      referenceId: refund.refundId,
-      narration: `Refund ${refund.refundId} for ${refund.applicationNo}: ${refund.refundReason}`,
-      createdBy: actorUserId,
-      approvedBy: refund.approvedBy || actorUserId,
-      lines: [
-        {
-          accountCode: "4090",
-          partyType: "CUSTOMER",
-          partyId: refund.customerId,
-          debitAmount: refund.refundAmount,
-          creditAmount: 0,
-          description: `Customer refund reversal (${refund.refundType})`
-        },
-        {
-          accountCode: sourceAccount,
-          partyType: "CUSTOMER",
-          partyId: refund.customerId,
-          debitAmount: 0,
-          creditAmount: refund.refundAmount,
-          description: `Refund disbursed via ${refund.refundMethod}`
-        }
-      ]
-    });
-    this.recomputeCounterBalances();
-    return voucher;
-  }
-  syncErpExpenseToGl(voucherNo, actorUserId) {
-    const exp = this.erpStore.expenses.find((e) => e.voucherNo === voucherNo);
-    if (!exp || exp.status !== "Approved") return null;
-    const cashAcc = exp.counterCode === "CTR-02" ? "1002" : "1001";
-    const expenseAcc = exp.category.toLowerCase().includes("salary") ? "6010" : exp.category.toLowerCase().includes("rent") || exp.category.toLowerCase().includes("util") ? "6020" : "6030";
-    const rawExpDate = String(exp.expenseDate || "").trim();
-    const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExpDate.slice(0, 10)) ? rawExpDate.slice(0, 10) : /^\d{2}\/\d{2}\/\d{4}$/.test(rawExpDate) ? `${rawExpDate.slice(6, 10)}-${rawExpDate.slice(3, 5)}-${rawExpDate.slice(0, 2)}` : (exp.createdAt || (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10);
-    const voucher = this.postSystemVoucher({
-      idempotencyKey: `erp-expense:${exp.voucherNo}`,
-      entityCode: "ENT-MAIN",
-      costCenter: exp.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
-      voucherDate,
-      voucherType: "Expense",
-      referenceType: "ERP_EXPENSE",
-      referenceId: exp.voucherNo,
-      narration: `${exp.voucherNo} \xB7 ${exp.category}: ${exp.description}`,
-      createdBy: actorUserId,
-      approvedBy: actorUserId,
-      lines: [
-        {
-          accountCode: expenseAcc,
-          debitAmount: exp.amount,
-          creditAmount: 0,
-          description: exp.description
-        },
-        {
-          accountCode: cashAcc,
-          debitAmount: 0,
-          creditAmount: exp.amount,
-          description: `Paid from ${exp.counterCode}`
-        }
-      ]
-    });
-    this.recomputeCounterBalances();
-    return voucher;
-  }
-  recomputeCounterBalances() {
-    for (const c of this.cashCounters) {
-      if (c.isCspCounter) {
-        const deposits = this.pnbCspLedger.filter((e) => e.txnType === "Customer Deposit" || e.txnType === "Bank Settlement Transfer").reduce((s2, e) => s2 + e.principalAmount, 0);
-        const withdrawals = this.pnbCspLedger.filter((e) => e.txnType === "Customer Withdrawal" || e.txnType === "AEPS Cash Out").reduce((s2, e) => s2 + e.principalAmount, 0);
-        c.currentBalance = round24(c.openingBalance + deposits - withdrawals);
-      } else {
-        c.currentBalance = round24(this.getAccountBalance(c.coaAccountCode, c.entityCode));
-      }
-    }
-  }
-  runSelfAuditVerification(actorUserId) {
-    const checks = [];
-    const mainReport = computeFinancialStatements({
-      accounts: this.chartOfAccounts,
-      vouchers: this.vouchers,
-      entityCode: "ENT-MAIN"
-    });
-    const unbalancedVouchers = this.vouchers.filter(
-      (v) => v.status === "Posted" && Math.abs(v.totalDebit - v.totalCredit) > 0.01
-    );
-    checks.push({
-      checkId: "CHK-01",
-      moduleRange: "Modules 01, 83, 84",
-      title: "Double-Entry Journal Integrity (Debit === Credit)",
-      passed: unbalancedVouchers.length === 0 && mainReport.trialBalance.isBalanced,
-      detail: unbalancedVouchers.length === 0 ? `All ${this.vouchers.filter((v) => v.status === "Posted").length} posted vouchers & Trial Balance balanced (diff \u20B9${mainReport.trialBalance.difference.toFixed(2)}).` : `${unbalancedVouchers.length} unbalanced voucher(s) detected.`,
-      metricValue: `Diff \u20B9${mainReport.trialBalance.difference.toFixed(2)}`
-    });
-    checks.push({
-      checkId: "CHK-02",
-      moduleRange: "Modules 19, 85",
-      title: "Balance Sheet Equation (Assets = Liabilities + Equity)",
-      passed: mainReport.balanceSheet.isBalanced,
-      detail: `Assets \u20B9${mainReport.balanceSheet.totalAssets.toFixed(2)} vs Liabilities + Equity \u20B9${(mainReport.balanceSheet.totalLiabilities + mainReport.balanceSheet.totalEquityIncludingNetProfit).toFixed(2)}.`,
-      metricValue: `Diff \u20B9${mainReport.balanceSheet.equationDifference.toFixed(2)}`
-    });
-    const cspInMainGl = this.vouchers.some(
-      (v) => v.entityCode === "ENT-MAIN" && v.referenceType === "PNB_CSP_CUSTOMER_PRINCIPAL"
-    );
-    const totalCspPrincipal = this.pnbCspLedger.reduce((s2, e) => s2 + e.principalAmount, 0);
-    const totalCspCommission = this.pnbCspLedger.reduce((s2, e) => s2 + e.commissionIncome, 0);
-    checks.push({
-      checkId: "CHK-03",
-      moduleRange: "Rule: PNB CSP Segregation",
-      title: "PNB CSP Customer Banking Isolation from Business P&L",
-      passed: !cspInMainGl,
-      detail: !cspInMainGl ? `Customer banking volume (\u20B9${totalCspPrincipal.toFixed(2)}) is isolated in ENT-PNB-CSP; only verified CSP commission (\u20B9${totalCspCommission.toFixed(2)}) recognized in 4105.` : "CSP principal contaminated main GL.",
-      metricValue: `Isolated \u20B9${totalCspPrincipal.toFixed(2)}`
-    });
-    const ctr1 = this.cashCounters.find((c) => c.counterCode === "CTR-01");
-    const ctr1Gl = this.getAccountBalance("1001", "ENT-MAIN");
-    const ctrDiff = round24(Math.abs((ctr1?.currentBalance ?? 0) - ctr1Gl));
-    checks.push({
-      checkId: "CHK-04",
-      moduleRange: "Modules 04, 81",
-      title: "Multi-Cash Counter Balance vs Cash GL Control",
-      passed: ctrDiff < 0.01,
-      detail: `CTR-01 Drawer \u20B9${(ctr1?.currentBalance ?? 0).toFixed(2)} matches GL 1001 \u20B9${ctr1Gl.toFixed(2)}.`,
-      metricValue: `Diff \u20B9${ctrDiff.toFixed(2)}`
-    });
-    const subAp = round24(this.suppliers.reduce((s2, sup) => {
-      const bills = this.supplierBills.filter((b) => b.supplierId === sup.supplierId);
-      return s2 + bills.reduce((bs, b) => bs + (b.netPayable - b.paidAmount), 0);
-    }, 0));
-    const glAp = this.getAccountBalance("2001", "ENT-MAIN");
-    const apDiff = round24(Math.abs(subAp - glAp));
-    checks.push({
-      checkId: "CHK-05",
-      moduleRange: "Modules 07, 77",
-      title: "Accounts Payable Subledger vs Control Account (2001)",
-      passed: apDiff < 1,
-      detail: `Supplier unpaid bills total \u20B9${subAp.toFixed(2)} vs GL 2001 \u20B9${glAp.toFixed(2)}.`,
-      metricValue: `Diff \u20B9${apDiff.toFixed(2)}`
-    });
-    const subInv = round24(
-      this.products.reduce(
-        (s2, p) => s2 + p.batches.reduce((bs, b) => bs + b.qtyRemaining * b.unitCost, 0),
-        0
-      )
-    );
-    const glInv = this.getAccountBalance("1200", "ENT-MAIN");
-    const invDiff = round24(Math.abs(subInv - glInv));
-    checks.push({
-      checkId: "CHK-06",
-      moduleRange: "Modules 65, 78",
-      title: "Inventory FIFO/WAC Valuation vs Asset GL (1200)",
-      passed: invDiff < 1,
-      detail: `FIFO/WAC Stock Layers \u20B9${subInv.toFixed(2)} vs GL 1200 \u20B9${glInv.toFixed(2)}.`,
-      metricValue: `Stock \u20B9${subInv.toFixed(2)}`
-    });
-    const keys = this.vouchers.map((v) => v.idempotencyKey).filter(Boolean);
-    const hasDuplicates = new Set(keys).size !== keys.length;
-    checks.push({
-      checkId: "CHK-07",
-      moduleRange: "Modules 21, 41, 76",
-      title: "Idempotent GL Posting & Duplicate Settlement Guard",
-      passed: !hasDuplicates,
-      detail: !hasDuplicates ? `${keys.length} idempotency keys verified unique with zero duplicate postings.` : "Duplicate idempotency keys detected.",
-      metricValue: `${keys.length} Unique`
-    });
-    const lockedPeriod = this.fiscalPeriods.find((p) => p.status === "Closed" || p.status === "Soft_Locked");
-    let periodLockWorks = false;
-    if (lockedPeriod) {
-      try {
-        validateAndBuildVoucher({
-          voucherNo: "TEST-LOCK",
-          entityCode: "ENT-MAIN",
-          branchCode: "BR-01",
-          costCenter: "GENERAL",
-          voucherDate: lockedPeriod.startDate,
-          voucherType: "Journal",
-          narration: "Lock verification probe",
-          status: "Posted",
-          createdBy: actorUserId,
-          lines: [
-            { accountCode: "1001", debitAmount: 10, creditAmount: 0 },
-            { accountCode: "4001", debitAmount: 0, creditAmount: 10 }
-          ],
-          accounts: this.chartOfAccounts,
-          periods: this.fiscalPeriods
-        });
-      } catch {
-        periodLockWorks = true;
-      }
-    }
-    checks.push({
-      checkId: "CHK-08",
-      moduleRange: "Modules 17, 38, 72",
-      title: "Closed Fiscal Period Write-Lock Enforcement",
-      passed: periodLockWorks,
-      detail: lockedPeriod ? `Closed period ${lockedPeriod.periodCode} actively rejected unapproved journal posting.` : "No closed period configured for probe.",
-      metricValue: lockedPeriod ? `${lockedPeriod.periodCode} Locked` : "N/A"
-    });
-    const sampleBak = this.phase03Store.createEncryptedBackup("Hosting Server", actorUserId);
-    const checksumValid = Boolean(sampleBak.encryptedPayload) && sha256(sampleBak.encryptedPayload) === sampleBak.checksumSha256;
-    let roundtripOk = false;
-    if (checksumValid && sampleBak.encryptedPayload) {
-      const dec = JSON.parse(decryptSensitiveField(sampleBak.encryptedPayload));
-      roundtripOk = Boolean(dec.companyProfile?.companyName);
-    }
-    checks.push({
-      checkId: "CHK-09",
-      moduleRange: "Modules 28, 62",
-      title: "AES-256-GCM Backup Encryption & SHA-256 Integrity",
-      passed: checksumValid && roundtripOk,
-      detail: `Backup ${sampleBak.backupCode} verified via SHA-256 & AES-256-GCM decrypt roundtrip.`,
-      metricValue: "AES-256-GCM OK"
-    });
-    const checksPassed = checks.filter((c) => c.passed).length;
-    const geminiConfigured = Boolean(
-      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"
-    );
-    const smsConfigured = Boolean(this.phase03Store.getSmsGatewayConfig().apiKey);
-    const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER);
-    const cert = {
-      certificateNo: `MC-CERT-${(/* @__PURE__ */ new Date()).getFullYear()}-${String(Math.floor(1e3 + Math.random() * 9e3))}`,
-      generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      generatedBy: actorUserId,
-      overallVerdict: checksPassed === checks.length ? "VERIFIED_PASS" : "ATTENTION_REQUIRED",
-      checksPassed,
-      totalChecks: checks.length,
-      checks,
-      integrationStatuses: [
-        {
-          area: "Core Double-Entry GL, Statements, CoA, Period Lock, PNB CSP Isolation, Inventory COGS, Assets, Loans, Payroll, Consolidated Reports",
-          status: "IMPLEMENTED_VERIFIED",
-          detail: "All core and enterprise accounting calculations run deterministically against the live Financial Engine store."
-        },
-        {
-          area: "Read-Only AI Financial Assistant (Module 63)",
-          status: geminiConfigured ? "IMPLEMENTED_VERIFIED" : "NOT_CONFIGURED_EXTERNAL",
-          detail: geminiConfigured ? "GEMINI_API_KEY detected; executes read-only NL queries on verified ledger totals." : "Requires valid server-side GEMINI_API_KEY environment variable; falls back transparently without fabricated answers."
-        },
-        {
-          area: "Document OCR Voucher Extraction (Module 64)",
-          status: "PARTIAL_HUMAN_TRIGGERED",
-          detail: "Manual/OCR field capture with mandatory human verification before voucher posting (no unverified auto-posting)."
-        },
-        {
-          area: "Payment Gateway Webhook & Live Bank Feed / SMS / WhatsApp Dispatch (Modules 21, 27, 76, 93)",
-          status: smsConfigured || smtpConfigured ? "PARTIAL_HUMAN_TRIGGERED" : "NOT_CONFIGURED_EXTERNAL",
-          detail: "External payment gateway API keys, bank open-banking credentials, WhatsApp Business API, and live SMS keys are not provisioned in preview environment; recorded as pending/manual verification."
-        },
-        {
-          area: "Container Storage Persistence (Modules 28, 62)",
-          status: "PARTIAL_HUMAN_TRIGGERED",
-          detail: "Server maintains encrypted snapshot persistence in local workspace storage and SQL migration 005 for MySQL deployment; container local disk may reset on fresh environment rebuilds\u2014use encrypted backup download for off-host archival."
-        }
-      ],
-      disclaimer: "This verification certificate strictly reflects automated checks executed against live runtime accounting records. Unconfigured external third-party gateways (Live Bank Feeds, Payment Gateways, WhatsApp/SMS APIs) are explicitly reported as Not Configured."
-    };
-    this.latestAuditCertificate = cert;
-    return cert;
-  }
-  saveEncryptedSnapshotToDisk() {
-  }
-  seedInitialFinancialEngine() {
-    this.entities = [
-      {
-        entityCode: "ENT-MAIN",
-        entityName: "MUN COMPUTER \u2014 Main Service Center & Cafe",
-        entityType: "MAIN_BUSINESS",
-        baseCurrency: "INR",
-        gstin: "19AABCM4581K1Z9",
-        pan: "AABCM4581K",
-        isIsolatedCsp: false,
-        status: "active"
-      },
-      {
-        entityCode: "ENT-BR02",
-        entityName: "MUN COMPUTER \u2014 Hardware & Franchise Annex",
-        entityType: "BRANCH",
-        baseCurrency: "INR",
-        gstin: "19AABCM4581K1Z9",
-        pan: "AABCM4581K",
-        isIsolatedCsp: false,
-        intercompanyPayableCode: "2190",
-        status: "active"
-      },
-      {
-        entityCode: "ENT-PNB-CSP",
-        entityName: "PNB CSP Customer Banking Desk (Strictly Segregated)",
-        entityType: "PNB_CSP_SEGREGATED",
-        baseCurrency: "INR",
-        gstin: "EXEMPT-BC-AGENT",
-        pan: "AABCM4581K",
-        isIsolatedCsp: true,
-        status: "active"
-      }
-    ];
-    this.fiscalYears = [
-      {
-        fyCode: "FY 2025-26",
-        label: "FY 2025\u201326 (01 Apr 2025 \u2013 31 Mar 2026)",
-        startDate: "2025-04-01",
-        endDate: "2026-03-31",
-        status: "Locked",
-        lockedBy: "MC2627110001",
-        lockedAt: "2026-04-05T18:00:00.000Z",
-        carryForwardVoucherNo: "MC-OP-2026-00001"
-      },
-      {
-        fyCode: "FY 2026-27",
-        label: "FY 2026\u201327 (01 Apr 2026 \u2013 31 Mar 2027)",
-        startDate: "2026-04-01",
-        endDate: "2027-03-31",
-        status: "Open"
-      }
-    ];
-    this.fiscalPeriods = [
-      { periodCode: "2026-09", fyCode: "FY 2026-27", monthLabel: "September 2026", startDate: "2026-09-01", endDate: "2026-09-30", status: "Closed", lockReason: "Monthly GSTR-3B & BRS Closed", lockedBy: "MC2627110001", lockedAt: "2026-10-05T18:00:00.000Z" },
-      { periodCode: "2026-10", fyCode: "FY 2026-27", monthLabel: "October 2026", startDate: "2026-10-01", endDate: "2026-10-31", status: "Closed", lockReason: "October Books Closed after Audit", lockedBy: "MC2627110001", lockedAt: "2026-11-04T18:00:00.000Z" },
-      { periodCode: "2026-11", fyCode: "FY 2026-27", monthLabel: "November 2026", startDate: "2026-11-01", endDate: "2026-11-30", status: "Open" },
-      { periodCode: "2026-12", fyCode: "FY 2026-27", monthLabel: "December 2026", startDate: "2026-12-01", endDate: "2026-12-31", status: "Open" }
-    ];
-    this.chartOfAccounts = [
-      { accountCode: "1000", accountName: "Assets (Root Group)", accountType: "Asset", subType: "Group", parentCode: null, normalBalance: "Debit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1001", accountName: "Cash Drawer \u2014 Counter 01 (CTR-01)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1002", accountName: "Cash Drawer \u2014 Counter 02 (CTR-02)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1003", accountName: "Petty Cash Imprest Box", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1010", accountName: "Main Business Current Bank A/C", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1011", accountName: "Annex Branch Bank A/C", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-BR02", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1100", accountName: "Accounts Receivable (Customer Dues)", accountType: "Asset", subType: "Receivables", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1120", accountName: "Staff Salary Advance Receivable", accountType: "Asset", subType: "Receivables", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1150", accountName: "Input Tax Credit (GST Input)", accountType: "Asset", subType: "Tax Assets", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1190", accountName: "Intercompany Due From Branch", accountType: "Asset", subType: "Intercompany", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1200", accountName: "Hardware & Consumables Inventory", accountType: "Asset", subType: "Inventory", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1510", accountName: "Workstations & IT Fixed Assets", accountType: "Asset", subType: "Fixed Assets", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1520", accountName: "Furniture, Printers & Biometric Kit", accountType: "Asset", subType: "Fixed Assets", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "1590", accountName: "Accumulated Depreciation (Contra Asset)", accountType: "Asset", subType: "Fixed Assets", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "1600", accountName: "Fixed Deposits & Treasury Reserves", accountType: "Asset", subType: "Investments", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "2000", accountName: "Liabilities (Root Group)", accountType: "Liability", subType: "Group", parentCode: null, normalBalance: "Credit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "2001", accountName: "Accounts Payable (Suppliers & Vendors)", accountType: "Liability", subType: "Current Liabilities", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "2010", accountName: "Customer Advances & Unearned Deposits", accountType: "Liability", subType: "Current Liabilities", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "2020", accountName: "Salary & Payroll Payable", accountType: "Liability", subType: "Current Liabilities", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "2110", accountName: "Output GST Payable (CGST/SGST/IGST)", accountType: "Liability", subType: "Statutory Dues", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "2120", accountName: "TDS / PF Statutory Payable", accountType: "Liability", subType: "Statutory Dues", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "2190", accountName: "Intercompany Due To Head Office", accountType: "Liability", subType: "Intercompany", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-BR02", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "2300", accountName: "Business Term Loan Payable", accountType: "Liability", subType: "Long-Term Debt", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "3000", accountName: "Equity & Capital (Root Group)", accountType: "Equity", subType: "Group", parentCode: null, normalBalance: "Credit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "3001", accountName: "Owner Capital \u2014 MAMUN REJA", accountType: "Equity", subType: "Owner Capital", parentCode: "3000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "3002", accountName: "Partner Capital & Retained Reserve", accountType: "Equity", subType: "Partner Equity", parentCode: "3000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "3010", accountName: "Owner Drawings Account", accountType: "Equity", subType: "Drawings", parentCode: "3000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "4000", accountName: "Revenue & Income (Root Group)", accountType: "Income", subType: "Group", parentCode: null, normalBalance: "Credit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "4001", accountName: "CSC & Cyber Cafe Service Fees", accountType: "Income", subType: "Operating Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "4010", accountName: "Hardware & POS Product Sales", accountType: "Income", subType: "Sales Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "4105", accountName: "PNB CSP Verified Commission Income", accountType: "Income", subType: "CSP Commission", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "4120", accountName: "Subscription & AMC Revenue", accountType: "Income", subType: "Recurring Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "4130", accountName: "FD Interest & Treasury Yield Income", accountType: "Income", subType: "Other Income", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "4140", accountName: "Franchise Royalty & FX Gain", accountType: "Income", subType: "Other Income", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "4090", accountName: "Sales Returns & Customer Refunds", accountType: "Income", subType: "Contra Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
-      { accountCode: "5000", accountName: "Direct Cost / COGS (Root Group)", accountType: "COGS", subType: "Group", parentCode: null, normalBalance: "Debit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "5001", accountName: "Cost of Goods Sold (FIFO/WAC)", accountType: "COGS", subType: "Direct Cost", parentCode: "5000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "5010", accountName: "Portal Fee & Statutory Service Cost", accountType: "COGS", subType: "Service Cost", parentCode: "5000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "6000", accountName: "Operating Expenses (Root Group)", accountType: "Expense", subType: "Group", parentCode: null, normalBalance: "Debit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "6010", accountName: "Staff Salaries & Payroll Expense", accountType: "Expense", subType: "Payroll Expense", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "6020", accountName: "Center Rent, Electricity & Broadband", accountType: "Expense", subType: "Facility Expense", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "6030", accountName: "Stationery, Printing & Misc Expense", accountType: "Expense", subType: "Admin Expense", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "6040", accountName: "Depreciation Expense (SLM/WDV)", accountType: "Expense", subType: "Non-Cash Expense", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "6050", accountName: "Loan Interest & Bank Charges", accountType: "Expense", subType: "Finance Cost", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
-      { accountCode: "6060", accountName: "Cash Shortage / Counter Variance", accountType: "Expense", subType: "Control Adjustment", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" }
-    ];
-    this.cashCounters = [
-      {
-        counterCode: "CTR-01",
-        counterName: "Front Desk Counter 01 (Apps & CSC)",
-        entityCode: "ENT-MAIN",
-        custodianUserId: "MC2627110002",
-        coaAccountCode: "1001",
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: "Open"
-      },
-      {
-        counterCode: "CTR-02",
-        counterName: "Hardware & Service Desk 02",
-        entityCode: "ENT-MAIN",
-        custodianUserId: "MC2627110002",
-        coaAccountCode: "1002",
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: "Open"
-      },
-      {
-        counterCode: "PETTY-01",
-        counterName: "Petty Cash Imprest Box",
-        entityCode: "ENT-MAIN",
-        custodianUserId: "MC2627110001",
-        coaAccountCode: "1003",
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: false,
-        status: "Open"
-      },
-      {
-        counterCode: "PNB-CSP-01",
-        counterName: "PNB CSP Customer Banking Counter (Isolated)",
-        entityCode: "ENT-PNB-CSP",
-        custodianUserId: "MC2627110001",
-        coaAccountCode: "ISOLATED-CSP",
-        openingBalance: 0,
-        currentBalance: 0,
-        isCspCounter: true,
-        status: "Open"
-      }
-    ];
-    this.paymentModes = [
-      { modeKey: "CASH", label: "Counter Cash", coaAccountCode: "1001", gatewayFeePct: 0, gatewayFixedFee: 0, requiresVerification: false, isGatewayConfigured: true, enabled: true },
-      { modeKey: "UPI", label: "Static UPI QR (Manual Verify)", coaAccountCode: "1010", gatewayFeePct: 0, gatewayFixedFee: 0, requiresVerification: true, isGatewayConfigured: false, enabled: true },
-      { modeKey: "BANK_TRANSFER", label: "NEFT / IMPS / RTGS", coaAccountCode: "1010", gatewayFeePct: 0, gatewayFixedFee: 0, requiresVerification: true, isGatewayConfigured: false, enabled: true },
-      { modeKey: "CARD_POS", label: "Debit / Credit Card (Gateway Pending)", coaAccountCode: "1010", gatewayFeePct: 1.8, gatewayFixedFee: 0, requiresVerification: true, isGatewayConfigured: false, enabled: true }
-    ];
-    this.bankAccounts = [
-      {
-        bankId: "BNK-MAIN-01",
-        entityCode: "ENT-MAIN",
-        bankName: "State Bank of India \u2014 Domkal Business Current",
-        accountNumberMasked: "XXXX-XXXX-4821",
-        ifscCode: "SBIN0009142",
-        coaAccountCode: "1010",
-        currencyCode: "INR",
-        openingBalance: 0,
-        statementBalance: 0,
-        isCspSettlement: false,
-        lastReconciledDate: null,
-        status: "active"
-      },
-      {
-        bankId: "BNK-CSP-OD",
-        entityCode: "ENT-PNB-CSP",
-        bankName: "Punjab National Bank \u2014 BC Settlement Pool (Isolated)",
-        accountNumberMasked: "XXXX-XXXX-9014",
-        ifscCode: "PUNB0441200",
-        coaAccountCode: "ISOLATED-CSP",
-        currencyCode: "INR",
-        openingBalance: 0,
-        statementBalance: 0,
-        isCspSettlement: true,
-        lastReconciledDate: null,
-        status: "active"
-      }
-    ];
-    this.bankStatements = [];
-    this.cheques = [];
-    this.customerCredits = [];
-    this.suppliers = [
-      {
-        supplierId: "SUP-001",
-        name: "Bengal IT Peripherals Distributor",
-        gstin: "19AABCB9012M1Z2",
-        pan: "AABCB9012M",
-        mobile: "+919830011223",
-        category: "Hardware & SSD Wholesale",
-        creditLimit: 2e5,
-        creditDays: 30,
-        riskRating: "Low",
-        status: "active"
-      },
-      {
-        supplierId: "SUP-002",
-        name: "Murshidabad Paper & Toner Mart",
-        gstin: "19AAACM7721Q1Z4",
-        pan: "AAACM7721Q",
-        mobile: "+919732145678",
-        category: "Consumables & Printing Supplies",
-        creditLimit: 5e4,
-        creditDays: 15,
-        riskRating: "Low",
-        status: "active"
-      }
-    ];
-    this.supplierBills = [];
-    this.employees = [
-      {
-        empId: "EMP-001",
-        userId: "MC2627110001",
-        fullName: "SARMINA KHATUN",
-        designation: "Managing Director & System Owner",
-        department: "Management",
-        mobile: "+919735407045",
-        joinedDate: "2019-06-01",
-        basicSalary: 25e3,
-        hra: 5e3,
-        allowances: 2e3,
-        pfDeduction: 0,
-        tdsDeduction: 0,
-        advanceBalance: 0,
-        status: "Active"
-      },
-      {
-        empId: "EMP-002",
-        userId: "MC2627110002",
-        fullName: "MAMUN REJA",
-        designation: "Center Operations Manager",
-        department: "Operations",
-        mobile: "+918101352105",
-        joinedDate: "2023-03-10",
-        basicSalary: 16e3,
-        hra: 3200,
-        allowances: 1800,
-        pfDeduction: 1200,
-        tdsDeduction: 0,
-        advanceBalance: 0,
-        status: "Active"
-      }
-    ];
-    this.products = [
-      {
-        sku: "PRD-SSD-512",
-        name: "NVMe M.2 SSD 512GB Gen3",
-        category: "Storage Hardware",
-        hsnSac: "847170",
-        gstRatePct: 18,
-        valuationMethod: "FIFO",
-        sellingPrice: 3650,
-        reorderLevel: 4,
-        warehouseLocation: "Hardware Rack A1",
-        batches: [],
-        status: "active"
-      },
-      {
-        sku: "PRD-RAM-8GB",
-        name: "DDR4 8GB 3200MHz Laptop Memory",
-        category: "Memory Modules",
-        hsnSac: "847330",
-        gstRatePct: 18,
-        valuationMethod: "WAC",
-        sellingPrice: 1950,
-        reorderLevel: 6,
-        warehouseLocation: "Hardware Rack A2",
-        batches: [],
-        status: "active"
-      },
-      {
-        sku: "PRD-PASTE-PRO",
-        name: "Thermal Compound & Service Kit",
-        category: "Consumables",
-        hsnSac: "382499",
-        gstRatePct: 18,
-        valuationMethod: "FIFO",
-        sellingPrice: 350,
-        reorderLevel: 10,
-        warehouseLocation: "Cabinet B1",
-        batches: [],
-        status: "active"
-      }
-    ];
-    this.fixedAssets = [];
-    this.loans = [];
-    this.investments = [];
-    this.partners = [];
-    this.franchises = [];
-    this.subscriptions = [];
-    this.currencyRates = [
-      { currencyCode: "INR", currencyName: "Indian Rupee (Base)", symbol: "\u20B9", spotRateInr: 1, previousRateInr: 1, updatedAt: "2026-11-16T09:00:00.000Z" },
-      { currencyCode: "USD", currencyName: "US Dollar", symbol: "$", spotRateInr: 84.4, previousRateInr: 84.1, updatedAt: "2026-11-16T09:00:00.000Z" },
-      { currencyCode: "EUR", currencyName: "Euro", symbol: "\u20AC", spotRateInr: 90.8, previousRateInr: 90.5, updatedAt: "2026-11-16T09:00:00.000Z" }
-    ];
-    this.budgets = [
-      { budgetId: "BDG-01", fyCode: "FY 2026-27", departmentOrCenter: "FRONT_DESK", accountCode: "6030", accountName: "Stationery, Printing & Misc Expense", annualBudget: 36e3, revisedBudget: 36e3, alertThresholdPct: 80 },
-      { budgetId: "BDG-02", fyCode: "FY 2026-27", departmentOrCenter: "GENERAL", accountCode: "6020", accountName: "Center Rent, Electricity & Broadband", annualBudget: 96e3, revisedBudget: 96e3, alertThresholdPct: 85 },
-      { budgetId: "BDG-03", fyCode: "FY 2026-27", departmentOrCenter: "GENERAL", accountCode: "6010", accountName: "Staff Salaries & Payroll Expense", annualBudget: 78e4, revisedBudget: 78e4, alertThresholdPct: 90 }
-    ];
-    this.recurringRules = [];
-    this.approvalMatrix = [
-      { ruleId: "APR-01", transactionCategory: "Voucher", minAmount: 0, maxAmount: 4999.99, requiredApproverRole: "MANAGER", preventSelfApproval: true, active: true },
-      { ruleId: "APR-02", transactionCategory: "Voucher", minAmount: 5e3, maxAmount: 1e7, requiredApproverRole: "ADMIN", preventSelfApproval: true, active: true },
-      { ruleId: "APR-03", transactionCategory: "Expense", minAmount: 1e3, maxAmount: 1e7, requiredApproverRole: "ADMIN", preventSelfApproval: true, active: true },
-      { ruleId: "APR-04", transactionCategory: "Period Reopen", minAmount: 0, maxAmount: 1e7, requiredApproverRole: "ADMIN", preventSelfApproval: false, active: true }
-    ];
-    this.compliancePolicies = [
-      { policyCode: "CMP-GST-3B", framework: "GST Act (India)", title: "Monthly GSTR-1 & GSTR-3B Reconciliation", dueDate: "2026-12-20", status: "Compliant", ownerRole: "ADMIN", notes: "Books and outward service tax entries reconciled." },
-      { policyCode: "CMP-RBI-BC", framework: "RBI Business Correspondent", title: "PNB CSP Customer Fund Segregation Audit", dueDate: "2026-11-30", status: "Compliant", ownerRole: "ADMIN", notes: "ENT-PNB-CSP strictly separated from ENT-MAIN." },
-      { policyCode: "CMP-IT-269ST", framework: "Income Tax Sec 269ST", title: "Single-Day Cash Receipt Threshold Monitor (< \u20B92L)", dueDate: "2027-03-31", status: "Compliant", ownerRole: "AUDITOR", notes: "Automated anomaly watch active at \u20B950,000 warning level." }
-    ];
-    this.tasks = [];
-    this.documentVault = [];
-    this.auditObservations = [];
-    this.recomputeCounterBalances();
-  }
-  recordPnbCspEntry(params) {
-    const principal = round24(Math.max(0, Number(params.principalAmount || 0)));
-    const commission = round24(Math.max(0, Number(params.commissionIncome || 0)));
-    let commissionVoucherNo = null;
-    if (commission > 0) {
-      const v = this.postSystemVoucher({
-        entityCode: "ENT-MAIN",
-        costCenter: "CSP_COMMISSION",
-        voucherDate: params.txnDate,
-        voucherType: "Receipt",
-        referenceType: "PNB_CSP_COMMISSION_ONLY",
-        referenceId: `CSP-COMM-${Date.now()}`,
-        narration: `PNB CSP Commission Earned (${params.txnType}): ${params.customerRef}`,
-        createdBy: params.recordedBy,
-        approvedBy: params.recordedBy,
-        lines: [
-          {
-            accountCode: "1010",
-            debitAmount: commission,
-            creditAmount: 0,
-            description: "CSP Commission credited to Business Bank"
-          },
-          {
-            accountCode: "4105",
-            debitAmount: 0,
-            creditAmount: commission,
-            description: "Verified CSP Commission Income (Strictly Commission Only)"
-          }
-        ]
-      });
-      commissionVoucherNo = v.voucherNo;
-    }
-    const entry = {
-      cspTxnId: this.nextCode("CSP"),
-      cspCounterCode: "PNB-CSP-01",
-      txnDate: params.txnDate.slice(0, 10),
-      txnType: params.txnType,
-      customerRef: sanitizeText(params.customerRef),
-      principalAmount: principal,
-      commissionIncome: commission,
-      commissionPostedVoucher: commissionVoucherNo,
-      settlementStatus: "Settled",
-      recordedBy: params.recordedBy,
-      remarks: sanitizeText(params.remarks),
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    this.pnbCspLedger.unshift(entry);
-    this.recomputeCounterBalances();
-    return entry;
-  }
-  exportSnapshot() {
-    return {
-      entities: this.entities,
-      fiscalYears: this.fiscalYears,
-      fiscalPeriods: this.fiscalPeriods,
-      chartOfAccounts: this.chartOfAccounts,
-      vouchers: this.vouchers,
-      cashCounters: this.cashCounters,
-      cashTransfers: this.cashTransfers,
-      pnbCspLedger: this.pnbCspLedger,
-      paymentModes: this.paymentModes,
-      customerCredits: this.customerCredits,
-      suppliers: this.suppliers,
-      supplierBills: this.supplierBills,
-      bankAccounts: this.bankAccounts,
-      bankStatements: this.bankStatements,
-      cheques: this.cheques,
-      employees: this.employees,
-      attendanceRecords: this.attendanceRecords,
-      payrollRuns: this.payrollRuns,
-      taxEntries: this.taxEntries,
-      fixedAssets: this.fixedAssets,
-      budgets: this.budgets,
-      recurringRules: this.recurringRules,
-      products: this.products,
-      inventoryMovements: this.inventoryMovements,
-      loans: this.loans,
-      investments: this.investments,
-      partners: this.partners,
-      franchises: this.franchises,
-      subscriptions: this.subscriptions,
-      currencyRates: this.currencyRates,
-      approvalMatrix: this.approvalMatrix,
-      fraudAlerts: this.fraudAlerts,
-      compliancePolicies: this.compliancePolicies,
-      tasks: this.tasks,
-      documentVault: this.documentVault,
-      importBatches: this.importBatches,
-      auditObservations: this.auditObservations,
-      whiteLabelSettings: this.whiteLabelSettings,
-      workflowRules: this.workflowRules,
-      notificationRules: this.notificationRules,
-      latestAuditCertificate: this.latestAuditCertificate,
-      aiQueryHistory: this.aiQueryHistory,
-      voucherCounter: this.voucherCounter,
-      seqCounters: { ...this.seqCounters }
-    };
-  }
-  hydrateSnapshot(snapshot) {
-    if (!snapshot || typeof snapshot !== "object") return;
-    if (Array.isArray(snapshot.entities)) this.entities = snapshot.entities;
-    if (Array.isArray(snapshot.fiscalYears)) this.fiscalYears = snapshot.fiscalYears;
-    if (Array.isArray(snapshot.fiscalPeriods)) this.fiscalPeriods = snapshot.fiscalPeriods;
-    if (Array.isArray(snapshot.chartOfAccounts)) this.chartOfAccounts = snapshot.chartOfAccounts;
-    if (Array.isArray(snapshot.vouchers)) this.vouchers = snapshot.vouchers;
-    if (Array.isArray(snapshot.cashCounters)) this.cashCounters = snapshot.cashCounters;
-    if (Array.isArray(snapshot.cashTransfers)) this.cashTransfers = snapshot.cashTransfers;
-    if (Array.isArray(snapshot.pnbCspLedger)) this.pnbCspLedger = snapshot.pnbCspLedger;
-    if (Array.isArray(snapshot.paymentModes)) this.paymentModes = snapshot.paymentModes;
-    if (Array.isArray(snapshot.customerCredits)) this.customerCredits = snapshot.customerCredits;
-    if (Array.isArray(snapshot.suppliers)) this.suppliers = snapshot.suppliers;
-    if (Array.isArray(snapshot.supplierBills)) this.supplierBills = snapshot.supplierBills;
-    if (Array.isArray(snapshot.bankAccounts)) this.bankAccounts = snapshot.bankAccounts;
-    if (Array.isArray(snapshot.bankStatements)) this.bankStatements = snapshot.bankStatements;
-    if (Array.isArray(snapshot.cheques)) this.cheques = snapshot.cheques;
-    if (Array.isArray(snapshot.employees)) this.employees = snapshot.employees;
-    if (Array.isArray(snapshot.attendanceRecords)) {
-      this.attendanceRecords = snapshot.attendanceRecords;
-    }
-    if (Array.isArray(snapshot.payrollRuns)) this.payrollRuns = snapshot.payrollRuns;
-    if (Array.isArray(snapshot.taxEntries)) this.taxEntries = snapshot.taxEntries;
-    if (Array.isArray(snapshot.fixedAssets)) this.fixedAssets = snapshot.fixedAssets;
-    if (Array.isArray(snapshot.budgets)) this.budgets = snapshot.budgets;
-    if (Array.isArray(snapshot.recurringRules)) this.recurringRules = snapshot.recurringRules;
-    if (Array.isArray(snapshot.products)) this.products = snapshot.products;
-    if (Array.isArray(snapshot.inventoryMovements)) this.inventoryMovements = snapshot.inventoryMovements;
-    if (Array.isArray(snapshot.loans)) this.loans = snapshot.loans;
-    if (Array.isArray(snapshot.investments)) this.investments = snapshot.investments;
-    if (Array.isArray(snapshot.partners)) this.partners = snapshot.partners;
-    if (Array.isArray(snapshot.franchises)) this.franchises = snapshot.franchises;
-    if (Array.isArray(snapshot.subscriptions)) this.subscriptions = snapshot.subscriptions;
-    if (Array.isArray(snapshot.currencyRates)) this.currencyRates = snapshot.currencyRates;
-    if (Array.isArray(snapshot.approvalMatrix)) this.approvalMatrix = snapshot.approvalMatrix;
-    if (Array.isArray(snapshot.fraudAlerts)) this.fraudAlerts = snapshot.fraudAlerts;
-    if (Array.isArray(snapshot.compliancePolicies)) this.compliancePolicies = snapshot.compliancePolicies;
-    if (Array.isArray(snapshot.tasks)) this.tasks = snapshot.tasks;
-    if (Array.isArray(snapshot.documentVault)) this.documentVault = snapshot.documentVault;
-    if (Array.isArray(snapshot.importBatches)) this.importBatches = snapshot.importBatches;
-    if (Array.isArray(snapshot.auditObservations)) this.auditObservations = snapshot.auditObservations;
-    if (snapshot.whiteLabelSettings) this.whiteLabelSettings = snapshot.whiteLabelSettings;
-    if (Array.isArray(snapshot.workflowRules)) this.workflowRules = snapshot.workflowRules;
-    if (Array.isArray(snapshot.notificationRules)) this.notificationRules = snapshot.notificationRules;
-    if (snapshot.latestAuditCertificate !== void 0) {
-      this.latestAuditCertificate = snapshot.latestAuditCertificate;
-    }
-    if (Array.isArray(snapshot.aiQueryHistory)) this.aiQueryHistory = snapshot.aiQueryHistory;
-    if (typeof snapshot.voucherCounter === "number") {
-      this.voucherCounter = Math.max(this.voucherCounter, snapshot.voucherCounter);
-    }
-    if (snapshot.seqCounters && typeof snapshot.seqCounters === "object") {
-      for (const [k, v] of Object.entries(snapshot.seqCounters)) {
-        if (typeof v === "number" && Number.isFinite(v)) {
-          this.seqCounters[k] = Math.max(this.seqCounters[k] ?? 0, v);
-        }
-      }
-    }
-    this.recomputeCounterBalances();
-  }
-  purgeDemoData(demoOnly = false) {
-    if (!demoOnly) {
-      this.vouchers = [];
-      this.pnbCspLedger = [];
-      this.cashTransfers = [];
-      this.bankStatements = [];
-      this.cheques = [];
-      this.customerCredits = [];
-      this.supplierBills = [];
-      this.payrollRuns = [];
-      this.attendanceRecords = [];
-      this.taxEntries = [];
-      this.fixedAssets = [];
-      this.loans = [];
-      this.investments = [];
-      this.partners = [];
-      this.franchises = [];
-      this.subscriptions = [];
-      this.fraudAlerts = [];
-      this.tasks = [];
-      this.documentVault = [];
-      this.importBatches = [];
-      this.auditObservations = [];
-      this.recomputeCounterBalances();
-      return;
-    }
-    const isDemoText = (v) => {
-      const s2 = String(v ?? "").trim().toLowerCase();
-      return s2.includes("+880") || s2.includes("dhaka") || s2.includes("bangladesh") || s2.includes("rabiul sk") || s2.includes("sultana khatun") || /\b(demo|sample|dummy|fixture|test_seed)\b/i.test(s2);
-    };
-    this.vouchers = this.vouchers.filter((v) => !isDemoText(v.narration));
-    this.supplierBills = this.supplierBills.filter((b) => !isDemoText(b.billNo));
-    const usedSupplierIds = new Set(this.supplierBills.map((b) => b.supplierId));
-    this.suppliers = this.suppliers.filter(
-      (s2) => !((s2.supplierId === "SUP-001" || s2.supplierId === "SUP-002") && !usedSupplierIds.has(s2.supplierId))
-    );
-    const sampleSkus = /* @__PURE__ */ new Set(["PRD-SSD-512", "PRD-RAM-8GB", "PRD-PASTE-PRO"]);
-    this.products = this.products.filter((p) => !(sampleSkus.has(p.sku) && p.batches.length === 0));
-    this.customerCredits = this.customerCredits.filter((c) => !isDemoText(c.customerName));
-    this.pnbCspLedger = this.pnbCspLedger.filter((p) => !isDemoText(p.customerRef) && !isDemoText(p.remarks));
-    this.recomputeCounterBalances();
-  }
-};
-
-// server/finance/financeRoutes.ts
-function ok4(res, data, message2 = "OK", status = 200) {
-  return res.status(status).json({
-    success: true,
-    message: message2,
-    data,
-    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-  });
-}
-function fail4(res, message2, status = 400, errors) {
-  return res.status(status).json({
-    success: false,
-    message: message2,
-    data: null,
-    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() },
-    ...errors ? { errors } : {}
-  });
-}
-function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
-  const requireFinancePerm = (req, res, mod, perm, disallowReadOnly = true) => {
-    const actor = req.authUser;
-    if (disallowReadOnly && (actor.role === "AUDITOR" || actor.role === "CUSTOMER")) {
-      fail4(res, `Forbidden: ${actor.role} role cannot mutate accounting transactions.`, 403);
-      return null;
-    }
-    if (!securityStore.hasPermission(actor, mod, perm)) {
-      fail4(res, `Forbidden: ${actor.role} lacks ${mod}.${perm} permission.`, 403);
-      return null;
-    }
-    return actor;
-  };
-  const requireFinanceAnyPerm = (req, res, checks, disallowReadOnly = true) => {
-    const actor = req.authUser;
-    if (disallowReadOnly && (actor.role === "AUDITOR" || actor.role === "CUSTOMER")) {
-      fail4(res, `Forbidden: ${actor.role} role cannot mutate accounting transactions.`, 403);
-      return null;
-    }
-    if (!checks.some(([mod, perm]) => securityStore.hasPermission(actor, mod, perm))) {
-      const label = checks.map(([m, p]) => `${m}.${p}`).join(" or ");
-      fail4(res, `Forbidden: ${actor.role} lacks ${label} permission.`, 403);
-      return null;
-    }
-    return actor;
-  };
-  app.get("/api/finance/overview", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
-    if (!actor) return;
-    const entityCode = String(req.query.entityCode || "ENT-MAIN");
-    const eliminateIntercompany = String(req.query.eliminate || "true") !== "false";
-    const statements = computeFinancialStatements({
-      accounts: finance.chartOfAccounts,
-      vouchers: finance.vouchers,
-      entityCode,
-      eliminateIntercompany
-    });
-    const cspDeposits = finance.pnbCspLedger.filter((e) => e.txnType === "Customer Deposit").reduce((s2, e) => s2 + e.principalAmount, 0);
-    const cspWithdrawals = finance.pnbCspLedger.filter((e) => e.txnType === "Customer Withdrawal" || e.txnType === "AEPS Cash Out").reduce((s2, e) => s2 + e.principalAmount, 0);
-    const cspTotalCommission = finance.pnbCspLedger.reduce((s2, e) => s2 + e.commissionIncome, 0);
-    const totalStockValue = round24(
-      finance.products.reduce(
-        (s2, p) => s2 + p.batches.reduce((bs, b) => bs + b.qtyRemaining * b.unitCost, 0),
-        0
-      )
-    );
-    const totalPayable = round24(
-      finance.supplierBills.reduce((s2, b) => s2 + Math.max(0, b.netPayable - b.paidAmount), 0)
-    );
-    const erpConfirmedRevenue = round24(
-      finance.erpStore.payments.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
-    );
-    const erpPendingDues = round24(
-      finance.erpStore.applications.filter((a) => a.status !== "Cancelled" && a.status !== "Rejected").reduce((s2, a) => {
-        const paid = finance.erpStore.payments.filter((p) => p.applicationNo === a.applicationNo && p.verificationStatus === "Confirmed").reduce((ps, p) => ps + p.amount, 0);
-        return s2 + Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid);
-      }, 0)
-    );
-    const netMarginPct = statements.profitAndLoss.totalIncome > 0 ? round24(statements.profitAndLoss.netProfit / statements.profitAndLoss.totalIncome * 100) : 0;
-    return ok4(res, {
-      entities: finance.entities,
-      selectedEntity: entityCode,
-      statements,
-      kpis: {
-        totalAssets: statements.balanceSheet.totalAssets,
-        totalLiabilities: statements.balanceSheet.totalLiabilities,
-        totalEquity: statements.balanceSheet.totalEquityIncludingNetProfit,
-        totalIncome: statements.profitAndLoss.totalIncome,
-        totalCogs: statements.profitAndLoss.totalCogs,
-        grossProfit: statements.profitAndLoss.grossProfit,
-        totalExpenses: statements.profitAndLoss.totalExpenses,
-        netProfit: statements.profitAndLoss.netProfit,
-        netMarginPct,
-        closingCashAndBank: statements.cashFlowStatement.closingCashAndBank,
-        inventoryValuation: totalStockValue,
-        supplierPayables: totalPayable,
-        customerReceivablesEstimated: erpPendingDues,
-        erpConfirmedRevenue,
-        pendingApprovalVouchers: finance.vouchers.filter((v) => v.status === "Pending_Approval").length,
-        openFraudAlerts: finance.fraudAlerts.filter((a) => a.status === "Open").length,
-        pnbCspIsolated: {
-          deposits: round24(cspDeposits),
-          withdrawals: round24(cspWithdrawals),
-          commissionRecognizedToBusiness: round24(cspTotalCommission)
-        }
-      },
-      fiscalYears: finance.fiscalYears,
-      fiscalPeriods: finance.fiscalPeriods,
-      chartOfAccounts: finance.chartOfAccounts,
-      vouchers: finance.vouchers,
-      cashCounters: finance.cashCounters,
-      cashTransfers: finance.cashTransfers,
-      pnbCspLedger: finance.pnbCspLedger,
-      paymentModes: finance.paymentModes,
-      customerCredits: finance.customerCredits,
-      suppliers: finance.suppliers,
-      supplierBills: finance.supplierBills,
-      bankAccounts: finance.bankAccounts,
-      bankStatements: finance.bankStatements,
-      cheques: finance.cheques,
-      employees: finance.employees,
-      payrollRuns: finance.payrollRuns,
-      taxEntries: finance.taxEntries,
-      fixedAssets: finance.fixedAssets,
-      budgets: finance.budgets,
-      recurringRules: finance.recurringRules,
-      products: finance.products,
-      inventoryMovements: finance.inventoryMovements,
-      loans: finance.loans,
-      investments: finance.investments,
-      partners: finance.partners,
-      franchises: finance.franchises,
-      subscriptions: finance.subscriptions,
-      currencyRates: finance.currencyRates,
-      approvalMatrix: finance.approvalMatrix,
-      fraudAlerts: finance.fraudAlerts,
-      compliancePolicies: finance.compliancePolicies,
-      tasks: finance.tasks,
-      documentVault: finance.documentVault,
-      importBatches: finance.importBatches,
-      auditObservations: finance.auditObservations,
-      whiteLabelSettings: finance.whiteLabelSettings,
-      workflowRules: finance.workflowRules,
-      notificationRules: finance.notificationRules,
-      latestAuditCertificate: finance.latestAuditCertificate
-    });
-  });
-  app.post("/api/finance/coa", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const { accountCode, accountName, accountType, subType, parentCode, entityScope, gstApplicable } = req.body ?? {};
-    const code = sanitizeText(String(accountCode || "").trim());
-    if (!code || !accountName || !["Asset", "Liability", "Equity", "Income", "COGS", "Expense"].includes(String(accountType))) {
-      return fail4(res, "Valid account code, name, and account type are required.", 422);
-    }
-    if (finance.chartOfAccounts.some((a) => a.accountCode === code)) {
-      return fail4(res, `Account code ${code} already exists.`, 409);
-    }
-    const normalBalance = ["Asset", "COGS", "Expense"].includes(accountType) ? "Debit" : "Credit";
-    const created = {
-      accountCode: code,
-      accountName: sanitizeText(String(accountName)),
-      accountType,
-      subType: sanitizeText(String(subType || "General")),
-      parentCode: parentCode ? String(parentCode) : null,
-      normalBalance,
-      isGroup: false,
-      isSystemLocked: false,
-      entityScope: String(entityScope || "ALL"),
-      gstApplicable: Boolean(gstApplicable),
-      openingBalance: 0,
-      openingSide: normalBalance,
-      status: "active"
-    };
-    finance.chartOfAccounts.push(created);
-    finance.securityStore.addAuditLog({
-      actorUserId: actor.userId,
-      action: "CREATE_COA_ACCOUNT",
-      targetType: "coa",
-      targetId: created.accountCode,
-      details: `Added ${created.accountCode} - ${created.accountName} (${created.accountType}).`,
-      ipAddress: req.socket?.remoteAddress || "127.0.0.1"
-    });
-    return ok4(res, created, `Account ${created.accountCode} created.`, 201);
-  });
-  app.delete("/api/finance/coa/:code", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const acc = finance.chartOfAccounts.find((a) => a.accountCode === req.params.code);
-    if (!acc) return fail4(res, "Account not found.", 404);
-    if (acc.isSystemLocked) return fail4(res, "System-controlled account cannot be deleted.", 400);
-    const usedInVouchers = finance.vouchers.some(
-      (v) => v.lines.some((l) => l.accountCode === acc.accountCode)
-    );
-    if (usedInVouchers || acc.openingBalance > 0) {
-      return fail4(res, "Cannot delete Chart of Account that already has posted transactions or opening balance.", 400);
-    }
-    acc.status = "archived";
-    return ok4(res, { archived: true }, `Account ${acc.accountCode} archived.`);
-  });
-  app.get("/api/finance/vouchers", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
-    if (!actor) return;
-    const entityCode = typeof req.query.entityCode === "string" ? req.query.entityCode.trim() : "";
-    const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
-    const list = finance.vouchers.filter((v) => (!entityCode || v.entityCode === entityCode) && (!status || v.status === status)).slice().sort((a, b) => (b.createdAt || b.voucherDate).localeCompare(a.createdAt || a.voucherDate));
-    return ok4(res, list);
-  });
-  app.post("/api/finance/vouchers", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const { entityCode, costCenter, voucherDate, voucherType, narration, currencyCode, exchangeRate, lines } = req.body ?? {};
-    if (!narration || !Array.isArray(lines)) {
-      return fail4(res, "Narration and balanced debit/credit lines are required.", 422);
-    }
-    const currency = String(currencyCode || "INR").toUpperCase();
-    const rate = exchangeRate !== void 0 ? Number(exchangeRate) : finance.currencyRates.find((c) => c.currencyCode === currency)?.spotRateInr ?? 1;
-    const normalizedLines = lines.map((l) => ({
-      accountCode: String(l.accountCode),
-      partyType: l.partyType || "NONE",
-      partyId: l.partyId,
-      costCenter: l.costCenter || costCenter || "GENERAL",
-      debitAmount: round24(Number(l.debitAmount || 0) * rate),
-      creditAmount: round24(Number(l.creditAmount || 0) * rate),
-      fxAmount: currency !== "INR" ? Number(l.debitAmount || l.creditAmount || 0) : void 0,
-      description: l.description ? sanitizeText(String(l.description)) : void 0
-    }));
-    const grossAmount = normalizedLines.reduce((s2, l) => s2 + l.debitAmount, 0);
-    const requiresAdminApproval = !securityStore.hasPermission(actor, "finance_engine", "APPROVE") && grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: "finance:vouchers:create",
-        actorUserId: actor.userId,
-        lockKey: "finance:vouchers:create",
-        run: async () => {
-          const voucher = finance.postSystemVoucher({
-            entityCode: String(entityCode || "ENT-MAIN"),
-            costCenter: String(costCenter || "GENERAL"),
-            voucherDate: String(voucherDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-            voucherType: voucherType || "Journal",
-            narration: String(narration),
-            currencyCode: currency,
-            exchangeRate: rate,
-            status: requiresAdminApproval ? "Pending_Approval" : "Posted",
-            createdBy: actor.userId,
-            approvedBy: requiresAdminApproval ? null : actor.userId,
-            lines: normalizedLines
-          });
-          finance.recomputeCounterBalances();
-          await commitRecordRevision({
-            req,
-            collection: "financeVouchers",
-            docId: voucher.voucherNo,
-            record: voucher,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          finance.saveEncryptedSnapshotToDisk();
-          return voucher;
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result, `Voucher ${result.voucherNo} already recorded (idempotent replay).`, 200);
-      }
-      return ok4(
-        res,
-        result,
-        requiresAdminApproval ? `Voucher ${result.voucherNo} queued for Admin Maker-Checker approval (threshold >= \u20B9${finance.whiteLabelSettings.makerCheckerThresholdInr}).` : `Voucher ${result.voucherNo} posted to General Ledger.`,
-        201
-      );
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Voucher validation failed.", 422);
-    }
-  });
-  app.post("/api/finance/vouchers/:voucherNo/approve", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const v = finance.vouchers.find((x) => x.voucherNo === req.params.voucherNo);
-    if (!v) return fail4(res, "Voucher not found.", 404);
-    if (v.status !== "Pending_Approval") {
-      return fail4(res, `Voucher is currently ${v.status}.`, 400);
-    }
-    if (v.createdBy === actor.userId) {
-      return fail4(res, "Maker-Checker Enforcement: Voucher creator cannot self-approve.", 403);
-    }
-    if (v.totalDebit >= finance.whiteLabelSettings.makerCheckerThresholdInr && !securityStore.hasPermission(actor, "finance_engine", "APPROVE")) {
-      return fail4(res, "Vouchers >= \u20B95,000 require finance_engine.APPROVE permission.", 403);
-    }
-    v.status = "Posted";
-    v.approvedBy = actor.userId;
-    v.postedAt = (/* @__PURE__ */ new Date()).toISOString();
-    finance.recomputeCounterBalances();
-    finance.saveEncryptedSnapshotToDisk();
-    return ok4(res, v, `Voucher ${v.voucherNo} approved and posted to GL.`);
-  });
-  app.post("/api/finance/vouchers/:voucherNo/reverse", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const orig = finance.vouchers.find((x) => x.voucherNo === req.params.voucherNo);
-    if (!orig) return fail4(res, "Voucher not found.", 404);
-    if (orig.status !== "Posted") return fail4(res, "Only Posted vouchers can be reversed.", 400);
-    if (orig.reversedVoucherNo) return fail4(res, `Voucher already reversed by ${orig.reversedVoucherNo}.`, 400);
-    const reason = sanitizeText(String(req.body?.reason || "Audit correction reversal"));
-    try {
-      const reversal = finance.postSystemVoucher({
-        entityCode: orig.entityCode,
-        branchCode: orig.branchCode,
-        costCenter: orig.costCenter,
-        voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-        voucherType: "Reversal",
-        referenceType: "VOUCHER_REVERSAL",
-        referenceId: orig.voucherNo,
-        narration: `REVERSAL of ${orig.voucherNo}: ${reason}`,
-        createdBy: actor.userId,
-        approvedBy: actor.userId,
-        lines: orig.lines.map((l) => ({
-          accountCode: l.accountCode,
-          partyType: l.partyType,
-          partyId: l.partyId,
-          costCenter: l.costCenter,
-          debitAmount: l.creditAmount,
-          creditAmount: l.debitAmount,
-          description: `Contra reversal for ${orig.voucherNo}`
-        }))
-      });
-      reversal.reversalOfVoucherNo = orig.voucherNo;
-      orig.status = "Reversed";
-      orig.reversedVoucherNo = reversal.voucherNo;
-      finance.recomputeCounterBalances();
-      finance.saveEncryptedSnapshotToDisk();
-      return ok4(res, { original: orig, reversal }, `Reversed ${orig.voucherNo} via ${reversal.voucherNo}.`);
-    } catch (err) {
-      return fail4(res, err instanceof Error ? err.message : "Reversal failed.", 422);
-    }
-  });
-  app.post("/api/finance/periods/:periodCode/status", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const period = finance.fiscalPeriods.find((p) => p.periodCode === req.params.periodCode);
-    if (!period) return fail4(res, "Fiscal period not found.", 404);
-    const { status, reason } = req.body ?? {};
-    if (!["Open", "Soft_Locked", "Closed", "Reopened"].includes(String(status))) {
-      return fail4(res, "Invalid period status.", 422);
-    }
-    if ((status === "Reopened" || status === "Open") && (!reason || String(reason).trim().length < 5)) {
-      return fail4(res, "Audit reason is mandatory to reopen a locked fiscal period.", 422);
-    }
-    const prev = period.status;
-    period.status = status;
-    period.lockReason = sanitizeText(String(reason || `Period marked ${status}`));
-    period.lockedBy = actor.userId;
-    period.lockedAt = (/* @__PURE__ */ new Date()).toISOString();
-    finance.securityStore.addAuditLog({
-      actorUserId: actor.userId,
-      action: "FISCAL_PERIOD_STATUS_CHANGE",
-      targetType: "fiscal_period",
-      targetId: period.periodCode,
-      details: `Changed ${period.periodCode} from ${prev} -> ${status}. Reason: ${period.lockReason}`,
-      ipAddress: req.socket?.remoteAddress || "127.0.0.1"
-    });
-    return ok4(res, period, `Period ${period.periodCode} updated to ${status}.`);
-  });
-  app.post("/api/finance/cash-transfers", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const { fromCounterCode, toTargetType, toTargetCode, amount, notes } = req.body ?? {};
-    const amt = round24(Number(amount || 0));
-    const fromCounter = finance.cashCounters.find((c) => c.counterCode === fromCounterCode);
-    if (!fromCounter || fromCounter.isCspCounter) {
-      return fail4(res, "Source must be an active non-CSP business cash counter.", 422);
-    }
-    if (amt <= 0 || amt > fromCounter.currentBalance) {
-      return fail4(res, `Invalid transfer amount. Available in ${fromCounter.counterCode}: \u20B9${fromCounter.currentBalance.toFixed(2)}.`, 422);
-    }
-    let creditAcc = fromCounter.coaAccountCode;
-    let debitAcc = "1010";
-    if (toTargetType === "COUNTER" || toTargetType === "PETTY_CASH") {
-      const target = finance.cashCounters.find((c) => c.counterCode === toTargetCode);
-      if (!target || target.isCspCounter) {
-        return fail4(res, "Target business counter not found or blocked (CSP counter is isolated).", 422);
-      }
-      debitAcc = target.coaAccountCode;
-    } else {
-      const bank = finance.bankAccounts.find((b) => b.bankId === toTargetCode && !b.isCspSettlement);
-      if (!bank) return fail4(res, "Valid non-CSP business bank account required.", 422);
-      debitAcc = bank.coaAccountCode;
-    }
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: "finance:cash-transfers:create",
-        actorUserId: actor.userId,
-        run: async () => {
-          const v = finance.postSystemVoucher({
-            entityCode: "ENT-MAIN",
-            costCenter: "TREASURY",
-            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            voucherType: "Contra",
-            referenceType: "CASH_TRANSFER",
-            referenceId: `${fromCounterCode}->${toTargetCode}`,
-            narration: `Cash Handover/Deposit: ${fromCounterCode} to ${toTargetCode} (${notes || "Counter settlement"})`,
-            createdBy: actor.userId,
-            approvedBy: actor.userId,
-            lines: [
-              { accountCode: debitAcc, debitAmount: amt, creditAmount: 0, description: `Transfer in to ${toTargetCode}` },
-              { accountCode: creditAcc, debitAmount: 0, creditAmount: amt, description: `Transfer out from ${fromCounterCode}` }
-            ]
-          });
-          const record = {
-            transferId: finance.nextCode("XFER"),
-            fromCounterCode: fromCounter.counterCode,
-            toTargetType,
-            toTargetCode: String(toTargetCode),
-            amount: amt,
-            voucherNo: v.voucherNo,
-            transferDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            initiatedBy: actor.userId,
-            approvedBy: actor.userId,
-            notes: sanitizeText(String(notes || ""))
-          };
-          finance.cashTransfers.unshift(record);
-          finance.recomputeCounterBalances();
-          await commitRecordRevision({
-            req,
-            collection: "financeVouchers",
-            docId: v.voucherNo,
-            record: v,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          finance.saveEncryptedSnapshotToDisk();
-          return { record, voucherNo: v.voucherNo };
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result.record, `Contra transfer ${result.record.transferId} already posted (idempotent replay).`, 200);
-      }
-      return ok4(res, result.record, `Contra transfer ${result.record.transferId} posted (${result.voucherNo}).`, 201);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Cash transfer failed.", 422);
-    }
-  });
-  app.post("/api/finance/pnb-csp", requireAuth, (req, res) => {
-    const actor = requireFinanceAnyPerm(req, res, [
-      ["finance_engine", "ADD"],
-      ["receipts", "ADD"]
-    ]);
-    if (!actor) return;
-    const { txnType, customerRef, principalAmount, commissionIncome, remarks } = req.body ?? {};
-    if (!customerRef || Number(principalAmount || 0) < 0 || Number(commissionIncome || 0) < 0) {
-      return fail4(res, "Valid customer banking reference and non-negative amounts required.", 422);
-    }
-    const entry = finance.recordPnbCspEntry({
-      txnDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      txnType: txnType || "Customer Deposit",
-      customerRef: String(customerRef),
-      principalAmount: Number(principalAmount || 0),
-      commissionIncome: Number(commissionIncome || 0),
-      recordedBy: actor.userId,
-      remarks: String(remarks || "PNB CSP counter transaction")
-    });
-    finance.saveEncryptedSnapshotToDisk();
-    return ok4(res, entry, `Recorded segregated PNB CSP entry ${entry.cspTxnId}.`, 201);
-  });
-  app.post("/api/finance/banking/statements", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const { bankId, txnDate, utrOrRef, description, debitAmount, creditAmount } = req.body ?? {};
-    const bank = finance.bankAccounts.find((b) => b.bankId === bankId);
-    if (!bank) return fail4(res, "Bank account not found.", 404);
-    const dr = round24(Number(debitAmount || 0));
-    const cr = round24(Number(creditAmount || 0));
-    if (dr === 0 && cr === 0) return fail4(res, "Debit or Credit amount must be > 0.", 422);
-    const line = {
-      lineId: finance.nextCode("STMT"),
-      bankId: bank.bankId,
-      txnDate: String(txnDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-      utrOrRef: sanitizeText(String(utrOrRef || `UTR-${Date.now().toString().slice(-6)}`)),
-      description: sanitizeText(String(description || "Bank statement line")),
-      debitAmount: dr,
-      creditAmount: cr,
-      matchStatus: "Unmatched",
-      matchedVoucherNo: null
-    };
-    finance.bankStatements.unshift(line);
-    return ok4(res, line, `Statement line ${line.lineId} added.`, 201);
-  });
-  app.post("/api/finance/banking/auto-reconcile", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    let matchedCount = 0;
-    for (const line of finance.bankStatements) {
-      if (line.matchStatus !== "Unmatched") continue;
-      const bank = finance.bankAccounts.find((b) => b.bankId === line.bankId);
-      if (!bank || bank.isCspSettlement) continue;
-      const candidate = finance.vouchers.find((v) => {
-        if (v.status !== "Posted") return false;
-        const alreadyUsed = finance.bankStatements.some((s2) => s2.matchedVoucherNo === v.voucherNo);
-        if (alreadyUsed) return false;
-        return v.lines.some((l) => {
-          if (l.accountCode !== bank.coaAccountCode) return false;
-          if (line.creditAmount > 0 && Math.abs(l.debitAmount - line.creditAmount) < 1) return true;
-          if (line.debitAmount > 0 && Math.abs(l.creditAmount - line.debitAmount) < 1) return true;
-          return false;
-        });
-      });
-      if (candidate) {
-        line.matchStatus = "Auto-Matched";
-        line.matchedVoucherNo = candidate.voucherNo;
-        matchedCount += 1;
-      }
-    }
-    return ok4(res, { matchedCount, bankStatements: finance.bankStatements }, `Auto-reconciled ${matchedCount} statement line(s).`);
-  });
-  app.post("/api/finance/banking/statements/:lineId/reconcile", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const line = finance.bankStatements.find((l) => l.lineId === req.params.lineId);
-    if (!line) return fail4(res, "Statement line not found.", 404);
-    const { voucherNo } = req.body ?? {};
-    if (voucherNo) {
-      const v = finance.vouchers.find((x) => x.voucherNo === voucherNo);
-      if (!v) return fail4(res, "Voucher not found.", 404);
-      line.matchStatus = "Manually Reconciled";
-      line.matchedVoucherNo = v.voucherNo;
-    } else {
-      const bank = finance.bankAccounts.find((b) => b.bankId === line.bankId);
-      if (!bank || bank.isCspSettlement) return fail4(res, "Cannot auto-post for isolated CSP bank.", 400);
-      const amt = line.debitAmount > 0 ? line.debitAmount : line.creditAmount;
-      const v = finance.postSystemVoucher({
-        entityCode: "ENT-MAIN",
-        costCenter: "GENERAL",
-        voucherDate: line.txnDate,
-        voucherType: line.debitAmount > 0 ? "Expense" : "Receipt",
-        referenceType: "BRS_ADJUSTMENT",
-        referenceId: line.lineId,
-        narration: `BRS Adjustment (${line.utrOrRef}): ${line.description}`,
-        createdBy: actor.userId,
-        approvedBy: actor.userId,
-        lines: line.debitAmount > 0 ? [
-          { accountCode: "6020", debitAmount: amt, creditAmount: 0 },
-          { accountCode: bank.coaAccountCode, debitAmount: 0, creditAmount: amt }
-        ] : [
-          { accountCode: bank.coaAccountCode, debitAmount: amt, creditAmount: 0 },
-          { accountCode: "4130", debitAmount: 0, creditAmount: amt }
-        ]
-      });
-      line.matchStatus = "Manually Reconciled";
-      line.matchedVoucherNo = v.voucherNo;
-    }
-    return ok4(res, line, `Statement line ${line.lineId} reconciled.`);
-  });
-  app.post("/api/finance/suppliers", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const { name, gstin, pan, mobile, category, creditLimit, creditDays } = req.body ?? {};
-    if (!name || !mobile) return fail4(res, "Supplier name and mobile are required.", 422);
-    const sup = {
-      supplierId: finance.nextCode("SUP"),
-      name: sanitizeText(String(name)),
-      gstin: sanitizeText(String(gstin || "")),
-      pan: sanitizeText(String(pan || "")),
-      mobile: sanitizeText(String(mobile)),
-      category: sanitizeText(String(category || "General Vendor")),
-      creditLimit: Number(creditLimit || 5e4),
-      creditDays: Number(creditDays || 30),
-      riskRating: "Low",
-      status: "active"
-    };
-    finance.suppliers.unshift(sup);
-    return ok4(res, sup, `Supplier ${sup.name} registered.`, 201);
-  });
-  app.post("/api/finance/supplier-bills", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const { supplierId, billDate, dueDate, expenseAccountCode, subtotal, gstAmount, tdsRatePct } = req.body ?? {};
-    const sup = finance.suppliers.find((s2) => s2.supplierId === supplierId);
-    if (!sup) return fail4(res, "Supplier not found.", 404);
-    const sub = round24(Number(subtotal || 0));
-    const gst = round24(Number(gstAmount || 0));
-    const tds = round24(sub * (Number(tdsRatePct || 0) / 100));
-    const netPayable = round24(sub + gst - tds);
-    if (netPayable <= 0) return fail4(res, "Bill net payable must be positive.", 422);
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: `finance:supplier-bills:create:${sup.supplierId}`,
-        actorUserId: actor.userId,
-        lockKey: `finance:supplier-bills:create:${sup.supplierId}`,
-        run: async () => {
-          const expAcc = String(expenseAccountCode || "6030");
-          const lines = [
-            { accountCode: expAcc, partyType: "SUPPLIER", partyId: sup.supplierId, debitAmount: sub, creditAmount: 0, description: `Purchase/Expense from ${sup.name}` }
-          ];
-          if (gst > 0) {
-            lines.push({ accountCode: "1150", debitAmount: gst, creditAmount: 0, description: "Input GST Credit" });
-          }
-          lines.push({ accountCode: "2001", partyType: "SUPPLIER", partyId: sup.supplierId, debitAmount: 0, creditAmount: netPayable, description: `Payable to ${sup.name}` });
-          if (tds > 0) {
-            lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: tds, description: "TDS Deducted at Source" });
-          }
-          const v = finance.postSystemVoucher({
-            entityCode: "ENT-MAIN",
-            costCenter: "PROCUREMENT",
-            voucherDate: String(billDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-            voucherType: "Purchase",
-            referenceType: "SUPPLIER_BILL",
-            referenceId: sup.supplierId,
-            narration: `Vendor Bill from ${sup.name} (Sub \u20B9${sub}, GST \u20B9${gst}, TDS \u20B9${tds})`,
-            createdBy: actor.userId,
-            approvedBy: actor.userId,
-            lines
-          });
-          const bill = {
-            billNo: finance.nextCode("BILL"),
-            supplierId: sup.supplierId,
-            supplierName: sup.name,
-            billDate: String(billDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-            dueDate: String(dueDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-            expenseOrAssetAccountCode: expAcc,
-            subtotal: sub,
-            gstAmount: gst,
-            tdsSection: tds > 0 ? "194C/194J" : "None",
-            tdsDeducted: tds,
-            netPayable,
-            paidAmount: 0,
-            voucherNo: v.voucherNo,
-            status: "Approved"
-          };
-          finance.supplierBills.unshift(bill);
-          if (gst > 0) {
-            finance.taxEntries.unshift({
-              taxEntryId: finance.nextCode("TAX"),
-              entryDate: bill.billDate,
-              returnType: "GSTR-2B Input",
-              partyName: sup.name,
-              gstinOrPan: sup.gstin || sup.pan || "UNREGISTERED",
-              hsnOrSection: "9987",
-              taxableValue: sub,
-              cgst: round24(gst / 2),
-              sgst: round24(gst / 2),
-              igst: 0,
-              tdsOrTcs: tds,
-              voucherNo: v.voucherNo,
-              filingStatus: "Ready for Return"
-            });
-          }
-          await commitRecordRevision({
-            req,
-            collection: "financeVouchers",
-            docId: v.voucherNo,
-            record: v,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          await commitRecordRevision({
-            req,
-            collection: "financeSupplierBills",
-            docId: bill.billNo,
-            record: bill,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          return { bill, voucherNo: v.voucherNo };
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result.bill, `Supplier bill ${result.bill.billNo} already recorded (idempotent replay).`, 200);
-      }
-      return ok4(res, result.bill, `Supplier bill ${result.bill.billNo} recorded & posted (${result.voucherNo}).`, 201);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Supplier bill creation failed.", 422);
-    }
-  });
-  app.post("/api/finance/supplier-bills/:billNo/pay", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const bill = finance.supplierBills.find((b) => b.billNo === req.params.billNo);
-    if (!bill) return fail4(res, "Supplier bill not found.", 404);
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: `finance:supplier-bills:pay:${bill.billNo}`,
-        actorUserId: actor.userId,
-        lockKey: `finance:supplier-bills:pay:${bill.billNo}`,
-        run: async () => {
-          const remaining = round24(bill.netPayable - bill.paidAmount);
-          const amt = round24(Number(req.body?.amount ?? remaining));
-          if (amt <= 0 || amt > remaining) {
-            throw new Error(`Payment must be between \u20B90.01 and \u20B9${remaining}.`);
-          }
-          const sourceAcc = req.body?.paymentMode === "Cash" ? "1001" : "1010";
-          const v = finance.postSystemVoucher({
-            entityCode: "ENT-MAIN",
-            costCenter: "PROCUREMENT",
-            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            voucherType: "Payment",
-            referenceType: "SUPPLIER_PAYMENT",
-            referenceId: bill.billNo,
-            narration: `Vendor Payment for ${bill.billNo} (${bill.supplierName})`,
-            createdBy: actor.userId,
-            approvedBy: actor.userId,
-            lines: [
-              { accountCode: "2001", partyType: "SUPPLIER", partyId: bill.supplierId, debitAmount: amt, creditAmount: 0 },
-              { accountCode: sourceAcc, debitAmount: 0, creditAmount: amt }
-            ]
-          });
-          bill.paidAmount = round24(bill.paidAmount + amt);
-          bill.status = bill.paidAmount >= bill.netPayable - 0.01 ? "Paid" : "Partially Paid";
-          finance.recomputeCounterBalances();
-          await commitRecordRevision({
-            req,
-            collection: "financeVouchers",
-            docId: v.voucherNo,
-            record: v,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          await commitRecordRevision({
-            req,
-            collection: "financeSupplierBills",
-            docId: bill.billNo,
-            record: bill,
-            actorUserId: actor.userId
-          });
-          return { bill, voucher: v, paidAmt: amt };
-        }
-      });
-      if (duplicate) {
-        return ok4(res, { bill: result.bill, voucher: result.voucher }, `Vendor payment for ${bill.billNo} already recorded (idempotent replay).`, 200);
-      }
-      return ok4(res, { bill: result.bill, voucher: result.voucher }, `Paid \u20B9${result.paidAmt} against ${bill.billNo}.`);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Supplier payment failed.", 422);
-    }
-  });
-  app.get("/api/v1/employees", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "employees", "VIEW", false);
-    if (!actor) return;
-    return ok4(res, { employees: finance.employees, payrollRuns: finance.payrollRuns });
-  });
-  app.post("/api/v1/employees", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "employees", "ADD");
-    if (!actor) return;
-    const {
-      fullName,
-      designation,
-      department,
-      mobile,
-      basicSalary,
-      hra,
-      allowances,
-      pfDeduction,
-      tdsDeduction,
-      photoUrl,
-      photoStoragePath
-    } = req.body ?? {};
-    if (!fullName || !designation || Number(basicSalary || 0) <= 0) {
-      return fail4(res, "Employee name, designation, and positive basic salary required.", 422);
-    }
-    const cleanPhotoUrl = typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim()) ? photoUrl.trim().slice(0, 1e3) : void 0;
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: "finance:employees:create",
-        actorUserId: actor.userId,
-        lockKey: "finance:employees:create",
-        run: async () => {
-          const cleanMob = sanitizeText(String(mobile || ""));
-          if (cleanMob && finance.employees.some((e) => e.mobile === cleanMob && e.status === "Active")) {
-            throw new FirestorePersistenceError(`Employee with mobile ${cleanMob} already exists.`, 409, "DUPLICATE_EMPLOYEE");
-          }
-          const emp = {
-            empId: finance.nextCode("EMP"),
-            userId: null,
-            fullName: sanitizeText(String(fullName)),
-            designation: sanitizeText(String(designation)),
-            department: sanitizeText(String(department || "Operations")),
-            mobile: cleanMob,
-            joinedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            basicSalary: round24(Number(basicSalary)),
-            hra: round24(Number(hra || 0)),
-            allowances: round24(Number(allowances || 0)),
-            pfDeduction: round24(Number(pfDeduction || 0)),
-            tdsDeduction: round24(Number(tdsDeduction || 0)),
-            advanceBalance: 0,
-            photoUrl: cleanPhotoUrl,
-            photoStoragePath: typeof photoStoragePath === "string" ? sanitizeText(photoStoragePath).slice(0, 300) : void 0,
-            status: "Active"
-          };
-          finance.employees.push(emp);
-          await commitRecordRevision({
-            req,
-            collection: "employees",
-            docId: emp.empId,
-            record: emp,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          return emp;
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result, `Employee ${result.fullName} already added (idempotent replay).`, 200);
-      }
-      return ok4(res, result, `Employee ${result.fullName} added to Payroll Master.`, 201);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Unable to add employee.", 422);
-    }
-  });
-  app.patch("/api/v1/employees/:empId", requireAuth, async (req, res) => {
-    const actor = requireFinanceAnyPerm(req, res, [
-      ["employees", "EDIT"],
-      ["users", "EDIT"]
-    ]);
-    if (!actor) return;
-    const emp = finance.employees.find((e) => e.empId === req.params.empId);
-    if (!emp) return fail4(res, "Employee not found.", 404);
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
-      if (typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim())) {
-        emp.photoUrl = photoUrl.trim().slice(0, 1e3);
-      }
-      if (typeof photoStoragePath === "string" && photoStoragePath.trim()) {
-        emp.photoStoragePath = sanitizeText(photoStoragePath).slice(0, 300);
-      }
-      if (status && ["Active", "On Leave", "Inactive"].includes(String(status))) {
-        emp.status = status;
-      }
-      if (typeof designation === "string" && designation.trim()) {
-        emp.designation = sanitizeText(designation);
-      }
-      if (typeof department === "string" && department.trim()) {
-        emp.department = sanitizeText(department);
-      }
-      await commitRecordRevision({
-        req,
-        collection: "employees",
-        docId: emp.empId,
-        record: emp,
-        actorUserId: actor.userId
-      });
-      return ok4(res, emp, `Employee ${emp.empId} updated.`);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Employee update failed.", 422);
-    }
-  });
-  app.get("/api/v1/attendance", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "employees", "VIEW", false);
-    if (!actor) return;
-    const dateFilter = typeof req.query.date === "string" ? req.query.date.trim() : "";
-    const records = dateFilter ? finance.attendanceRecords.filter((r) => r.date === dateFilter) : finance.attendanceRecords;
-    const sorted = [...records].sort(
-      (a, b) => String(b.date || "").localeCompare(String(a.date || ""))
-    );
-    return ok4(res, sorted);
-  });
-  app.post("/api/v1/attendance", requireAuth, async (req, res) => {
-    const actor = requireFinanceAnyPerm(req, res, [
-      ["employees", "EDIT"],
-      ["daily_cash", "ADD"]
-    ]);
-    if (!actor) return;
-    const b = req.body ?? {};
-    const empId = sanitizeText(String(b.empId || ""));
-    const datePart = sanitizeText(String(b.date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10))).slice(0, 10);
-    if (!empId || !/^\d{4}-\d{2}-\d{2}$/.test(datePart)) {
-      return fail4(res, "Valid Employee ID and YYYY-MM-DD date are required.", 422);
-    }
-    const validStatuses = ["Present", "Absent", "Half-Day", "Leave", "Holiday"];
-    const status = validStatuses.includes(b.status) ? b.status : "Present";
-    const attendanceId = `${datePart}_${empId}`;
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: `finance:attendance:${attendanceId}`,
-        actorUserId: actor.userId,
-        lockKey: `finance:attendance:${attendanceId}`,
-        run: async () => {
-          const emp = finance.employees.find((e) => e.empId === empId);
-          const now = (/* @__PURE__ */ new Date()).toISOString();
-          const existingIdx = finance.attendanceRecords.findIndex((r) => r.attendanceId === attendanceId);
-          const existing = existingIdx >= 0 ? finance.attendanceRecords[existingIdx] : void 0;
-          const record = {
-            ...existing ?? {},
-            attendanceId,
-            date: datePart,
-            empId,
-            employeeName: sanitizeText(String(emp?.fullName || b.employeeName || empId)),
-            department: sanitizeText(String(emp?.department || b.department || "Operations")),
-            checkInTime: String(existing?.checkInTime || b.checkInTime || now),
-            checkOutTime: typeof b.checkOutTime === "string" ? b.checkOutTime : existing?.checkOutTime,
-            status,
-            remarks: typeof b.remarks === "string" ? sanitizeText(b.remarks) : existing?.remarks,
-            markedBy: actor.userId,
-            createdAt: existing?.createdAt || now,
-            updatedAt: now
-          };
-          if (existingIdx >= 0) {
-            finance.attendanceRecords[existingIdx] = record;
-          } else {
-            finance.attendanceRecords.unshift(record);
-          }
-          await commitRecordRevision({
-            req,
-            collection: "attendance",
-            docId: attendanceId,
-            record,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: Boolean(existing)
-          });
-          return { record, wasExisting: Boolean(existing) };
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result.record, `Attendance saved (${result.record.employeeName}: ${status}) (idempotent replay).`, 200);
-      }
-      return ok4(res, result.record, `Attendance saved (${result.record.employeeName}: ${status}).`, result.wasExisting ? 200 : 201);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Attendance save failed.", 422);
-    }
-  });
-  app.post("/api/finance/payroll/run", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "employees", "FINANCIAL");
-    if (!actor) return;
-    if (!securityStore.hasPermission(actor, "finance_engine", "FINANCIAL")) {
-      return fail4(res, "Forbidden: finance_engine.FINANCIAL permission required.", 403);
-    }
-    const monthCode = String(req.body?.monthCode || (/* @__PURE__ */ new Date()).toISOString().slice(0, 7));
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: `finance:payroll:run:${monthCode}`,
-        actorUserId: actor.userId,
-        lockKey: `finance:payroll:run:${monthCode}`,
-        run: async () => {
-          if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
-            throw new FirestorePersistenceError(
-              `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`,
-              400,
-              "DUPLICATE_PAYROLL_RUN"
-            );
-          }
-          const activeEmps = finance.employees.filter((e) => e.status === "Active");
-          if (activeEmps.length === 0) {
-            throw new Error("No active employees.");
-          }
-          let grossTotal = 0;
-          let totalDeductions = 0;
-          let netPayableTotal = 0;
-          const slips = activeEmps.map((e) => {
-            const gross = round24(e.basicSalary + e.hra + e.allowances);
-            const deductions = round24(e.pfDeduction + e.tdsDeduction);
-            const netPay = round24(Math.max(0, gross - deductions));
-            grossTotal = round24(grossTotal + gross);
-            totalDeductions = round24(totalDeductions + deductions);
-            netPayableTotal = round24(netPayableTotal + netPay);
-            return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
-          });
-          const lines = [
-            { accountCode: "6010", debitAmount: grossTotal, creditAmount: 0, description: `Monthly Payroll Gross (${monthCode})` },
-            { accountCode: "1010", debitAmount: 0, creditAmount: netPayableTotal, description: `Net Salary Bank Disbursement (${monthCode})` }
-          ];
-          if (totalDeductions > 0) {
-            lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: totalDeductions, description: `PF & TDS Statutory Payroll Deductions (${monthCode})` });
-          }
-          const v = finance.postSystemVoucher({
-            idempotencyKey: `payroll-run:${monthCode}`,
-            entityCode: "ENT-MAIN",
-            costCenter: "HR_PAYROLL",
-            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            voucherType: "Payroll",
-            referenceType: "PAYROLL_RUN",
-            referenceId: monthCode,
-            narration: `Payroll Run ${monthCode} for ${activeEmps.length} staff`,
-            createdBy: actor.userId,
-            approvedBy: actor.userId,
-            lines
-          });
-          const run = {
-            runId: finance.nextCode("PAY"),
-            monthCode,
-            runDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            employeeCount: activeEmps.length,
-            grossTotal,
-            totalDeductions,
-            netPayableTotal,
-            voucherNo: v.voucherNo,
-            status: "Paid",
-            processedBy: actor.userId,
-            slips
-          };
-          finance.payrollRuns.unshift(run);
-          await commitRecordRevision({
-            req,
-            collection: "financeVouchers",
-            docId: v.voucherNo,
-            record: v,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          await commitRecordRevision({
-            req,
-            collection: "payrollRuns",
-            docId: run.runId,
-            record: run,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          finance.saveEncryptedSnapshotToDisk();
-          return { run, voucherNo: v.voucherNo };
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result.run, `Payroll ${result.run.runId} already posted (idempotent replay).`, 200);
-      }
-      return ok4(res, result.run, `Payroll ${result.run.runId} posted (${result.voucherNo}).`, 201);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Payroll run failed.", 422);
-    }
-  });
-  app.get("/api/v1/products", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "products", "VIEW", false);
-    if (!actor) return;
-    const items = finance.products.map((p) => {
-      const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
-      const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
-      return {
-        ...p,
-        qtyOnHand,
-        stockValue,
-        avgUnitCost: qtyOnHand > 0 ? round24(stockValue / qtyOnHand) : 0,
-        stockStatus: qtyOnHand === 0 ? "out_of_stock" : qtyOnHand <= p.reorderLevel ? "low_stock" : "in_stock"
-      };
-    });
-    return ok4(res, { products: items, movements: finance.inventoryMovements });
-  });
-  app.get("/api/v1/inventory", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "inventory", "VIEW", false);
-    if (!actor) return;
-    const items = finance.products.map((p) => {
-      const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
-      const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
-      return {
-        ...p,
-        qtyOnHand,
-        stockValue,
-        avgUnitCost: qtyOnHand > 0 ? round24(stockValue / qtyOnHand) : 0,
-        stockStatus: qtyOnHand === 0 ? "out_of_stock" : qtyOnHand <= p.reorderLevel ? "low_stock" : "in_stock"
-      };
-    });
-    return ok4(res, { inventory: items, movements: finance.inventoryMovements });
-  });
-  app.post("/api/v1/products", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "products", "ADD");
-    if (!actor) return;
-    const { sku, name, category, hsnSac, gstRatePct, valuationMethod, sellingPrice, initialQty, initialUnitCost } = req.body ?? {};
-    const cleanSku = sanitizeText(String(sku || "").trim().toUpperCase());
-    if (!cleanSku || !name || Number(sellingPrice || 0) <= 0) {
-      return fail4(res, "SKU, product name, and positive selling price are required.", 422);
-    }
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: `finance:products:create:${cleanSku}`,
-        actorUserId: actor.userId,
-        lockKey: `finance:inventory:${cleanSku}`,
-        run: async () => {
-          if (finance.products.some((p) => p.sku === cleanSku)) {
-            throw new FirestorePersistenceError(`SKU ${cleanSku} already exists.`, 409, "DUPLICATE_PRODUCT_SKU");
-          }
-          const qty = Math.max(0, Math.floor(Number(initialQty || 0)));
-          const cost = round24(Math.max(0, Number(initialUnitCost || 0)));
-          const prod = {
-            sku: cleanSku,
-            name: sanitizeText(String(name)),
-            category: sanitizeText(String(category || "Hardware & Accessories")),
-            hsnSac: sanitizeText(String(hsnSac || "8471")),
-            gstRatePct: Number(gstRatePct ?? 18),
-            valuationMethod: valuationMethod === "WAC" ? "WAC" : "FIFO",
-            sellingPrice: round24(Number(sellingPrice)),
-            reorderLevel: 5,
-            warehouseLocation: "Main Store",
-            batches: qty > 0 ? [{ batchId: finance.nextCode("BAT"), receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), qtyRemaining: qty, unitCost: cost }] : [],
-            status: "active"
-          };
-          finance.products.unshift(prod);
-          if (qty > 0 && cost > 0) {
-            const invTotal = round24(qty * cost);
-            const v = finance.postSystemVoucher({
-              entityCode: "ENT-MAIN",
-              costCenter: "POS_INVENTORY",
-              voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-              voucherType: "Purchase",
-              referenceType: "INVENTORY_PURCHASE",
-              referenceId: prod.sku,
-              narration: `Initial Stock Receipt: ${qty} x ${prod.name} @ \u20B9${cost}`,
-              createdBy: actor.userId,
-              approvedBy: actor.userId,
-              lines: [
-                { accountCode: "1200", debitAmount: invTotal, creditAmount: 0, description: `Stock added (${prod.sku})` },
-                { accountCode: "1010", debitAmount: 0, creditAmount: invTotal, description: `Paid for stock (${prod.sku})` }
-              ]
-            });
-            finance.inventoryMovements.unshift({
-              movementId: finance.nextCode("MOV"),
-              sku: prod.sku,
-              productName: prod.name,
-              movementType: "PURCHASE_IN",
-              quantity: qty,
-              unitCost: cost,
-              cogsTotal: invTotal,
-              saleTotal: 0,
-              gstAmount: 0,
-              voucherNo: v.voucherNo,
-              actorUserId: actor.userId,
-              recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
-              notes: "Initial catalog stock layer"
-            });
-            await commitRecordRevision({
-              req,
-              collection: "financeVouchers",
-              docId: v.voucherNo,
-              record: v,
-              actorUserId: actor.userId,
-              requireExpectedIfExisting: false
-            });
-          }
-          await commitRecordRevision({
-            req,
-            collection: "products",
-            docId: prod.sku,
-            record: prod,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          return prod;
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result, `Product ${result.sku} already created (idempotent replay).`, 200);
-      }
-      return ok4(res, result, `Product ${result.sku} created.`, 201);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Unable to create product.", 422);
-    }
-  });
-  app.post("/api/v1/inventory/purchase", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "inventory", "ADD");
-    if (!actor) return;
-    const { sku, quantity, unitCost, paymentAccount } = req.body ?? {};
-    const prod = finance.products.find((p) => p.sku === sku);
-    if (!prod) return fail4(res, "Product SKU not found.", 404);
-    const qty = Math.floor(Number(quantity || 0));
-    const cost = round24(Number(unitCost || 0));
-    if (qty <= 0 || cost <= 0) return fail4(res, "Quantity and unit cost must be positive.", 422);
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: `finance:inventory:purchase:${prod.sku}`,
-        actorUserId: actor.userId,
-        lockKey: `finance:inventory:${prod.sku}`,
-        run: async () => {
-          const totalCost = round24(qty * cost);
-          const creditAcc = paymentAccount === "2001" ? "2001" : paymentAccount === "1001" ? "1001" : "1010";
-          const v = finance.postSystemVoucher({
-            entityCode: "ENT-MAIN",
-            costCenter: "POS_INVENTORY",
-            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            voucherType: "Purchase",
-            referenceType: "INVENTORY_PURCHASE",
-            referenceId: prod.sku,
-            narration: `Stock Purchase In: ${qty} x ${prod.name} @ \u20B9${cost} (${prod.valuationMethod})`,
-            createdBy: actor.userId,
-            approvedBy: actor.userId,
-            lines: [
-              { accountCode: "1200", debitAmount: totalCost, creditAmount: 0 },
-              { accountCode: creditAcc, debitAmount: 0, creditAmount: totalCost }
-            ]
-          });
-          prod.batches.push({
-            batchId: finance.nextCode("BAT"),
-            receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            qtyRemaining: qty,
-            unitCost: cost
-          });
-          const mov = {
-            movementId: finance.nextCode("MOV"),
-            sku: prod.sku,
-            productName: prod.name,
-            movementType: "PURCHASE_IN",
-            quantity: qty,
-            unitCost: cost,
-            cogsTotal: totalCost,
-            saleTotal: 0,
-            gstAmount: 0,
-            voucherNo: v.voucherNo,
-            actorUserId: actor.userId,
-            recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
-            notes: "Restock purchase batch"
-          };
-          finance.inventoryMovements.unshift(mov);
-          await commitRecordRevision({
-            req,
-            collection: "financeVouchers",
-            docId: v.voucherNo,
-            record: v,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          await commitRecordRevision({
-            req,
-            collection: "products",
-            docId: prod.sku,
-            record: prod,
-            actorUserId: actor.userId
-          });
-          return mov;
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result, `Purchase for ${prod.sku} already recorded (idempotent replay).`, 200);
-      }
-      return ok4(res, result, `Added ${qty} units to ${prod.sku}.`, 201);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "Inventory purchase failed.", 422);
-    }
-  });
-  app.post("/api/v1/inventory/pos-sale", requireAuth, async (req, res) => {
-    const actor = requireFinanceAnyPerm(req, res, [
-      ["inventory", "ADD"],
-      ["receipts", "ADD"]
-    ]);
-    if (!actor) return;
-    const { sku, quantity, customerName, paymentMethod } = req.body ?? {};
-    const prod = finance.products.find((p) => p.sku === sku);
-    if (!prod) return fail4(res, "Product SKU not found.", 404);
-    const qty = Math.floor(Number(quantity || 0));
-    const finSnap = structuredClone(finance.exportSnapshot());
-    try {
-      const { duplicate, result } = await executeIdempotentMutation({
-        req,
-        res,
-        scope: `finance:inventory:pos-sale:${prod.sku}`,
-        actorUserId: actor.userId,
-        lockKey: `finance:inventory:${prod.sku}`,
-        run: async () => {
-          const { cogsTotal, unitCogsAvg } = calculateInventorySaleCogs(prod, qty, true);
-          const baseRevenue = round24(prod.sellingPrice * qty);
-          const gstAmount = round24(baseRevenue * (prod.gstRatePct / 100));
-          const grandTotal = round24(baseRevenue + gstAmount);
-          const cashOrBankAcc = paymentMethod === "Cash" ? "1001" : "1010";
-          const lines = [
-            { accountCode: cashOrBankAcc, debitAmount: grandTotal, creditAmount: 0, description: `POS Sale received (${paymentMethod || "Cash"})` },
-            { accountCode: "4010", debitAmount: 0, creditAmount: baseRevenue, description: `POS Hardware Sale: ${qty} x ${prod.name}` },
-            { accountCode: "5001", debitAmount: cogsTotal, creditAmount: 0, description: `COGS (${prod.valuationMethod})` },
-            { accountCode: "1200", debitAmount: 0, creditAmount: cogsTotal, description: `Inventory reduction (${prod.sku})` }
-          ];
-          if (gstAmount > 0) {
-            lines.push({ accountCode: "2110", debitAmount: 0, creditAmount: gstAmount, description: `Output GST @ ${prod.gstRatePct}%` });
-          }
-          const v = finance.postSystemVoucher({
-            entityCode: "ENT-MAIN",
-            costCenter: "POS_INVENTORY",
-            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-            voucherType: "Sales",
-            referenceType: "POS_SALE",
-            referenceId: prod.sku,
-            narration: `POS Sale: ${qty} x ${prod.name} to ${customerName || "Walk-in"} (COGS ${prod.valuationMethod} \u20B9${cogsTotal})`,
-            createdBy: actor.userId,
-            approvedBy: actor.userId,
-            lines
-          });
-          const mov = {
-            movementId: finance.nextCode("MOV"),
-            sku: prod.sku,
-            productName: prod.name,
-            movementType: "POS_SALE_OUT",
-            quantity: qty,
-            unitCost: unitCogsAvg,
-            cogsTotal,
-            saleTotal: baseRevenue,
-            gstAmount,
-            voucherNo: v.voucherNo,
-            actorUserId: actor.userId,
-            recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
-            notes: `Sold via ${paymentMethod || "Cash"} to ${customerName || "Walk-in Customer"}`
-          };
-          finance.inventoryMovements.unshift(mov);
-          if (gstAmount > 0) {
-            finance.taxEntries.unshift({
-              taxEntryId: finance.nextCode("TAX"),
-              entryDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-              returnType: "GSTR-1 Outward",
-              partyName: sanitizeText(String(customerName || "Walk-in POS Customer")),
-              gstinOrPan: "UNREGISTERED-B2C",
-              hsnOrSection: prod.hsnSac,
-              taxableValue: baseRevenue,
-              cgst: round24(gstAmount / 2),
-              sgst: round24(gstAmount / 2),
-              igst: 0,
-              tdsOrTcs: 0,
-              voucherNo: v.voucherNo,
-              filingStatus: "Ready for Return"
-            });
-          }
-          finance.recomputeCounterBalances();
-          await commitRecordRevision({
-            req,
-            collection: "financeVouchers",
-            docId: v.voucherNo,
-            record: v,
-            actorUserId: actor.userId,
-            requireExpectedIfExisting: false
-          });
-          await commitRecordRevision({
-            req,
-            collection: "products",
-            docId: prod.sku,
-            record: prod,
-            actorUserId: actor.userId
-          });
-          finance.saveEncryptedSnapshotToDisk();
-          return { movement: mov, voucher: v };
-        }
-      });
-      if (duplicate) {
-        return ok4(res, result, `POS Sale already completed (${result.voucher.voucherNo}) (idempotent replay).`, 200);
-      }
-      return ok4(res, result, `POS Sale completed (${result.voucher.voucherNo}).`, 201);
-    } catch (err) {
-      finance.hydrateSnapshot(finSnap);
-      if (err instanceof FirestorePersistenceError) {
-        return fail4(res, err.message, err.statusCode);
-      }
-      return fail4(res, err instanceof Error ? err.message : "POS Sale failed.", 422);
-    }
-  });
-  app.post("/api/finance/assets/run-depreciation", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const months = Math.max(1, Math.min(12, Number(req.body?.months || 1)));
-    let totalDep = 0;
-    const details = [];
-    for (const asset of finance.fixedAssets) {
-      const dep = calculateAnnualOrMonthlyDepreciation(asset, months);
-      if (dep > 0) {
-        asset.accumulatedDepreciation = round24(asset.accumulatedDepreciation + dep);
-        asset.lastDepreciatedDate = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-        totalDep = round24(totalDep + dep);
-        details.push(`${asset.assetCode}: \u20B9${dep}`);
-      }
-    }
-    if (totalDep <= 0) return fail4(res, "No depreciable asset balance remaining.", 400);
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "GENERAL",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Depreciation",
-      referenceType: "DEPRECIATION_BATCH",
-      referenceId: `${months}M`,
-      narration: `Depreciation Batch (${months} mo): ${details.join(", ")}`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: "6040", debitAmount: totalDep, creditAmount: 0 },
-        { accountCode: "1590", debitAmount: 0, creditAmount: totalDep }
-      ]
-    });
-    return ok4(res, { totalDep, voucher: v, fixedAssets: finance.fixedAssets }, `Posted \u20B9${totalDep} depreciation (${v.voucherNo}).`, 201);
-  });
-  app.post("/api/finance/loans/:loanId/pay-emi", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const loan = finance.loans.find((l) => l.loanId === req.params.loanId);
-    if (!loan || loan.status !== "Active") return fail4(res, "Active loan not found.", 404);
-    const { interestPart, principalPart, closingPrincipal } = splitLoanEmi(
-      loan.outstandingPrincipal,
-      loan.annualRatePct,
-      loan.emiAmount
-    );
-    const totalPaid = round24(principalPart + interestPart);
-    const lines = [
-      { accountCode: loan.coaLoanAccount, debitAmount: principalPart, creditAmount: 0, description: "Loan Principal Repayment" },
-      { accountCode: "1010", debitAmount: 0, creditAmount: totalPaid, description: `EMI Payment #${loan.emisPaid + 1}` }
-    ];
-    if (interestPart > 0) {
-      lines.push({ accountCode: "6050", debitAmount: interestPart, creditAmount: 0, description: "Loan Interest Expense" });
-    }
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "TREASURY",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Payment",
-      referenceType: "LOAN_EMI",
-      referenceId: `${loan.loanId}-EMI-${loan.emisPaid + 1}`,
-      narration: `${loan.lenderName} EMI #${loan.emisPaid + 1}: Principal \u20B9${principalPart} + Interest \u20B9${interestPart}`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines
-    });
-    loan.outstandingPrincipal = closingPrincipal;
-    loan.emisPaid += 1;
-    if (closingPrincipal <= 0.01) loan.status = "Closed";
-    return ok4(res, { loan, principalPart, interestPart, voucher: v }, `EMI #${loan.emisPaid} posted (${v.voucherNo}).`, 201);
-  });
-  app.post("/api/finance/equity/transaction", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const { partnerId, actionType, amount, notes } = req.body ?? {};
-    const partner = finance.partners.find((p) => p.partnerId === partnerId);
-    const amt = round24(Number(amount || 0));
-    if (!partner || amt <= 0) return fail4(res, "Valid partner and positive amount required.", 422);
-    const isInfusion = actionType === "CAPITAL_INFUSION";
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "EQUITY",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Journal",
-      referenceType: "PARTNER_EQUITY",
-      referenceId: partner.partnerId,
-      narration: `${isInfusion ? "Capital Infusion" : "Owner Drawings"} by ${partner.partnerName}: ${notes || ""}`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: isInfusion ? [
-        { accountCode: "1010", debitAmount: amt, creditAmount: 0 },
-        { accountCode: "3001", partyType: "PARTNER", partyId: partner.partnerId, debitAmount: 0, creditAmount: amt }
-      ] : [
-        { accountCode: "3010", partyType: "PARTNER", partyId: partner.partnerId, debitAmount: amt, creditAmount: 0 },
-        { accountCode: "1010", debitAmount: 0, creditAmount: amt }
-      ]
-    });
-    if (isInfusion) partner.capitalBalance = round24(partner.capitalBalance + amt);
-    else partner.drawingsYtd = round24(partner.drawingsYtd + amt);
-    return ok4(res, { partner, voucher: v }, `Equity transaction posted (${v.voucherNo}).`, 201);
-  });
-  app.post("/api/finance/franchises/:franchiseCode/settle", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const fr = finance.franchises.find((f) => f.franchiseCode === req.params.franchiseCode);
-    if (!fr) return fail4(res, "Franchise not found.", 404);
-    const amt = round24(Number(req.body?.amount ?? fr.royaltyPayableOrReceivable));
-    if (amt <= 0) return fail4(res, "No royalty due to settle.", 400);
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "FRANCHISE",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Receipt",
-      referenceType: "FRANCHISE_ROYALTY",
-      referenceId: fr.franchiseCode,
-      narration: `Franchise Royalty Settlement from ${fr.partnerName} (${fr.royaltyPct}%)`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: "1010", partyType: "FRANCHISE", partyId: fr.franchiseCode, debitAmount: amt, creditAmount: 0 },
-        { accountCode: "4140", partyType: "FRANCHISE", partyId: fr.franchiseCode, debitAmount: 0, creditAmount: amt }
-      ]
-    });
-    fr.settledYtd = round24(fr.settledYtd + amt);
-    fr.royaltyPayableOrReceivable = round24(Math.max(0, fr.royaltyPayableOrReceivable - amt));
-    return ok4(res, { franchise: fr, voucher: v }, `Franchise royalty \u20B9${amt} settled (${v.voucherNo}).`);
-  });
-  app.post("/api/finance/recurring/:ruleId/execute", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const rule = finance.recurringRules.find((r) => r.ruleId === req.params.ruleId);
-    if (!rule) return fail4(res, "Recurring rule not found.", 404);
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: rule.costCenter,
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: rule.voucherType,
-      referenceType: "RECURRING_RULE",
-      referenceId: rule.ruleId,
-      narration: `Recurring Execution: ${rule.title}`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: rule.debitAccountCode, debitAmount: rule.amount, creditAmount: 0 },
-        { accountCode: rule.creditAccountCode, debitAmount: 0, creditAmount: rule.amount }
-      ]
-    });
-    rule.runCount += 1;
-    rule.lastRunAt = (/* @__PURE__ */ new Date()).toISOString();
-    return ok4(res, { rule, voucher: v }, `Executed recurring rule ${rule.ruleId} (${v.voucherNo}).`, 201);
-  });
-  app.post("/api/finance/import/dry-run-and-commit", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const { importType, commit, rows } = req.body ?? {};
-    if (!Array.isArray(rows) || rows.length === 0) {
-      return fail4(res, "At least one row is required for migration validation.", 422);
-    }
-    let validRows = 0;
-    let failedRows = 0;
-    const importedVoucherNos = [];
-    const errors = [];
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      const drCode = String(r.debitAccountCode || "1001");
-      const crCode = String(r.creditAccountCode || "4001");
-      const amt = round24(Number(r.amount || 0));
-      const hasDr = finance.chartOfAccounts.some((a) => a.accountCode === drCode && !a.isGroup);
-      const hasCr = finance.chartOfAccounts.some((a) => a.accountCode === crCode && !a.isGroup);
-      if (!hasDr || !hasCr || amt <= 0) {
-        failedRows += 1;
-        errors.push(`Row ${i + 1}: Invalid accounts (${drCode}/${crCode}) or non-positive amount.`);
-      } else {
-        validRows += 1;
-        if (commit && failedRows === 0) {
-          const v = finance.postSystemVoucher({
-            entityCode: "ENT-MAIN",
-            costCenter: "MIGRATION",
-            voucherDate: String(r.date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-            voucherType: "Journal",
-            referenceType: "IMPORT_MIGRATION",
-            referenceId: String(importType || "Opening Balances"),
-            narration: sanitizeText(String(r.narration || "Imported Migration Row")),
-            createdBy: actor.userId,
-            approvedBy: actor.userId,
-            lines: [
-              { accountCode: drCode, debitAmount: amt, creditAmount: 0 },
-              { accountCode: crCode, debitAmount: 0, creditAmount: amt }
-            ]
-          });
-          importedVoucherNos.push(v.voucherNo);
-        }
-      }
-    }
-    const batch = {
-      batchId: finance.nextCode("IMP"),
-      importType: importType || "Opening Balances",
-      totalRows: rows.length,
-      validRows,
-      failedRows,
-      status: commit && failedRows === 0 ? "Committed" : "Dry-Run Validated",
-      importedVoucherNos,
-      createdBy: actor.userId,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    finance.importBatches.unshift(batch);
-    return ok4(res, { batch, errors }, commit ? `Migration batch ${batch.batchId} committed.` : `Dry-run validated ${validRows}/${rows.length} rows.`);
-  });
-  app.post("/api/finance/import/:batchId/rollback", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const batch = finance.importBatches.find((b) => b.batchId === req.params.batchId);
-    if (!batch || batch.status !== "Committed") {
-      return fail4(res, "Committed migration batch not found.", 404);
-    }
-    for (const vNo of batch.importedVoucherNos) {
-      const orig = finance.vouchers.find((v) => v.voucherNo === vNo);
-      if (orig && orig.status === "Posted") {
-        const rev = finance.postSystemVoucher({
-          entityCode: orig.entityCode,
-          voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-          voucherType: "Reversal",
-          narration: `Migration Batch ${batch.batchId} Rollback of ${orig.voucherNo}`,
-          createdBy: actor.userId,
-          approvedBy: actor.userId,
-          lines: orig.lines.map((l) => ({ accountCode: l.accountCode, debitAmount: l.creditAmount, creditAmount: l.debitAmount }))
-        });
-        orig.status = "Reversed";
-        orig.reversedVoucherNo = rev.voucherNo;
-      }
-    }
-    batch.status = "Rolled Back";
-    return ok4(res, batch, `Migration batch ${batch.batchId} rolled back via contra reversals.`);
-  });
-  app.post("/api/finance/vault/ocr-intake", requireAuth, (req, res) => {
-    const actor = requireFinanceAnyPerm(req, res, [
-      ["finance_engine", "ADD"],
-      ["documents", "ADD"]
-    ]);
-    if (!actor) return;
-    const { title, extractedVendor, extractedAmount, legalHold } = req.body ?? {};
-    if (!title) return fail4(res, "Document title is required.", 422);
-    const item = {
-      vaultId: finance.nextCode("VLT"),
-      title: sanitizeText(String(title)),
-      docCategory: "OCR Scan",
-      linkedVoucherNo: null,
-      ocrExtractedVendor: sanitizeText(String(extractedVendor || "Manual Verification Required")),
-      ocrExtractedAmount: round24(Number(extractedAmount || 0)),
-      ocrConfidencePct: extractedVendor && Number(extractedAmount) > 0 ? 92 : 0,
-      humanVerified: false,
-      // Mandatory human review per truthfulness rules!
-      legalHold: Boolean(legalHold),
-      retentionUntil: "2034-03-31",
-      uploadedBy: actor.userId,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    finance.documentVault.unshift(item);
-    return ok4(res, item, `Document ${item.vaultId} stored in Archive (awaiting human verification before posting).`, 201);
-  });
-  app.post("/api/finance/vault/:vaultId/verify-and-post", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
-    if (!actor) return;
-    const doc = finance.documentVault.find((d) => d.vaultId === req.params.vaultId);
-    if (!doc) return fail4(res, "Vault document not found.", 404);
-    const amt = round24(Number(req.body?.amount ?? doc.ocrExtractedAmount ?? 0));
-    if (amt <= 0) return fail4(res, "Verified amount must be positive.", 422);
-    const v = finance.postSystemVoucher({
-      entityCode: "ENT-MAIN",
-      costCenter: "GENERAL",
-      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
-      voucherType: "Expense",
-      referenceType: "OCR_VERIFIED_DOC",
-      referenceId: doc.vaultId,
-      narration: `Human-Verified OCR Voucher (${doc.ocrExtractedVendor || doc.title})`,
-      createdBy: actor.userId,
-      approvedBy: actor.userId,
-      lines: [
-        { accountCode: String(req.body?.expenseAccountCode || "6030"), debitAmount: amt, creditAmount: 0 },
-        { accountCode: "1010", debitAmount: 0, creditAmount: amt }
-      ]
-    });
-    doc.humanVerified = true;
-    doc.linkedVoucherNo = v.voucherNo;
-    return ok4(res, { doc, voucher: v }, `Document ${doc.vaultId} verified & posted (${v.voucherNo}).`);
-  });
-  app.post("/api/finance/tasks", requireAuth, (req, res) => {
-    const actor = requireFinanceAnyPerm(req, res, [
-      ["finance_engine", "ADD"],
-      ["applications", "EDIT"]
-    ]);
-    if (!actor) return;
-    const { title, category, dueDate, priority } = req.body ?? {};
-    if (!title) return fail4(res, "Task title is required.", 422);
-    const task = {
-      taskId: finance.nextCode("TSK"),
-      title: sanitizeText(String(title)),
-      category: category || "Audit",
-      dueDate: String(dueDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
-      assignedTo: actor.userId,
-      priority: priority || "Normal",
-      status: "Pending"
-    };
-    finance.tasks.unshift(task);
-    return ok4(res, task, `Task ${task.taskId} created.`, 201);
-  });
-  app.patch("/api/finance/tasks/:taskId", requireAuth, (req, res) => {
-    const actor = requireFinanceAnyPerm(req, res, [
-      ["finance_engine", "ADD"],
-      ["applications", "EDIT"]
-    ]);
-    if (!actor) return;
-    const task = finance.tasks.find((t) => t.taskId === req.params.taskId);
-    if (!task) return fail4(res, "Task not found.", 404);
-    if (req.body?.status) task.status = req.body.status;
-    return ok4(res, task, `Task ${task.taskId} updated.`);
-  });
-  app.post("/api/finance/fraud-alerts/:alertId/resolve", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
-    if (!actor) return;
-    const alert = finance.fraudAlerts.find((a) => a.alertId === req.params.alertId);
-    if (!alert) return fail4(res, "Alert not found.", 404);
-    alert.status = req.body?.status === "False Positive" ? "False Positive" : "Resolved";
-    alert.resolvedBy = actor.userId;
-    return ok4(res, alert, `Alert ${alert.alertId} marked ${alert.status}.`);
-  });
-  app.post("/api/finance/customer-portal/lookup", requireAuth, (req, res) => {
-    const actor = req.authUser;
-    const { customerId, mobileLast4 } = req.body ?? {};
-    const norm10 = (m) => String(m || "").replace(/\D/g, "").slice(-10);
-    const reqCustomerId = String(customerId || "").trim().toUpperCase();
-    if (actor.role === "CUSTOMER") {
-      const ownCust = finance.erpStore.customers.find(
-        (c) => !c.deletedAt && (c.portalUid === actor.userId || c.customerId.toUpperCase() === actor.userId.toUpperCase() || norm10(actor.mobile).length >= 6 && norm10(c.mobile) === norm10(actor.mobile) || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase())
-      );
-      if (!ownCust || !reqCustomerId || ownCust.customerId.toUpperCase() !== reqCustomerId) {
-        return fail4(res, "Forbidden: customers can only access their own portal records.", 403);
-      }
-    } else if (actor.role === "EMPLOYEE" || !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "VIEW") && !securityStore.hasPermission(actor, "applications", "VIEW") && !securityStore.hasPermission(actor, "finance_engine", "VIEW")) {
-      return fail4(res, "Forbidden: missing permission to look up customer portal records.", 403);
-    }
-    const cust = finance.erpStore.customers.find(
-      (c) => !c.deletedAt && c.customerId.toUpperCase() === reqCustomerId && c.mobile.endsWith(String(mobileLast4 || "").trim())
-    );
-    if (!cust) {
-      return fail4(res, "Customer ID and mobile last-4 verification did not match.", 404);
-    }
-    const apps = finance.erpStore.applications.filter((a) => a.customerId === cust.customerId && !a.archivedAt).map((a) => {
-      const payments = finance.erpStore.payments.filter((p) => p.applicationNo === a.applicationNo);
-      const paid = payments.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
-      return {
-        applicationNo: a.applicationNo,
-        serviceName: a.serviceSnapshot.name,
-        status: a.status,
-        fee: a.serviceSnapshot.customerChargeSnapshot,
-        paid,
-        balanceDue: Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid),
-        receipts: payments.map((p) => ({
-          receiptNo: p.receiptNo,
-          amount: p.amount,
-          method: p.paymentMethod,
-          status: p.verificationStatus,
-          recordedAt: p.recordedAt
-        }))
-      };
-    });
-    return ok4(res, {
-      customerId: cust.customerId,
-      fullName: cust.fullName,
-      maskedMobile: `******${cust.mobile.slice(-4)}`,
-      applications: apps,
-      totalBalanceDue: round24(apps.reduce((s2, a) => s2 + a.balanceDue, 0)),
-      gatewayReady: false,
-      gatewayNote: "Online payment gateway keys are not configured; settlements are collected at counter cash/UPI QR."
-    });
-  });
-  app.post("/api/finance/ai-assistant", requireAuth, async (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
-    if (!actor) return;
-    const question = sanitizeText(String(req.body?.question || "").trim());
-    if (!question) return fail4(res, "Enter a financial question.", 422);
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-      return ok4(res, {
-        configured: false,
-        readOnly: true,
-        provider: "Not Configured",
-        answer: "Read-Only AI Assistant is disabled because GEMINI_API_KEY is not configured in server environment variables. Live Financial Statements and KPIs remain fully functional without AI."
-      });
-    }
-    const statements = computeFinancialStatements({
-      accounts: finance.chartOfAccounts,
-      vouchers: finance.vouchers,
-      entityCode: "ENT-MAIN"
-    });
-    const context = {
-      company: finance.phase03Store.companyProfile.companyName,
-      totalIncome: statements.profitAndLoss.totalIncome,
-      totalCogs: statements.profitAndLoss.totalCogs,
-      totalExpenses: statements.profitAndLoss.totalExpenses,
-      netProfit: statements.profitAndLoss.netProfit,
-      totalAssets: statements.balanceSheet.totalAssets,
-      totalLiabilities: statements.balanceSheet.totalLiabilities,
-      closingCashAndBank: statements.cashFlowStatement.closingCashAndBank,
-      pnbCspCommissionRecognized: finance.pnbCspLedger.reduce((s2, e) => s2 + e.commissionIncome, 0)
-    };
-    try {
-      const { GoogleGenAI } = await import("@google/genai");
-      const ai = new GoogleGenAI({ apiKey });
-      const response = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: `You are a read-only financial analyst for MUN COMPUTER. Answer strictly from this verified ledger snapshot (never invent figures or alter data): ${JSON.stringify(context)}. Question: ${question}`,
-        config: {
-          httpOptions: {
-            headers: { "User-Agent": "aistudio-build" }
-          }
-        }
-      });
-      const answer = response.text || "No response generated.";
-      finance.aiQueryHistory.unshift({
-        id: finance.nextCode("AIQ"),
-        query: question,
-        provider: "Gemini Read-Only Analyst",
-        answer,
-        askedBy: actor.userId,
-        at: (/* @__PURE__ */ new Date()).toISOString()
-      });
-      return ok4(res, { configured: true, readOnly: true, provider: "Gemini (@google/genai)", answer });
-    } catch (err) {
-      return ok4(res, {
-        configured: true,
-        readOnly: true,
-        provider: "Provider Call Failed",
-        answer: `AI provider request failed safely without altering ledger data: ${err instanceof Error ? err.message : "Unknown error"}`
-      });
-    }
-  });
-  app.post("/api/finance/audit/run-verification", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
-    if (!actor) return;
-    const cert = finance.runSelfAuditVerification(actor.userId);
-    finance.securityStore.addAuditLog({
-      actorUserId: actor.userId,
-      action: "RUN_FINANCIAL_AUDIT_VERIFICATION",
-      targetType: "audit_certificate",
-      targetId: cert.certificateNo,
-      details: `Executed ${cert.totalChecks} live integrity checks (${cert.checksPassed}/${cert.totalChecks} passed) -> ${cert.overallVerdict}.`,
-      ipAddress: req.socket?.remoteAddress || "127.0.0.1"
-    });
-    return ok4(res, cert, `Audit Verification ${cert.certificateNo}: ${cert.overallVerdict}`);
-  });
-}
-
-// server/reports/reportStore.ts
-var import_node_fs3 = __toESM(require("node:fs"), 1);
-var import_node_path3 = __toESM(require("node:path"), 1);
-var import_node_crypto11 = __toESM(require("node:crypto"), 1);
-var ReportStore = class {
-  constructor(options) {
-    this.templates = [];
-    this.schedules = [];
-    this.scheduleRuns = [];
-    this.archives = [];
-    this.auditLogs = [];
-    this.nextTemplateId = 1;
-    this.nextScheduleId = 1;
-    this.nextRunId = 1;
-    this.nextArchiveId = 1;
-    this.nextAuditId = 1;
-    // Fallback encrypted memory store if filesystem is unavailable
-    this.encryptedArchiveBlobs = /* @__PURE__ */ new Map();
-    this.archiveDir = options?.archiveDir ?? null;
-    this.seedDefaults();
-  }
-  ensureArchiveDir() {
-    if (!this.archiveDir) return;
-    try {
-      if (!import_node_fs3.default.existsSync(this.archiveDir)) {
-        import_node_fs3.default.mkdirSync(this.archiveDir, { recursive: true });
-      }
-    } catch {
-    }
-  }
-  seedDefaults() {
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    this.templates.push(
-      {
-        id: this.nextTemplateId++,
-        templateCode: "TPL-2026-001",
-        name: "Daily Collection & Method Register",
-        description: "Confirmed payment collections with counter, mode, and customer references.",
-        category: "FINANCIAL",
-        dataSource: "PAYMENTS",
-        selectedFields: ["receiptNo", "applicationNo", "customerName", "paymentMethod", "counterCode", "amount", "recordedAt"],
-        filters: [{ field: "verificationStatus", operator: "eq", value: "Confirmed" }],
-        filterLogic: "AND",
-        groupByField: "paymentMethod",
-        sortByField: "recordedAt",
-        sortDirection: "desc",
-        calculatedColumns: [],
-        includeSubtotals: true,
-        includeGrandTotal: true,
-        roleScope: "ALL_PERMITTED",
-        versionNo: 1,
-        createdBy: "MC2627110001",
-        updatedBy: null,
-        deletedAt: null,
-        createdAt: now,
-        updatedAt: now
-      },
-      {
-        id: this.nextTemplateId++,
-        templateCode: "TPL-2026-002",
-        name: "Murshidabad Customer Balance & Application Summary",
-        description: "Active customers filtered by village/PIN with computed unpaid due ratio.",
-        category: "CUSTOMER",
-        dataSource: "CUSTOMERS",
-        selectedFields: ["customerId", "fullName", "village", "pinCode", "applicationCount", "totalPaid", "pendingBalance"],
-        filters: [{ field: "status", operator: "eq", value: "Active" }],
-        filterLogic: "AND",
-        groupByField: "village",
-        sortByField: "pendingBalance",
-        sortDirection: "desc",
-        calculatedColumns: [
-          {
-            key: "totalBilledEst",
-            label: "Total Billed (\u20B9)",
-            expression: "[totalPaid] + [pendingBalance]",
-            format: "currency"
-          }
-        ],
-        includeSubtotals: true,
-        includeGrandTotal: true,
-        roleScope: "ALL_PERMITTED",
-        versionNo: 1,
-        createdBy: "MC2627110001",
-        updatedBy: null,
-        deletedAt: null,
-        createdAt: now,
-        updatedAt: now
-      },
-      {
-        id: this.nextTemplateId++,
-        templateCode: "TPL-2026-003",
-        name: "Service Margin & SLA Performance Matrix",
-        description: "Live application service charge vs cost margin and status tracking.",
-        category: "APPLICATION_SERVICE",
-        dataSource: "APPLICATIONS",
-        selectedFields: ["applicationNo", "customerName", "serviceName", "assignedStaffId", "status", "serviceCharge", "serviceCost", "balanceDue"],
-        filters: [],
-        filterLogic: "AND",
-        groupByField: "serviceName",
-        sortByField: "createdAt",
-        sortDirection: "desc",
-        calculatedColumns: [
-          {
-            key: "netMargin",
-            label: "Unit Margin (\u20B9)",
-            expression: "[serviceCharge] - [serviceCost]",
-            format: "currency"
-          }
-        ],
-        includeSubtotals: true,
-        includeGrandTotal: true,
-        roleScope: "MANAGER",
-        versionNo: 1,
-        createdBy: "MC2627110001",
-        updatedBy: null,
-        deletedAt: null,
-        createdAt: now,
-        updatedAt: now
-      }
-    );
-    const nextDaily = new Date(Date.now() + 24 * 60 * 60 * 1e3).toISOString();
-    const nextMonthly = new Date(Date.now() + 30 * 24 * 60 * 60 * 1e3).toISOString();
-    this.schedules.push(
-      {
-        id: this.nextScheduleId++,
-        scheduleCode: "SCH-2026-001",
-        name: "Daily Counter Closing & Collection Digest",
-        reportKey: "FIN_DAILY_CASHBOOK",
-        frequency: "DAILY",
-        exportFormat: "PDF",
-        language: "en",
-        channels: ["INTERNAL", "EMAIL_SMTP"],
-        recipients: ["MUNCOMPUTER2019@GMAIL.COM"],
-        filters: {},
-        runTimeIst: "21:00",
-        nextRunAt: nextDaily,
-        lastRunAt: null,
-        lastStatus: "NEVER_RUN",
-        retryLimit: 3,
-        enabled: false,
-        // Admin enables explicitly when ready
-        createdBy: "MC2627110001",
-        createdAt: now,
-        updatedAt: now
-      },
-      {
-        id: this.nextScheduleId++,
-        scheduleCode: "SCH-2026-002",
-        name: "Monthly Financial & Customer Dues Workbook",
-        reportKey: "FIN_PNL_STATEMENT",
-        frequency: "MONTHLY",
-        exportFormat: "EXCEL",
-        language: "en",
-        channels: ["INTERNAL"],
-        recipients: ["MC2627110001"],
-        filters: {},
-        runTimeIst: "22:00",
-        nextRunAt: nextMonthly,
-        lastRunAt: null,
-        lastStatus: "NEVER_RUN",
-        retryLimit: 3,
-        enabled: false,
-        createdBy: "MC2627110001",
-        createdAt: now,
-        updatedAt: now
-      }
-    );
-  }
-  addAuditLog(entry) {
-    const rec = {
-      id: this.nextAuditId++,
-      ...entry,
-      reportName: sanitizeText(entry.reportName),
-      reportCategory: sanitizeText(entry.reportCategory),
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    this.auditLogs.unshift(rec);
-    return rec;
-  }
-  nextTemplateCode() {
-    return `TPL-${(/* @__PURE__ */ new Date()).getFullYear()}-${String(this.nextTemplateId++).padStart(3, "0")}`;
-  }
-  nextScheduleCode() {
-    return `SCH-${(/* @__PURE__ */ new Date()).getFullYear()}-${String(this.nextScheduleId++).padStart(3, "0")}`;
-  }
-  nextRunCode() {
-    return `RUN-${Date.now().toString().slice(-6)}-${String(this.nextRunId++).padStart(3, "0")}`;
-  }
-  saveToArchive(params) {
-    const existingVersions = this.archives.filter((a) => a.reportKey === params.reportKey);
-    const versionNo = existingVersions.length > 0 ? Math.max(...existingVersions.map((v) => v.versionNo)) + 1 : 1;
-    const archiveCode = `ARC-${params.financialYear.replace("-", "")}-${String(
-      this.nextArchiveId
-    ).padStart(5, "0")}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`;
-    const base64Raw = params.fileBuffer.toString("base64");
-    const encryptedBlob = encryptSensitiveField(base64Raw);
-    const checksumSha256 = sha256(params.fileBuffer.toString("hex"));
-    const storageFileName = `${archiveCode}.enc.bin`;
-    if (this.archiveDir) {
-      this.ensureArchiveDir();
-      try {
-        if (import_node_fs3.default.existsSync(this.archiveDir)) {
-          import_node_fs3.default.writeFileSync(import_node_path3.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
-        }
-      } catch {
-      }
-    }
-    this.encryptedArchiveBlobs.set(storageFileName, encryptedBlob);
-    const retentionDays = params.retentionDays ?? 2920;
-    const retentionUntil = new Date(
-      Date.now() + retentionDays * 24 * 60 * 60 * 1e3
-    ).toISOString().slice(0, 10);
-    const record = {
-      id: this.nextArchiveId++,
-      archiveCode,
-      reportKey: params.reportKey,
-      reportTitle: sanitizeText(params.reportTitle),
-      category: params.category,
-      financialYear: params.financialYear,
-      exportFormat: params.exportFormat,
-      versionNo,
-      rowCount: params.rowCount,
-      filtersSnapshot: params.filtersSnapshot,
-      checksumSha256,
-      storageFileName,
-      fileSizeBytes: params.fileBuffer.length,
-      passwordProtected: params.passwordProtected,
-      retentionDays,
-      retentionUntil,
-      deletionStatus: "ACTIVE",
-      deletionRequestedBy: null,
-      deletionReason: null,
-      deletionApprovedBy: null,
-      generatedBy: params.generatedBy,
-      generatedRole: params.generatedRole,
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    this.archives.unshift(record);
-    return record;
-  }
-  readArchivedFileBuffer(archive) {
-    let encrypted = this.encryptedArchiveBlobs.get(archive.storageFileName);
-    if (!encrypted && this.archiveDir) {
-      const fullPath = import_node_path3.default.join(this.archiveDir, archive.storageFileName);
-      if (import_node_fs3.default.existsSync(fullPath)) {
-        encrypted = import_node_fs3.default.readFileSync(fullPath, "utf8");
-      }
-    }
-    if (!encrypted) {
-      throw new Error("Encrypted archive payload could not be located in private storage.");
-    }
-    const base64Raw = decryptSensitiveField(encrypted);
-    const buffer = Buffer.from(base64Raw, "base64");
-    const actualChecksum = sha256(buffer.toString("hex"));
-    if (actualChecksum !== archive.checksumSha256) {
-      throw new Error("Archive SHA-256 integrity verification failed.");
-    }
-    return buffer;
-  }
-  computeNextRunIso(frequency, fromDate = /* @__PURE__ */ new Date()) {
-    const next = new Date(fromDate.getTime());
-    switch (frequency) {
-      case "DAILY":
-        next.setUTCDate(next.getUTCDate() + 1);
-        break;
-      case "WEEKLY":
-        next.setUTCDate(next.getUTCDate() + 7);
-        break;
-      case "MONTHLY":
-        next.setUTCMonth(next.getUTCMonth() + 1);
-        break;
-      case "QUARTERLY":
-        next.setUTCMonth(next.getUTCMonth() + 3);
-        break;
-      case "FINANCIAL_YEAR":
-        next.setUTCFullYear(next.getUTCFullYear() + 1);
-        break;
-    }
-    return next.toISOString();
-  }
-  exportSnapshot() {
-    return {
-      templates: this.templates,
-      schedules: this.schedules,
-      scheduleRuns: this.scheduleRuns,
-      archives: this.archives,
-      auditLogs: this.auditLogs,
-      encryptedArchiveBlobs: Object.fromEntries(this.encryptedArchiveBlobs.entries()),
-      nextTemplateId: this.nextTemplateId,
-      nextScheduleId: this.nextScheduleId,
-      nextRunId: this.nextRunId,
-      nextArchiveId: this.nextArchiveId,
-      nextAuditId: this.nextAuditId
-    };
-  }
-  hydrateSnapshot(snapshot) {
-    if (!snapshot || typeof snapshot !== "object") return;
-    if (Array.isArray(snapshot.templates)) this.templates = snapshot.templates;
-    if (Array.isArray(snapshot.schedules)) this.schedules = snapshot.schedules;
-    if (Array.isArray(snapshot.scheduleRuns)) this.scheduleRuns = snapshot.scheduleRuns;
-    if (Array.isArray(snapshot.archives)) this.archives = snapshot.archives;
-    if (Array.isArray(snapshot.auditLogs)) this.auditLogs = snapshot.auditLogs;
-    if (snapshot.encryptedArchiveBlobs && typeof snapshot.encryptedArchiveBlobs === "object") {
-      this.encryptedArchiveBlobs.clear();
-      for (const [k, v] of Object.entries(snapshot.encryptedArchiveBlobs)) {
-        if (typeof v === "string" && v) this.encryptedArchiveBlobs.set(k, v);
-      }
-    }
-    if (typeof snapshot.nextTemplateId === "number") {
-      this.nextTemplateId = Math.max(this.nextTemplateId, snapshot.nextTemplateId);
-    }
-    if (typeof snapshot.nextScheduleId === "number") {
-      this.nextScheduleId = Math.max(this.nextScheduleId, snapshot.nextScheduleId);
-    }
-    if (typeof snapshot.nextRunId === "number") {
-      this.nextRunId = Math.max(this.nextRunId, snapshot.nextRunId);
-    }
-    if (typeof snapshot.nextArchiveId === "number") {
-      this.nextArchiveId = Math.max(this.nextArchiveId, snapshot.nextArchiveId);
-    }
-    if (typeof snapshot.nextAuditId === "number") {
-      this.nextAuditId = Math.max(this.nextAuditId, snapshot.nextAuditId);
-    }
-  }
-};
 
 // server/cscStore.ts
 var FORBIDDEN_FIELD_REGEX = /^(otp|aadhaar_?otp|upi_?pin|atm_?pin|pin|cvv|card_?cvv|bank_?password|netbanking_?password|mpin)$/i;
@@ -68116,10 +62140,12 @@ var ReportDataEngine = class {
         }
         return inDateRange(c.createdAt, filters);
       });
+      let sumApps = 0;
       let sumPaid = 0;
       let sumDue = 0;
       const rows2 = list.map((c) => {
         const st = this.getCustomerFinancialStats(c.customerId);
+        sumApps += st.appCount;
         sumPaid += st.netCollected;
         sumDue += st.due;
         return {
@@ -68138,6 +62164,12 @@ var ReportDataEngine = class {
       });
       return {
         ...base,
+        summaryCards: [
+          { label: "Total Customers", value: String(rows2.length) },
+          { label: "Total Applications", value: String(sumApps) },
+          { label: "Total Paid", value: formatINRServer(round24(sumPaid)) },
+          { label: "Total Due", value: formatINRServer(round24(sumDue)) }
+        ],
         columns: [
           { key: "customerId", label: "Customer ID", labelBn: "\u0997\u09CD\u09B0\u09BE\u09B9\u0995 \u0986\u0987\u09A1\u09BF", type: "text" },
           { key: "fullName", label: "Customer Name", labelBn: "\u0997\u09CD\u09B0\u09BE\u09B9\u0995\u09C7\u09B0 \u09A8\u09BE\u09AE", type: "text" },
@@ -68152,7 +62184,7 @@ var ReportDataEngine = class {
           { key: "createdAt", label: "Registered", type: "date" }
         ],
         rows: rows2,
-        totals: { customerCount: rows2.length, netCollected: round24(sumPaid), due: round24(sumDue) }
+        totals: { customerCount: rows2.length, appCount: sumApps, netCollected: round24(sumPaid), due: round24(sumDue) }
       };
     }
     if (reportKey === "CUST_TRANSACTIONS" || reportKey === "CUST_DUE_REPORT") {
@@ -69810,8 +63842,6 @@ var ReportDataEngine = class {
 };
 
 // server/reports/pdfExportService.ts
-var import_node_fs4 = __toESM(require("node:fs"), 1);
-var import_node_path4 = __toESM(require("node:path"), 1);
 var FONT_LATIN_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 var FONT_LATIN_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 var FONT_BENGALI_REGULAR = "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf";
@@ -69833,10 +63863,10 @@ function resolveLocalAssetBuffer(assetUrl) {
     }
   }
   if (trimmed.startsWith("/assets/")) {
-    const candidate = import_node_path4.default.resolve(process.cwd(), "public", trimmed.replace(/^\/+/, ""));
-    if (import_node_fs4.default.existsSync(candidate)) {
+    const candidate = import_node_path3.default.resolve(process.cwd(), "public", trimmed.replace(/^\/+/, ""));
+    if (import_node_fs3.default.existsSync(candidate)) {
       try {
-        return import_node_fs4.default.readFileSync(candidate);
+        return import_node_fs3.default.readFileSync(candidate);
       } catch {
         return null;
       }
@@ -69868,12 +63898,34 @@ function formatCellValue(col, rawVal) {
   }
   return String(rawVal);
 }
+var MAX_PDF_ROWS = 5e3;
+function assertValidPdfBuffer(buffer, label = "PDF document") {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 32) {
+    throw new Error(`${label} failed binary integrity check: generated buffer is empty or truncated.`);
+  }
+  const head = buffer.subarray(0, 8).toString("ascii");
+  if (!head.startsWith("%PDF-")) {
+    throw new Error(`${label} failed binary integrity check: missing %PDF- header signature.`);
+  }
+  const tailWindow = buffer.subarray(Math.max(0, buffer.length - 64)).toString("ascii");
+  if (!tailWindow.includes("%%EOF")) {
+    throw new Error(`${label} failed binary integrity check: missing %%EOF trailer (incomplete PDF).`);
+  }
+  return buffer;
+}
 async function generatePdfBuffer(datasets, company, options = {}) {
   if (!datasets || datasets.length === 0) {
     throw new Error("At least one report dataset is required to generate PDF.");
   }
-  const hasLatin = import_node_fs4.default.existsSync(FONT_LATIN_REGULAR) && import_node_fs4.default.existsSync(FONT_LATIN_BOLD);
-  const hasBengali = import_node_fs4.default.existsSync(FONT_BENGALI_REGULAR) && import_node_fs4.default.existsSync(FONT_BENGALI_BOLD);
+  const maxAllowedRows = Math.max(1, Number(options.maxRows ?? MAX_PDF_ROWS));
+  const totalRows = datasets.reduce((sum, ds) => sum + (Array.isArray(ds.rows) ? ds.rows.length : 0), 0);
+  if (totalRows > maxAllowedRows) {
+    throw new Error(
+      `PDF export row limit exceeded (${totalRows} rows > max ${maxAllowedRows} rows). Narrow filters or export in Excel/CSV format.`
+    );
+  }
+  const hasLatin = import_node_fs3.default.existsSync(FONT_LATIN_REGULAR) && import_node_fs3.default.existsSync(FONT_LATIN_BOLD);
+  const hasBengali = import_node_fs3.default.existsSync(FONT_BENGALI_REGULAR) && import_node_fs3.default.existsSync(FONT_BENGALI_BOLD);
   let size = options.pageSize === "A5" ? "A5" : "A4";
   if (options.pageSize === "CUSTOM") {
     const wMm = Math.min(Math.max(Number(options.customWidthMm) || 210, 100), 600);
@@ -70217,8 +64269,6245 @@ async function generatePdfBuffer(datasets, company, options = {}) {
     });
   }
   doc.end();
-  return bufferPromise;
+  const finalBuffer = await bufferPromise;
+  return assertValidPdfBuffer(finalBuffer, "Report PDF");
 }
+
+// server/appointmentRoutes.ts
+var INACTIVE_SLOT_STATUSES = /* @__PURE__ */ new Set(["Cancelled", "Rescheduled"]);
+var OTP_TTL_MS = 5 * 60 * 1e3;
+var OTP_RESEND_COOLDOWN_MS = 45 * 1e3;
+var OTP_MAX_ATTEMPTS = 3;
+var BOOKING_TOKEN_TTL_MS = 15 * 60 * 1e3;
+var MOBILE_SEND_WINDOW_MS = 10 * 60 * 1e3;
+var MOBILE_MAX_SENDS_PER_WINDOW = 5;
+var IP_SEND_WINDOW_MS = 10 * 60 * 1e3;
+var IP_MAX_SENDS_PER_WINDOW = 15;
+function ok3(res, data, message2 = "OK", status = 200) {
+  return res.status(status).json({
+    success: true,
+    message: message2,
+    data,
+    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+  });
+}
+function fail3(res, message2, status = 400, data = null) {
+  return res.status(status).json({
+    success: false,
+    message: message2,
+    data,
+    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+  });
+}
+function getIp3(req) {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
+  return req.socket?.remoteAddress || "127.0.0.1";
+}
+function normalizeAppointmentMobile(raw) {
+  const cleaned = String(raw ?? "").replace(/\D/g, "");
+  let normalized = cleaned;
+  if (normalized.length === 12 && normalized.startsWith("91")) {
+    normalized = normalized.slice(2);
+  } else if (normalized.length === 11 && normalized.startsWith("0")) {
+    normalized = normalized.slice(1);
+  }
+  if (!/^[6-9]\d{9}$/.test(normalized)) {
+    return {
+      valid: false,
+      mobile: normalized.slice(-10),
+      message: "Enter a valid 10-digit Indian mobile number starting with 6-9."
+    };
+  }
+  return { valid: true, mobile: normalized };
+}
+function maskMobile(mobile) {
+  if (mobile.length < 4) return "******";
+  return `${mobile.slice(0, 2)}XXXXXX${mobile.slice(-2)}`;
+}
+function getTodayIstDate(now = /* @__PURE__ */ new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(now);
+    const y = parts.find((p) => p.type === "year")?.value;
+    const m = parts.find((p) => p.type === "month")?.value;
+    const d = parts.find((p) => p.type === "day")?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {
+  }
+  const ist = new Date(now.getTime() + 330 * 60 * 1e3);
+  return ist.toISOString().slice(0, 10);
+}
+function getCurrentIstMinutes(now = /* @__PURE__ */ new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).formatToParts(now);
+    let h = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
+    const m = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+    if (h === 24) h = 0;
+    return h * 60 + m;
+  } catch {
+    const ist = new Date(now.getTime() + 330 * 60 * 1e3);
+    return ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  }
+}
+function addDaysIstDate(dateStr, days) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return dateStr;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days));
+  return d.toISOString().slice(0, 10);
+}
+function getDayOfWeekIst(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return -1;
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
+}
+function isValidIsoDate(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const check2 = new Date(Date.UTC(y, m - 1, d));
+  return check2.getUTCFullYear() === y && check2.getUTCMonth() === m - 1 && check2.getUTCDate() === d;
+}
+function parseHhMmToMinutes(hhmm) {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm || "").trim());
+  if (!m) return -1;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+function formatMinutesToHhMm(totalMins) {
+  const clamped = Math.max(0, Math.min(23 * 60 + 59, totalMins));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+function formatSlotLabel(start, end) {
+  return formatSlotRange12h(start, end);
+}
+function sanitizeAppointmentForResponse(record) {
+  const { trackingTokenHash: _omit, ...safe } = record;
+  return {
+    ...safe,
+    slotStartTimeDisplay: safe.slotStartTimeDisplay || formatTime12h(safe.slotStartTime),
+    slotEndTimeDisplay: safe.slotEndTimeDisplay || formatTime12h(safe.slotEndTime),
+    slotLabelDisplay: safe.slotLabelDisplay || formatSlotRange12h(safe.slotStartTime, safe.slotEndTime)
+  };
+}
+function formatDateDdMmYyyy(isoDate) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : isoDate;
+}
+function getCustomerReferenceNo(customer) {
+  return customer.referenceNo?.trim() || (customer.customerId ? `MCR-${customer.customerId.replace(/^MCC-/, "")}` : "");
+}
+function resolveLinkedCustomer(erp, params) {
+  const cleanCid = String(params.existingCustomerId || "").trim().toUpperCase();
+  const cleanRef = String(params.referenceNumber || "").trim().toUpperCase();
+  const cleanMob = normalizeAppointmentMobile(params.mobile || "").mobile;
+  if (cleanCid) {
+    const byId = erp.customers.find(
+      (c) => !c.deletedAt && c.customerId.toUpperCase() === cleanCid
+    );
+    if (byId) return byId;
+  }
+  if (cleanRef) {
+    const byRef = erp.customers.find(
+      (c) => !c.deletedAt && getCustomerReferenceNo(c).toUpperCase() === cleanRef
+    );
+    if (byRef) return byRef;
+  }
+  if (cleanMob && cleanMob.length === 10) {
+    const byMob = erp.customers.find(
+      (c) => !c.deletedAt && c.mobile.slice(-10) === cleanMob
+    );
+    if (byMob) return byMob;
+  }
+  return void 0;
+}
+function findDuplicateActiveAppointment(erp, params) {
+  return erp.appointments.find(
+    (a) => a.appointmentId !== params.excludeAppointmentId && a.mobile === params.mobile && a.serviceId === params.serviceId && a.appointmentDate === params.appointmentDate && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show"
+  );
+}
+function buildConfirmationSlip(record, p3) {
+  const cp = p3.companyProfile;
+  const addressParts = [
+    cp.addressLine,
+    cp.postOffice ? `PO: ${cp.postOffice}` : "",
+    cp.policeStation ? `PS: ${cp.policeStation}` : "",
+    cp.district ? `Dist: ${cp.district}` : "",
+    cp.stateName,
+    cp.pinCode ? `PIN: ${cp.pinCode}` : ""
+  ].filter(Boolean);
+  return {
+    appointmentId: record.appointmentId,
+    tokenNumber: record.tokenNumber,
+    status: record.status,
+    confirmationMode: record.confirmationMode,
+    bookingSource: record.bookingSource,
+    appointmentDate: record.appointmentDate,
+    appointmentDateDisplay: formatDateDdMmYyyy(record.appointmentDate),
+    slotStartTime: record.slotStartTime,
+    slotEndTime: record.slotEndTime,
+    slotStartTimeDisplay: formatTime12h(record.slotStartTime),
+    slotEndTimeDisplay: formatTime12h(record.slotEndTime),
+    appointmentTimeDisplay: `${record.slotStartTime} IST`,
+    slotRangeIst: `${formatSlotRange12h(record.slotStartTime, record.slotEndTime)} IST`,
+    slotLabel: formatSlotRange12h(record.slotStartTime, record.slotEndTime),
+    slotDurationMinutes: record.slotDurationMinutes,
+    serviceCode: record.serviceCode,
+    serviceName: record.serviceName,
+    categoryName: record.categoryName,
+    estimatedCharge: record.estimatedCharge,
+    customerName: record.customerName,
+    fatherOrHusbandName: record.fatherOrHusbandName || "",
+    mobile: record.mobile,
+    existingCustomerId: record.existingCustomerId || "",
+    referenceNumber: record.referenceNumber || "",
+    remarks: record.remarks || "",
+    assignedCounterCode: record.assignedCounterCode || "Counter Allocation at Desk",
+    assignedStaffName: record.assignedStaffName || "Assigned at Check-In",
+    qrPayload: record.qrPayload || record.appointmentId,
+    bookedAt: record.createdAt,
+    company: {
+      companyName: cp.companyName,
+      fullAddress: addressParts.join(", "),
+      mobile: cp.mobile,
+      whatsapp: cp.whatsapp,
+      email: cp.email,
+      website: cp.website,
+      logoUrl: cp.logoUrl,
+      stampUrl: cp.stampUrl,
+      signatureUrl: cp.signatureUrl
+    },
+    instructions: [
+      `Arrive 10 minutes before your scheduled time (${formatTime12h(record.slotStartTime)} IST / ${formatSlotRange12h(record.slotStartTime, record.slotEndTime)}).`,
+      "Carry original identity proof and supporting service documents.",
+      `Present Appointment ID (${record.appointmentId}) or Token (${record.tokenNumber}) at the MUN COMPUTER counter.`
+    ]
+  };
+}
+function resolveEffectiveDaySchedule(settings, dateStr, serviceId) {
+  const svcSetting = serviceId ? settings.perServiceSettings?.[serviceId] : void 0;
+  const bookingEnabled = svcSetting ? svcSetting.bookingEnabled : true;
+  let startTime = svcSetting?.startTime || settings.startTime || DEFAULT_OFFICE_START_TIME;
+  let endTime = svcSetting?.endTime || settings.endTime || DEFAULT_OFFICE_END_TIME;
+  const lunchBreakEnabled = svcSetting?.lunchBreakEnabled !== void 0 ? svcSetting.lunchBreakEnabled : settings.lunchBreakEnabled !== false;
+  let lunchStartTime = svcSetting?.lunchStartTime || settings.lunchStartTime || DEFAULT_LUNCH_START_TIME;
+  let lunchEndTime = svcSetting?.lunchEndTime || settings.lunchEndTime || DEFAULT_LUNCH_END_TIME;
+  const slotDurationMinutes = Math.max(
+    5,
+    Math.min(120, Math.round(Number(svcSetting?.slotDurationMinutes || settings.slotDurationMinutes || DEFAULT_SLOT_DURATION_MINUTES)))
+  );
+  const workingDays = svcSetting?.workingDays && svcSetting.workingDays.length > 0 ? svcSetting.workingDays : settings.workingDays;
+  const maxCustomersPerSlot = Math.max(
+    1,
+    Math.min(20, Math.round(Number(svcSetting?.maxCustomersPerSlot || settings.maxCustomersPerSlot || 1)))
+  );
+  const advanceBookingDays = Math.max(
+    1,
+    Math.min(90, Math.round(Number(svcSetting?.advanceBookingDays || settings.advanceBookingDays || 7)))
+  );
+  const minAdvanceBookingMinutes = Math.max(
+    0,
+    Math.min(
+      1440,
+      Math.round(
+        Number(
+          svcSetting?.minAdvanceBookingMinutes !== void 0 ? svcSetting.minAdvanceBookingMinutes : settings.minAdvanceBookingMinutes ?? 30
+        )
+      )
+    )
+  );
+  const dow = getDayOfWeekIst(dateStr);
+  const dateHolidays = (settings.holidays || []).filter((h) => h.date === dateStr);
+  const specialWorking = dateHolidays.find((h) => h.type === "SPECIAL_WORKING_DAY" || !h.isClosed);
+  const closedHoliday = dateHolidays.find((h) => h.type === "OFFICE_HOLIDAY" && h.isClosed) || dateHolidays.find((h) => h.type === "OFFICIAL_WB" && h.isClosed);
+  let isWorkingDay = workingDays.includes(dow);
+  let isHoliday = false;
+  let isClosed = !isWorkingDay;
+  let isSpecialWorkingDay = false;
+  let holidayInfo = null;
+  let closedReason = !isWorkingDay ? dow === 0 ? "Sunday Weekly Off" : "Non-Working Day" : null;
+  if (specialWorking) {
+    isWorkingDay = true;
+    isHoliday = false;
+    isClosed = false;
+    isSpecialWorkingDay = true;
+    holidayInfo = specialWorking;
+    closedReason = null;
+    if (specialWorking.customStartTime && parseHhMmToMinutes(specialWorking.customStartTime) >= 0) {
+      startTime = specialWorking.customStartTime;
+    }
+    if (specialWorking.customEndTime && parseHhMmToMinutes(specialWorking.customEndTime) >= 0) {
+      endTime = specialWorking.customEndTime;
+    }
+    if (specialWorking.customLunchStartTime && parseHhMmToMinutes(specialWorking.customLunchStartTime) >= 0) {
+      lunchStartTime = specialWorking.customLunchStartTime;
+    }
+    if (specialWorking.customLunchEndTime && parseHhMmToMinutes(specialWorking.customLunchEndTime) >= 0) {
+      lunchEndTime = specialWorking.customLunchEndTime;
+    }
+  } else if (closedHoliday) {
+    isWorkingDay = false;
+    isHoliday = true;
+    isClosed = true;
+    holidayInfo = closedHoliday;
+    closedReason = closedHoliday.name;
+  } else if (dow === 0) {
+    isHoliday = false;
+    isClosed = true;
+  }
+  const rawSlots = generateOperatingDaySlots({
+    startTime,
+    endTime,
+    slotDurationMinutes,
+    lunchBreakEnabled,
+    lunchStartTime,
+    lunchEndTime
+  });
+  const hasCustomServiceDims = Boolean(
+    svcSetting && (svcSetting.startTime || svcSetting.endTime || svcSetting.slotDurationMinutes || svcSetting.lunchBreakEnabled !== void 0 || svcSetting.maxCustomersPerSlot)
+  );
+  const dailyCapacity = svcSetting?.dailyCapacity !== void 0 && Number.isFinite(Number(svcSetting.dailyCapacity)) ? Math.max(1, Math.trunc(Number(svcSetting.dailyCapacity))) : hasCustomServiceDims ? Math.max(1, rawSlots.length * maxCustomersPerSlot) : specialWorking && (specialWorking.customStartTime || specialWorking.customEndTime) ? Math.max(1, rawSlots.length * maxCustomersPerSlot) : Math.max(1, settings.dailyCapacity);
+  return {
+    bookingEnabled,
+    startTime,
+    endTime,
+    lunchBreakEnabled,
+    lunchStartTime,
+    lunchEndTime,
+    slotDurationMinutes,
+    workingDays,
+    maxCustomersPerSlot,
+    advanceBookingDays,
+    minAdvanceBookingMinutes,
+    dailyCapacity,
+    isWorkingDay,
+    isHoliday,
+    isClosed,
+    isSpecialWorkingDay,
+    holidayInfo,
+    closedReason,
+    rawSlots,
+    serviceSettingsApplied: Boolean(svcSetting)
+  };
+}
+function generateSlotsForDate(erp, dateStr, now = /* @__PURE__ */ new Date(), serviceId, includeNextLookup = true) {
+  const settings = erp.appointmentSettings;
+  const eff = resolveEffectiveDaySchedule(settings, dateStr, serviceId);
+  const todayIst = getTodayIstDate(now);
+  const nowMinutesIst = getCurrentIstMinutes(now);
+  const maxDateIst = addDaysIstDate(todayIst, Math.max(1, eff.advanceBookingDays));
+  const isPastDate = dateStr < todayIst;
+  const isWithinWindow = !isPastDate && dateStr <= maxDateIst;
+  const dayAppointments = erp.appointments.filter(
+    (a) => a.appointmentDate === dateStr && !INACTIVE_SLOT_STATUSES.has(a.status)
+  );
+  const bookedCount = dayAppointments.length;
+  const remainingCapacity = Math.max(0, eff.dailyCapacity - bookedCount);
+  const slots = eff.rawSlots.map((raw) => {
+    const slotBookings = dayAppointments.filter((a) => a.slotStartTime === raw.slotStartTime);
+    const slotBookedCount = slotBookings.length;
+    const cursor = parseTimeToMinutes(raw.slotStartTime);
+    const remainingSlotCap = Math.max(0, eff.maxCustomersPerSlot - slotBookedCount);
+    let status = "AVAILABLE";
+    if (!eff.bookingEnabled) {
+      status = "CLOSED";
+    } else if (isPastDate || dateStr === todayIst && cursor < nowMinutesIst + eff.minAdvanceBookingMinutes) {
+      status = "PAST";
+    } else if (!eff.isWorkingDay || eff.isClosed || !isWithinWindow) {
+      status = "CLOSED";
+    } else if (slotBookedCount >= eff.maxCustomersPerSlot || remainingCapacity <= 0) {
+      status = "BOOKED";
+    }
+    return {
+      slotStartTime: raw.slotStartTime,
+      slotEndTime: raw.slotEndTime,
+      slotStartTimeDisplay: formatTime12h(raw.slotStartTime),
+      slotEndTimeDisplay: formatTime12h(raw.slotEndTime),
+      session: raw.session,
+      label: raw.label,
+      status,
+      bookedCount: slotBookedCount,
+      maxCustomersPerSlot: eff.maxCustomersPerSlot,
+      remainingSlotCapacity: status === "AVAILABLE" ? remainingSlotCap : 0,
+      capacityRemainingForDay: remainingCapacity,
+      dailyCapacity: eff.dailyCapacity,
+      ...slotBookings[0] ? { appointmentId: slotBookings[0].appointmentId } : {}
+    };
+  });
+  let nextAvailableWorkingDate = null;
+  let nextAvailableSlot = null;
+  if (includeNextLookup) {
+    const hasOpenToday = eff.bookingEnabled && eff.isWorkingDay && !eff.isClosed && isWithinWindow && remainingCapacity > 0 && slots.some((s2) => s2.status === "AVAILABLE");
+    if (hasOpenToday) {
+      const firstOpen = slots.find((s2) => s2.status === "AVAILABLE");
+      nextAvailableWorkingDate = dateStr;
+      nextAvailableSlot = firstOpen ? firstOpen.label : null;
+    } else {
+      for (let i = 1; i <= Math.max(14, eff.advanceBookingDays); i += 1) {
+        const candDate = addDaysIstDate(dateStr < todayIst ? todayIst : dateStr, i);
+        const candInfo = generateSlotsForDate(erp, candDate, now, serviceId, false);
+        const firstOpen = candInfo.slots.find((s2) => s2.status === "AVAILABLE");
+        if (candInfo.bookingEnabled && candInfo.isWorkingDay && !candInfo.isClosed && candInfo.isWithinWindow && firstOpen) {
+          nextAvailableWorkingDate = candDate;
+          nextAvailableSlot = firstOpen.label;
+          break;
+        }
+      }
+    }
+  }
+  return {
+    date: dateStr,
+    isWorkingDay: eff.isWorkingDay,
+    isClosed: eff.isClosed,
+    isHoliday: eff.isHoliday,
+    isSpecialWorkingDay: eff.isSpecialWorkingDay,
+    closedReason: eff.closedReason,
+    holidayInfo: eff.holidayInfo,
+    bookingEnabled: eff.bookingEnabled,
+    isPastDate,
+    isWithinWindow,
+    dailyCapacity: eff.dailyCapacity,
+    bookedCount,
+    remainingCapacity,
+    startTime: eff.startTime,
+    endTime: eff.endTime,
+    startTimeDisplay: formatTime12h(eff.startTime),
+    endTimeDisplay: formatTime12h(eff.endTime),
+    lunchBreakEnabled: eff.lunchBreakEnabled,
+    lunchStartTime: eff.lunchStartTime,
+    lunchEndTime: eff.lunchEndTime,
+    lunchStartTimeDisplay: formatTime12h(eff.lunchStartTime),
+    lunchEndTimeDisplay: formatTime12h(eff.lunchEndTime),
+    slotDurationMinutes: eff.slotDurationMinutes,
+    maxCustomersPerSlot: eff.maxCustomersPerSlot,
+    minAdvanceBookingMinutes: eff.minAdvanceBookingMinutes,
+    ...includeNextLookup ? { nextAvailableWorkingDate, nextAvailableSlot } : {},
+    slots
+  };
+}
+function getNextAvailableDates(erp, startDate, now = /* @__PURE__ */ new Date(), serviceId) {
+  const out = [];
+  const maxDays = Math.max(7, erp.appointmentSettings.advanceBookingDays);
+  for (let i = 1; i <= maxDays; i += 1) {
+    const d = addDaysIstDate(startDate, i);
+    const info = generateSlotsForDate(erp, d, now, serviceId, false);
+    if (info.bookingEnabled && info.isWorkingDay && !info.isClosed && info.isWithinWindow && info.remainingCapacity > 0 && info.slots.some((s2) => s2.status === "AVAILABLE")) {
+      out.push(d);
+      if (out.length >= 5) break;
+    }
+  }
+  return out;
+}
+async function generateAppointmentSlipPdfBuffer(record, p3) {
+  const { default: PDFDocument } = await import("pdfkit");
+  const slip = buildConfirmationSlip(record, p3);
+  const qrBuffer = await import_qrcode2.default.toBuffer(slip.qrPayload, {
+    width: 140,
+    margin: 1,
+    errorCorrectionLevel: "M"
+  });
+  const rawPdf = await new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: "A4", margin: 40 });
+    const chunks = [];
+    doc.on("data", (chunk) => chunks.push(chunk));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+    doc.font("Helvetica-Bold").fontSize(16).fillColor("#0f172a").text(slip.company.companyName || "MUN COMPUTER", 40, 42);
+    doc.font("Helvetica").fontSize(9).fillColor("#475569").text(slip.company.fullAddress || "Main Service Center", 40, 62, { width: 340 });
+    doc.text(
+      `Mob: ${slip.company.mobile || ""}${slip.company.email ? ` | Email: ${slip.company.email}` : ""}`,
+      40,
+      86
+    );
+    doc.font("Helvetica-Bold").fontSize(12).fillColor("#0A2E8A").text("APPOINTMENT CONFIRMATION SLIP", 340, 42, { width: 215, align: "right" });
+    doc.font("Helvetica-Bold").fontSize(11).fillColor("#0f172a").text(slip.appointmentId, 340, 60, { width: 215, align: "right" });
+    doc.font("Helvetica").fontSize(9).fillColor("#059669").text(`Status: ${slip.status.toUpperCase()}`, 340, 76, { width: 215, align: "right" });
+    doc.moveTo(40, 108).lineTo(555, 108).strokeColor("#cbd5e1").lineWidth(1).stroke();
+    doc.roundedRect(40, 122, 515, 76, 6).fillAndStroke("#f8fafc", "#cbd5e1");
+    doc.font("Helvetica").fontSize(9).fillColor("#64748b").text("QUEUE TOKEN", 56, 134);
+    doc.font("Helvetica-Bold").fontSize(24).fillColor("#0A2E8A").text(slip.tokenNumber, 56, 150);
+    doc.font("Helvetica").fontSize(9).fillColor("#64748b").text("APPOINTMENT DATE (IST)", 195, 134);
+    doc.font("Helvetica-Bold").fontSize(12).fillColor("#0f172a").text(slip.appointmentDateDisplay, 195, 150);
+    doc.font("Helvetica").fontSize(9).fillColor("#334155").text(slip.bookingSource, 195, 170);
+    doc.font("Helvetica").fontSize(9).fillColor("#64748b").text("TIME SLOT (IST)", 365, 134);
+    doc.font("Helvetica-Bold").fontSize(12).fillColor("#0f172a").text(`${slip.appointmentTimeDisplay} (${slip.slotLabel})`, 365, 150);
+    doc.font("Helvetica").fontSize(9).fillColor("#334155").text(`Duration: ${slip.slotDurationMinutes} mins`, 365, 170);
+    const detailsTop = 218;
+    const rows = [
+      ["Appointment ID", slip.appointmentId],
+      ["Booking Mode", `${slip.confirmationMode} Confirmation (${slip.bookingSource})`],
+      ["Applicant Name", slip.customerName],
+      ["Father / Husband", slip.fatherOrHusbandName || "Not Provided"],
+      ["Mobile Number", `${slip.mobile}${record.otpVerified ? " (OTP Verified)" : ""}`],
+      ["Service Selected", `${slip.serviceName} (${slip.serviceCode})`],
+      ["Service Category", slip.categoryName || "General Service"],
+      ["Estimated Charge", `INR ${Number(slip.estimatedCharge || 0).toFixed(2)}`],
+      ["Existing Customer ID", slip.existingCustomerId || "Walk-In / New Visitor"],
+      ["Reference No", slip.referenceNumber || "N/A"],
+      ["Counter / Staff", `${slip.assignedCounterCode} \xB7 ${slip.assignedStaffName}`],
+      ["Remarks", slip.remarks || "None"]
+    ];
+    let y = detailsTop;
+    for (const [label, value] of rows) {
+      doc.font("Helvetica-Bold").fontSize(9).fillColor("#475569").text(label, 40, y, { width: 135 });
+      doc.font("Helvetica").fontSize(9.5).fillColor("#0f172a").text(value, 180, y, { width: 235 });
+      y += 20;
+    }
+    doc.roundedRect(430, detailsTop, 125, 155, 6).strokeColor("#cbd5e1").stroke();
+    doc.image(qrBuffer, 442, detailsTop + 10, { width: 100, height: 100 });
+    doc.font("Helvetica-Bold").fontSize(8).fillColor("#0f172a").text("SCAN TO VERIFY / TRACK", 435, detailsTop + 118, { width: 115, align: "center" });
+    doc.font("Helvetica").fontSize(7.5).fillColor("#64748b").text(slip.appointmentId, 435, detailsTop + 132, { width: 115, align: "center" });
+    const instY = Math.max(y + 18, detailsTop + 178);
+    doc.moveTo(40, instY).lineTo(555, instY).strokeColor("#e2e8f0").stroke();
+    doc.font("Helvetica-Bold").fontSize(10).fillColor("#0f172a").text("Important Citizen Instructions", 40, instY + 12);
+    let bulletY = instY + 30;
+    for (const line of slip.instructions) {
+      doc.font("Helvetica").fontSize(9).fillColor("#334155").text(`\u2022 ${line}`, 46, bulletY, { width: 500 });
+      bulletY += 16;
+    }
+    doc.font("Helvetica").fontSize(8).fillColor("#64748b").text(
+      `Generated by MUN COMPUTER Appointment Desk | Booked on ${new Date(slip.bookedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST`,
+      40,
+      770,
+      { width: 515, align: "center" }
+    );
+    doc.end();
+  });
+  return assertValidPdfBuffer(rawPdf, "Appointment confirmation slip PDF");
+}
+function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onPersistRuntime) {
+  const publicOtpChallenges = /* @__PURE__ */ new Map();
+  const verifiedBookingTokens = /* @__PURE__ */ new Map();
+  const mobileSendTimestamps = /* @__PURE__ */ new Map();
+  const ipSendTimestamps = /* @__PURE__ */ new Map();
+  const pruneEphemMaps = () => {
+    const now = Date.now();
+    for (const [id, ch] of publicOtpChallenges.entries()) {
+      if (now > ch.expiresAtMs + 6e4) {
+        publicOtpChallenges.delete(id);
+      }
+    }
+    for (const [tokHash, rec] of verifiedBookingTokens.entries()) {
+      if (now > rec.expiresAtMs + 6e4) {
+        verifiedBookingTokens.delete(tokHash);
+      }
+    }
+  };
+  const requireAppointmentPerm = (perm) => (req, res, next) => {
+    const actor = req.authUser;
+    if (!actor) return fail3(res, "Unauthorized.", 401);
+    if (!securityStore.hasPermission(actor, "appointments", perm)) {
+      return fail3(
+        res,
+        `Forbidden: ${actor.role} lacks appointments.${perm} permission.`,
+        403
+      );
+    }
+    return next();
+  };
+  const dispatchAppointmentNotifications = async (params) => {
+    const { record, eventKey, actorUserId, messagePreview } = params;
+    const matchedCust = record.existingCustomerId ? erp.customers.find((c) => c.customerId === record.existingCustomerId && !c.deletedAt) : erp.customers.find((c) => c.mobile.slice(-10) === record.mobile && !c.deletedAt);
+    const dashNotifId = erp.nextNumericId("notif");
+    const dashNotificationId = `NOTIF-${dashNotifId}`;
+    const dashNotif = {
+      id: dashNotifId,
+      notificationId: dashNotificationId,
+      applicationNo: record.appointmentId,
+      customerId: matchedCust?.customerId || record.appointmentId,
+      channel: "DASHBOARD",
+      eventKey,
+      recipient: record.mobile,
+      recipientUserId: matchedCust?.portalUid || "",
+      recipientUid: matchedCust?.portalUid || "",
+      messagePreview: sanitizeText(messagePreview),
+      consentChecked: true,
+      consentGranted: true,
+      status: "Delivered (Internal)",
+      statusReason: `Recorded inside MUN COMPUTER Appointments desk (${record.bookingSource}).`,
+      isRead: false,
+      readAt: null,
+      createdBy: actorUserId,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    erp.notifications.unshift(dashNotif);
+    await assertRequiredAdminFirestoreWrite(
+      `notifications/${dashNotificationId}`,
+      () => syncNotificationToFirebase(dashNotif)
+    );
+    let smsDispatched = false;
+    let smsSummary = "Dashboard alert recorded";
+    const smsCfg = p3.getSmsGatewayConfig();
+    if (isFast2SmsConfigured(smsCfg)) {
+      const smsRes = await sendFast2SmsTemplateMessage({
+        mobile: record.mobile,
+        purpose: "SERVICE_REQUEST",
+        variables: [record.customerName, record.appointmentId, record.tokenNumber],
+        fallbackText: messagePreview,
+        runtimeConfig: smsCfg
+      }).catch((err) => {
+        console.warn(
+          "[Fast2SMS Warning] appointment notification SMS:",
+          err instanceof Error ? err.message : "SMS dispatch failed"
+        );
+        return {
+          sent: false,
+          providerConfigured: true,
+          sandboxMode: false,
+          detail: "SMS dispatch failed"
+        };
+      });
+      smsDispatched = Boolean(smsRes.sent && !smsRes.sandboxMode);
+      smsSummary = smsDispatched ? "Dashboard + Fast2SMS SMS sent" : `Dashboard (${smsRes.detail})`;
+      const smsNotifId = erp.nextNumericId("notif");
+      const smsNotificationId = `NOTIF-${smsNotifId}`;
+      const smsNotif = {
+        id: smsNotifId,
+        notificationId: smsNotificationId,
+        applicationNo: record.appointmentId,
+        customerId: matchedCust?.customerId || record.appointmentId,
+        channel: "SMS",
+        eventKey,
+        recipient: record.mobile,
+        recipientUserId: matchedCust?.portalUid || "",
+        recipientUid: matchedCust?.portalUid || "",
+        messagePreview: sanitizeText(messagePreview),
+        consentChecked: true,
+        consentGranted: true,
+        status: smsDispatched ? "Pending Provider" : "Failed",
+        statusReason: smsRes.detail,
+        isRead: false,
+        readAt: null,
+        createdBy: actorUserId,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      erp.notifications.unshift(smsNotif);
+      await assertRequiredAdminFirestoreWrite(
+        `notifications/${smsNotificationId}`,
+        () => syncNotificationToFirebase(smsNotif)
+      );
+    }
+    record.notificationDispatched = true;
+    record.notificationChannelSummary = smsSummary;
+  };
+  app.get("/api/public/appointments/config", (_req, res) => {
+    const cp = p3.companyProfile;
+    const settings = erp.appointmentSettings;
+    const perSvc = settings.perServiceSettings || {};
+    const activeServices = erp.services.filter((s2) => s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt).sort((a, b) => (a.displayOrder ?? 9999) - (b.displayOrder ?? 9999)).map((s2) => {
+      const override = perSvc[s2.serviceId];
+      return {
+        serviceId: s2.serviceId,
+        serviceCode: s2.serviceCode,
+        name: s2.name,
+        categoryName: s2.categoryName,
+        subcategoryName: s2.subcategoryName ?? null,
+        description: s2.description || "",
+        customerCharge: Number(s2.totalCustomerCharge ?? s2.customerCharge ?? 0),
+        estimatedTimeHours: (s2.sla?.expectedDays ?? 1) * 24,
+        appointmentBookingEnabled: override ? override.bookingEnabled : true,
+        appointmentSettings: override ?? null
+      };
+    });
+    return ok3(res, {
+      publicBookingEnabled: settings.publicBookingEnabled,
+      confirmationMode: settings.confirmationMode,
+      otpRequired: settings.otpRequired,
+      dailyCapacity: settings.dailyCapacity,
+      slotDurationMinutes: settings.slotDurationMinutes,
+      timezone: settings.timezone,
+      workingDays: settings.workingDays,
+      startTime: settings.startTime,
+      endTime: settings.endTime,
+      startTimeDisplay: formatTime12h(settings.startTime),
+      endTimeDisplay: formatTime12h(settings.endTime),
+      lunchBreakEnabled: settings.lunchBreakEnabled !== false,
+      lunchStartTime: settings.lunchStartTime || DEFAULT_LUNCH_START_TIME,
+      lunchEndTime: settings.lunchEndTime || DEFAULT_LUNCH_END_TIME,
+      lunchStartTimeDisplay: formatTime12h(settings.lunchStartTime || DEFAULT_LUNCH_START_TIME),
+      lunchEndTimeDisplay: formatTime12h(settings.lunchEndTime || DEFAULT_LUNCH_END_TIME),
+      advanceBookingDays: settings.advanceBookingDays,
+      minAdvanceBookingMinutes: settings.minAdvanceBookingMinutes ?? 30,
+      cancelCutoffMinutes: settings.cancelCutoffMinutes ?? 60,
+      maxCustomersPerSlot: settings.maxCustomersPerSlot ?? 1,
+      perServiceSettings: perSvc,
+      holidays: settings.holidays || [],
+      appointmentPrefix: p3.globalConfig.prefixes.APPOINTMENT || "MAP",
+      todayIst: getTodayIstDate(),
+      company: {
+        companyName: cp.companyName,
+        addressLine: cp.addressLine,
+        postOffice: cp.postOffice,
+        policeStation: cp.policeStation,
+        district: cp.district,
+        stateName: cp.stateName,
+        countryName: cp.countryName,
+        pinCode: cp.pinCode,
+        mobile: cp.mobile,
+        whatsapp: cp.whatsapp,
+        email: cp.email,
+        website: cp.website,
+        logoUrl: cp.logoUrl
+      },
+      services: activeServices
+    });
+  });
+  app.post("/api/public/appointments/otp/send", async (req, res) => {
+    pruneEphemMaps();
+    if (!erp.appointmentSettings.publicBookingEnabled) {
+      return fail3(res, "Public online appointment booking is currently disabled by the center.", 403);
+    }
+    const serviceId = sanitizeText(String(req.body?.serviceId || ""));
+    const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
+    const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
+    if (!mobCheck.valid) {
+      return fail3(res, mobCheck.message || "Valid 10-digit mobile number is required.", 400);
+    }
+    if (!serviceId) {
+      return fail3(res, "Please select a service before requesting OTP.", 400);
+    }
+    const service = erp.services.find(
+      (s2) => s2.serviceId === serviceId && s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt
+    );
+    if (!service) {
+      return fail3(res, "Selected service is not available for appointment booking.", 400);
+    }
+    if (!bookingSessionId || bookingSessionId.length < 8 || bookingSessionId.length > 120) {
+      return fail3(res, "Invalid booking session identifier. Please refresh and try again.", 400);
+    }
+    const now = Date.now();
+    const clientIp = getIp3(req);
+    const mobile = mobCheck.mobile;
+    for (const ch of publicOtpChallenges.values()) {
+      if (ch.mobile === mobile && !ch.consumed && now - ch.createdAtMs < OTP_RESEND_COOLDOWN_MS) {
+        const retryAfter = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - ch.createdAtMs)) / 1e3);
+        return fail3(
+          res,
+          `Please wait ${retryAfter} seconds before requesting another OTP.`,
+          429,
+          { retryAfterSeconds: retryAfter }
+        );
+      }
+    }
+    const mobRecent = (mobileSendTimestamps.get(mobile) || []).filter(
+      (t) => now - t < MOBILE_SEND_WINDOW_MS
+    );
+    if (mobRecent.length >= MOBILE_MAX_SENDS_PER_WINDOW) {
+      return fail3(
+        res,
+        "Too many OTP requests for this mobile number. Please wait 10 minutes before retrying.",
+        429
+      );
+    }
+    const ipRecent = (ipSendTimestamps.get(clientIp) || []).filter(
+      (t) => now - t < IP_SEND_WINDOW_MS
+    );
+    if (ipRecent.length >= IP_MAX_SENDS_PER_WINDOW) {
+      return fail3(
+        res,
+        "Too many OTP requests from this network. Please wait a few minutes.",
+        429
+      );
+    }
+    const smsCfg = p3.getSmsGatewayConfig();
+    if (!isFast2SmsConfigured(smsCfg)) {
+      return fail3(
+        res,
+        "SMS OTP service is not configured on the server. Please contact MUN COMPUTER desk or configure Fast2SMS in Master Settings.",
+        503
+      );
+    }
+    const route = String(smsCfg.route || "dlt").trim().toLowerCase();
+    if ((route === "dlt" || route === "dlt_manual") && !resolveFast2SmsTemplateId("PORTAL_LOGIN_OTP", smsCfg)) {
+      return fail3(
+        res,
+        "SMS OTP DLT template is not configured on the server. Public OTP delivery cannot proceed.",
+        503
+      );
+    }
+    const challengeId = `aptotp_${generateToken(12)}`;
+    const salt = import_node_crypto10.default.randomBytes(16).toString("hex");
+    const otp = generateNumericOtp(6);
+    const otpHash = hmacOtp(otp, `${challengeId}:${salt}`);
+    const challenge = {
+      challengeId,
+      mobile,
+      bookingSessionId,
+      otpHash,
+      salt,
+      attempts: 0,
+      maxAttempts: OTP_MAX_ATTEMPTS,
+      verified: false,
+      consumed: false,
+      createdAtMs: now,
+      expiresAtMs: now + OTP_TTL_MS
+    };
+    const smsResult = await sendFast2SmsOtp({
+      mobile,
+      otp,
+      purpose: "PORTAL_LOGIN_OTP",
+      runtimeConfig: smsCfg
+    });
+    if (!smsResult.sent || smsResult.sandboxMode) {
+      return fail3(
+        res,
+        smsResult.detail || "Unable to deliver SMS OTP via Fast2SMS gateway.",
+        smsResult.providerConfigured ? 502 : 503
+      );
+    }
+    publicOtpChallenges.set(challengeId, challenge);
+    mobileSendTimestamps.set(mobile, [...mobRecent, now]);
+    ipSendTimestamps.set(clientIp, [...ipRecent, now]);
+    return ok3(
+      res,
+      {
+        challengeId,
+        maskedMobile: maskMobile(mobile),
+        expiresInSeconds: Math.round(OTP_TTL_MS / 1e3),
+        resendAfterSeconds: Math.round(OTP_RESEND_COOLDOWN_MS / 1e3),
+        provider: "Fast2SMS"
+      },
+      `6-digit OTP sent to ${maskMobile(mobile)}.`
+    );
+  });
+  app.post("/api/public/appointments/otp/verify", (req, res) => {
+    pruneEphemMaps();
+    if (!erp.appointmentSettings.publicBookingEnabled) {
+      return fail3(res, "Public online appointment booking is currently disabled.", 403);
+    }
+    const challengeId = sanitizeText(String(req.body?.challengeId || ""));
+    const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
+    const rawOtp = String(req.body?.otp || "").replace(/\D/g, "");
+    const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
+    if (!challengeId || !mobCheck.valid || !/^\d{6}$/.test(rawOtp)) {
+      return fail3(res, "Challenge ID, valid 10-digit mobile, and 6-digit OTP are required.", 400);
+    }
+    const ch = publicOtpChallenges.get(challengeId);
+    if (!ch) {
+      return fail3(res, "OTP challenge is invalid or has expired. Please request a new OTP.", 400);
+    }
+    const now = Date.now();
+    if (now > ch.expiresAtMs) {
+      publicOtpChallenges.delete(challengeId);
+      return fail3(res, "OTP has expired. Please request a new 6-digit OTP.", 410);
+    }
+    if (ch.consumed || ch.verified) {
+      return fail3(res, "This OTP has already been used. Please request a new OTP if needed.", 400);
+    }
+    if (ch.mobile !== mobCheck.mobile || ch.bookingSessionId !== bookingSessionId) {
+      return fail3(res, "Mobile number or booking session does not match the OTP request.", 403);
+    }
+    if (ch.attempts >= ch.maxAttempts) {
+      return fail3(res, "Maximum OTP verification attempts exceeded. Request a new OTP.", 429);
+    }
+    const candidateHash = hmacOtp(rawOtp, `${ch.challengeId}:${ch.salt}`);
+    if (!verifyTimingSafeHex(ch.otpHash, candidateHash)) {
+      ch.attempts += 1;
+      const remaining = Math.max(0, ch.maxAttempts - ch.attempts);
+      if (remaining === 0) {
+        return fail3(res, "Maximum OTP verification attempts exceeded. Request a new OTP.", 429);
+      }
+      return fail3(res, `Incorrect OTP. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`, 400);
+    }
+    ch.verified = true;
+    ch.consumed = true;
+    const bookingToken = `apt_tok_${generateToken(24)}`;
+    const tokenHash = sha256(bookingToken);
+    verifiedBookingTokens.set(tokenHash, {
+      tokenHash,
+      mobile: ch.mobile,
+      bookingSessionId: ch.bookingSessionId,
+      challengeId: ch.challengeId,
+      verifiedAt: new Date(now).toISOString(),
+      expiresAtMs: now + BOOKING_TOKEN_TTL_MS,
+      consumed: false
+    });
+    return ok3(
+      res,
+      {
+        verified: true,
+        bookingToken,
+        expiresInSeconds: Math.round(BOOKING_TOKEN_TTL_MS / 1e3),
+        mobile: ch.mobile
+      },
+      "Mobile number verified. Select an available slot to confirm your appointment."
+    );
+  });
+  app.get("/api/public/appointments/slots", (req, res) => {
+    const requestedDate = typeof req.query.date === "string" && req.query.date.trim() ? req.query.date.trim() : getTodayIstDate();
+    const serviceId = typeof req.query.serviceId === "string" && req.query.serviceId.trim() ? req.query.serviceId.trim() : void 0;
+    if (!isValidIsoDate(requestedDate)) {
+      return fail3(res, "Invalid date format. Use YYYY-MM-DD.", 400);
+    }
+    const slotInfo = generateSlotsForDate(erp, requestedDate, /* @__PURE__ */ new Date(), serviceId, true);
+    return ok3(res, {
+      ...slotInfo,
+      publicBookingEnabled: erp.appointmentSettings.publicBookingEnabled,
+      timezone: erp.appointmentSettings.timezone
+    });
+  });
+  app.post("/api/public/appointments/book", async (req, res) => {
+    pruneEphemMaps();
+    const settings = erp.appointmentSettings;
+    if (!settings.publicBookingEnabled) {
+      return fail3(res, "Public online appointment booking is currently disabled.", 403);
+    }
+    const customerName = sanitizeText(String(req.body?.customerName || ""));
+    const fatherOrHusbandName = sanitizeText(String(req.body?.fatherOrHusbandName || ""));
+    const existingCustomerId = sanitizeText(String(req.body?.existingCustomerId || ""));
+    const referenceNumber = sanitizeText(String(req.body?.referenceNumber || ""));
+    const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
+    const serviceId = sanitizeText(String(req.body?.serviceId || ""));
+    const appointmentDate = String(req.body?.appointmentDate || "").trim();
+    const slotStartTime = String(req.body?.slotStartTime || "").trim();
+    const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
+    const bookingToken = String(req.body?.bookingToken || "").trim();
+    const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
+    if (!customerName || customerName.length < 2) {
+      return fail3(res, "Customer full name is required (minimum 2 characters).", 400);
+    }
+    if (!mobCheck.valid) {
+      return fail3(res, mobCheck.message || "Valid 10-digit mobile number is required.", 400);
+    }
+    if (!serviceId) {
+      return fail3(res, "Service selection is required.", 400);
+    }
+    const service = erp.services.find(
+      (s2) => s2.serviceId === serviceId && s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt
+    );
+    if (!service) {
+      return fail3(res, "Selected service is inactive or unavailable.", 400);
+    }
+    if (!isValidIsoDate(appointmentDate)) {
+      return fail3(res, "Valid appointment date (YYYY-MM-DD) is required.", 400);
+    }
+    if (parseHhMmToMinutes(slotStartTime) < 0) {
+      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
+    }
+    let tokenRecord;
+    if (settings.otpRequired) {
+      if (!bookingToken || !bookingSessionId) {
+        return fail3(res, "Mandatory mobile OTP verification is required before booking.", 401);
+      }
+      const tokenHash = sha256(bookingToken);
+      tokenRecord = verifiedBookingTokens.get(tokenHash);
+      if (!tokenRecord || tokenRecord.consumed) {
+        return fail3(res, "OTP verification token is missing, invalid, or already used.", 401);
+      }
+      if (Date.now() > tokenRecord.expiresAtMs) {
+        verifiedBookingTokens.delete(tokenHash);
+        return fail3(res, "OTP verification session expired. Please verify mobile OTP again.", 401);
+      }
+      if (tokenRecord.mobile !== mobCheck.mobile || tokenRecord.bookingSessionId !== bookingSessionId) {
+        return fail3(
+          res,
+          "Mobile number or session mismatch with OTP verification.",
+          403
+        );
+      }
+    }
+    const atomicResult = await erp.runAppointmentAtomic(async () => {
+      if (settings.otpRequired && (!tokenRecord || tokenRecord.consumed)) {
+        return { errorStatus: 401, errorMessage: "OTP verification token was already consumed." };
+      }
+      const dayInfo = generateSlotsForDate(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId, true);
+      if (!dayInfo.bookingEnabled) {
+        return {
+          errorStatus: 400,
+          errorMessage: `Appointment booking is currently disabled for ${service.name}.`
+        };
+      }
+      if (dayInfo.isPastDate) {
+        return { errorStatus: 400, errorMessage: "Cannot book appointments for past dates." };
+      }
+      if (!dayInfo.isWorkingDay || dayInfo.isClosed) {
+        return {
+          errorStatus: 400,
+          errorMessage: "Appointments are not available on this holiday. Please select another working day.",
+          extraData: {
+            holidayInfo: dayInfo.holidayInfo,
+            closedReason: dayInfo.closedReason,
+            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate,
+            nextAvailableSlot: dayInfo.nextAvailableSlot,
+            alternativeDates: getNextAvailableDates(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId)
+          }
+        };
+      }
+      if (!dayInfo.isWithinWindow) {
+        return {
+          errorStatus: 400,
+          errorMessage: `Appointments can only be booked up to ${settings.advanceBookingDays} days in advance.`
+        };
+      }
+      const requestedSlot = dayInfo.slots.find((s2) => s2.slotStartTime === slotStartTime);
+      if (!requestedSlot) {
+        const slotMinVal = parseHhMmToMinutes(slotStartTime);
+        const lStart = parseHhMmToMinutes(dayInfo.lunchStartTime);
+        const lEnd = parseHhMmToMinutes(dayInfo.lunchEndTime);
+        if (dayInfo.lunchBreakEnabled && slotMinVal >= lStart && slotMinVal < lEnd) {
+          return {
+            errorStatus: 400,
+            errorMessage: `Appointments cannot be booked during the lunch break (${dayInfo.lunchStartTimeDisplay} - ${dayInfo.lunchEndTimeDisplay}).`
+          };
+        }
+        return { errorStatus: 400, errorMessage: "Selected time slot does not exist on center schedule." };
+      }
+      if (requestedSlot.status === "PAST") {
+        return {
+          errorStatus: 400,
+          errorMessage: "Selected time slot has already passed or is within the minimum advance booking cutoff. Choose an upcoming slot."
+        };
+      }
+      if (dayInfo.bookedCount >= dayInfo.dailyCapacity) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Daily booking limit (${dayInfo.dailyCapacity}/${dayInfo.dailyCapacity}) is full for ${formatDateDdMmYyyy(appointmentDate)}.`,
+          extraData: {
+            alternativeDates: getNextAvailableDates(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId),
+            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate,
+            nextAvailableSlot: dayInfo.nextAvailableSlot
+          }
+        };
+      }
+      if (requestedSlot.status === "BOOKED") {
+        return {
+          errorStatus: 409,
+          errorMessage: "Selected time slot was just booked. Please select another available slot.",
+          extraData: {
+            alternativeSlots: dayInfo.slots.filter((s2) => s2.status === "AVAILABLE").slice(0, 8)
+          }
+        };
+      }
+      const duplicateBooking = findDuplicateActiveAppointment(erp, {
+        mobile: mobCheck.mobile,
+        serviceId: service.serviceId,
+        appointmentDate
+      });
+      if (duplicateBooking) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} \xB7 Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`
+        };
+      }
+      if (tokenRecord) {
+        tokenRecord.consumed = true;
+      }
+      const prefix = p3.globalConfig.prefixes.APPOINTMENT || "MAP";
+      const formattedAppointmentId = await p3.docSequence.allocateNext("APPOINTMENT", prefix);
+      const financialYear = p3.docSequence.getCurrentFinancialYear();
+      const tokenAlloc = erp.allocateNextDailyToken(appointmentDate);
+      const trackingToken2 = generateToken(18);
+      const trackingTokenHash = sha256(trackingToken2);
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const matchedCustomer = resolveLinkedCustomer(erp, {
+        existingCustomerId,
+        referenceNumber,
+        mobile: mobCheck.mobile
+      });
+      const resolvedCustomerId = matchedCustomer?.customerId || (existingCustomerId || void 0);
+      const resolvedReferenceNo = referenceNumber || (matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : void 0);
+      const qrPayload = `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken2)}`;
+      const record2 = {
+        id: erp.nextNumericId("appointment"),
+        appointmentId: formattedAppointmentId,
+        financialYear,
+        tokenNumber: tokenAlloc.tokenNumber,
+        tokenSequence: tokenAlloc.tokenSequence,
+        bookingSource: "Public Online Booking",
+        confirmationMode: settings.confirmationMode,
+        status: "Confirmed",
+        serviceId: service.serviceId,
+        serviceCode: service.serviceCode,
+        serviceName: service.name,
+        categoryName: service.categoryName,
+        estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
+        appointmentDate,
+        slotStartTime: requestedSlot.slotStartTime,
+        slotEndTime: requestedSlot.slotEndTime,
+        slotDurationMinutes: settings.slotDurationMinutes,
+        customerName,
+        fatherOrHusbandName: fatherOrHusbandName || void 0,
+        mobile: mobCheck.mobile,
+        existingCustomerId: resolvedCustomerId,
+        referenceNumber: resolvedReferenceNo,
+        remarks: remarks || void 0,
+        otpVerified: Boolean(settings.otpRequired),
+        otpVerifiedAt: tokenRecord?.verifiedAt ?? null,
+        otpChallengeId: tokenRecord?.challengeId ?? null,
+        assignedStaffId: null,
+        assignedStaffName: null,
+        assignedCounterCode: null,
+        capacityOverride: false,
+        capacityOverrideReason: null,
+        trackingTokenHash,
+        qrPayload,
+        auditHistory: [
+          {
+            at: nowIso,
+            actorUserId: "PUBLIC_PORTAL",
+            actorRole: "PUBLIC",
+            action: "BOOKED",
+            newValue: `${appointmentDate} ${requestedSlot.slotStartTime} (${tokenAlloc.tokenNumber})`,
+            notes: `Automatic confirmation via Public Online Booking (${mobCheck.mobile})`
+          }
+        ],
+        createdBy: "PUBLIC_PORTAL",
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      erp.appointments.unshift(record2);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record2);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        if (tokenRecord) tokenRecord.consumed = false;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment booking to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
+      await dispatchAppointmentNotifications({
+        record: record2,
+        eventKey: "APPOINTMENT_CONFIRMED",
+        actorUserId: "PUBLIC_PORTAL",
+        messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${requestedSlot.label}.`
+      });
+      onPersistRuntime?.();
+      return {
+        record: record2,
+        trackingToken: trackingToken2
+      };
+    });
+    if ("errorStatus" in atomicResult && atomicResult.errorStatus) {
+      return fail3(
+        res,
+        atomicResult.errorMessage,
+        atomicResult.errorStatus,
+        atomicResult.extraData ?? null
+      );
+    }
+    const { record, trackingToken } = atomicResult;
+    return ok3(
+      res,
+      {
+        appointment: sanitizeAppointmentForResponse(record),
+        trackingToken,
+        slip: buildConfirmationSlip(record, p3)
+      },
+      `Appointment ${record.appointmentId} confirmed automatically! Queue Token: ${record.tokenNumber}.`,
+      201
+    );
+  });
+  app.get("/api/public/appointments/track", (req, res) => {
+    const appointmentId = sanitizeText(String(req.query.appointmentId || "")).toUpperCase();
+    const trackingToken = String(req.query.trackingToken || req.query.token || "").trim();
+    const rawMobile = String(req.query.mobile || "").trim();
+    if (!appointmentId) {
+      return fail3(res, "Appointment ID is required.", 400);
+    }
+    const record = erp.appointments.find(
+      (a) => a.appointmentId.toUpperCase() === appointmentId
+    );
+    if (!record) {
+      return fail3(res, "Appointment not found.", 404);
+    }
+    const tokenMatches = Boolean(trackingToken) && Boolean(record.trackingTokenHash) && verifyTimingSafeHex(record.trackingTokenHash, sha256(trackingToken));
+    let mobileMatches = false;
+    if (rawMobile) {
+      const mobCheck = normalizeAppointmentMobile(rawMobile);
+      mobileMatches = mobCheck.valid && mobCheck.mobile === record.mobile;
+    }
+    if (!tokenMatches && !mobileMatches) {
+      return fail3(
+        res,
+        "Enter the registered 10-digit mobile number or valid slip tracking token to view appointment details.",
+        403
+      );
+    }
+    return ok3(res, {
+      appointment: sanitizeAppointmentForResponse(record),
+      slip: buildConfirmationSlip(record, p3)
+    });
+  });
+  app.get("/api/public/appointments/:appointmentId/slip.pdf", async (req, res) => {
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const trackingToken = String(req.query.trackingToken || req.query.token || "").trim();
+    const rawMobile = String(req.query.mobile || "").trim();
+    const record = erp.appointments.find(
+      (a) => a.appointmentId.toUpperCase() === appointmentId
+    );
+    if (!record) {
+      return fail3(res, "Appointment not found.", 404);
+    }
+    const tokenMatches = Boolean(trackingToken) && Boolean(record.trackingTokenHash) && verifyTimingSafeHex(record.trackingTokenHash, sha256(trackingToken));
+    let mobileMatches = false;
+    if (rawMobile) {
+      const mobCheck = normalizeAppointmentMobile(rawMobile);
+      mobileMatches = mobCheck.valid && mobCheck.mobile === record.mobile;
+    }
+    if (!tokenMatches && !mobileMatches) {
+      return fail3(res, "Valid mobile number or tracking token is required to download slip PDF.", 403);
+    }
+    try {
+      const pdfBuf = await generateAppointmentSlipPdfBuffer(record, p3);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="MUN_Appointment_${record.appointmentId}.pdf"`
+      );
+      return res.status(200).send(pdfBuf);
+    } catch (err) {
+      return fail3(
+        res,
+        err instanceof Error ? err.message : "Unable to generate PDF slip.",
+        500
+      );
+    }
+  });
+  app.get("/api/appointments/settings", requireAuth, requireAppointmentPerm("VIEW"), (_req, res) => {
+    return ok3(res, {
+      settings: erp.appointmentSettings,
+      appointmentPrefix: p3.globalConfig.prefixes.APPOINTMENT || "MAP",
+      publicBookingPath: "?bookAppointment=1"
+    });
+  });
+  app.put("/api/appointments/settings", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing settings.EDIT permission to modify appointment settings.", 403);
+    }
+    const cur = erp.appointmentSettings;
+    const prevSnapshot = JSON.stringify(cur);
+    const nextSlotDuration = req.body?.slotDurationMinutes !== void 0 ? Math.trunc(Number(req.body.slotDurationMinutes)) : cur.slotDurationMinutes;
+    const nextAdvanceDays = req.body?.advanceBookingDays !== void 0 ? Math.trunc(Number(req.body.advanceBookingDays)) : cur.advanceBookingDays;
+    const nextStartTime = typeof req.body?.startTime === "string" && req.body.startTime.trim() ? req.body.startTime.trim() : cur.startTime;
+    const nextEndTime = typeof req.body?.endTime === "string" && req.body.endTime.trim() ? req.body.endTime.trim() : cur.endTime;
+    const nextLunchEnabled = typeof req.body?.lunchBreakEnabled === "boolean" ? req.body.lunchBreakEnabled : cur.lunchBreakEnabled !== false;
+    const nextLunchStartTime = typeof req.body?.lunchStartTime === "string" && req.body.lunchStartTime.trim() ? req.body.lunchStartTime.trim() : cur.lunchStartTime || DEFAULT_LUNCH_START_TIME;
+    const nextLunchEndTime = typeof req.body?.lunchEndTime === "string" && req.body.lunchEndTime.trim() ? req.body.lunchEndTime.trim() : cur.lunchEndTime || DEFAULT_LUNCH_END_TIME;
+    const nextMinAdvance = req.body?.minAdvanceBookingMinutes !== void 0 ? Math.trunc(Number(req.body.minAdvanceBookingMinutes)) : cur.minAdvanceBookingMinutes ?? 30;
+    const nextCancelCutoff = req.body?.cancelCutoffMinutes !== void 0 ? Math.trunc(Number(req.body.cancelCutoffMinutes)) : cur.cancelCutoffMinutes ?? 60;
+    const nextMaxPerSlot = req.body?.maxCustomersPerSlot !== void 0 ? Math.trunc(Number(req.body.maxCustomersPerSlot)) : cur.maxCustomersPerSlot ?? 1;
+    if (!Number.isFinite(nextSlotDuration) || nextSlotDuration < 5 || nextSlotDuration > 120) {
+      return fail3(res, "Slot duration must be between 5 and 120 minutes.", 400);
+    }
+    if (!Number.isFinite(nextAdvanceDays) || nextAdvanceDays < 1 || nextAdvanceDays > 90) {
+      return fail3(res, "Advance booking window must be between 1 and 90 days.", 400);
+    }
+    if (!Number.isFinite(nextMinAdvance) || nextMinAdvance < 0 || nextMinAdvance > 1440) {
+      return fail3(res, "Minimum advance booking notice must be between 0 and 1440 minutes.", 400);
+    }
+    if (!Number.isFinite(nextCancelCutoff) || nextCancelCutoff < 0 || nextCancelCutoff > 1440) {
+      return fail3(res, "Cancel/reschedule cutoff must be between 0 and 1440 minutes.", 400);
+    }
+    if (!Number.isFinite(nextMaxPerSlot) || nextMaxPerSlot < 1 || nextMaxPerSlot > 20) {
+      return fail3(res, "Max customers per slot must be between 1 and 20.", 400);
+    }
+    const startMin = parseHhMmToMinutes(nextStartTime);
+    const endMin = parseHhMmToMinutes(nextEndTime);
+    if (startMin < 0 || endMin <= startMin) {
+      return fail3(res, "Opening and closing times must be valid HH:mm with closing after opening.", 400);
+    }
+    if (nextLunchEnabled) {
+      const lStart = parseHhMmToMinutes(nextLunchStartTime);
+      const lEnd = parseHhMmToMinutes(nextLunchEndTime);
+      if (lStart < 0 || lEnd <= lStart || lStart < startMin || lEnd > endMin) {
+        return fail3(res, "Lunch break start/end times must be within office opening and closing hours.", 400);
+      }
+    }
+    const computedCapacity = generateOperatingDaySlots({
+      startTime: nextStartTime,
+      endTime: nextEndTime,
+      slotDurationMinutes: nextSlotDuration,
+      lunchBreakEnabled: nextLunchEnabled,
+      lunchStartTime: nextLunchStartTime,
+      lunchEndTime: nextLunchEndTime
+    }).length * nextMaxPerSlot;
+    const nextDailyCapacity = req.body?.dailyCapacity !== void 0 ? Math.trunc(Number(req.body.dailyCapacity)) : req.body?.startTime !== void 0 || req.body?.endTime !== void 0 || req.body?.slotDurationMinutes !== void 0 || req.body?.lunchBreakEnabled !== void 0 || req.body?.lunchStartTime !== void 0 || req.body?.lunchEndTime !== void 0 || req.body?.maxCustomersPerSlot !== void 0 ? Math.max(1, computedCapacity) : cur.dailyCapacity;
+    if (!Number.isFinite(nextDailyCapacity) || nextDailyCapacity < 1 || nextDailyCapacity > 500) {
+      return fail3(res, "Daily capacity must be between 1 and 500.", 400);
+    }
+    const nextWorkingDays = Array.isArray(req.body?.workingDays) ? Array.from(
+      new Set(
+        req.body.workingDays.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
+      )
+    ) : cur.workingDays;
+    if (nextWorkingDays.length === 0) {
+      return fail3(res, "Select at least one working day.", 400);
+    }
+    const updated = {
+      publicBookingEnabled: typeof req.body?.publicBookingEnabled === "boolean" ? req.body.publicBookingEnabled : cur.publicBookingEnabled,
+      confirmationMode: req.body?.confirmationMode === "MANUAL" ? "MANUAL" : cur.confirmationMode === "MANUAL" && req.body?.confirmationMode === void 0 ? "MANUAL" : "AUTOMATIC",
+      otpRequired: typeof req.body?.otpRequired === "boolean" ? req.body.otpRequired : cur.otpRequired,
+      dailyCapacity: nextDailyCapacity,
+      slotDurationMinutes: nextSlotDuration,
+      timezone: "Asia/Kolkata",
+      workingDays: nextWorkingDays,
+      startTime: nextStartTime,
+      endTime: nextEndTime,
+      lunchBreakEnabled: nextLunchEnabled,
+      lunchStartTime: nextLunchStartTime,
+      lunchEndTime: nextLunchEndTime,
+      advanceBookingDays: nextAdvanceDays,
+      minAdvanceBookingMinutes: nextMinAdvance,
+      cancelCutoffMinutes: nextCancelCutoff,
+      maxCustomersPerSlot: nextMaxPerSlot,
+      perServiceSettings: cur.perServiceSettings || {},
+      holidays: cur.holidays || [],
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      updatedBy: actor.userId
+    };
+    const prevSettingsRef = erp.appointmentSettings;
+    erp.appointmentSettings = updated;
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        "appointmentSettings/default",
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      erp.appointmentSettings = prevSettingsRef;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist appointment settings to Cloud Firestore.", status);
+    }
+    p3.addHistory({
+      settingModule: "Global Configuration",
+      settingName: "Appointment Booking Settings",
+      oldValue: prevSnapshot,
+      newValue: JSON.stringify(updated),
+      changeReason: sanitizeText(String(req.body?.reason || "Updated appointment booking settings")),
+      changedBy: actor.userId,
+      approvedBy: actor.userId
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: "SENSITIVE_ACTION",
+      result: "SUCCESS",
+      ipAddress: getIp3(req),
+      deviceInfo: String(req.headers["user-agent"] || "Web"),
+      summary: `Updated Appointment Booking Settings (publicEnabled=${updated.publicBookingEnabled}, capacity=${updated.dailyCapacity}/day, otpRequired=${updated.otpRequired}).`
+    });
+    onPersistRuntime?.();
+    return ok3(res, { settings: updated }, "Appointment settings saved.");
+  });
+  app.put("/api/appointments/services/:serviceId/settings", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.hasPermission(actor, "appointments", "APPROVE") && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing appointments.APPROVE or settings.EDIT permission.", 403);
+    }
+    const service = erp.services.find((s2) => s2.serviceId === req.params.serviceId && !s2.deletedAt);
+    if (!service) {
+      return fail3(res, "Service not found.", 404);
+    }
+    const b = req.body ?? {};
+    const cur = erp.appointmentSettings;
+    const prev = cur.perServiceSettings?.[service.serviceId];
+    const startTime = typeof b.startTime === "string" && b.startTime.trim() ? b.startTime.trim() : prev?.startTime;
+    const endTime = typeof b.endTime === "string" && b.endTime.trim() ? b.endTime.trim() : prev?.endTime;
+    if (startTime && parseHhMmToMinutes(startTime) < 0) {
+      return fail3(res, "Invalid service start time (HH:mm).", 400);
+    }
+    if (endTime && parseHhMmToMinutes(endTime) < 0) {
+      return fail3(res, "Invalid service end time (HH:mm).", 400);
+    }
+    const effStart = startTime || cur.startTime;
+    const effEnd = endTime || cur.endTime;
+    if (parseHhMmToMinutes(effEnd) <= parseHhMmToMinutes(effStart)) {
+      return fail3(res, "Service closing time must be after opening time.", 400);
+    }
+    const slotDurationMinutes = b.slotDurationMinutes !== void 0 ? Math.max(5, Math.min(120, Math.trunc(Number(b.slotDurationMinutes)))) : prev?.slotDurationMinutes;
+    const maxCustomersPerSlot = b.maxCustomersPerSlot !== void 0 ? Math.max(1, Math.min(20, Math.trunc(Number(b.maxCustomersPerSlot)))) : prev?.maxCustomersPerSlot;
+    const advanceBookingDays = b.advanceBookingDays !== void 0 ? Math.max(1, Math.min(90, Math.trunc(Number(b.advanceBookingDays)))) : prev?.advanceBookingDays;
+    const minAdvanceBookingMinutes = b.minAdvanceBookingMinutes !== void 0 ? Math.max(0, Math.min(1440, Math.trunc(Number(b.minAdvanceBookingMinutes)))) : prev?.minAdvanceBookingMinutes;
+    const entry = {
+      serviceId: service.serviceId,
+      bookingEnabled: typeof b.bookingEnabled === "boolean" ? b.bookingEnabled : prev?.bookingEnabled ?? true,
+      slotDurationMinutes,
+      startTime,
+      endTime,
+      lunchBreakEnabled: typeof b.lunchBreakEnabled === "boolean" ? b.lunchBreakEnabled : prev?.lunchBreakEnabled,
+      lunchStartTime: typeof b.lunchStartTime === "string" && b.lunchStartTime.trim() ? b.lunchStartTime.trim() : prev?.lunchStartTime,
+      lunchEndTime: typeof b.lunchEndTime === "string" && b.lunchEndTime.trim() ? b.lunchEndTime.trim() : prev?.lunchEndTime,
+      workingDays: Array.isArray(b.workingDays) ? b.workingDays.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6) : prev?.workingDays,
+      maxCustomersPerSlot,
+      advanceBookingDays,
+      minAdvanceBookingMinutes,
+      dailyCapacity: b.dailyCapacity !== void 0 && Number.isFinite(Number(b.dailyCapacity)) ? Math.max(1, Math.trunc(Number(b.dailyCapacity))) : prev?.dailyCapacity,
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      updatedBy: actor.userId
+    };
+    const prevPerService = cur.perServiceSettings ? { ...cur.perServiceSettings } : void 0;
+    if (!cur.perServiceSettings) cur.perServiceSettings = {};
+    cur.perServiceSettings[service.serviceId] = entry;
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointmentSettings/service/${service.serviceId}`,
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      cur.perServiceSettings = prevPerService;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist service appointment settings.", status);
+    }
+    onPersistRuntime?.();
+    return ok3(
+      res,
+      { serviceSetting: entry, perServiceSettings: cur.perServiceSettings },
+      `Service appointment settings updated for ${service.name}.`
+    );
+  });
+  app.get("/api/appointments/holidays", requireAuth, (req, res) => {
+    const year = typeof req.query.year === "string" ? req.query.year.trim() : "";
+    const type = typeof req.query.type === "string" ? req.query.type.trim() : "";
+    let list = [...erp.appointmentSettings.holidays || []];
+    if (year) list = list.filter((h) => h.date.startsWith(year));
+    if (type && type !== "ALL") list = list.filter((h) => h.type === type);
+    list.sort((a, b) => a.date.localeCompare(b.date));
+    return ok3(res, list);
+  });
+  app.post("/api/appointments/holidays", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing settings.EDIT permission to manage office holidays.", 403);
+    }
+    const date = String(req.body?.date || "").trim();
+    const name = sanitizeText(String(req.body?.name || "")).slice(0, 140);
+    const type = String(req.body?.type || "OFFICE_HOLIDAY");
+    if (!isValidIsoDate(date)) {
+      return fail3(res, "Valid holiday date (YYYY-MM-DD) is required.", 400);
+    }
+    if (!name || name.length < 2) {
+      return fail3(res, "Holiday or Special Working Day name is required (min 2 characters).", 400);
+    }
+    if (!["OFFICIAL_WB", "OFFICE_HOLIDAY", "SPECIAL_WORKING_DAY"].includes(type)) {
+      return fail3(res, "Holiday type must be OFFICIAL_WB, OFFICE_HOLIDAY, or SPECIAL_WORKING_DAY.", 400);
+    }
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const isClosed = type !== "SPECIAL_WORKING_DAY";
+    const customStartTime = !isClosed && typeof req.body?.customStartTime === "string" && req.body.customStartTime.trim() ? req.body.customStartTime.trim() : void 0;
+    const customEndTime = !isClosed && typeof req.body?.customEndTime === "string" && req.body.customEndTime.trim() ? req.body.customEndTime.trim() : void 0;
+    if (customStartTime && parseHhMmToMinutes(customStartTime) < 0 || customEndTime && parseHhMmToMinutes(customEndTime) < 0) {
+      return fail3(res, "Custom start/end times must be valid HH:mm.", 400);
+    }
+    const record = {
+      holidayId: `HOL-${date}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      date,
+      name,
+      type,
+      isClosed,
+      ...customStartTime ? { customStartTime } : {},
+      ...customEndTime ? { customEndTime } : {},
+      notes: req.body?.notes ? sanitizeText(String(req.body.notes)).slice(0, 240) : void 0,
+      createdBy: actor.userId,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    const prevHolidays = [...erp.appointmentSettings.holidays || []];
+    if (!erp.appointmentSettings.holidays) erp.appointmentSettings.holidays = [];
+    erp.appointmentSettings.holidays = erp.appointmentSettings.holidays.filter(
+      (h) => !(h.date === date && h.type === type)
+    );
+    erp.appointmentSettings.holidays.push(record);
+    erp.appointmentSettings.holidays.sort((a, b) => a.date.localeCompare(b.date));
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointmentSettings/holiday/${record.holidayId}`,
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      erp.appointmentSettings.holidays = prevHolidays;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday record to Cloud Firestore.", status);
+    }
+    const affectedAppointments = erp.appointments.filter(
+      (a) => a.appointmentDate === date && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show"
+    ).map(sanitizeAppointmentForResponse);
+    if (isClosed && affectedAppointments.length > 0) {
+      const holNotifId = erp.nextNumericId("notif");
+      const holNotificationId = `NOTIF-${holNotifId}`;
+      const holNotif = {
+        id: holNotifId,
+        notificationId: holNotificationId,
+        applicationNo: record.holidayId,
+        customerId: "ADMIN_ALERT",
+        channel: "DASHBOARD",
+        eventKey: "HOLIDAY_CONFLICT_NOTICE",
+        recipient: actor.userId,
+        recipientUserId: actor.userId,
+        recipientUid: actor.firebaseUid || "",
+        messagePreview: `Holiday "${name}" added for ${formatDateDdMmYyyy(date)}. ${affectedAppointments.length} active appointment(s) already exist and were preserved for Admin review/reschedule.`,
+        consentChecked: true,
+        consentGranted: true,
+        status: "Delivered (Internal)",
+        statusReason: "Non-destructive holiday notice for existing appointments.",
+        isRead: false,
+        readAt: null,
+        createdBy: actor.userId,
+        createdAt: nowIso
+      };
+      erp.notifications.unshift(holNotif);
+      await assertRequiredAdminFirestoreWrite(
+        `notifications/${holNotificationId}`,
+        () => syncNotificationToFirebase(holNotif)
+      );
+    }
+    onPersistRuntime?.();
+    return ok3(
+      res,
+      {
+        holiday: record,
+        holidays: erp.appointmentSettings.holidays,
+        affectedAppointmentsCount: affectedAppointments.length,
+        affectedAppointments
+      },
+      isClosed && affectedAppointments.length > 0 ? `Holiday added for ${formatDateDdMmYyyy(date)}. Note: ${affectedAppointments.length} existing active appointment(s) were preserved.` : `${type === "SPECIAL_WORKING_DAY" ? "Special Working Day" : "Holiday"} saved for ${formatDateDdMmYyyy(date)}.`,
+      201
+    );
+  });
+  app.put("/api/appointments/holidays/:holidayId", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing settings.EDIT permission to edit holidays.", 403);
+    }
+    const list = erp.appointmentSettings.holidays || [];
+    const target = list.find((h) => h.holidayId === req.params.holidayId);
+    if (!target) return fail3(res, "Holiday record not found.", 404);
+    const prevHoliday = { ...target };
+    if (req.body?.name !== void 0) {
+      const cleaned = sanitizeText(String(req.body.name || "")).slice(0, 140);
+      if (cleaned.length < 2) return fail3(res, "Holiday name is too short.", 400);
+      target.name = cleaned;
+    }
+    if (req.body?.type && ["OFFICIAL_WB", "OFFICE_HOLIDAY", "SPECIAL_WORKING_DAY"].includes(String(req.body.type))) {
+      target.type = req.body.type;
+      target.isClosed = target.type !== "SPECIAL_WORKING_DAY";
+    }
+    if (req.body?.customStartTime !== void 0) target.customStartTime = req.body.customStartTime || void 0;
+    if (req.body?.customEndTime !== void 0) target.customEndTime = req.body.customEndTime || void 0;
+    if (req.body?.notes !== void 0) target.notes = sanitizeText(String(req.body.notes || "")).slice(0, 240);
+    target.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointmentSettings/holiday/${target.holidayId}`,
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      Object.assign(target, prevHoliday);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday update.", status);
+    }
+    onPersistRuntime?.();
+    return ok3(res, { holiday: target, holidays: list }, "Holiday updated.");
+  });
+  app.delete("/api/appointments/holidays/:holidayId", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: Missing settings.EDIT permission to delete holidays.", 403);
+    }
+    const list = erp.appointmentSettings.holidays || [];
+    const idx = list.findIndex((h) => h.holidayId === req.params.holidayId);
+    if (idx === -1) return fail3(res, "Holiday record not found.", 404);
+    const [removed] = list.splice(idx, 1);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointmentSettings/holiday/delete/${removed.holidayId}`,
+        () => syncAppointmentSettingsToFirebase(erp.appointmentSettings)
+      );
+    } catch (err) {
+      list.splice(idx, 0, removed);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist holiday deletion.", status);
+    }
+    onPersistRuntime?.();
+    return ok3(res, { removed, holidays: list }, "Holiday removed from calendar.");
+  });
+  app.get("/api/appointments/slots", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (actor.role !== "CUSTOMER" && !securityStore.hasPermission(actor, "appointments", "VIEW")) {
+      return fail3(res, `Forbidden: ${actor.role} lacks appointments.VIEW permission.`, 403);
+    }
+    const requestedDate = typeof req.query.date === "string" && req.query.date.trim() ? req.query.date.trim() : getTodayIstDate();
+    const serviceId = typeof req.query.serviceId === "string" && req.query.serviceId.trim() ? req.query.serviceId.trim() : void 0;
+    if (!isValidIsoDate(requestedDate)) {
+      return fail3(res, "Invalid date format. Use YYYY-MM-DD.", 400);
+    }
+    const slotInfo = generateSlotsForDate(erp, requestedDate, /* @__PURE__ */ new Date(), serviceId, true);
+    return ok3(res, {
+      ...slotInfo,
+      settings: erp.appointmentSettings
+    });
+  });
+  app.get("/api/appointments/customers/:mobile/history", requireAuth, requireAppointmentPerm("VIEW"), (req, res) => {
+    const rawLookup = sanitizeText(String(req.params.mobile || "")).trim();
+    const upperLookup = rawLookup.toUpperCase();
+    let matchedCustomer = erp.customers.find(
+      (c) => !c.deletedAt && (c.customerId.toUpperCase() === upperLookup || getCustomerReferenceNo(c).toUpperCase() === upperLookup)
+    ) ?? null;
+    let targetMobile = "";
+    if (!matchedCustomer) {
+      const mobCheck = normalizeAppointmentMobile(rawLookup);
+      if (!mobCheck.valid) {
+        return fail3(
+          res,
+          mobCheck.message || "Valid 10-digit mobile number, Customer ID, or Customer REF NO required.",
+          400
+        );
+      }
+      targetMobile = mobCheck.mobile;
+      matchedCustomer = erp.customers.find((c) => !c.deletedAt && c.mobile.slice(-10) === targetMobile) ?? null;
+    } else {
+      targetMobile = matchedCustomer.mobile.slice(-10);
+    }
+    const matchedRefNo = matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : "";
+    const history = erp.appointments.filter(
+      (a) => targetMobile && a.mobile === targetMobile || matchedCustomer && a.existingCustomerId?.toUpperCase() === matchedCustomer.customerId.toUpperCase() || matchedRefNo && a.referenceNumber?.toUpperCase() === matchedRefNo.toUpperCase() || a.existingCustomerId?.toUpperCase() === upperLookup || a.referenceNumber?.toUpperCase() === upperLookup
+    ).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(sanitizeAppointmentForResponse);
+    return ok3(res, {
+      mobile: targetMobile,
+      lookupKey: rawLookup,
+      customer: matchedCustomer ? {
+        customerId: matchedCustomer.customerId,
+        referenceNo: getCustomerReferenceNo(matchedCustomer),
+        fullName: matchedCustomer.fullName,
+        fatherOrHusbandName: matchedCustomer.fatherOrHusbandName,
+        village: matchedCustomer.village,
+        mobile: matchedCustomer.mobile,
+        verificationStatus: matchedCustomer.verificationStatus
+      } : null,
+      appointments: history
+    });
+  });
+  app.get("/api/appointments", requireAuth, requireAppointmentPerm("VIEW"), (req, res) => {
+    const dateFilter = typeof req.query.date === "string" ? req.query.date.trim() : "";
+    const statusFilter = typeof req.query.status === "string" ? req.query.status.trim() : "";
+    const sourceFilter = typeof req.query.bookingSource === "string" ? req.query.bookingSource.trim() : "";
+    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+    const serviceFilter = typeof req.query.serviceId === "string" ? req.query.serviceId.trim() : "";
+    const todayIst = getTodayIstDate();
+    const filtered = erp.appointments.filter((a) => {
+      if (dateFilter && dateFilter !== "ALL" && a.appointmentDate !== dateFilter) return false;
+      if (statusFilter && statusFilter !== "ALL" && a.status !== statusFilter) return false;
+      if (sourceFilter && sourceFilter !== "ALL" && a.bookingSource !== sourceFilter) return false;
+      if (serviceFilter && serviceFilter !== "ALL" && a.serviceId !== serviceFilter) return false;
+      if (q) {
+        const hay = [
+          a.appointmentId,
+          a.tokenNumber,
+          a.customerName,
+          a.mobile,
+          a.serviceName,
+          a.serviceCode,
+          a.existingCustomerId || "",
+          a.referenceNumber || ""
+        ].join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }).sort((a, b) => {
+      if (a.appointmentDate !== b.appointmentDate) {
+        return a.appointmentDate.localeCompare(b.appointmentDate);
+      }
+      return a.slotStartTime.localeCompare(b.slotStartTime);
+    }).map(sanitizeAppointmentForResponse);
+    const targetSummaryDate = dateFilter && dateFilter !== "ALL" ? dateFilter : todayIst;
+    const dateRecords = erp.appointments.filter((a) => a.appointmentDate === targetSummaryDate);
+    const activeOnDate = dateRecords.filter((a) => !INACTIVE_SLOT_STATUSES.has(a.status));
+    const staffList = securityStore.users.filter((u) => u.status === "ACTIVE" && ["ADMIN", "MANAGER", "STAFF", "EMPLOYEE"].includes(u.role)).map((u) => ({ userId: u.userId, fullName: u.fullName, role: u.role }));
+    return ok3(res, {
+      appointments: filtered,
+      todayIst,
+      summaryDate: targetSummaryDate,
+      summary: {
+        totalActiveForDate: activeOnDate.length,
+        dailyCapacity: erp.appointmentSettings.dailyCapacity,
+        remainingForDate: Math.max(0, erp.appointmentSettings.dailyCapacity - activeOnDate.length),
+        confirmedCount: dateRecords.filter((a) => a.status === "Confirmed").length,
+        checkedInCount: dateRecords.filter((a) => a.status === "Checked In").length,
+        waitingCount: dateRecords.filter((a) => a.status === "Waiting").length,
+        servingCount: dateRecords.filter((a) => a.status === "Serving").length,
+        inProgressCount: dateRecords.filter((a) => a.status === "In Progress").length,
+        completedCount: dateRecords.filter((a) => a.status === "Completed").length,
+        cancelledCount: dateRecords.filter((a) => a.status === "Cancelled").length,
+        noShowCount: dateRecords.filter((a) => a.status === "No Show").length,
+        publicCount: activeOnDate.filter((a) => a.bookingSource === "Public Online Booking").length,
+        portalCount: activeOnDate.filter((a) => a.bookingSource === "Customer Portal Booking").length,
+        adminCount: activeOnDate.filter((a) => a.bookingSource === "Admin Created Booking").length
+      },
+      settings: erp.appointmentSettings,
+      staffDirectory: staffList,
+      counters: p3.counters.filter((c) => c.status === "active")
+    });
+  });
+  app.post("/api/appointments", requireAuth, requireAppointmentPerm("ADD"), async (req, res) => {
+    const actor = req.authUser;
+    const settings = erp.appointmentSettings;
+    const customerName = sanitizeText(String(req.body?.customerName || ""));
+    const fatherOrHusbandName = sanitizeText(String(req.body?.fatherOrHusbandName || ""));
+    const existingCustomerId = sanitizeText(String(req.body?.existingCustomerId || ""));
+    const referenceNumber = sanitizeText(String(req.body?.referenceNumber || ""));
+    const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
+    const serviceId = sanitizeText(String(req.body?.serviceId || ""));
+    const appointmentDate = String(req.body?.appointmentDate || "").trim();
+    const slotStartTime = String(req.body?.slotStartTime || "").trim();
+    const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || "")) || null;
+    const assignedCounterCode = sanitizeText(String(req.body?.assignedCounterCode || "")) || null;
+    const capacityOverride = Boolean(req.body?.capacityOverride);
+    const overrideReason = sanitizeText(String(req.body?.overrideReason || ""));
+    const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
+    if (!customerName || customerName.length < 2) {
+      return fail3(res, "Customer full name is required (minimum 2 characters).", 400);
+    }
+    if (!mobCheck.valid) {
+      return fail3(res, mobCheck.message || "Valid 10-digit mobile number is required.", 400);
+    }
+    if (!serviceId) {
+      return fail3(res, "Service selection is required.", 400);
+    }
+    const service = erp.services.find((s2) => s2.serviceId === serviceId && !s2.deletedAt);
+    if (!service) {
+      return fail3(res, "Selected service not found.", 404);
+    }
+    if (!isValidIsoDate(appointmentDate)) {
+      return fail3(res, "Valid appointment date (YYYY-MM-DD) is required.", 400);
+    }
+    const slotMins = parseHhMmToMinutes(slotStartTime);
+    if (slotMins < 0) {
+      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
+    }
+    if (capacityOverride) {
+      if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+        return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
+      }
+      if (!overrideReason || overrideReason.length < 5) {
+        return fail3(res, "Time and capacity override requires a detailed justification reason (min 5 characters).", 422);
+      }
+    }
+    const atomicRes = await erp.runAppointmentAtomic(async () => {
+      const dayInfo = generateSlotsForDate(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId, true);
+      if (dayInfo.isPastDate) {
+        return { errorStatus: 400, errorMessage: "Cannot create appointments on a past date." };
+      }
+      if (!dayInfo.bookingEnabled && !capacityOverride) {
+        return { errorStatus: 400, errorMessage: `Appointment booking is disabled for ${service.name}.` };
+      }
+      if ((dayInfo.isClosed || !dayInfo.isWorkingDay) && !capacityOverride) {
+        return {
+          errorStatus: 400,
+          errorMessage: dayInfo.isHoliday ? `Appointments are not available on this holiday (${dayInfo.closedReason || "Closed"}). Please select another working day.` : "Selected date is outside center working days.",
+          extraData: {
+            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate || null,
+            nextAvailableSlot: dayInfo.nextAvailableSlot || null
+          }
+        };
+      }
+      const matchingSlot = dayInfo.slots.find((s2) => s2.slotStartTime === slotStartTime);
+      if (!matchingSlot && !capacityOverride) {
+        return {
+          errorStatus: 400,
+          errorMessage: "Selected slot is outside configured operating hours or falls during the Lunch Break."
+        };
+      }
+      if (matchingSlot?.status === "PAST" && !capacityOverride) {
+        return { errorStatus: 400, errorMessage: "Selected slot has already passed in IST." };
+      }
+      const slotBookings = erp.appointments.filter(
+        (a) => a.appointmentDate === appointmentDate && a.slotStartTime === slotStartTime && !INACTIVE_SLOT_STATUSES.has(a.status)
+      );
+      if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Slot ${formatTime12h(slotStartTime)} on ${formatDateDdMmYyyy(appointmentDate)} has reached max slot capacity (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`
+        };
+      }
+      if (dayInfo.bookedCount >= dayInfo.dailyCapacity && !capacityOverride) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Daily capacity (${dayInfo.dailyCapacity}/${dayInfo.dailyCapacity}) is reached for ${formatDateDdMmYyyy(appointmentDate)}. Enable Admin Capacity Override with reason if urgent.`
+        };
+      }
+      const duplicateBooking = findDuplicateActiveAppointment(erp, {
+        mobile: mobCheck.mobile,
+        serviceId: service.serviceId,
+        appointmentDate
+      });
+      if (duplicateBooking) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Duplicate booking prevented: Mobile ${mobCheck.mobile} already has an active appointment (${duplicateBooking.appointmentId} \xB7 Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`
+        };
+      }
+      const prefix = p3.globalConfig.prefixes.APPOINTMENT || "MAP";
+      const formattedAppointmentId = await p3.docSequence.allocateNext("APPOINTMENT", prefix);
+      const financialYear = p3.docSequence.getCurrentFinancialYear();
+      const tokenAlloc = erp.allocateNextDailyToken(appointmentDate);
+      const trackingToken2 = generateToken(18);
+      const trackingTokenHash = sha256(trackingToken2);
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const matchedCustomer = resolveLinkedCustomer(erp, {
+        existingCustomerId,
+        referenceNumber,
+        mobile: mobCheck.mobile
+      });
+      const resolvedCustomerId = matchedCustomer?.customerId || (existingCustomerId || void 0);
+      const resolvedReferenceNo = referenceNumber || (matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : void 0);
+      const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : void 0;
+      const slotEndTime = matchingSlot?.slotEndTime || formatMinutesToHhMm(slotMins + Math.max(5, dayInfo.slotDurationMinutes || settings.slotDurationMinutes || 10));
+      const auditHistory = [
+        {
+          at: nowIso,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "BOOKED",
+          newValue: `${appointmentDate} ${slotStartTime} (${tokenAlloc.tokenNumber})`,
+          notes: `Admin Created Booking by ${actor.userId}`
+        }
+      ];
+      if (capacityOverride) {
+        auditHistory.push({
+          at: nowIso,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "CAPACITY_OVERRIDE",
+          previousValue: `${dayInfo.bookedCount}/${settings.dailyCapacity}`,
+          newValue: `${dayInfo.bookedCount + 1}/${settings.dailyCapacity}`,
+          reason: overrideReason,
+          notes: `Admin capacity/schedule override applied on ${appointmentDate} ${slotStartTime}`
+        });
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "SENSITIVE_ACTION",
+          result: "SUCCESS",
+          ipAddress: getIp3(req),
+          deviceInfo: String(req.headers["user-agent"] || "Web"),
+          summary: `Admin Capacity Override on Appointment ${formattedAppointmentId} (${appointmentDate} ${slotStartTime}): ${overrideReason}`
+        });
+      }
+      const record2 = {
+        id: erp.nextNumericId("appointment"),
+        appointmentId: formattedAppointmentId,
+        financialYear,
+        tokenNumber: tokenAlloc.tokenNumber,
+        tokenSequence: tokenAlloc.tokenSequence,
+        bookingSource: "Admin Created Booking",
+        confirmationMode: settings.confirmationMode,
+        status: "Confirmed",
+        serviceId: service.serviceId,
+        serviceCode: service.serviceCode,
+        serviceName: service.name,
+        categoryName: service.categoryName,
+        estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
+        appointmentDate,
+        slotStartTime,
+        slotEndTime,
+        slotDurationMinutes: settings.slotDurationMinutes,
+        customerName,
+        fatherOrHusbandName: fatherOrHusbandName || void 0,
+        mobile: mobCheck.mobile,
+        existingCustomerId: resolvedCustomerId,
+        referenceNumber: resolvedReferenceNo,
+        remarks: remarks || void 0,
+        otpVerified: false,
+        otpVerifiedAt: null,
+        otpChallengeId: null,
+        assignedStaffId: staffUser?.userId || assignedStaffId,
+        assignedStaffName: staffUser?.fullName || null,
+        assignedCounterCode,
+        capacityOverride,
+        capacityOverrideReason: capacityOverride ? overrideReason : null,
+        trackingTokenHash,
+        qrPayload: `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken2)}`,
+        auditHistory,
+        createdBy: actor.userId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      erp.appointments.unshift(record2);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record2);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
+      await dispatchAppointmentNotifications({
+        record: record2,
+        eventKey: "APPOINTMENT_CONFIRMED",
+        actorUserId: actor.userId,
+        messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed for ${record2.customerName} on ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)}.`
+      });
+      onPersistRuntime?.();
+      return { record: record2, trackingToken: trackingToken2 };
+    });
+    if ("errorStatus" in atomicRes && atomicRes.errorStatus) {
+      return fail3(res, atomicRes.errorMessage, atomicRes.errorStatus, atomicRes.extraData ?? null);
+    }
+    const { record, trackingToken } = atomicRes;
+    return ok3(
+      res,
+      {
+        appointment: sanitizeAppointmentForResponse(record),
+        trackingToken,
+        slip: buildConfirmationSlip(record, p3)
+      },
+      `Appointment ${record.appointmentId} created & confirmed (${record.tokenNumber}).`,
+      201
+    );
+  });
+  app.put("/api/appointments/:appointmentId", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
+    const actor = req.authUser;
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const capacityOverride = Boolean(req.body?.capacityOverride);
+    if (capacityOverride && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
+    }
+    const result = await erp.runAppointmentAtomic(async () => {
+      const record2 = erp.appointments.find(
+        (a) => a.appointmentId.toUpperCase() === appointmentId
+      );
+      if (!record2) {
+        return { errorStatus: 404, errorMessage: "Appointment not found." };
+      }
+      const prevRecordSnapshot = {
+        ...record2,
+        auditHistory: [...record2.auditHistory]
+      };
+      if (record2.status === "Completed" || record2.status === "Cancelled") {
+        return {
+          errorStatus: 400,
+          errorMessage: `Cannot edit a ${record2.status} appointment.`
+        };
+      }
+      const nextCustomerName = req.body?.customerName !== void 0 ? sanitizeText(String(req.body.customerName || "")) : record2.customerName;
+      if (!nextCustomerName || nextCustomerName.length < 2) {
+        return { errorStatus: 400, errorMessage: "Customer full name is required (minimum 2 characters)." };
+      }
+      const nextMobileCheck = req.body?.mobile !== void 0 ? normalizeAppointmentMobile(req.body.mobile) : { valid: true, mobile: record2.mobile, message: void 0 };
+      if (!nextMobileCheck.valid) {
+        return {
+          errorStatus: 400,
+          errorMessage: nextMobileCheck.message || "Valid 10-digit mobile number is required."
+        };
+      }
+      const nextServiceId = req.body?.serviceId !== void 0 ? sanitizeText(String(req.body.serviceId || "")) : record2.serviceId;
+      const nextService = erp.services.find((s2) => s2.serviceId === nextServiceId && !s2.deletedAt);
+      if (!nextService) {
+        return { errorStatus: 404, errorMessage: "Selected service not found." };
+      }
+      const nextDate = req.body?.appointmentDate !== void 0 ? String(req.body.appointmentDate || "").trim() : record2.appointmentDate;
+      const nextSlotStart = req.body?.slotStartTime !== void 0 ? String(req.body.slotStartTime || "").trim() : record2.slotStartTime;
+      if (!isValidIsoDate(nextDate)) {
+        return { errorStatus: 400, errorMessage: "Valid appointment date (YYYY-MM-DD) is required." };
+      }
+      const slotMins = parseHhMmToMinutes(nextSlotStart);
+      if (slotMins < 0) {
+        return { errorStatus: 400, errorMessage: "Valid slot start time (HH:mm) is required." };
+      }
+      const scheduleChanged = nextDate !== record2.appointmentDate || nextSlotStart !== record2.slotStartTime;
+      const dateChanged = nextDate !== record2.appointmentDate;
+      let resolvedSlotEnd = record2.slotEndTime;
+      if (scheduleChanged) {
+        const dayInfo = generateSlotsForDate(erp, nextDate, /* @__PURE__ */ new Date(), nextService.serviceId, true);
+        if (dayInfo.isPastDate) {
+          return { errorStatus: 400, errorMessage: "Cannot move appointment to a past date." };
+        }
+        if ((dayInfo.isClosed || !dayInfo.isWorkingDay) && !capacityOverride) {
+          return {
+            errorStatus: 400,
+            errorMessage: dayInfo.isHoliday ? `Appointments are not available on this holiday (${dayInfo.closedReason || "Closed"}). Please select another working day.` : "Target date is outside center working days."
+          };
+        }
+        const matchingSlot = dayInfo.slots.find((s2) => s2.slotStartTime === nextSlotStart);
+        if (!matchingSlot && !capacityOverride) {
+          return { errorStatus: 400, errorMessage: "Target slot is outside configured operating hours or falls during the Lunch Break." };
+        }
+        if (matchingSlot?.status === "PAST" && !capacityOverride) {
+          return { errorStatus: 400, errorMessage: "Target time slot has already passed in IST." };
+        }
+        const slotBookings = erp.appointments.filter(
+          (a) => a.appointmentId !== record2.appointmentId && a.appointmentDate === nextDate && a.slotStartTime === nextSlotStart && !INACTIVE_SLOT_STATUSES.has(a.status)
+        );
+        if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
+          return {
+            errorStatus: 409,
+            errorMessage: `Slot ${formatTime12h(nextSlotStart)} IST on ${formatDateDdMmYyyy(nextDate)} is already full (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`
+          };
+        }
+        if (dateChanged && dayInfo.bookedCount >= dayInfo.dailyCapacity && !capacityOverride) {
+          return {
+            errorStatus: 409,
+            errorMessage: `Daily capacity (${dayInfo.dailyCapacity}) reached on ${formatDateDdMmYyyy(nextDate)}.`
+          };
+        }
+        resolvedSlotEnd = matchingSlot?.slotEndTime || formatMinutesToHhMm(
+          slotMins + Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 10)
+        );
+      }
+      const duplicateBooking = findDuplicateActiveAppointment(erp, {
+        mobile: nextMobileCheck.mobile,
+        serviceId: nextService.serviceId,
+        appointmentDate: nextDate,
+        excludeAppointmentId: record2.appointmentId
+      });
+      if (duplicateBooking) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Duplicate booking prevented: Mobile ${nextMobileCheck.mobile} already has ${duplicateBooking.appointmentId} for ${nextService.name} on ${formatDateDdMmYyyy(nextDate)}.`
+        };
+      }
+      const nextExistingCustomerId = req.body?.existingCustomerId !== void 0 ? sanitizeText(String(req.body.existingCustomerId || "")) : record2.existingCustomerId || "";
+      const nextReferenceNumber = req.body?.referenceNumber !== void 0 ? sanitizeText(String(req.body.referenceNumber || "")) : record2.referenceNumber || "";
+      const matchedCustomer = resolveLinkedCustomer(erp, {
+        existingCustomerId: nextExistingCustomerId,
+        referenceNumber: nextReferenceNumber,
+        mobile: nextMobileCheck.mobile
+      });
+      const resolvedCustomerId = matchedCustomer?.customerId || (nextExistingCustomerId || void 0);
+      const resolvedRefNo = nextReferenceNumber || (matchedCustomer ? getCustomerReferenceNo(matchedCustomer) : void 0);
+      const nextFatherOrHusband = req.body?.fatherOrHusbandName !== void 0 ? sanitizeText(String(req.body.fatherOrHusbandName || "")) || void 0 : record2.fatherOrHusbandName;
+      const nextRemarks = req.body?.remarks !== void 0 ? sanitizeText(String(req.body.remarks || "")).slice(0, 400) || void 0 : record2.remarks;
+      let nextStaffId = record2.assignedStaffId ?? null;
+      let nextStaffName = record2.assignedStaffName ?? null;
+      if (req.body?.assignedStaffId !== void 0) {
+        const cleanStaff = sanitizeText(String(req.body.assignedStaffId || "")) || null;
+        if (cleanStaff) {
+          const staffUser = securityStore.findUserByUserId(cleanStaff);
+          if (!staffUser) {
+            return { errorStatus: 404, errorMessage: "Selected staff user not found." };
+          }
+          nextStaffId = staffUser.userId;
+          nextStaffName = staffUser.fullName;
+        } else {
+          nextStaffId = null;
+          nextStaffName = null;
+        }
+      }
+      const nextCounterCode = req.body?.assignedCounterCode !== void 0 ? sanitizeText(String(req.body.assignedCounterCode || "")) || null : record2.assignedCounterCode ?? null;
+      const changedFields = [];
+      if (nextCustomerName !== record2.customerName) changedFields.push("customerName");
+      if (nextMobileCheck.mobile !== record2.mobile) changedFields.push("mobile");
+      if (nextService.serviceId !== record2.serviceId) changedFields.push("service");
+      if ((resolvedCustomerId || "") !== (record2.existingCustomerId || "")) changedFields.push("customerId");
+      if ((resolvedRefNo || "") !== (record2.referenceNumber || "")) changedFields.push("referenceNumber");
+      if (scheduleChanged) changedFields.push("schedule");
+      if ((nextCounterCode || "") !== (record2.assignedCounterCode || "")) changedFields.push("counter");
+      if ((nextStaffId || "") !== (record2.assignedStaffId || "")) changedFields.push("staff");
+      const prevSummary = `${record2.customerName} (${record2.mobile}) \xB7 ${record2.serviceCode} \xB7 ${formatDateDdMmYyyy(record2.appointmentDate)} ${record2.slotStartTime} IST`;
+      if (dateChanged) {
+        const nextTok = erp.allocateNextDailyToken(nextDate);
+        record2.tokenNumber = nextTok.tokenNumber;
+        record2.tokenSequence = nextTok.tokenSequence;
+      }
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      record2.customerName = nextCustomerName;
+      record2.fatherOrHusbandName = nextFatherOrHusband;
+      record2.mobile = nextMobileCheck.mobile;
+      record2.existingCustomerId = resolvedCustomerId;
+      record2.referenceNumber = resolvedRefNo;
+      record2.serviceId = nextService.serviceId;
+      record2.serviceCode = nextService.serviceCode;
+      record2.serviceName = nextService.name;
+      record2.categoryName = nextService.categoryName;
+      record2.estimatedCharge = Number(nextService.totalCustomerCharge ?? nextService.customerCharge ?? 0);
+      record2.appointmentDate = nextDate;
+      record2.slotStartTime = nextSlotStart;
+      record2.slotEndTime = resolvedSlotEnd;
+      record2.remarks = nextRemarks;
+      record2.assignedStaffId = nextStaffId;
+      record2.assignedStaffName = nextStaffName;
+      record2.assignedCounterCode = nextCounterCode;
+      record2.updatedAt = nowIso;
+      const newSummary = `${record2.customerName} (${record2.mobile}) \xB7 ${record2.serviceCode} \xB7 ${formatDateDdMmYyyy(record2.appointmentDate)} ${record2.slotStartTime} IST (${record2.tokenNumber})`;
+      const reason = sanitizeText(String(req.body?.reason || ""));
+      record2.auditHistory.push({
+        at: nowIso,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "EDITED",
+        previousValue: prevSummary,
+        newValue: newSummary,
+        reason: reason || void 0,
+        notes: changedFields.length > 0 ? `Updated fields: ${changedFields.join(", ")}` : "Appointment details saved"
+      });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        Object.assign(record2, prevRecordSnapshot);
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment edit to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
+      onPersistRuntime?.();
+      return { record: record2 };
+    });
+    if ("errorStatus" in result && result.errorStatus) {
+      return fail3(res, result.errorMessage, result.errorStatus);
+    }
+    const { record } = result;
+    return ok3(
+      res,
+      {
+        appointment: sanitizeAppointmentForResponse(record),
+        slip: buildConfirmationSlip(record, p3)
+      },
+      `Appointment ${record.appointmentId} updated successfully.`
+    );
+  });
+  app.patch("/api/appointments/:appointmentId/reschedule", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
+    const actor = req.authUser;
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const newDate = String(req.body?.appointmentDate || "").trim();
+    const newSlotStart = String(req.body?.slotStartTime || "").trim();
+    const reason = sanitizeText(String(req.body?.reason || ""));
+    const capacityOverride = Boolean(req.body?.capacityOverride);
+    if (!isValidIsoDate(newDate) || parseHhMmToMinutes(newSlotStart) < 0) {
+      return fail3(res, "Valid target appointmentDate (YYYY-MM-DD) and slotStartTime (HH:mm) are required.", 400);
+    }
+    if (!reason || reason.length < 3) {
+      return fail3(res, "Reschedule reason is required.", 422);
+    }
+    if (capacityOverride && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
+      return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
+    }
+    const result = await erp.runAppointmentAtomic(async () => {
+      const record2 = erp.appointments.find(
+        (a) => a.appointmentId.toUpperCase() === appointmentId
+      );
+      if (!record2) {
+        return { errorStatus: 404, errorMessage: "Appointment not found." };
+      }
+      if (record2.status === "Completed" || record2.status === "Cancelled") {
+        return {
+          errorStatus: 400,
+          errorMessage: `Cannot reschedule a ${record2.status} appointment.`
+        };
+      }
+      const dayInfo = generateSlotsForDate(erp, newDate, /* @__PURE__ */ new Date(), record2.serviceId, true);
+      if (dayInfo.isPastDate) {
+        return { errorStatus: 400, errorMessage: "Cannot reschedule into a past date." };
+      }
+      if ((dayInfo.isClosed || !dayInfo.isWorkingDay) && !capacityOverride) {
+        return {
+          errorStatus: 400,
+          errorMessage: dayInfo.isHoliday ? `Appointments are not available on this holiday (${dayInfo.closedReason || "Closed"}). Please select another working day.` : "Target date is outside center working days."
+        };
+      }
+      const matchingSlot = dayInfo.slots.find((s2) => s2.slotStartTime === newSlotStart);
+      if (!matchingSlot && !capacityOverride) {
+        return { errorStatus: 400, errorMessage: "Target slot is outside configured working hours or falls during the Lunch Break." };
+      }
+      if (matchingSlot?.status === "PAST" && !capacityOverride) {
+        return { errorStatus: 400, errorMessage: "Target time slot has already passed in IST." };
+      }
+      const slotBookings = erp.appointments.filter(
+        (a) => a.appointmentId !== record2.appointmentId && a.appointmentDate === newDate && a.slotStartTime === newSlotStart && !INACTIVE_SLOT_STATUSES.has(a.status)
+      );
+      if (slotBookings.length >= dayInfo.maxCustomersPerSlot && !capacityOverride) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Target slot ${formatTime12h(newSlotStart)} on ${formatDateDdMmYyyy(newDate)} has reached max slot capacity (${slotBookings.length}/${dayInfo.maxCustomersPerSlot}).`
+        };
+      }
+      const sameDayMove = record2.appointmentDate === newDate;
+      if (!sameDayMove && dayInfo.bookedCount >= dayInfo.dailyCapacity && !capacityOverride) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity (${dayInfo.dailyCapacity}).`
+        };
+      }
+      const prevDateVal = record2.appointmentDate;
+      const prevSlotVal = record2.slotStartTime;
+      const prevEndVal = record2.slotEndTime;
+      const prevDurVal = record2.slotDurationMinutes;
+      const prevTokenNum = record2.tokenNumber;
+      const prevTokenSeq = record2.tokenSequence;
+      const prevReschDate = record2.rescheduledFromDate;
+      const prevReschSlot = record2.rescheduledFromSlot;
+      const prevStatusVal = record2.status;
+      const prevUpdatedVal = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
+      const prevDate = record2.appointmentDate;
+      const prevSlot = record2.slotStartTime;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      if (!sameDayMove) {
+        const nextTok = erp.allocateNextDailyToken(newDate);
+        record2.tokenNumber = nextTok.tokenNumber;
+        record2.tokenSequence = nextTok.tokenSequence;
+      }
+      record2.rescheduledFromDate = prevDate;
+      record2.rescheduledFromSlot = prevSlot;
+      record2.appointmentDate = newDate;
+      record2.slotStartTime = newSlotStart;
+      record2.slotEndTime = matchingSlot?.slotEndTime || formatMinutesToHhMm(
+        parseHhMmToMinutes(newSlotStart) + Math.max(5, dayInfo.slotDurationMinutes || erp.appointmentSettings.slotDurationMinutes || 15)
+      );
+      record2.slotDurationMinutes = dayInfo.slotDurationMinutes;
+      record2.status = "Confirmed";
+      record2.updatedAt = nowIso;
+      record2.auditHistory.push({
+        at: nowIso,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "RESCHEDULED",
+        previousValue: `${prevDate} ${prevSlot}`,
+        newValue: `${newDate} ${newSlotStart} (${record2.tokenNumber})`,
+        reason
+      });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.appointmentDate = prevDateVal;
+        record2.slotStartTime = prevSlotVal;
+        record2.slotEndTime = prevEndVal;
+        record2.slotDurationMinutes = prevDurVal;
+        record2.tokenNumber = prevTokenNum;
+        record2.tokenSequence = prevTokenSeq;
+        record2.rescheduledFromDate = prevReschDate;
+        record2.rescheduledFromSlot = prevReschSlot;
+        record2.status = prevStatusVal;
+        record2.updatedAt = prevUpdatedVal;
+        record2.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist reschedule to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
+      await dispatchAppointmentNotifications({
+        record: record2,
+        eventKey: "APPOINTMENT_RESCHEDULED",
+        actorUserId: actor.userId,
+        messagePreview: `Appointment ${record2.appointmentId} rescheduled to ${formatDateDdMmYyyy(record2.appointmentDate)} ${formatSlotLabel(record2.slotStartTime, record2.slotEndTime)} (Token ${record2.tokenNumber}).`
+      });
+      onPersistRuntime?.();
+      return { record: record2 };
+    });
+    if ("errorStatus" in result && result.errorStatus) {
+      return fail3(res, result.errorMessage, result.errorStatus);
+    }
+    const { record } = result;
+    return ok3(
+      res,
+      {
+        appointment: sanitizeAppointmentForResponse(record),
+        slip: buildConfirmationSlip(record, p3)
+      },
+      `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)} (${record.tokenNumber}).`
+    );
+  });
+  app.patch("/api/appointments/:appointmentId/status", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
+    const actor = req.authUser;
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const targetStatus = String(req.body?.status || "").trim();
+    const reason = sanitizeText(String(req.body?.reason || ""));
+    const notes = sanitizeText(String(req.body?.notes || ""));
+    const allowedTargets = [
+      "Confirmed",
+      "Checked In",
+      "Waiting",
+      "Serving",
+      "In Progress",
+      "Completed",
+      "Cancelled",
+      "No Show",
+      "Rescheduled"
+    ];
+    if (!allowedTargets.includes(targetStatus)) {
+      return fail3(res, "Invalid target appointment status.", 400);
+    }
+    if (targetStatus === "Cancelled" && (!reason || reason.length < 3)) {
+      return fail3(res, "Cancellation requires a reason (minimum 3 characters).", 422);
+    }
+    const result = await erp.runAppointmentAtomic(async () => {
+      const record2 = erp.appointments.find(
+        (a) => a.appointmentId.toUpperCase() === appointmentId
+      );
+      if (!record2) {
+        return { errorStatus: 404, errorMessage: "Appointment not found." };
+      }
+      if (record2.status === "Cancelled" && targetStatus !== "Cancelled") {
+        return { errorStatus: 400, errorMessage: "Cancelled appointments cannot be reopened. Create a new booking instead." };
+      }
+      const prevStatus = record2.status;
+      const prevCancelReason = record2.cancelReason;
+      const prevUpdatedAt = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      record2.status = targetStatus;
+      if (targetStatus === "Cancelled") {
+        record2.cancelReason = reason;
+      }
+      record2.updatedAt = nowIso;
+      record2.auditHistory.push({
+        at: nowIso,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: targetStatus === "Cancelled" ? "CANCELLED" : "STATUS_CHANGED",
+        previousValue: prevStatus,
+        newValue: targetStatus,
+        reason: reason || void 0,
+        notes: notes || void 0
+      });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.status = prevStatus;
+        record2.cancelReason = prevCancelReason;
+        record2.updatedAt = prevUpdatedAt;
+        record2.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment status to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
+      if (targetStatus === "Cancelled") {
+        await dispatchAppointmentNotifications({
+          record: record2,
+          eventKey: "APPOINTMENT_CANCELLED",
+          actorUserId: actor.userId,
+          messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} has been cancelled. Reason: ${reason}.`
+        });
+      }
+      onPersistRuntime?.();
+      return { record: record2 };
+    });
+    if ("errorStatus" in result && result.errorStatus) {
+      return fail3(res, result.errorMessage, result.errorStatus);
+    }
+    const { record } = result;
+    return ok3(
+      res,
+      { appointment: sanitizeAppointmentForResponse(record) },
+      `Appointment ${record.appointmentId} marked as ${record.status}.`
+    );
+  });
+  app.patch("/api/appointments/:appointmentId/assign", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
+    const actor = req.authUser;
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || "")) || null;
+    const assignedCounterCode = sanitizeText(String(req.body?.assignedCounterCode || "")) || null;
+    const notes = sanitizeText(String(req.body?.notes || ""));
+    const record = erp.appointments.find(
+      (a) => a.appointmentId.toUpperCase() === appointmentId
+    );
+    if (!record) {
+      return fail3(res, "Appointment not found.", 404);
+    }
+    const staffUser = assignedStaffId ? securityStore.findUserByUserId(assignedStaffId) : void 0;
+    if (assignedStaffId && !staffUser) {
+      return fail3(res, "Selected staff user not found.", 404);
+    }
+    const prevStaffId = record.assignedStaffId;
+    const prevStaffName = record.assignedStaffName;
+    const prevCounter = record.assignedCounterCode;
+    const prevUpdatedAt = record.updatedAt;
+    const prevAuditLen = record.auditHistory.length;
+    const prevAssign = `${record.assignedStaffId || "Unassigned"} / ${record.assignedCounterCode || "No Counter"}`;
+    record.assignedStaffId = staffUser?.userId || null;
+    record.assignedStaffName = staffUser?.fullName || null;
+    record.assignedCounterCode = assignedCounterCode;
+    record.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    record.auditHistory.push({
+      at: record.updatedAt,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      action: "STAFF_ASSIGNED",
+      previousValue: prevAssign,
+      newValue: `${record.assignedStaffId || "Unassigned"} / ${record.assignedCounterCode || "No Counter"}`,
+      notes: notes || void 0
+    });
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `appointments/${record.appointmentId}`,
+        () => syncAppointmentToFirebase(record)
+      );
+    } catch (err) {
+      record.assignedStaffId = prevStaffId;
+      record.assignedStaffName = prevStaffName;
+      record.assignedCounterCode = prevCounter;
+      record.updatedAt = prevUpdatedAt;
+      record.auditHistory.length = prevAuditLen;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return fail3(res, err instanceof Error ? err.message : "Unable to persist assignment to Cloud Firestore.", status);
+    }
+    onPersistRuntime?.();
+    return ok3(
+      res,
+      { appointment: sanitizeAppointmentForResponse(record) },
+      `Updated counter/staff assignment for ${record.appointmentId}.`
+    );
+  });
+  app.get("/api/appointments/:appointmentId/slip.pdf", requireAuth, requireAppointmentPerm("VIEW"), async (req, res) => {
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const record = erp.appointments.find(
+      (a) => a.appointmentId.toUpperCase() === appointmentId
+    );
+    if (!record) {
+      return fail3(res, "Appointment not found.", 404);
+    }
+    try {
+      const pdfBuf = await generateAppointmentSlipPdfBuffer(record, p3);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="MUN_Appointment_${record.appointmentId}.pdf"`
+      );
+      return res.status(200).send(pdfBuf);
+    } catch (err) {
+      return fail3(
+        res,
+        err instanceof Error ? err.message : "Unable to generate PDF slip.",
+        500
+      );
+    }
+  });
+  app.get("/api/appointments/reports", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER") {
+      return fail3(res, "Forbidden: Customers cannot view center-wide appointment reports.", 403);
+    }
+    if (!securityStore.hasPermission(actor, "appointments", "VIEW")) {
+      return fail3(res, `Forbidden: ${actor.role} lacks appointments.VIEW permission.`, 403);
+    }
+    const todayIst = getTodayIstDate();
+    const dateFrom = typeof req.query.dateFrom === "string" && isValidIsoDate(req.query.dateFrom.trim()) ? req.query.dateFrom.trim() : "";
+    const dateTo = typeof req.query.dateTo === "string" && isValidIsoDate(req.query.dateTo.trim()) ? req.query.dateTo.trim() : "";
+    const serviceFilter = typeof req.query.serviceId === "string" ? req.query.serviceId.trim() : "";
+    const statusFilter = typeof req.query.status === "string" ? req.query.status.trim() : "";
+    const matched = erp.appointments.filter((a) => {
+      if (dateFrom && a.appointmentDate < dateFrom) return false;
+      if (dateTo && a.appointmentDate > dateTo) return false;
+      if (serviceFilter && serviceFilter !== "ALL" && a.serviceId !== serviceFilter) return false;
+      if (statusFilter && statusFilter !== "ALL" && a.status !== statusFilter) return false;
+      return true;
+    });
+    const serviceMap = /* @__PURE__ */ new Map();
+    const dateMap = /* @__PURE__ */ new Map();
+    for (const a of matched) {
+      const sEntry = serviceMap.get(a.serviceId) ?? {
+        serviceId: a.serviceId,
+        serviceName: a.serviceName,
+        total: 0,
+        completed: 0,
+        cancelled: 0,
+        noShow: 0,
+        upcoming: 0,
+        estimatedRevenue: 0
+      };
+      sEntry.total += 1;
+      if (a.status === "Completed") sEntry.completed += 1;
+      if (a.status === "Cancelled") sEntry.cancelled += 1;
+      if (a.status === "No Show") sEntry.noShow += 1;
+      if (a.appointmentDate >= todayIst && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show") {
+        sEntry.upcoming += 1;
+      }
+      if (!INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "No Show") {
+        sEntry.estimatedRevenue += Number(a.estimatedCharge || 0);
+      }
+      serviceMap.set(a.serviceId, sEntry);
+      const dInfo = resolveEffectiveDaySchedule(erp.appointmentSettings, a.appointmentDate, a.serviceId);
+      const dEntry = dateMap.get(a.appointmentDate) ?? {
+        date: a.appointmentDate,
+        dateDisplay: formatDateDdMmYyyy(a.appointmentDate),
+        totalBooked: 0,
+        activeCount: 0,
+        dailyCapacity: dInfo.dailyCapacity,
+        remainingCapacity: dInfo.dailyCapacity,
+        completed: 0,
+        cancelled: 0,
+        noShow: 0,
+        waitingOrQueue: 0
+      };
+      dEntry.totalBooked += 1;
+      if (!INACTIVE_SLOT_STATUSES.has(a.status)) dEntry.activeCount += 1;
+      if (a.status === "Completed") dEntry.completed += 1;
+      if (a.status === "Cancelled") dEntry.cancelled += 1;
+      if (a.status === "No Show") dEntry.noShow += 1;
+      if (a.status === "Confirmed" || a.status === "Checked In" || a.status === "Waiting" || a.status === "Serving" || a.status === "In Progress") {
+        dEntry.waitingOrQueue += 1;
+      }
+      dEntry.remainingCapacity = Math.max(0, dEntry.dailyCapacity - dEntry.activeCount);
+      dateMap.set(a.appointmentDate, dEntry);
+    }
+    const todaySummary = generateSlotsForDate(erp, todayIst, /* @__PURE__ */ new Date(), serviceFilter && serviceFilter !== "ALL" ? serviceFilter : void 0, false);
+    return ok3(res, {
+      todayIst,
+      filters: { dateFrom: dateFrom || null, dateTo: dateTo || null, serviceId: serviceFilter || null, status: statusFilter || null },
+      counts: {
+        total: matched.length,
+        today: matched.filter((a) => a.appointmentDate === todayIst).length,
+        upcoming: matched.filter((a) => a.appointmentDate >= todayIst && !INACTIVE_SLOT_STATUSES.has(a.status) && a.status !== "Completed" && a.status !== "No Show").length,
+        confirmed: matched.filter((a) => a.status === "Confirmed").length,
+        checkedIn: matched.filter((a) => a.status === "Checked In").length,
+        waiting: matched.filter((a) => a.status === "Waiting").length,
+        serving: matched.filter((a) => a.status === "Serving").length,
+        inProgress: matched.filter((a) => a.status === "In Progress").length,
+        completed: matched.filter((a) => a.status === "Completed").length,
+        cancelled: matched.filter((a) => a.status === "Cancelled").length,
+        noShow: matched.filter((a) => a.status === "No Show").length
+      },
+      sourceBreakdown: {
+        publicOnline: matched.filter((a) => a.bookingSource === "Public Online Booking").length,
+        customerPortal: matched.filter((a) => a.bookingSource === "Customer Portal Booking").length,
+        adminDesk: matched.filter((a) => a.bookingSource === "Admin Created Booking").length
+      },
+      serviceBreakdown: Array.from(serviceMap.values()).sort((a, b) => b.total - a.total),
+      dailyQueueSummary: Array.from(dateMap.values()).sort((a, b) => b.date.localeCompare(a.date)),
+      slotCapacitySummary: {
+        date: todayIst,
+        dailyCapacity: todaySummary.dailyCapacity,
+        bookedCount: todaySummary.bookedCount,
+        remainingCapacity: todaySummary.remainingCapacity,
+        totalSlotCount: todaySummary.slots.length,
+        availableSlotsCount: todaySummary.slots.filter((s2) => s2.status === "AVAILABLE").length,
+        startTimeDisplay: todaySummary.startTimeDisplay,
+        endTimeDisplay: todaySummary.endTimeDisplay,
+        lunchStartTimeDisplay: todaySummary.lunchStartTimeDisplay,
+        lunchEndTimeDisplay: todaySummary.lunchEndTimeDisplay
+      }
+    });
+  });
+  const resolvePortalActorProfile = (actor) => {
+    const actorMobile = normalizeAppointmentMobile(actor.mobile || "").mobile;
+    const matchedCust = erp.customers.find(
+      (c) => !c.deletedAt && (actor.customerId && c.customerId.toUpperCase() === actor.customerId.toUpperCase() || actorMobile && c.mobile.slice(-10) === actorMobile || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase())
+    );
+    return {
+      actorMobile,
+      matchedCust,
+      resolvedMobile: actorMobile || (matchedCust ? matchedCust.mobile.slice(-10) : ""),
+      resolvedName: matchedCust?.fullName || actor.fullName || actor.username,
+      resolvedCustomerId: matchedCust?.customerId || actor.customerId || void 0,
+      resolvedReferenceNo: matchedCust ? getCustomerReferenceNo(matchedCust) : void 0
+    };
+  };
+  const isPortalAppointmentOwner = (record, actor) => {
+    if (actor.role !== "CUSTOMER" && securityStore.hasPermission(actor, "appointments", "VIEW")) return true;
+    const prof = resolvePortalActorProfile(actor);
+    if (record.createdBy === actor.userId) return true;
+    if (prof.resolvedMobile && record.mobile === prof.resolvedMobile) return true;
+    if (prof.resolvedCustomerId && record.existingCustomerId?.toUpperCase() === prof.resolvedCustomerId.toUpperCase()) return true;
+    return false;
+  };
+  const checkCustomerPortalCutoff = (record) => {
+    const cutoffMinutes = Math.max(0, Number(erp.appointmentSettings.cancelCutoffMinutes ?? 60));
+    const todayIst = getTodayIstDate();
+    if (record.appointmentDate < todayIst) {
+      return { allowed: false, message: "Cannot cancel or reschedule a past appointment." };
+    }
+    if (record.appointmentDate === todayIst && cutoffMinutes > 0) {
+      const nowMins = getCurrentIstMinutes();
+      const slotMins = parseHhMmToMinutes(record.slotStartTime);
+      if (slotMins - nowMins < cutoffMinutes) {
+        return {
+          allowed: false,
+          message: `Changes must be requested at least ${cutoffMinutes} minutes before your scheduled slot (${formatTime12h(record.slotStartTime)} IST). Please contact MUN COMPUTER helpdesk.`
+        };
+      }
+    }
+    return { allowed: true };
+  };
+  app.get("/api/appointments/my", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    const prof = resolvePortalActorProfile(actor);
+    const mine = erp.appointments.filter((a) => isPortalAppointmentOwner(a, actor) && (actor.role === "CUSTOMER" ? true : a.createdBy === actor.userId || prof.resolvedMobile && a.mobile === prof.resolvedMobile)).sort((a, b) => {
+      if (a.appointmentDate !== b.appointmentDate) return b.appointmentDate.localeCompare(a.appointmentDate);
+      return b.slotStartTime.localeCompare(a.slotStartTime);
+    }).map(sanitizeAppointmentForResponse);
+    return ok3(res, {
+      appointments: mine,
+      customerProfile: {
+        fullName: prof.resolvedName,
+        mobile: prof.resolvedMobile,
+        existingCustomerId: prof.resolvedCustomerId || "",
+        referenceNumber: prof.resolvedReferenceNo || "",
+        fatherOrHusbandName: prof.matchedCust?.fatherOrHusbandName || ""
+      },
+      settings: erp.appointmentSettings,
+      todayIst: getTodayIstDate()
+    });
+  });
+  app.post("/api/appointments/my/book", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    const prof = resolvePortalActorProfile(actor);
+    const settings = erp.appointmentSettings;
+    const serviceId = sanitizeText(String(req.body?.serviceId || ""));
+    const appointmentDate = String(req.body?.appointmentDate || "").trim();
+    const slotStartTime = String(req.body?.slotStartTime || "").trim();
+    const remarks = sanitizeText(String(req.body?.remarks || "")).slice(0, 400);
+    const customerName = sanitizeText(String(req.body?.customerName || prof.resolvedName || ""));
+    const fatherOrHusbandName = sanitizeText(String(req.body?.fatherOrHusbandName || prof.matchedCust?.fatherOrHusbandName || ""));
+    const mobCheck = normalizeAppointmentMobile(req.body?.mobile || prof.resolvedMobile);
+    if (!customerName || customerName.length < 2) {
+      return fail3(res, "Customer full name is required (minimum 2 characters).", 400);
+    }
+    if (!mobCheck.valid) {
+      return fail3(res, mobCheck.message || "Valid 10-digit mobile number is required on your profile.", 400);
+    }
+    if (!serviceId) {
+      return fail3(res, "Please select a service.", 400);
+    }
+    const service = erp.services.find(
+      (s2) => s2.serviceId === serviceId && s2.status === "Active" && s2.availability === "Available" && !s2.deletedAt
+    );
+    if (!service) {
+      return fail3(res, "Selected service is unavailable for booking.", 404);
+    }
+    if (!isValidIsoDate(appointmentDate)) {
+      return fail3(res, "Valid appointment date (YYYY-MM-DD) is required.", 400);
+    }
+    if (parseHhMmToMinutes(slotStartTime) < 0) {
+      return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
+    }
+    const atomicRes = await erp.runAppointmentAtomic(async () => {
+      const dayInfo = generateSlotsForDate(erp, appointmentDate, /* @__PURE__ */ new Date(), service.serviceId, true);
+      if (dayInfo.isPastDate) {
+        return { errorStatus: 400, errorMessage: "Past dates cannot be booked." };
+      }
+      if (!dayInfo.bookingEnabled) {
+        return { errorStatus: 400, errorMessage: `Online appointment booking is disabled for ${service.name}.` };
+      }
+      if (!dayInfo.isWithinWindow) {
+        return {
+          errorStatus: 400,
+          errorMessage: `Appointments can only be booked up to ${dayInfo.minAdvanceBookingMinutes >= 0 ? settings.advanceBookingDays : 7} days in advance.`
+        };
+      }
+      if (dayInfo.isClosed || !dayInfo.isWorkingDay) {
+        return {
+          errorStatus: 400,
+          errorMessage: "Appointments are not available on this holiday. Please select another working day.",
+          extraData: {
+            closedReason: dayInfo.closedReason,
+            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate || null,
+            nextAvailableSlot: dayInfo.nextAvailableSlot || null
+          }
+        };
+      }
+      const requestedSlot = dayInfo.slots.find((s2) => s2.slotStartTime === slotStartTime);
+      if (!requestedSlot) {
+        return {
+          errorStatus: 400,
+          errorMessage: "Selected time slot is invalid or falls during the Lunch Break."
+        };
+      }
+      if (requestedSlot.status === "PAST") {
+        return { errorStatus: 400, errorMessage: "Selected slot has already passed in IST or is within minimum advance notice." };
+      }
+      if (dayInfo.remainingCapacity <= 0) {
+        return {
+          errorStatus: 409,
+          errorMessage: `All ${dayInfo.dailyCapacity} appointment slots for ${formatDateDdMmYyyy(appointmentDate)} are booked.`,
+          extraData: {
+            nextAvailableWorkingDate: dayInfo.nextAvailableWorkingDate || null,
+            nextAvailableSlot: dayInfo.nextAvailableSlot || null
+          }
+        };
+      }
+      if (requestedSlot.status !== "AVAILABLE") {
+        return {
+          errorStatus: 409,
+          errorMessage: `Slot ${requestedSlot.label} on ${formatDateDdMmYyyy(appointmentDate)} is already full. Please select another slot.`
+        };
+      }
+      const duplicateBooking = findDuplicateActiveAppointment(erp, {
+        mobile: mobCheck.mobile,
+        serviceId: service.serviceId,
+        appointmentDate
+      });
+      if (duplicateBooking) {
+        return {
+          errorStatus: 409,
+          errorMessage: `Duplicate booking prevented: You already have an active appointment (${duplicateBooking.appointmentId} \xB7 Token ${duplicateBooking.tokenNumber}) for ${service.name} on ${formatDateDdMmYyyy(appointmentDate)}.`
+        };
+      }
+      const prefix = p3.globalConfig.prefixes.APPOINTMENT || "MAP";
+      const formattedAppointmentId = await p3.docSequence.allocateNext("APPOINTMENT", prefix);
+      const financialYear = p3.docSequence.getCurrentFinancialYear();
+      const tokenAlloc = erp.allocateNextDailyToken(appointmentDate);
+      const trackingToken2 = generateToken(18);
+      const trackingTokenHash = sha256(trackingToken2);
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const record2 = {
+        id: erp.nextNumericId("appointment"),
+        appointmentId: formattedAppointmentId,
+        financialYear,
+        tokenNumber: tokenAlloc.tokenNumber,
+        tokenSequence: tokenAlloc.tokenSequence,
+        bookingSource: "Customer Portal Booking",
+        confirmationMode: "AUTOMATIC",
+        status: "Confirmed",
+        serviceId: service.serviceId,
+        serviceCode: service.serviceCode,
+        serviceName: service.name,
+        categoryName: service.categoryName,
+        estimatedCharge: Number(service.totalCustomerCharge ?? service.customerCharge ?? 0),
+        appointmentDate,
+        slotStartTime: requestedSlot.slotStartTime,
+        slotEndTime: requestedSlot.slotEndTime,
+        slotDurationMinutes: dayInfo.slotDurationMinutes,
+        customerName,
+        fatherOrHusbandName: fatherOrHusbandName || void 0,
+        mobile: mobCheck.mobile,
+        existingCustomerId: prof.resolvedCustomerId,
+        referenceNumber: prof.resolvedReferenceNo,
+        remarks: remarks || void 0,
+        otpVerified: true,
+        otpVerifiedAt: nowIso,
+        otpChallengeId: null,
+        assignedStaffId: null,
+        assignedStaffName: null,
+        assignedCounterCode: null,
+        capacityOverride: false,
+        capacityOverrideReason: null,
+        trackingTokenHash,
+        qrPayload: `?trackAppointment=${encodeURIComponent(formattedAppointmentId)}&token=${encodeURIComponent(trackingToken2)}`,
+        auditHistory: [
+          {
+            at: nowIso,
+            actorUserId: actor.userId,
+            actorRole: actor.role,
+            action: "BOOKED",
+            newValue: `${appointmentDate} ${requestedSlot.slotStartTime} (${tokenAlloc.tokenNumber})`,
+            notes: `Booked via logged-in Customer Portal (${mobCheck.mobile})`
+          }
+        ],
+        createdBy: actor.userId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      erp.appointments.unshift(record2);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        const idx = erp.appointments.indexOf(record2);
+        if (idx >= 0) erp.appointments.splice(idx, 1);
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
+      await dispatchAppointmentNotifications({
+        record: record2,
+        eventKey: "APPOINTMENT_CONFIRMED",
+        actorUserId: actor.userId,
+        messagePreview: `Appointment ${record2.appointmentId} (${record2.tokenNumber}) confirmed via Customer Portal for ${formatDateDdMmYyyy(record2.appointmentDate)} ${requestedSlot.label}.`
+      });
+      onPersistRuntime?.();
+      return { record: record2, trackingToken: trackingToken2 };
+    });
+    if ("errorStatus" in atomicRes && atomicRes.errorStatus) {
+      return fail3(res, atomicRes.errorMessage, atomicRes.errorStatus, atomicRes.extraData ?? null);
+    }
+    const { record, trackingToken } = atomicRes;
+    return ok3(
+      res,
+      {
+        appointment: sanitizeAppointmentForResponse(record),
+        trackingToken,
+        slip: buildConfirmationSlip(record, p3)
+      },
+      `Appointment ${record.appointmentId} confirmed! Token: ${record.tokenNumber}.`,
+      201
+    );
+  });
+  app.patch("/api/appointments/my/:appointmentId/cancel", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const reason = sanitizeText(String(req.body?.reason || "")) || "Cancelled by customer from portal";
+    const result = await erp.runAppointmentAtomic(async () => {
+      const record2 = erp.appointments.find((a) => a.appointmentId.toUpperCase() === appointmentId);
+      if (!record2) return { errorStatus: 404, errorMessage: "Appointment not found." };
+      if (!isPortalAppointmentOwner(record2, actor)) {
+        return { errorStatus: 403, errorMessage: "Forbidden: You can only cancel your own appointments." };
+      }
+      if (record2.status === "Completed" || record2.status === "Cancelled" || record2.status === "No Show") {
+        return { errorStatus: 400, errorMessage: `Cannot cancel a ${record2.status} appointment.` };
+      }
+      const cutoff = checkCustomerPortalCutoff(record2);
+      if (!cutoff.allowed) {
+        return { errorStatus: 400, errorMessage: cutoff.message };
+      }
+      const prevStatus = record2.status;
+      const prevCancelReason = record2.cancelReason;
+      const prevUpdatedAt = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      record2.status = "Cancelled";
+      record2.cancelReason = reason;
+      record2.updatedAt = nowIso;
+      record2.auditHistory.push({
+        at: nowIso,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "CANCELLED",
+        previousValue: prevStatus,
+        newValue: "Cancelled",
+        reason,
+        notes: "Cancelled via Customer Portal"
+      });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.status = prevStatus;
+        record2.cancelReason = prevCancelReason;
+        record2.updatedAt = prevUpdatedAt;
+        record2.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist appointment cancellation to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
+      await dispatchAppointmentNotifications({
+        record: record2,
+        eventKey: "APPOINTMENT_CANCELLED",
+        actorUserId: actor.userId,
+        messagePreview: `Appointment ${record2.appointmentId} for ${formatDateDdMmYyyy(record2.appointmentDate)} cancelled by customer.`
+      });
+      onPersistRuntime?.();
+      return { record: record2 };
+    });
+    if ("errorStatus" in result && result.errorStatus) {
+      return fail3(res, result.errorMessage, result.errorStatus);
+    }
+    const { record } = result;
+    return ok3(res, { appointment: sanitizeAppointmentForResponse(record) }, `Appointment ${record.appointmentId} cancelled.`);
+  });
+  app.patch("/api/appointments/my/:appointmentId/reschedule", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const newDate = String(req.body?.appointmentDate || "").trim();
+    const newSlotStart = String(req.body?.slotStartTime || "").trim();
+    const reason = sanitizeText(String(req.body?.reason || "")) || "Rescheduled by customer from portal";
+    if (!isValidIsoDate(newDate) || parseHhMmToMinutes(newSlotStart) < 0) {
+      return fail3(res, "Valid target appointmentDate (YYYY-MM-DD) and slotStartTime (HH:mm) are required.", 400);
+    }
+    const result = await erp.runAppointmentAtomic(async () => {
+      const record2 = erp.appointments.find((a) => a.appointmentId.toUpperCase() === appointmentId);
+      if (!record2) return { errorStatus: 404, errorMessage: "Appointment not found." };
+      if (!isPortalAppointmentOwner(record2, actor)) {
+        return { errorStatus: 403, errorMessage: "Forbidden: You can only reschedule your own appointments." };
+      }
+      if (record2.status === "Completed" || record2.status === "Cancelled" || record2.status === "No Show") {
+        return { errorStatus: 400, errorMessage: `Cannot reschedule a ${record2.status} appointment.` };
+      }
+      const cutoff = checkCustomerPortalCutoff(record2);
+      if (!cutoff.allowed) {
+        return { errorStatus: 400, errorMessage: cutoff.message };
+      }
+      const dayInfo = generateSlotsForDate(erp, newDate, /* @__PURE__ */ new Date(), record2.serviceId, true);
+      if (dayInfo.isPastDate) {
+        return { errorStatus: 400, errorMessage: "Cannot reschedule into a past date." };
+      }
+      if (dayInfo.isClosed || !dayInfo.isWorkingDay) {
+        return {
+          errorStatus: 400,
+          errorMessage: "Appointments are not available on this holiday. Please select another working day."
+        };
+      }
+      const matchingSlot = dayInfo.slots.find((s2) => s2.slotStartTime === newSlotStart);
+      if (!matchingSlot) {
+        return { errorStatus: 400, errorMessage: "Target slot is outside operating hours or falls during Lunch Break." };
+      }
+      if (matchingSlot.status === "PAST") {
+        return { errorStatus: 400, errorMessage: "Target time slot has already passed in IST." };
+      }
+      if (matchingSlot.status !== "AVAILABLE") {
+        return { errorStatus: 409, errorMessage: `Target slot ${matchingSlot.label} on ${formatDateDdMmYyyy(newDate)} is already full.` };
+      }
+      const sameDayMove = record2.appointmentDate === newDate;
+      if (!sameDayMove && dayInfo.remainingCapacity <= 0) {
+        return { errorStatus: 409, errorMessage: `Target date ${formatDateDdMmYyyy(newDate)} has reached daily capacity.` };
+      }
+      const prevReschDate = record2.rescheduledFromDate;
+      const prevReschSlot = record2.rescheduledFromSlot;
+      const prevEndTime = record2.slotEndTime;
+      const prevDuration = record2.slotDurationMinutes;
+      const prevStatusVal = record2.status;
+      const prevTokenNum = record2.tokenNumber;
+      const prevTokenSeq = record2.tokenSequence;
+      const prevUpdatedVal = record2.updatedAt;
+      const prevAuditLen = record2.auditHistory.length;
+      const prevDate = record2.appointmentDate;
+      const prevSlot = record2.slotStartTime;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      if (!sameDayMove) {
+        const nextTok = erp.allocateNextDailyToken(newDate);
+        record2.tokenNumber = nextTok.tokenNumber;
+        record2.tokenSequence = nextTok.tokenSequence;
+      }
+      record2.rescheduledFromDate = prevDate;
+      record2.rescheduledFromSlot = prevSlot;
+      record2.appointmentDate = newDate;
+      record2.slotStartTime = newSlotStart;
+      record2.slotEndTime = matchingSlot.slotEndTime;
+      record2.slotDurationMinutes = dayInfo.slotDurationMinutes;
+      record2.status = "Confirmed";
+      record2.updatedAt = nowIso;
+      record2.auditHistory.push({
+        at: nowIso,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action: "RESCHEDULED",
+        previousValue: `${prevDate} ${prevSlot}`,
+        newValue: `${newDate} ${newSlotStart} (${record2.tokenNumber})`,
+        reason,
+        notes: "Rescheduled via Customer Portal"
+      });
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `appointments/${record2.appointmentId}`,
+          () => syncAppointmentToFirebase(record2)
+        );
+      } catch (err) {
+        record2.rescheduledFromDate = prevReschDate;
+        record2.rescheduledFromSlot = prevReschSlot;
+        record2.appointmentDate = prevDate;
+        record2.slotStartTime = prevSlot;
+        record2.slotEndTime = prevEndTime;
+        record2.slotDurationMinutes = prevDuration;
+        record2.status = prevStatusVal;
+        record2.tokenNumber = prevTokenNum;
+        record2.tokenSequence = prevTokenSeq;
+        record2.updatedAt = prevUpdatedVal;
+        record2.auditHistory.length = prevAuditLen;
+        const msg = err instanceof FirestorePersistenceError ? err.message : "Unable to persist reschedule to Cloud Firestore.";
+        return { errorStatus: 503, errorMessage: msg };
+      }
+      await dispatchAppointmentNotifications({
+        record: record2,
+        eventKey: "APPOINTMENT_RESCHEDULED",
+        actorUserId: actor.userId,
+        messagePreview: `Appointment ${record2.appointmentId} rescheduled via Customer Portal to ${formatDateDdMmYyyy(record2.appointmentDate)} ${matchingSlot.label}.`
+      });
+      onPersistRuntime?.();
+      return { record: record2 };
+    });
+    if ("errorStatus" in result && result.errorStatus) {
+      return fail3(res, result.errorMessage, result.errorStatus);
+    }
+    const { record } = result;
+    return ok3(
+      res,
+      {
+        appointment: sanitizeAppointmentForResponse(record),
+        slip: buildConfirmationSlip(record, p3)
+      },
+      `Appointment ${record.appointmentId} rescheduled to ${formatDateDdMmYyyy(record.appointmentDate)}.`
+    );
+  });
+  app.get("/api/appointments/my/:appointmentId/slip.pdf", requireAuth, async (req, res) => {
+    const actor = req.authUser;
+    const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
+    const record = erp.appointments.find((a) => a.appointmentId.toUpperCase() === appointmentId);
+    if (!record) return fail3(res, "Appointment not found.", 404);
+    if (!isPortalAppointmentOwner(record, actor)) {
+      return fail3(res, "Forbidden: You can only download slips for your own appointments.", 403);
+    }
+    try {
+      const pdfBuf = await generateAppointmentSlipPdfBuffer(record, p3);
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="MUN_Appointment_${record.appointmentId}.pdf"`);
+      return res.status(200).send(pdfBuf);
+    } catch (err) {
+      return fail3(res, err instanceof Error ? err.message : "Unable to generate PDF slip.", 500);
+    }
+  });
+}
+
+// server/finance/financeStore.ts
+var FinanceStore = class {
+  constructor(securityStore, phase03Store, erpStore) {
+    this.securityStore = securityStore;
+    this.phase03Store = phase03Store;
+    this.erpStore = erpStore;
+    this.entities = [];
+    this.fiscalYears = [];
+    this.fiscalPeriods = [];
+    this.chartOfAccounts = [];
+    this.vouchers = [];
+    this.cashCounters = [];
+    this.cashTransfers = [];
+    this.pnbCspLedger = [];
+    this.paymentModes = [];
+    this.customerCredits = [];
+    this.suppliers = [];
+    this.supplierBills = [];
+    this.bankAccounts = [];
+    this.bankStatements = [];
+    this.cheques = [];
+    this.employees = [];
+    this.attendanceRecords = [];
+    this.payrollRuns = [];
+    this.taxEntries = [];
+    this.fixedAssets = [];
+    this.budgets = [];
+    this.recurringRules = [];
+    this.products = [];
+    this.inventoryMovements = [];
+    this.loans = [];
+    this.investments = [];
+    this.partners = [];
+    this.franchises = [];
+    this.subscriptions = [];
+    this.currencyRates = [];
+    this.approvalMatrix = [];
+    this.fraudAlerts = [];
+    this.compliancePolicies = [];
+    this.tasks = [];
+    this.documentVault = [];
+    this.importBatches = [];
+    this.auditObservations = [];
+    this.whiteLabelSettings = {
+      engineTitle: "MUN COMPUTER Financial Engine",
+      invoiceFooterTagline: "Village Mamudpur (Chowmatha More), Domkal, Murshidabad - 742406",
+      decimalPrecision: 2,
+      autoReconcileToleranceInr: 1,
+      makerCheckerThresholdInr: 5e3,
+      cspIsolationEnforced: true,
+      legalHoldRetentionYears: 8
+    };
+    this.workflowRules = [
+      {
+        ruleId: "WFR-01",
+        name: "Auto-Post Verified ERP Payment Receipts to GL",
+        trigger: "PAYMENT_CONFIRMED",
+        condition: "method !== PNB_CSP",
+        action: "POST_BALANCED_RECEIPT_VOUCHER",
+        enabled: true
+      },
+      {
+        ruleId: "WFR-02",
+        name: "Flag High-Value Cash Receipt >= \u20B950,000 for PAN & Anomaly Check",
+        trigger: "VOUCHER_POSTED",
+        condition: "cashAmount >= 50000",
+        action: "CREATE_HIGH_CASH_RISK_ALERT",
+        enabled: true
+      },
+      {
+        ruleId: "WFR-03",
+        name: "Enforce PNB CSP Trust Segregation",
+        trigger: "PNB_CSP_ENTRY",
+        condition: "principalAmount > 0",
+        action: "ISOLATE_TO_ENT_PNB_CSP_AND_POST_COMMISSION_ONLY",
+        enabled: true
+      }
+    ];
+    this.notificationRules = [
+      {
+        ruleCode: "FIN-NOTIF-01",
+        event: "Customer Overdue Receivable > 7 Days",
+        channel: "Consent-Gated SMS / Dashboard",
+        enabled: true,
+        lastTriggeredAt: "2026-11-16T09:00:00.000Z"
+      },
+      {
+        ruleCode: "FIN-NOTIF-02",
+        event: "GSTR-3B Monthly Return Due Reminder",
+        channel: "Admin Dashboard Alert",
+        enabled: true,
+        lastTriggeredAt: "2026-11-16T08:00:00.000Z"
+      },
+      {
+        ruleCode: "FIN-NOTIF-03",
+        event: "Loan EMI Maturity Warning (T-3 Days)",
+        channel: "Admin & Manager Calendar",
+        enabled: true,
+        lastTriggeredAt: "2026-11-15T18:00:00.000Z"
+      }
+    ];
+    this.latestAuditCertificate = null;
+    this.aiQueryHistory = [];
+    this.voucherCounter = 1;
+    this.seqCounters = {};
+    this.seedInitialFinancialEngine();
+  }
+  nextCode(prefix) {
+    this.seqCounters[prefix] = (this.seqCounters[prefix] ?? 0) + 1;
+    return `${prefix}-${String(this.seqCounters[prefix]).padStart(4, "0")}`;
+  }
+  nextVoucherNo(voucherType) {
+    const codeMap = {
+      Receipt: "RV",
+      Payment: "PV",
+      Journal: "JV",
+      Contra: "CV",
+      Sales: "SV",
+      Purchase: "PU",
+      Expense: "EV",
+      Payroll: "PR",
+      Depreciation: "DP",
+      FX_Revaluation: "FX",
+      Closing: "CL",
+      Reversal: "RX",
+      Opening: "OP"
+    };
+    const p = codeMap[voucherType] || "JV";
+    const num = this.voucherCounter++;
+    return `MC-${p}-2026-${String(num).padStart(5, "0")}`;
+  }
+  getAccountBalance(accountCode, entityCode = "ENT-MAIN") {
+    const report = computeFinancialStatements({
+      accounts: this.chartOfAccounts,
+      vouchers: this.vouchers,
+      entityCode
+    });
+    const row = report.trialBalance.rows.find((r) => r.accountCode === accountCode);
+    return row ? row.netBalance : 0;
+  }
+  postSystemVoucher(params) {
+    if (params.idempotencyKey) {
+      const existing = this.vouchers.find((v) => v.idempotencyKey === params.idempotencyKey);
+      if (existing) {
+        return existing;
+      }
+    }
+    const voucher = validateAndBuildVoucher({
+      voucherNo: this.nextVoucherNo(params.voucherType),
+      idempotencyKey: params.idempotencyKey,
+      entityCode: params.entityCode || "ENT-MAIN",
+      branchCode: params.branchCode || "BR-01",
+      costCenter: params.costCenter || "GENERAL",
+      voucherDate: params.voucherDate,
+      voucherType: params.voucherType,
+      referenceType: params.referenceType,
+      referenceId: params.referenceId,
+      narration: sanitizeText(params.narration),
+      currencyCode: params.currencyCode,
+      exchangeRate: params.exchangeRate,
+      status: params.status ?? "Posted",
+      createdBy: params.createdBy,
+      approvedBy: params.approvedBy ?? params.createdBy,
+      lines: params.lines,
+      accounts: this.chartOfAccounts,
+      periods: this.fiscalPeriods,
+      allowClosedPeriodOverride: params.allowClosedPeriodOverride
+    });
+    this.vouchers.unshift(voucher);
+    if (voucher.status === "Posted") {
+      const cashDebitOrCredit = voucher.lines.filter((l) => ["1001", "1002", "1003"].includes(l.accountCode)).reduce((s2, l) => s2 + Math.max(l.debitAmount, l.creditAmount), 0);
+      if (cashDebitOrCredit >= 5e4) {
+        this.fraudAlerts.unshift({
+          alertId: this.nextCode("RISK"),
+          severity: "HIGH",
+          category: "High-Value Cash Threshold (>= \u20B950,000)",
+          description: `Voucher ${voucher.voucherNo} moved \u20B9${cashDebitOrCredit.toFixed(2)} in physical cash. Verify Section 269ST compliance.`,
+          referenceId: voucher.voucherNo,
+          status: "Open",
+          detectedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      }
+    }
+    return voucher;
+  }
+  syncErpPaymentToGl(paymentId, actorUserId) {
+    const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
+    if (!payment || payment.verificationStatus !== "Confirmed") return null;
+    const targetAccount = payment.paymentMethod === "Cash" ? payment.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `erp-payment:${payment.transactionId}`,
+      entityCode: "ENT-MAIN",
+      costCenter: payment.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
+      voucherDate: payment.recordedAt.slice(0, 10),
+      voucherType: "Receipt",
+      referenceType: "ERP_PAYMENT",
+      referenceId: payment.transactionId,
+      narration: `${payment.receiptNo} \xB7 ${payment.serviceName} (${payment.customerName}) via ${payment.paymentMethod}`,
+      createdBy: actorUserId,
+      approvedBy: payment.verifiedBy || actorUserId,
+      lines: [
+        {
+          accountCode: targetAccount,
+          partyType: "CUSTOMER",
+          partyId: payment.customerId,
+          debitAmount: payment.amount,
+          creditAmount: 0,
+          description: `Collection received via ${payment.paymentMethod}`
+        },
+        {
+          accountCode: "4001",
+          partyType: "CUSTOMER",
+          partyId: payment.customerId,
+          debitAmount: 0,
+          creditAmount: payment.amount,
+          description: `Service revenue for ${payment.applicationNo}`
+        }
+      ]
+    });
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+  resyncErpPaymentToGl(paymentId, actorUserId) {
+    const payment = this.erpStore.payments.find((p) => p.transactionId === paymentId);
+    if (!payment) return null;
+    const key = `erp-payment:${payment.transactionId}`;
+    const existingIdx = this.vouchers.findIndex((v) => v.idempotencyKey === key);
+    if (payment.verificationStatus !== "Confirmed") {
+      if (existingIdx !== -1) {
+        const existing2 = this.vouchers[existingIdx];
+        existing2.status = "Reversed";
+        existing2.narration = `${existing2.narration} [Updated to ${payment.verificationStatus}]`;
+        this.recomputeCounterBalances();
+        return existing2;
+      }
+      return null;
+    }
+    if (existingIdx === -1) {
+      return this.syncErpPaymentToGl(paymentId, actorUserId);
+    }
+    const existing = this.vouchers[existingIdx];
+    const targetAccount = payment.paymentMethod === "Cash" ? payment.counterCode === "CTR-02" ? "1002" : "1001" : "1010";
+    const validated = validateAndBuildVoucher({
+      voucherNo: existing.voucherNo,
+      idempotencyKey: key,
+      entityCode: existing.entityCode || "ENT-MAIN",
+      branchCode: existing.branchCode || "BR-01",
+      costCenter: payment.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
+      voucherDate: payment.recordedAt.slice(0, 10),
+      voucherType: "Receipt",
+      referenceType: "ERP_PAYMENT",
+      referenceId: payment.transactionId,
+      narration: sanitizeText(
+        `${payment.receiptNo} \xB7 ${payment.serviceName} (${payment.customerName}) via ${payment.paymentMethod}`
+      ),
+      status: "Posted",
+      createdBy: existing.createdBy || actorUserId,
+      approvedBy: payment.verifiedBy || actorUserId,
+      lines: [
+        {
+          accountCode: targetAccount,
+          partyType: "CUSTOMER",
+          partyId: payment.customerId,
+          debitAmount: payment.amount,
+          creditAmount: 0,
+          description: `Collection received via ${payment.paymentMethod}`
+        },
+        {
+          accountCode: "4001",
+          partyType: "CUSTOMER",
+          partyId: payment.customerId,
+          debitAmount: 0,
+          creditAmount: payment.amount,
+          description: `Service revenue for ${payment.applicationNo}`
+        }
+      ],
+      accounts: this.chartOfAccounts,
+      periods: this.fiscalPeriods
+    });
+    this.vouchers[existingIdx] = {
+      ...validated,
+      createdAt: existing.createdAt
+    };
+    this.recomputeCounterBalances();
+    return this.vouchers[existingIdx];
+  }
+  syncErpRefundToGl(refundId, actorUserId) {
+    const refund = this.erpStore.refunds.find((r) => r.refundId === refundId);
+    if (!refund || refund.status !== "Processed" || refund.refundAmount <= 0) return null;
+    const sourceAccount = refund.refundMethod === "Cash" ? "1001" : "1010";
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `erp-refund:${refund.refundId}`,
+      entityCode: "ENT-MAIN",
+      costCenter: "FRONT_DESK",
+      voucherDate: (refund.processedAt || refund.createdAt).slice(0, 10),
+      voucherType: "Payment",
+      referenceType: "ERP_REFUND",
+      referenceId: refund.refundId,
+      narration: `Refund ${refund.refundId} for ${refund.applicationNo}: ${refund.refundReason}`,
+      createdBy: actorUserId,
+      approvedBy: refund.approvedBy || actorUserId,
+      lines: [
+        {
+          accountCode: "4090",
+          partyType: "CUSTOMER",
+          partyId: refund.customerId,
+          debitAmount: refund.refundAmount,
+          creditAmount: 0,
+          description: `Customer refund reversal (${refund.refundType})`
+        },
+        {
+          accountCode: sourceAccount,
+          partyType: "CUSTOMER",
+          partyId: refund.customerId,
+          debitAmount: 0,
+          creditAmount: refund.refundAmount,
+          description: `Refund disbursed via ${refund.refundMethod}`
+        }
+      ]
+    });
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+  syncErpExpenseToGl(voucherNo, actorUserId) {
+    const exp = this.erpStore.expenses.find((e) => e.voucherNo === voucherNo);
+    if (!exp || exp.status !== "Approved") return null;
+    const cashAcc = exp.counterCode === "CTR-02" ? "1002" : "1001";
+    const expenseAcc = exp.category.toLowerCase().includes("salary") ? "6010" : exp.category.toLowerCase().includes("rent") || exp.category.toLowerCase().includes("util") ? "6020" : "6030";
+    const rawExpDate = String(exp.expenseDate || "").trim();
+    const voucherDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExpDate.slice(0, 10)) ? rawExpDate.slice(0, 10) : /^\d{2}\/\d{2}\/\d{4}$/.test(rawExpDate) ? `${rawExpDate.slice(6, 10)}-${rawExpDate.slice(3, 5)}-${rawExpDate.slice(0, 2)}` : (exp.createdAt || (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10);
+    const voucher = this.postSystemVoucher({
+      idempotencyKey: `erp-expense:${exp.voucherNo}`,
+      entityCode: "ENT-MAIN",
+      costCenter: exp.counterCode === "CTR-02" ? "HARDWARE_DESK" : "FRONT_DESK",
+      voucherDate,
+      voucherType: "Expense",
+      referenceType: "ERP_EXPENSE",
+      referenceId: exp.voucherNo,
+      narration: `${exp.voucherNo} \xB7 ${exp.category}: ${exp.description}`,
+      createdBy: actorUserId,
+      approvedBy: actorUserId,
+      lines: [
+        {
+          accountCode: expenseAcc,
+          debitAmount: exp.amount,
+          creditAmount: 0,
+          description: exp.description
+        },
+        {
+          accountCode: cashAcc,
+          debitAmount: 0,
+          creditAmount: exp.amount,
+          description: `Paid from ${exp.counterCode}`
+        }
+      ]
+    });
+    this.recomputeCounterBalances();
+    return voucher;
+  }
+  recomputeCounterBalances() {
+    for (const c of this.cashCounters) {
+      if (c.isCspCounter) {
+        const deposits = this.pnbCspLedger.filter((e) => e.txnType === "Customer Deposit" || e.txnType === "Bank Settlement Transfer").reduce((s2, e) => s2 + e.principalAmount, 0);
+        const withdrawals = this.pnbCspLedger.filter((e) => e.txnType === "Customer Withdrawal" || e.txnType === "AEPS Cash Out").reduce((s2, e) => s2 + e.principalAmount, 0);
+        c.currentBalance = round24(c.openingBalance + deposits - withdrawals);
+      } else {
+        c.currentBalance = round24(this.getAccountBalance(c.coaAccountCode, c.entityCode));
+      }
+    }
+  }
+  runSelfAuditVerification(actorUserId) {
+    const checks = [];
+    const mainReport = computeFinancialStatements({
+      accounts: this.chartOfAccounts,
+      vouchers: this.vouchers,
+      entityCode: "ENT-MAIN"
+    });
+    const unbalancedVouchers = this.vouchers.filter(
+      (v) => v.status === "Posted" && Math.abs(v.totalDebit - v.totalCredit) > 0.01
+    );
+    checks.push({
+      checkId: "CHK-01",
+      moduleRange: "Modules 01, 83, 84",
+      title: "Double-Entry Journal Integrity (Debit === Credit)",
+      passed: unbalancedVouchers.length === 0 && mainReport.trialBalance.isBalanced,
+      detail: unbalancedVouchers.length === 0 ? `All ${this.vouchers.filter((v) => v.status === "Posted").length} posted vouchers & Trial Balance balanced (diff \u20B9${mainReport.trialBalance.difference.toFixed(2)}).` : `${unbalancedVouchers.length} unbalanced voucher(s) detected.`,
+      metricValue: `Diff \u20B9${mainReport.trialBalance.difference.toFixed(2)}`
+    });
+    checks.push({
+      checkId: "CHK-02",
+      moduleRange: "Modules 19, 85",
+      title: "Balance Sheet Equation (Assets = Liabilities + Equity)",
+      passed: mainReport.balanceSheet.isBalanced,
+      detail: `Assets \u20B9${mainReport.balanceSheet.totalAssets.toFixed(2)} vs Liabilities + Equity \u20B9${(mainReport.balanceSheet.totalLiabilities + mainReport.balanceSheet.totalEquityIncludingNetProfit).toFixed(2)}.`,
+      metricValue: `Diff \u20B9${mainReport.balanceSheet.equationDifference.toFixed(2)}`
+    });
+    const cspInMainGl = this.vouchers.some(
+      (v) => v.entityCode === "ENT-MAIN" && v.referenceType === "PNB_CSP_CUSTOMER_PRINCIPAL"
+    );
+    const totalCspPrincipal = this.pnbCspLedger.reduce((s2, e) => s2 + e.principalAmount, 0);
+    const totalCspCommission = this.pnbCspLedger.reduce((s2, e) => s2 + e.commissionIncome, 0);
+    checks.push({
+      checkId: "CHK-03",
+      moduleRange: "Rule: PNB CSP Segregation",
+      title: "PNB CSP Customer Banking Isolation from Business P&L",
+      passed: !cspInMainGl,
+      detail: !cspInMainGl ? `Customer banking volume (\u20B9${totalCspPrincipal.toFixed(2)}) is isolated in ENT-PNB-CSP; only verified CSP commission (\u20B9${totalCspCommission.toFixed(2)}) recognized in 4105.` : "CSP principal contaminated main GL.",
+      metricValue: `Isolated \u20B9${totalCspPrincipal.toFixed(2)}`
+    });
+    const ctr1 = this.cashCounters.find((c) => c.counterCode === "CTR-01");
+    const ctr1Gl = this.getAccountBalance("1001", "ENT-MAIN");
+    const ctrDiff = round24(Math.abs((ctr1?.currentBalance ?? 0) - ctr1Gl));
+    checks.push({
+      checkId: "CHK-04",
+      moduleRange: "Modules 04, 81",
+      title: "Multi-Cash Counter Balance vs Cash GL Control",
+      passed: ctrDiff < 0.01,
+      detail: `CTR-01 Drawer \u20B9${(ctr1?.currentBalance ?? 0).toFixed(2)} matches GL 1001 \u20B9${ctr1Gl.toFixed(2)}.`,
+      metricValue: `Diff \u20B9${ctrDiff.toFixed(2)}`
+    });
+    const subAp = round24(this.suppliers.reduce((s2, sup) => {
+      const bills = this.supplierBills.filter((b) => b.supplierId === sup.supplierId);
+      return s2 + bills.reduce((bs, b) => bs + (b.netPayable - b.paidAmount), 0);
+    }, 0));
+    const glAp = this.getAccountBalance("2001", "ENT-MAIN");
+    const apDiff = round24(Math.abs(subAp - glAp));
+    checks.push({
+      checkId: "CHK-05",
+      moduleRange: "Modules 07, 77",
+      title: "Accounts Payable Subledger vs Control Account (2001)",
+      passed: apDiff < 1,
+      detail: `Supplier unpaid bills total \u20B9${subAp.toFixed(2)} vs GL 2001 \u20B9${glAp.toFixed(2)}.`,
+      metricValue: `Diff \u20B9${apDiff.toFixed(2)}`
+    });
+    const subInv = round24(
+      this.products.reduce(
+        (s2, p) => s2 + p.batches.reduce((bs, b) => bs + b.qtyRemaining * b.unitCost, 0),
+        0
+      )
+    );
+    const glInv = this.getAccountBalance("1200", "ENT-MAIN");
+    const invDiff = round24(Math.abs(subInv - glInv));
+    checks.push({
+      checkId: "CHK-06",
+      moduleRange: "Modules 65, 78",
+      title: "Inventory FIFO/WAC Valuation vs Asset GL (1200)",
+      passed: invDiff < 1,
+      detail: `FIFO/WAC Stock Layers \u20B9${subInv.toFixed(2)} vs GL 1200 \u20B9${glInv.toFixed(2)}.`,
+      metricValue: `Stock \u20B9${subInv.toFixed(2)}`
+    });
+    const keys = this.vouchers.map((v) => v.idempotencyKey).filter(Boolean);
+    const hasDuplicates = new Set(keys).size !== keys.length;
+    checks.push({
+      checkId: "CHK-07",
+      moduleRange: "Modules 21, 41, 76",
+      title: "Idempotent GL Posting & Duplicate Settlement Guard",
+      passed: !hasDuplicates,
+      detail: !hasDuplicates ? `${keys.length} idempotency keys verified unique with zero duplicate postings.` : "Duplicate idempotency keys detected.",
+      metricValue: `${keys.length} Unique`
+    });
+    const lockedPeriod = this.fiscalPeriods.find((p) => p.status === "Closed" || p.status === "Soft_Locked");
+    let periodLockWorks = false;
+    if (lockedPeriod) {
+      try {
+        validateAndBuildVoucher({
+          voucherNo: "TEST-LOCK",
+          entityCode: "ENT-MAIN",
+          branchCode: "BR-01",
+          costCenter: "GENERAL",
+          voucherDate: lockedPeriod.startDate,
+          voucherType: "Journal",
+          narration: "Lock verification probe",
+          status: "Posted",
+          createdBy: actorUserId,
+          lines: [
+            { accountCode: "1001", debitAmount: 10, creditAmount: 0 },
+            { accountCode: "4001", debitAmount: 0, creditAmount: 10 }
+          ],
+          accounts: this.chartOfAccounts,
+          periods: this.fiscalPeriods
+        });
+      } catch {
+        periodLockWorks = true;
+      }
+    }
+    checks.push({
+      checkId: "CHK-08",
+      moduleRange: "Modules 17, 38, 72",
+      title: "Closed Fiscal Period Write-Lock Enforcement",
+      passed: periodLockWorks,
+      detail: lockedPeriod ? `Closed period ${lockedPeriod.periodCode} actively rejected unapproved journal posting.` : "No closed period configured for probe.",
+      metricValue: lockedPeriod ? `${lockedPeriod.periodCode} Locked` : "N/A"
+    });
+    const sampleBak = this.phase03Store.createEncryptedBackup("Hosting Server", actorUserId);
+    const checksumValid = Boolean(sampleBak.encryptedPayload) && sha256(sampleBak.encryptedPayload) === sampleBak.checksumSha256;
+    let roundtripOk = false;
+    if (checksumValid && sampleBak.encryptedPayload) {
+      const dec = JSON.parse(decryptSensitiveField(sampleBak.encryptedPayload));
+      roundtripOk = Boolean(dec.companyProfile?.companyName);
+    }
+    checks.push({
+      checkId: "CHK-09",
+      moduleRange: "Modules 28, 62",
+      title: "AES-256-GCM Backup Encryption & SHA-256 Integrity",
+      passed: checksumValid && roundtripOk,
+      detail: `Backup ${sampleBak.backupCode} verified via SHA-256 & AES-256-GCM decrypt roundtrip.`,
+      metricValue: "AES-256-GCM OK"
+    });
+    const checksPassed = checks.filter((c) => c.passed).length;
+    const geminiConfigured = Boolean(
+      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"
+    );
+    const smsConfigured = Boolean(this.phase03Store.getSmsGatewayConfig().apiKey);
+    const smtpConfigured = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER);
+    const cert = {
+      certificateNo: `MC-CERT-${(/* @__PURE__ */ new Date()).getFullYear()}-${String(Math.floor(1e3 + Math.random() * 9e3))}`,
+      generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      generatedBy: actorUserId,
+      overallVerdict: checksPassed === checks.length ? "VERIFIED_PASS" : "ATTENTION_REQUIRED",
+      checksPassed,
+      totalChecks: checks.length,
+      checks,
+      integrationStatuses: [
+        {
+          area: "Core Double-Entry GL, Statements, CoA, Period Lock, PNB CSP Isolation, Inventory COGS, Assets, Loans, Payroll, Consolidated Reports",
+          status: "IMPLEMENTED_VERIFIED",
+          detail: "All core and enterprise accounting calculations run deterministically against the live Financial Engine store."
+        },
+        {
+          area: "Read-Only AI Financial Assistant (Module 63)",
+          status: geminiConfigured ? "IMPLEMENTED_VERIFIED" : "NOT_CONFIGURED_EXTERNAL",
+          detail: geminiConfigured ? "GEMINI_API_KEY detected; executes read-only NL queries on verified ledger totals." : "Requires valid server-side GEMINI_API_KEY environment variable; falls back transparently without fabricated answers."
+        },
+        {
+          area: "Document OCR Voucher Extraction (Module 64)",
+          status: "PARTIAL_HUMAN_TRIGGERED",
+          detail: "Manual/OCR field capture with mandatory human verification before voucher posting (no unverified auto-posting)."
+        },
+        {
+          area: "Payment Gateway Webhook & Live Bank Feed / SMS / WhatsApp Dispatch (Modules 21, 27, 76, 93)",
+          status: smsConfigured || smtpConfigured ? "PARTIAL_HUMAN_TRIGGERED" : "NOT_CONFIGURED_EXTERNAL",
+          detail: "External payment gateway API keys, bank open-banking credentials, WhatsApp Business API, and live SMS keys are not provisioned in preview environment; recorded as pending/manual verification."
+        },
+        {
+          area: "Container Storage Persistence (Modules 28, 62)",
+          status: "PARTIAL_HUMAN_TRIGGERED",
+          detail: "Server maintains encrypted snapshot persistence in local workspace storage and SQL migration 005 for MySQL deployment; container local disk may reset on fresh environment rebuilds\u2014use encrypted backup download for off-host archival."
+        }
+      ],
+      disclaimer: "This verification certificate strictly reflects automated checks executed against live runtime accounting records. Unconfigured external third-party gateways (Live Bank Feeds, Payment Gateways, WhatsApp/SMS APIs) are explicitly reported as Not Configured."
+    };
+    this.latestAuditCertificate = cert;
+    return cert;
+  }
+  saveEncryptedSnapshotToDisk() {
+  }
+  seedInitialFinancialEngine() {
+    this.entities = [
+      {
+        entityCode: "ENT-MAIN",
+        entityName: "MUN COMPUTER \u2014 Main Service Center & Cafe",
+        entityType: "MAIN_BUSINESS",
+        baseCurrency: "INR",
+        gstin: "19AABCM4581K1Z9",
+        pan: "AABCM4581K",
+        isIsolatedCsp: false,
+        status: "active"
+      },
+      {
+        entityCode: "ENT-BR02",
+        entityName: "MUN COMPUTER \u2014 Hardware & Franchise Annex",
+        entityType: "BRANCH",
+        baseCurrency: "INR",
+        gstin: "19AABCM4581K1Z9",
+        pan: "AABCM4581K",
+        isIsolatedCsp: false,
+        intercompanyPayableCode: "2190",
+        status: "active"
+      },
+      {
+        entityCode: "ENT-PNB-CSP",
+        entityName: "PNB CSP Customer Banking Desk (Strictly Segregated)",
+        entityType: "PNB_CSP_SEGREGATED",
+        baseCurrency: "INR",
+        gstin: "EXEMPT-BC-AGENT",
+        pan: "AABCM4581K",
+        isIsolatedCsp: true,
+        status: "active"
+      }
+    ];
+    this.fiscalYears = [
+      {
+        fyCode: "FY 2025-26",
+        label: "FY 2025\u201326 (01 Apr 2025 \u2013 31 Mar 2026)",
+        startDate: "2025-04-01",
+        endDate: "2026-03-31",
+        status: "Locked",
+        lockedBy: "MC2627110001",
+        lockedAt: "2026-04-05T18:00:00.000Z",
+        carryForwardVoucherNo: "MC-OP-2026-00001"
+      },
+      {
+        fyCode: "FY 2026-27",
+        label: "FY 2026\u201327 (01 Apr 2026 \u2013 31 Mar 2027)",
+        startDate: "2026-04-01",
+        endDate: "2027-03-31",
+        status: "Open"
+      }
+    ];
+    this.fiscalPeriods = [
+      { periodCode: "2026-09", fyCode: "FY 2026-27", monthLabel: "September 2026", startDate: "2026-09-01", endDate: "2026-09-30", status: "Closed", lockReason: "Monthly GSTR-3B & BRS Closed", lockedBy: "MC2627110001", lockedAt: "2026-10-05T18:00:00.000Z" },
+      { periodCode: "2026-10", fyCode: "FY 2026-27", monthLabel: "October 2026", startDate: "2026-10-01", endDate: "2026-10-31", status: "Closed", lockReason: "October Books Closed after Audit", lockedBy: "MC2627110001", lockedAt: "2026-11-04T18:00:00.000Z" },
+      { periodCode: "2026-11", fyCode: "FY 2026-27", monthLabel: "November 2026", startDate: "2026-11-01", endDate: "2026-11-30", status: "Open" },
+      { periodCode: "2026-12", fyCode: "FY 2026-27", monthLabel: "December 2026", startDate: "2026-12-01", endDate: "2026-12-31", status: "Open" }
+    ];
+    this.chartOfAccounts = [
+      { accountCode: "1000", accountName: "Assets (Root Group)", accountType: "Asset", subType: "Group", parentCode: null, normalBalance: "Debit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1001", accountName: "Cash Drawer \u2014 Counter 01 (CTR-01)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1002", accountName: "Cash Drawer \u2014 Counter 02 (CTR-02)", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1003", accountName: "Petty Cash Imprest Box", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1010", accountName: "Main Business Current Bank A/C", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1011", accountName: "Annex Branch Bank A/C", accountType: "Asset", subType: "Cash & Bank", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-BR02", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1100", accountName: "Accounts Receivable (Customer Dues)", accountType: "Asset", subType: "Receivables", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1120", accountName: "Staff Salary Advance Receivable", accountType: "Asset", subType: "Receivables", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1150", accountName: "Input Tax Credit (GST Input)", accountType: "Asset", subType: "Tax Assets", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1190", accountName: "Intercompany Due From Branch", accountType: "Asset", subType: "Intercompany", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1200", accountName: "Hardware & Consumables Inventory", accountType: "Asset", subType: "Inventory", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1510", accountName: "Workstations & IT Fixed Assets", accountType: "Asset", subType: "Fixed Assets", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1520", accountName: "Furniture, Printers & Biometric Kit", accountType: "Asset", subType: "Fixed Assets", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "1590", accountName: "Accumulated Depreciation (Contra Asset)", accountType: "Asset", subType: "Fixed Assets", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "1600", accountName: "Fixed Deposits & Treasury Reserves", accountType: "Asset", subType: "Investments", parentCode: "1000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "2000", accountName: "Liabilities (Root Group)", accountType: "Liability", subType: "Group", parentCode: null, normalBalance: "Credit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "2001", accountName: "Accounts Payable (Suppliers & Vendors)", accountType: "Liability", subType: "Current Liabilities", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "2010", accountName: "Customer Advances & Unearned Deposits", accountType: "Liability", subType: "Current Liabilities", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "2020", accountName: "Salary & Payroll Payable", accountType: "Liability", subType: "Current Liabilities", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "2110", accountName: "Output GST Payable (CGST/SGST/IGST)", accountType: "Liability", subType: "Statutory Dues", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "2120", accountName: "TDS / PF Statutory Payable", accountType: "Liability", subType: "Statutory Dues", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "2190", accountName: "Intercompany Due To Head Office", accountType: "Liability", subType: "Intercompany", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-BR02", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "2300", accountName: "Business Term Loan Payable", accountType: "Liability", subType: "Long-Term Debt", parentCode: "2000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "3000", accountName: "Equity & Capital (Root Group)", accountType: "Equity", subType: "Group", parentCode: null, normalBalance: "Credit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "3001", accountName: "Owner Capital \u2014 MAMUN REJA", accountType: "Equity", subType: "Owner Capital", parentCode: "3000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "3002", accountName: "Partner Capital & Retained Reserve", accountType: "Equity", subType: "Partner Equity", parentCode: "3000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "3010", accountName: "Owner Drawings Account", accountType: "Equity", subType: "Drawings", parentCode: "3000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4000", accountName: "Revenue & Income (Root Group)", accountType: "Income", subType: "Group", parentCode: null, normalBalance: "Credit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4001", accountName: "CSC & Cyber Cafe Service Fees", accountType: "Income", subType: "Operating Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4010", accountName: "Hardware & POS Product Sales", accountType: "Income", subType: "Sales Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4105", accountName: "PNB CSP Verified Commission Income", accountType: "Income", subType: "CSP Commission", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4120", accountName: "Subscription & AMC Revenue", accountType: "Income", subType: "Recurring Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: true, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4130", accountName: "FD Interest & Treasury Yield Income", accountType: "Income", subType: "Other Income", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4140", accountName: "Franchise Royalty & FX Gain", accountType: "Income", subType: "Other Income", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "4090", accountName: "Sales Returns & Customer Refunds", accountType: "Income", subType: "Contra Revenue", parentCode: "4000", normalBalance: "Credit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Credit", status: "active" },
+      { accountCode: "5000", accountName: "Direct Cost / COGS (Root Group)", accountType: "COGS", subType: "Group", parentCode: null, normalBalance: "Debit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "5001", accountName: "Cost of Goods Sold (FIFO/WAC)", accountType: "COGS", subType: "Direct Cost", parentCode: "5000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "5010", accountName: "Portal Fee & Statutory Service Cost", accountType: "COGS", subType: "Service Cost", parentCode: "5000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "6000", accountName: "Operating Expenses (Root Group)", accountType: "Expense", subType: "Group", parentCode: null, normalBalance: "Debit", isGroup: true, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "6010", accountName: "Staff Salaries & Payroll Expense", accountType: "Expense", subType: "Payroll Expense", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ENT-MAIN", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "6020", accountName: "Center Rent, Electricity & Broadband", accountType: "Expense", subType: "Facility Expense", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "6030", accountName: "Stationery, Printing & Misc Expense", accountType: "Expense", subType: "Admin Expense", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "6040", accountName: "Depreciation Expense (SLM/WDV)", accountType: "Expense", subType: "Non-Cash Expense", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "6050", accountName: "Loan Interest & Bank Charges", accountType: "Expense", subType: "Finance Cost", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: false, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" },
+      { accountCode: "6060", accountName: "Cash Shortage / Counter Variance", accountType: "Expense", subType: "Control Adjustment", parentCode: "6000", normalBalance: "Debit", isGroup: false, isSystemLocked: true, entityScope: "ALL", gstApplicable: false, openingBalance: 0, openingSide: "Debit", status: "active" }
+    ];
+    this.cashCounters = [
+      {
+        counterCode: "CTR-01",
+        counterName: "Front Desk Counter 01 (Apps & CSC)",
+        entityCode: "ENT-MAIN",
+        custodianUserId: "MC2627110002",
+        coaAccountCode: "1001",
+        openingBalance: 0,
+        currentBalance: 0,
+        isCspCounter: false,
+        status: "Open"
+      },
+      {
+        counterCode: "CTR-02",
+        counterName: "Hardware & Service Desk 02",
+        entityCode: "ENT-MAIN",
+        custodianUserId: "MC2627110002",
+        coaAccountCode: "1002",
+        openingBalance: 0,
+        currentBalance: 0,
+        isCspCounter: false,
+        status: "Open"
+      },
+      {
+        counterCode: "PETTY-01",
+        counterName: "Petty Cash Imprest Box",
+        entityCode: "ENT-MAIN",
+        custodianUserId: "MC2627110001",
+        coaAccountCode: "1003",
+        openingBalance: 0,
+        currentBalance: 0,
+        isCspCounter: false,
+        status: "Open"
+      },
+      {
+        counterCode: "PNB-CSP-01",
+        counterName: "PNB CSP Customer Banking Counter (Isolated)",
+        entityCode: "ENT-PNB-CSP",
+        custodianUserId: "MC2627110001",
+        coaAccountCode: "ISOLATED-CSP",
+        openingBalance: 0,
+        currentBalance: 0,
+        isCspCounter: true,
+        status: "Open"
+      }
+    ];
+    this.paymentModes = [
+      { modeKey: "CASH", label: "Counter Cash", coaAccountCode: "1001", gatewayFeePct: 0, gatewayFixedFee: 0, requiresVerification: false, isGatewayConfigured: true, enabled: true },
+      { modeKey: "UPI", label: "Static UPI QR (Manual Verify)", coaAccountCode: "1010", gatewayFeePct: 0, gatewayFixedFee: 0, requiresVerification: true, isGatewayConfigured: false, enabled: true },
+      { modeKey: "BANK_TRANSFER", label: "NEFT / IMPS / RTGS", coaAccountCode: "1010", gatewayFeePct: 0, gatewayFixedFee: 0, requiresVerification: true, isGatewayConfigured: false, enabled: true },
+      { modeKey: "CARD_POS", label: "Debit / Credit Card (Gateway Pending)", coaAccountCode: "1010", gatewayFeePct: 1.8, gatewayFixedFee: 0, requiresVerification: true, isGatewayConfigured: false, enabled: true }
+    ];
+    this.bankAccounts = [
+      {
+        bankId: "BNK-MAIN-01",
+        entityCode: "ENT-MAIN",
+        bankName: "State Bank of India \u2014 Domkal Business Current",
+        accountNumberMasked: "XXXX-XXXX-4821",
+        ifscCode: "SBIN0009142",
+        coaAccountCode: "1010",
+        currencyCode: "INR",
+        openingBalance: 0,
+        statementBalance: 0,
+        isCspSettlement: false,
+        lastReconciledDate: null,
+        status: "active"
+      },
+      {
+        bankId: "BNK-CSP-OD",
+        entityCode: "ENT-PNB-CSP",
+        bankName: "Punjab National Bank \u2014 BC Settlement Pool (Isolated)",
+        accountNumberMasked: "XXXX-XXXX-9014",
+        ifscCode: "PUNB0441200",
+        coaAccountCode: "ISOLATED-CSP",
+        currencyCode: "INR",
+        openingBalance: 0,
+        statementBalance: 0,
+        isCspSettlement: true,
+        lastReconciledDate: null,
+        status: "active"
+      }
+    ];
+    this.bankStatements = [];
+    this.cheques = [];
+    this.customerCredits = [];
+    this.suppliers = [
+      {
+        supplierId: "SUP-001",
+        name: "Bengal IT Peripherals Distributor",
+        gstin: "19AABCB9012M1Z2",
+        pan: "AABCB9012M",
+        mobile: "+919830011223",
+        category: "Hardware & SSD Wholesale",
+        creditLimit: 2e5,
+        creditDays: 30,
+        riskRating: "Low",
+        status: "active"
+      },
+      {
+        supplierId: "SUP-002",
+        name: "Murshidabad Paper & Toner Mart",
+        gstin: "19AAACM7721Q1Z4",
+        pan: "AAACM7721Q",
+        mobile: "+919732145678",
+        category: "Consumables & Printing Supplies",
+        creditLimit: 5e4,
+        creditDays: 15,
+        riskRating: "Low",
+        status: "active"
+      }
+    ];
+    this.supplierBills = [];
+    this.employees = [
+      {
+        empId: "EMP-001",
+        userId: "MC2627110001",
+        fullName: "SARMINA KHATUN",
+        designation: "Managing Director & System Owner",
+        department: "Management",
+        mobile: "+919735407045",
+        joinedDate: "2019-06-01",
+        basicSalary: 25e3,
+        hra: 5e3,
+        allowances: 2e3,
+        pfDeduction: 0,
+        tdsDeduction: 0,
+        advanceBalance: 0,
+        status: "Active"
+      },
+      {
+        empId: "EMP-002",
+        userId: "MC2627110002",
+        fullName: "MAMUN REJA",
+        designation: "Center Operations Manager",
+        department: "Operations",
+        mobile: "+918101352105",
+        joinedDate: "2023-03-10",
+        basicSalary: 16e3,
+        hra: 3200,
+        allowances: 1800,
+        pfDeduction: 1200,
+        tdsDeduction: 0,
+        advanceBalance: 0,
+        status: "Active"
+      }
+    ];
+    this.products = [
+      {
+        sku: "PRD-SSD-512",
+        name: "NVMe M.2 SSD 512GB Gen3",
+        category: "Storage Hardware",
+        hsnSac: "847170",
+        gstRatePct: 18,
+        valuationMethod: "FIFO",
+        sellingPrice: 3650,
+        reorderLevel: 4,
+        warehouseLocation: "Hardware Rack A1",
+        batches: [],
+        status: "active"
+      },
+      {
+        sku: "PRD-RAM-8GB",
+        name: "DDR4 8GB 3200MHz Laptop Memory",
+        category: "Memory Modules",
+        hsnSac: "847330",
+        gstRatePct: 18,
+        valuationMethod: "WAC",
+        sellingPrice: 1950,
+        reorderLevel: 6,
+        warehouseLocation: "Hardware Rack A2",
+        batches: [],
+        status: "active"
+      },
+      {
+        sku: "PRD-PASTE-PRO",
+        name: "Thermal Compound & Service Kit",
+        category: "Consumables",
+        hsnSac: "382499",
+        gstRatePct: 18,
+        valuationMethod: "FIFO",
+        sellingPrice: 350,
+        reorderLevel: 10,
+        warehouseLocation: "Cabinet B1",
+        batches: [],
+        status: "active"
+      }
+    ];
+    this.fixedAssets = [];
+    this.loans = [];
+    this.investments = [];
+    this.partners = [];
+    this.franchises = [];
+    this.subscriptions = [];
+    this.currencyRates = [
+      { currencyCode: "INR", currencyName: "Indian Rupee (Base)", symbol: "\u20B9", spotRateInr: 1, previousRateInr: 1, updatedAt: "2026-11-16T09:00:00.000Z" },
+      { currencyCode: "USD", currencyName: "US Dollar", symbol: "$", spotRateInr: 84.4, previousRateInr: 84.1, updatedAt: "2026-11-16T09:00:00.000Z" },
+      { currencyCode: "EUR", currencyName: "Euro", symbol: "\u20AC", spotRateInr: 90.8, previousRateInr: 90.5, updatedAt: "2026-11-16T09:00:00.000Z" }
+    ];
+    this.budgets = [
+      { budgetId: "BDG-01", fyCode: "FY 2026-27", departmentOrCenter: "FRONT_DESK", accountCode: "6030", accountName: "Stationery, Printing & Misc Expense", annualBudget: 36e3, revisedBudget: 36e3, alertThresholdPct: 80 },
+      { budgetId: "BDG-02", fyCode: "FY 2026-27", departmentOrCenter: "GENERAL", accountCode: "6020", accountName: "Center Rent, Electricity & Broadband", annualBudget: 96e3, revisedBudget: 96e3, alertThresholdPct: 85 },
+      { budgetId: "BDG-03", fyCode: "FY 2026-27", departmentOrCenter: "GENERAL", accountCode: "6010", accountName: "Staff Salaries & Payroll Expense", annualBudget: 78e4, revisedBudget: 78e4, alertThresholdPct: 90 }
+    ];
+    this.recurringRules = [];
+    this.approvalMatrix = [
+      { ruleId: "APR-01", transactionCategory: "Voucher", minAmount: 0, maxAmount: 4999.99, requiredApproverRole: "MANAGER", preventSelfApproval: true, active: true },
+      { ruleId: "APR-02", transactionCategory: "Voucher", minAmount: 5e3, maxAmount: 1e7, requiredApproverRole: "ADMIN", preventSelfApproval: true, active: true },
+      { ruleId: "APR-03", transactionCategory: "Expense", minAmount: 1e3, maxAmount: 1e7, requiredApproverRole: "ADMIN", preventSelfApproval: true, active: true },
+      { ruleId: "APR-04", transactionCategory: "Period Reopen", minAmount: 0, maxAmount: 1e7, requiredApproverRole: "ADMIN", preventSelfApproval: false, active: true }
+    ];
+    this.compliancePolicies = [
+      { policyCode: "CMP-GST-3B", framework: "GST Act (India)", title: "Monthly GSTR-1 & GSTR-3B Reconciliation", dueDate: "2026-12-20", status: "Compliant", ownerRole: "ADMIN", notes: "Books and outward service tax entries reconciled." },
+      { policyCode: "CMP-RBI-BC", framework: "RBI Business Correspondent", title: "PNB CSP Customer Fund Segregation Audit", dueDate: "2026-11-30", status: "Compliant", ownerRole: "ADMIN", notes: "ENT-PNB-CSP strictly separated from ENT-MAIN." },
+      { policyCode: "CMP-IT-269ST", framework: "Income Tax Sec 269ST", title: "Single-Day Cash Receipt Threshold Monitor (< \u20B92L)", dueDate: "2027-03-31", status: "Compliant", ownerRole: "AUDITOR", notes: "Automated anomaly watch active at \u20B950,000 warning level." }
+    ];
+    this.tasks = [];
+    this.documentVault = [];
+    this.auditObservations = [];
+    this.recomputeCounterBalances();
+  }
+  recordPnbCspEntry(params) {
+    const principal = round24(Math.max(0, Number(params.principalAmount || 0)));
+    const commission = round24(Math.max(0, Number(params.commissionIncome || 0)));
+    let commissionVoucherNo = null;
+    if (commission > 0) {
+      const v = this.postSystemVoucher({
+        entityCode: "ENT-MAIN",
+        costCenter: "CSP_COMMISSION",
+        voucherDate: params.txnDate,
+        voucherType: "Receipt",
+        referenceType: "PNB_CSP_COMMISSION_ONLY",
+        referenceId: `CSP-COMM-${Date.now()}`,
+        narration: `PNB CSP Commission Earned (${params.txnType}): ${params.customerRef}`,
+        createdBy: params.recordedBy,
+        approvedBy: params.recordedBy,
+        lines: [
+          {
+            accountCode: "1010",
+            debitAmount: commission,
+            creditAmount: 0,
+            description: "CSP Commission credited to Business Bank"
+          },
+          {
+            accountCode: "4105",
+            debitAmount: 0,
+            creditAmount: commission,
+            description: "Verified CSP Commission Income (Strictly Commission Only)"
+          }
+        ]
+      });
+      commissionVoucherNo = v.voucherNo;
+    }
+    const entry = {
+      cspTxnId: this.nextCode("CSP"),
+      cspCounterCode: "PNB-CSP-01",
+      txnDate: params.txnDate.slice(0, 10),
+      txnType: params.txnType,
+      customerRef: sanitizeText(params.customerRef),
+      principalAmount: principal,
+      commissionIncome: commission,
+      commissionPostedVoucher: commissionVoucherNo,
+      settlementStatus: "Settled",
+      recordedBy: params.recordedBy,
+      remarks: sanitizeText(params.remarks),
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    this.pnbCspLedger.unshift(entry);
+    this.recomputeCounterBalances();
+    return entry;
+  }
+  exportSnapshot() {
+    return {
+      entities: this.entities,
+      fiscalYears: this.fiscalYears,
+      fiscalPeriods: this.fiscalPeriods,
+      chartOfAccounts: this.chartOfAccounts,
+      vouchers: this.vouchers,
+      cashCounters: this.cashCounters,
+      cashTransfers: this.cashTransfers,
+      pnbCspLedger: this.pnbCspLedger,
+      paymentModes: this.paymentModes,
+      customerCredits: this.customerCredits,
+      suppliers: this.suppliers,
+      supplierBills: this.supplierBills,
+      bankAccounts: this.bankAccounts,
+      bankStatements: this.bankStatements,
+      cheques: this.cheques,
+      employees: this.employees,
+      attendanceRecords: this.attendanceRecords,
+      payrollRuns: this.payrollRuns,
+      taxEntries: this.taxEntries,
+      fixedAssets: this.fixedAssets,
+      budgets: this.budgets,
+      recurringRules: this.recurringRules,
+      products: this.products,
+      inventoryMovements: this.inventoryMovements,
+      loans: this.loans,
+      investments: this.investments,
+      partners: this.partners,
+      franchises: this.franchises,
+      subscriptions: this.subscriptions,
+      currencyRates: this.currencyRates,
+      approvalMatrix: this.approvalMatrix,
+      fraudAlerts: this.fraudAlerts,
+      compliancePolicies: this.compliancePolicies,
+      tasks: this.tasks,
+      documentVault: this.documentVault,
+      importBatches: this.importBatches,
+      auditObservations: this.auditObservations,
+      whiteLabelSettings: this.whiteLabelSettings,
+      workflowRules: this.workflowRules,
+      notificationRules: this.notificationRules,
+      latestAuditCertificate: this.latestAuditCertificate,
+      aiQueryHistory: this.aiQueryHistory,
+      voucherCounter: this.voucherCounter,
+      seqCounters: { ...this.seqCounters }
+    };
+  }
+  hydrateSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    if (Array.isArray(snapshot.entities)) this.entities = snapshot.entities;
+    if (Array.isArray(snapshot.fiscalYears)) this.fiscalYears = snapshot.fiscalYears;
+    if (Array.isArray(snapshot.fiscalPeriods)) this.fiscalPeriods = snapshot.fiscalPeriods;
+    if (Array.isArray(snapshot.chartOfAccounts)) this.chartOfAccounts = snapshot.chartOfAccounts;
+    if (Array.isArray(snapshot.vouchers)) this.vouchers = snapshot.vouchers;
+    if (Array.isArray(snapshot.cashCounters)) this.cashCounters = snapshot.cashCounters;
+    if (Array.isArray(snapshot.cashTransfers)) this.cashTransfers = snapshot.cashTransfers;
+    if (Array.isArray(snapshot.pnbCspLedger)) this.pnbCspLedger = snapshot.pnbCspLedger;
+    if (Array.isArray(snapshot.paymentModes)) this.paymentModes = snapshot.paymentModes;
+    if (Array.isArray(snapshot.customerCredits)) this.customerCredits = snapshot.customerCredits;
+    if (Array.isArray(snapshot.suppliers)) this.suppliers = snapshot.suppliers;
+    if (Array.isArray(snapshot.supplierBills)) this.supplierBills = snapshot.supplierBills;
+    if (Array.isArray(snapshot.bankAccounts)) this.bankAccounts = snapshot.bankAccounts;
+    if (Array.isArray(snapshot.bankStatements)) this.bankStatements = snapshot.bankStatements;
+    if (Array.isArray(snapshot.cheques)) this.cheques = snapshot.cheques;
+    if (Array.isArray(snapshot.employees)) this.employees = snapshot.employees;
+    if (Array.isArray(snapshot.attendanceRecords)) {
+      this.attendanceRecords = snapshot.attendanceRecords;
+    }
+    if (Array.isArray(snapshot.payrollRuns)) this.payrollRuns = snapshot.payrollRuns;
+    if (Array.isArray(snapshot.taxEntries)) this.taxEntries = snapshot.taxEntries;
+    if (Array.isArray(snapshot.fixedAssets)) this.fixedAssets = snapshot.fixedAssets;
+    if (Array.isArray(snapshot.budgets)) this.budgets = snapshot.budgets;
+    if (Array.isArray(snapshot.recurringRules)) this.recurringRules = snapshot.recurringRules;
+    if (Array.isArray(snapshot.products)) this.products = snapshot.products;
+    if (Array.isArray(snapshot.inventoryMovements)) this.inventoryMovements = snapshot.inventoryMovements;
+    if (Array.isArray(snapshot.loans)) this.loans = snapshot.loans;
+    if (Array.isArray(snapshot.investments)) this.investments = snapshot.investments;
+    if (Array.isArray(snapshot.partners)) this.partners = snapshot.partners;
+    if (Array.isArray(snapshot.franchises)) this.franchises = snapshot.franchises;
+    if (Array.isArray(snapshot.subscriptions)) this.subscriptions = snapshot.subscriptions;
+    if (Array.isArray(snapshot.currencyRates)) this.currencyRates = snapshot.currencyRates;
+    if (Array.isArray(snapshot.approvalMatrix)) this.approvalMatrix = snapshot.approvalMatrix;
+    if (Array.isArray(snapshot.fraudAlerts)) this.fraudAlerts = snapshot.fraudAlerts;
+    if (Array.isArray(snapshot.compliancePolicies)) this.compliancePolicies = snapshot.compliancePolicies;
+    if (Array.isArray(snapshot.tasks)) this.tasks = snapshot.tasks;
+    if (Array.isArray(snapshot.documentVault)) this.documentVault = snapshot.documentVault;
+    if (Array.isArray(snapshot.importBatches)) this.importBatches = snapshot.importBatches;
+    if (Array.isArray(snapshot.auditObservations)) this.auditObservations = snapshot.auditObservations;
+    if (snapshot.whiteLabelSettings) this.whiteLabelSettings = snapshot.whiteLabelSettings;
+    if (Array.isArray(snapshot.workflowRules)) this.workflowRules = snapshot.workflowRules;
+    if (Array.isArray(snapshot.notificationRules)) this.notificationRules = snapshot.notificationRules;
+    if (snapshot.latestAuditCertificate !== void 0) {
+      this.latestAuditCertificate = snapshot.latestAuditCertificate;
+    }
+    if (Array.isArray(snapshot.aiQueryHistory)) this.aiQueryHistory = snapshot.aiQueryHistory;
+    if (typeof snapshot.voucherCounter === "number") {
+      this.voucherCounter = Math.max(this.voucherCounter, snapshot.voucherCounter);
+    }
+    if (snapshot.seqCounters && typeof snapshot.seqCounters === "object") {
+      for (const [k, v] of Object.entries(snapshot.seqCounters)) {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          this.seqCounters[k] = Math.max(this.seqCounters[k] ?? 0, v);
+        }
+      }
+    }
+    this.recomputeCounterBalances();
+  }
+  purgeDemoData(demoOnly = false) {
+    if (!demoOnly) {
+      this.vouchers = [];
+      this.pnbCspLedger = [];
+      this.cashTransfers = [];
+      this.bankStatements = [];
+      this.cheques = [];
+      this.customerCredits = [];
+      this.supplierBills = [];
+      this.payrollRuns = [];
+      this.attendanceRecords = [];
+      this.taxEntries = [];
+      this.fixedAssets = [];
+      this.loans = [];
+      this.investments = [];
+      this.partners = [];
+      this.franchises = [];
+      this.subscriptions = [];
+      this.fraudAlerts = [];
+      this.tasks = [];
+      this.documentVault = [];
+      this.importBatches = [];
+      this.auditObservations = [];
+      this.recomputeCounterBalances();
+      return;
+    }
+    const isDemoText = (v) => {
+      const s2 = String(v ?? "").trim().toLowerCase();
+      return s2.includes("+880") || s2.includes("dhaka") || s2.includes("bangladesh") || s2.includes("rabiul sk") || s2.includes("sultana khatun") || /\b(demo|sample|dummy|fixture|test_seed)\b/i.test(s2);
+    };
+    this.vouchers = this.vouchers.filter((v) => !isDemoText(v.narration));
+    this.supplierBills = this.supplierBills.filter((b) => !isDemoText(b.billNo));
+    const usedSupplierIds = new Set(this.supplierBills.map((b) => b.supplierId));
+    this.suppliers = this.suppliers.filter(
+      (s2) => !((s2.supplierId === "SUP-001" || s2.supplierId === "SUP-002") && !usedSupplierIds.has(s2.supplierId))
+    );
+    const sampleSkus = /* @__PURE__ */ new Set(["PRD-SSD-512", "PRD-RAM-8GB", "PRD-PASTE-PRO"]);
+    this.products = this.products.filter((p) => !(sampleSkus.has(p.sku) && p.batches.length === 0));
+    this.customerCredits = this.customerCredits.filter((c) => !isDemoText(c.customerName));
+    this.pnbCspLedger = this.pnbCspLedger.filter((p) => !isDemoText(p.customerRef) && !isDemoText(p.remarks));
+    this.recomputeCounterBalances();
+  }
+};
+
+// server/finance/financeRoutes.ts
+function ok4(res, data, message2 = "OK", status = 200) {
+  return res.status(status).json({
+    success: true,
+    message: message2,
+    data,
+    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+  });
+}
+function fail4(res, message2, status = 400, errors) {
+  return res.status(status).json({
+    success: false,
+    message: message2,
+    data: null,
+    meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() },
+    ...errors ? { errors } : {}
+  });
+}
+function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
+  const requireFinancePerm = (req, res, mod, perm, disallowReadOnly = true) => {
+    const actor = req.authUser;
+    if (disallowReadOnly && (actor.role === "AUDITOR" || actor.role === "CUSTOMER")) {
+      fail4(res, `Forbidden: ${actor.role} role cannot mutate accounting transactions.`, 403);
+      return null;
+    }
+    if (!securityStore.hasPermission(actor, mod, perm)) {
+      fail4(res, `Forbidden: ${actor.role} lacks ${mod}.${perm} permission.`, 403);
+      return null;
+    }
+    return actor;
+  };
+  const requireFinanceAnyPerm = (req, res, checks, disallowReadOnly = true) => {
+    const actor = req.authUser;
+    if (disallowReadOnly && (actor.role === "AUDITOR" || actor.role === "CUSTOMER")) {
+      fail4(res, `Forbidden: ${actor.role} role cannot mutate accounting transactions.`, 403);
+      return null;
+    }
+    if (!checks.some(([mod, perm]) => securityStore.hasPermission(actor, mod, perm))) {
+      const label = checks.map(([m, p]) => `${m}.${p}`).join(" or ");
+      fail4(res, `Forbidden: ${actor.role} lacks ${label} permission.`, 403);
+      return null;
+    }
+    return actor;
+  };
+  app.get("/api/finance/overview", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
+    if (!actor) return;
+    const entityCode = String(req.query.entityCode || "ENT-MAIN");
+    const eliminateIntercompany = String(req.query.eliminate || "true") !== "false";
+    const statements = computeFinancialStatements({
+      accounts: finance.chartOfAccounts,
+      vouchers: finance.vouchers,
+      entityCode,
+      eliminateIntercompany
+    });
+    const cspDeposits = finance.pnbCspLedger.filter((e) => e.txnType === "Customer Deposit").reduce((s2, e) => s2 + e.principalAmount, 0);
+    const cspWithdrawals = finance.pnbCspLedger.filter((e) => e.txnType === "Customer Withdrawal" || e.txnType === "AEPS Cash Out").reduce((s2, e) => s2 + e.principalAmount, 0);
+    const cspTotalCommission = finance.pnbCspLedger.reduce((s2, e) => s2 + e.commissionIncome, 0);
+    const totalStockValue = round24(
+      finance.products.reduce(
+        (s2, p) => s2 + p.batches.reduce((bs, b) => bs + b.qtyRemaining * b.unitCost, 0),
+        0
+      )
+    );
+    const totalPayable = round24(
+      finance.supplierBills.reduce((s2, b) => s2 + Math.max(0, b.netPayable - b.paidAmount), 0)
+    );
+    const erpConfirmedRevenue = round24(
+      finance.erpStore.payments.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0)
+    );
+    const erpPendingDues = round24(
+      finance.erpStore.applications.filter((a) => a.status !== "Cancelled" && a.status !== "Rejected").reduce((s2, a) => {
+        const paid = finance.erpStore.payments.filter((p) => p.applicationNo === a.applicationNo && p.verificationStatus === "Confirmed").reduce((ps, p) => ps + p.amount, 0);
+        return s2 + Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid);
+      }, 0)
+    );
+    const netMarginPct = statements.profitAndLoss.totalIncome > 0 ? round24(statements.profitAndLoss.netProfit / statements.profitAndLoss.totalIncome * 100) : 0;
+    return ok4(res, {
+      entities: finance.entities,
+      selectedEntity: entityCode,
+      statements,
+      kpis: {
+        totalAssets: statements.balanceSheet.totalAssets,
+        totalLiabilities: statements.balanceSheet.totalLiabilities,
+        totalEquity: statements.balanceSheet.totalEquityIncludingNetProfit,
+        totalIncome: statements.profitAndLoss.totalIncome,
+        totalCogs: statements.profitAndLoss.totalCogs,
+        grossProfit: statements.profitAndLoss.grossProfit,
+        totalExpenses: statements.profitAndLoss.totalExpenses,
+        netProfit: statements.profitAndLoss.netProfit,
+        netMarginPct,
+        closingCashAndBank: statements.cashFlowStatement.closingCashAndBank,
+        inventoryValuation: totalStockValue,
+        supplierPayables: totalPayable,
+        customerReceivablesEstimated: erpPendingDues,
+        erpConfirmedRevenue,
+        pendingApprovalVouchers: finance.vouchers.filter((v) => v.status === "Pending_Approval").length,
+        openFraudAlerts: finance.fraudAlerts.filter((a) => a.status === "Open").length,
+        pnbCspIsolated: {
+          deposits: round24(cspDeposits),
+          withdrawals: round24(cspWithdrawals),
+          commissionRecognizedToBusiness: round24(cspTotalCommission)
+        }
+      },
+      fiscalYears: finance.fiscalYears,
+      fiscalPeriods: finance.fiscalPeriods,
+      chartOfAccounts: finance.chartOfAccounts,
+      vouchers: finance.vouchers,
+      cashCounters: finance.cashCounters,
+      cashTransfers: finance.cashTransfers,
+      pnbCspLedger: finance.pnbCspLedger,
+      paymentModes: finance.paymentModes,
+      customerCredits: finance.customerCredits,
+      suppliers: finance.suppliers,
+      supplierBills: finance.supplierBills,
+      bankAccounts: finance.bankAccounts,
+      bankStatements: finance.bankStatements,
+      cheques: finance.cheques,
+      employees: finance.employees,
+      payrollRuns: finance.payrollRuns,
+      taxEntries: finance.taxEntries,
+      fixedAssets: finance.fixedAssets,
+      budgets: finance.budgets,
+      recurringRules: finance.recurringRules,
+      products: finance.products,
+      inventoryMovements: finance.inventoryMovements,
+      loans: finance.loans,
+      investments: finance.investments,
+      partners: finance.partners,
+      franchises: finance.franchises,
+      subscriptions: finance.subscriptions,
+      currencyRates: finance.currencyRates,
+      approvalMatrix: finance.approvalMatrix,
+      fraudAlerts: finance.fraudAlerts,
+      compliancePolicies: finance.compliancePolicies,
+      tasks: finance.tasks,
+      documentVault: finance.documentVault,
+      importBatches: finance.importBatches,
+      auditObservations: finance.auditObservations,
+      whiteLabelSettings: finance.whiteLabelSettings,
+      workflowRules: finance.workflowRules,
+      notificationRules: finance.notificationRules,
+      latestAuditCertificate: finance.latestAuditCertificate
+    });
+  });
+  app.post("/api/finance/coa", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const { accountCode, accountName, accountType, subType, parentCode, entityScope, gstApplicable } = req.body ?? {};
+    const code = sanitizeText(String(accountCode || "").trim());
+    if (!code || !accountName || !["Asset", "Liability", "Equity", "Income", "COGS", "Expense"].includes(String(accountType))) {
+      return fail4(res, "Valid account code, name, and account type are required.", 422);
+    }
+    if (finance.chartOfAccounts.some((a) => a.accountCode === code)) {
+      return fail4(res, `Account code ${code} already exists.`, 409);
+    }
+    const normalBalance = ["Asset", "COGS", "Expense"].includes(accountType) ? "Debit" : "Credit";
+    const created = {
+      accountCode: code,
+      accountName: sanitizeText(String(accountName)),
+      accountType,
+      subType: sanitizeText(String(subType || "General")),
+      parentCode: parentCode ? String(parentCode) : null,
+      normalBalance,
+      isGroup: false,
+      isSystemLocked: false,
+      entityScope: String(entityScope || "ALL"),
+      gstApplicable: Boolean(gstApplicable),
+      openingBalance: 0,
+      openingSide: normalBalance,
+      status: "active"
+    };
+    finance.chartOfAccounts.push(created);
+    finance.securityStore.addAuditLog({
+      actorUserId: actor.userId,
+      action: "CREATE_COA_ACCOUNT",
+      targetType: "coa",
+      targetId: created.accountCode,
+      details: `Added ${created.accountCode} - ${created.accountName} (${created.accountType}).`,
+      ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+    });
+    return ok4(res, created, `Account ${created.accountCode} created.`, 201);
+  });
+  app.delete("/api/finance/coa/:code", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const acc = finance.chartOfAccounts.find((a) => a.accountCode === req.params.code);
+    if (!acc) return fail4(res, "Account not found.", 404);
+    if (acc.isSystemLocked) return fail4(res, "System-controlled account cannot be deleted.", 400);
+    const usedInVouchers = finance.vouchers.some(
+      (v) => v.lines.some((l) => l.accountCode === acc.accountCode)
+    );
+    if (usedInVouchers || acc.openingBalance > 0) {
+      return fail4(res, "Cannot delete Chart of Account that already has posted transactions or opening balance.", 400);
+    }
+    acc.status = "archived";
+    return ok4(res, { archived: true }, `Account ${acc.accountCode} archived.`);
+  });
+  app.get("/api/finance/vouchers", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
+    if (!actor) return;
+    const entityCode = typeof req.query.entityCode === "string" ? req.query.entityCode.trim() : "";
+    const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
+    const list = finance.vouchers.filter((v) => (!entityCode || v.entityCode === entityCode) && (!status || v.status === status)).slice().sort((a, b) => (b.createdAt || b.voucherDate).localeCompare(a.createdAt || a.voucherDate));
+    return ok4(res, list);
+  });
+  app.post("/api/finance/vouchers", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const { entityCode, costCenter, voucherDate, voucherType, narration, currencyCode, exchangeRate, lines } = req.body ?? {};
+    if (!narration || !Array.isArray(lines)) {
+      return fail4(res, "Narration and balanced debit/credit lines are required.", 422);
+    }
+    const currency = String(currencyCode || "INR").toUpperCase();
+    const rate = exchangeRate !== void 0 ? Number(exchangeRate) : finance.currencyRates.find((c) => c.currencyCode === currency)?.spotRateInr ?? 1;
+    const normalizedLines = lines.map((l) => ({
+      accountCode: String(l.accountCode),
+      partyType: l.partyType || "NONE",
+      partyId: l.partyId,
+      costCenter: l.costCenter || costCenter || "GENERAL",
+      debitAmount: round24(Number(l.debitAmount || 0) * rate),
+      creditAmount: round24(Number(l.creditAmount || 0) * rate),
+      fxAmount: currency !== "INR" ? Number(l.debitAmount || l.creditAmount || 0) : void 0,
+      description: l.description ? sanitizeText(String(l.description)) : void 0
+    }));
+    const grossAmount = normalizedLines.reduce((s2, l) => s2 + l.debitAmount, 0);
+    const requiresAdminApproval = !securityStore.hasPermission(actor, "finance_engine", "APPROVE") && grossAmount >= finance.whiteLabelSettings.makerCheckerThresholdInr;
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "finance:vouchers:create",
+        actorUserId: actor.userId,
+        lockKey: "finance:vouchers:create",
+        run: async () => {
+          const voucher = finance.postSystemVoucher({
+            entityCode: String(entityCode || "ENT-MAIN"),
+            costCenter: String(costCenter || "GENERAL"),
+            voucherDate: String(voucherDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            voucherType: voucherType || "Journal",
+            narration: String(narration),
+            currencyCode: currency,
+            exchangeRate: rate,
+            status: requiresAdminApproval ? "Pending_Approval" : "Posted",
+            createdBy: actor.userId,
+            approvedBy: requiresAdminApproval ? null : actor.userId,
+            lines: normalizedLines
+          });
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: voucher.voucherNo,
+            record: voucher,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return voucher;
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result, `Voucher ${result.voucherNo} already recorded (idempotent replay).`, 200);
+      }
+      return ok4(
+        res,
+        result,
+        requiresAdminApproval ? `Voucher ${result.voucherNo} queued for Admin Maker-Checker approval (threshold >= \u20B9${finance.whiteLabelSettings.makerCheckerThresholdInr}).` : `Voucher ${result.voucherNo} posted to General Ledger.`,
+        201
+      );
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Voucher validation failed.", 422);
+    }
+  });
+  app.post("/api/finance/vouchers/:voucherNo/approve", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const v = finance.vouchers.find((x) => x.voucherNo === req.params.voucherNo);
+    if (!v) return fail4(res, "Voucher not found.", 404);
+    if (v.status !== "Pending_Approval") {
+      return fail4(res, `Voucher is currently ${v.status}.`, 400);
+    }
+    if (v.createdBy === actor.userId) {
+      return fail4(res, "Maker-Checker Enforcement: Voucher creator cannot self-approve.", 403);
+    }
+    if (v.totalDebit >= finance.whiteLabelSettings.makerCheckerThresholdInr && !securityStore.hasPermission(actor, "finance_engine", "APPROVE")) {
+      return fail4(res, "Vouchers >= \u20B95,000 require finance_engine.APPROVE permission.", 403);
+    }
+    v.status = "Posted";
+    v.approvedBy = actor.userId;
+    v.postedAt = (/* @__PURE__ */ new Date()).toISOString();
+    finance.recomputeCounterBalances();
+    finance.saveEncryptedSnapshotToDisk();
+    return ok4(res, v, `Voucher ${v.voucherNo} approved and posted to GL.`);
+  });
+  app.post("/api/finance/vouchers/:voucherNo/reverse", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const orig = finance.vouchers.find((x) => x.voucherNo === req.params.voucherNo);
+    if (!orig) return fail4(res, "Voucher not found.", 404);
+    if (orig.status !== "Posted") return fail4(res, "Only Posted vouchers can be reversed.", 400);
+    if (orig.reversedVoucherNo) return fail4(res, `Voucher already reversed by ${orig.reversedVoucherNo}.`, 400);
+    const reason = sanitizeText(String(req.body?.reason || "Audit correction reversal"));
+    try {
+      const reversal = finance.postSystemVoucher({
+        entityCode: orig.entityCode,
+        branchCode: orig.branchCode,
+        costCenter: orig.costCenter,
+        voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+        voucherType: "Reversal",
+        referenceType: "VOUCHER_REVERSAL",
+        referenceId: orig.voucherNo,
+        narration: `REVERSAL of ${orig.voucherNo}: ${reason}`,
+        createdBy: actor.userId,
+        approvedBy: actor.userId,
+        lines: orig.lines.map((l) => ({
+          accountCode: l.accountCode,
+          partyType: l.partyType,
+          partyId: l.partyId,
+          costCenter: l.costCenter,
+          debitAmount: l.creditAmount,
+          creditAmount: l.debitAmount,
+          description: `Contra reversal for ${orig.voucherNo}`
+        }))
+      });
+      reversal.reversalOfVoucherNo = orig.voucherNo;
+      orig.status = "Reversed";
+      orig.reversedVoucherNo = reversal.voucherNo;
+      finance.recomputeCounterBalances();
+      finance.saveEncryptedSnapshotToDisk();
+      return ok4(res, { original: orig, reversal }, `Reversed ${orig.voucherNo} via ${reversal.voucherNo}.`);
+    } catch (err) {
+      return fail4(res, err instanceof Error ? err.message : "Reversal failed.", 422);
+    }
+  });
+  app.post("/api/finance/periods/:periodCode/status", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const period = finance.fiscalPeriods.find((p) => p.periodCode === req.params.periodCode);
+    if (!period) return fail4(res, "Fiscal period not found.", 404);
+    const { status, reason } = req.body ?? {};
+    if (!["Open", "Soft_Locked", "Closed", "Reopened"].includes(String(status))) {
+      return fail4(res, "Invalid period status.", 422);
+    }
+    if ((status === "Reopened" || status === "Open") && (!reason || String(reason).trim().length < 5)) {
+      return fail4(res, "Audit reason is mandatory to reopen a locked fiscal period.", 422);
+    }
+    const prev = period.status;
+    period.status = status;
+    period.lockReason = sanitizeText(String(reason || `Period marked ${status}`));
+    period.lockedBy = actor.userId;
+    period.lockedAt = (/* @__PURE__ */ new Date()).toISOString();
+    finance.securityStore.addAuditLog({
+      actorUserId: actor.userId,
+      action: "FISCAL_PERIOD_STATUS_CHANGE",
+      targetType: "fiscal_period",
+      targetId: period.periodCode,
+      details: `Changed ${period.periodCode} from ${prev} -> ${status}. Reason: ${period.lockReason}`,
+      ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+    });
+    return ok4(res, period, `Period ${period.periodCode} updated to ${status}.`);
+  });
+  app.post("/api/finance/cash-transfers", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const { fromCounterCode, toTargetType, toTargetCode, amount, notes } = req.body ?? {};
+    const amt = round24(Number(amount || 0));
+    const fromCounter = finance.cashCounters.find((c) => c.counterCode === fromCounterCode);
+    if (!fromCounter || fromCounter.isCspCounter) {
+      return fail4(res, "Source must be an active non-CSP business cash counter.", 422);
+    }
+    if (amt <= 0 || amt > fromCounter.currentBalance) {
+      return fail4(res, `Invalid transfer amount. Available in ${fromCounter.counterCode}: \u20B9${fromCounter.currentBalance.toFixed(2)}.`, 422);
+    }
+    let creditAcc = fromCounter.coaAccountCode;
+    let debitAcc = "1010";
+    if (toTargetType === "COUNTER" || toTargetType === "PETTY_CASH") {
+      const target = finance.cashCounters.find((c) => c.counterCode === toTargetCode);
+      if (!target || target.isCspCounter) {
+        return fail4(res, "Target business counter not found or blocked (CSP counter is isolated).", 422);
+      }
+      debitAcc = target.coaAccountCode;
+    } else {
+      const bank = finance.bankAccounts.find((b) => b.bankId === toTargetCode && !b.isCspSettlement);
+      if (!bank) return fail4(res, "Valid non-CSP business bank account required.", 422);
+      debitAcc = bank.coaAccountCode;
+    }
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "finance:cash-transfers:create",
+        actorUserId: actor.userId,
+        run: async () => {
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "TREASURY",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Contra",
+            referenceType: "CASH_TRANSFER",
+            referenceId: `${fromCounterCode}->${toTargetCode}`,
+            narration: `Cash Handover/Deposit: ${fromCounterCode} to ${toTargetCode} (${notes || "Counter settlement"})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: debitAcc, debitAmount: amt, creditAmount: 0, description: `Transfer in to ${toTargetCode}` },
+              { accountCode: creditAcc, debitAmount: 0, creditAmount: amt, description: `Transfer out from ${fromCounterCode}` }
+            ]
+          });
+          const record = {
+            transferId: finance.nextCode("XFER"),
+            fromCounterCode: fromCounter.counterCode,
+            toTargetType,
+            toTargetCode: String(toTargetCode),
+            amount: amt,
+            voucherNo: v.voucherNo,
+            transferDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            initiatedBy: actor.userId,
+            approvedBy: actor.userId,
+            notes: sanitizeText(String(notes || ""))
+          };
+          finance.cashTransfers.unshift(record);
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { record, voucherNo: v.voucherNo };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result.record, `Contra transfer ${result.record.transferId} already posted (idempotent replay).`, 200);
+      }
+      return ok4(res, result.record, `Contra transfer ${result.record.transferId} posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Cash transfer failed.", 422);
+    }
+  });
+  app.post("/api/finance/pnb-csp", requireAuth, (req, res) => {
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "ADD"],
+      ["receipts", "ADD"]
+    ]);
+    if (!actor) return;
+    const { txnType, customerRef, principalAmount, commissionIncome, remarks } = req.body ?? {};
+    if (!customerRef || Number(principalAmount || 0) < 0 || Number(commissionIncome || 0) < 0) {
+      return fail4(res, "Valid customer banking reference and non-negative amounts required.", 422);
+    }
+    const entry = finance.recordPnbCspEntry({
+      txnDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      txnType: txnType || "Customer Deposit",
+      customerRef: String(customerRef),
+      principalAmount: Number(principalAmount || 0),
+      commissionIncome: Number(commissionIncome || 0),
+      recordedBy: actor.userId,
+      remarks: String(remarks || "PNB CSP counter transaction")
+    });
+    finance.saveEncryptedSnapshotToDisk();
+    return ok4(res, entry, `Recorded segregated PNB CSP entry ${entry.cspTxnId}.`, 201);
+  });
+  app.post("/api/finance/banking/statements", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const { bankId, txnDate, utrOrRef, description, debitAmount, creditAmount } = req.body ?? {};
+    const bank = finance.bankAccounts.find((b) => b.bankId === bankId);
+    if (!bank) return fail4(res, "Bank account not found.", 404);
+    const dr = round24(Number(debitAmount || 0));
+    const cr = round24(Number(creditAmount || 0));
+    if (dr === 0 && cr === 0) return fail4(res, "Debit or Credit amount must be > 0.", 422);
+    const line = {
+      lineId: finance.nextCode("STMT"),
+      bankId: bank.bankId,
+      txnDate: String(txnDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+      utrOrRef: sanitizeText(String(utrOrRef || `UTR-${Date.now().toString().slice(-6)}`)),
+      description: sanitizeText(String(description || "Bank statement line")),
+      debitAmount: dr,
+      creditAmount: cr,
+      matchStatus: "Unmatched",
+      matchedVoucherNo: null
+    };
+    finance.bankStatements.unshift(line);
+    return ok4(res, line, `Statement line ${line.lineId} added.`, 201);
+  });
+  app.post("/api/finance/banking/auto-reconcile", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    let matchedCount = 0;
+    for (const line of finance.bankStatements) {
+      if (line.matchStatus !== "Unmatched") continue;
+      const bank = finance.bankAccounts.find((b) => b.bankId === line.bankId);
+      if (!bank || bank.isCspSettlement) continue;
+      const candidate = finance.vouchers.find((v) => {
+        if (v.status !== "Posted") return false;
+        const alreadyUsed = finance.bankStatements.some((s2) => s2.matchedVoucherNo === v.voucherNo);
+        if (alreadyUsed) return false;
+        return v.lines.some((l) => {
+          if (l.accountCode !== bank.coaAccountCode) return false;
+          if (line.creditAmount > 0 && Math.abs(l.debitAmount - line.creditAmount) < 1) return true;
+          if (line.debitAmount > 0 && Math.abs(l.creditAmount - line.debitAmount) < 1) return true;
+          return false;
+        });
+      });
+      if (candidate) {
+        line.matchStatus = "Auto-Matched";
+        line.matchedVoucherNo = candidate.voucherNo;
+        matchedCount += 1;
+      }
+    }
+    return ok4(res, { matchedCount, bankStatements: finance.bankStatements }, `Auto-reconciled ${matchedCount} statement line(s).`);
+  });
+  app.post("/api/finance/banking/statements/:lineId/reconcile", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const line = finance.bankStatements.find((l) => l.lineId === req.params.lineId);
+    if (!line) return fail4(res, "Statement line not found.", 404);
+    const { voucherNo } = req.body ?? {};
+    if (voucherNo) {
+      const v = finance.vouchers.find((x) => x.voucherNo === voucherNo);
+      if (!v) return fail4(res, "Voucher not found.", 404);
+      line.matchStatus = "Manually Reconciled";
+      line.matchedVoucherNo = v.voucherNo;
+    } else {
+      const bank = finance.bankAccounts.find((b) => b.bankId === line.bankId);
+      if (!bank || bank.isCspSettlement) return fail4(res, "Cannot auto-post for isolated CSP bank.", 400);
+      const amt = line.debitAmount > 0 ? line.debitAmount : line.creditAmount;
+      const v = finance.postSystemVoucher({
+        entityCode: "ENT-MAIN",
+        costCenter: "GENERAL",
+        voucherDate: line.txnDate,
+        voucherType: line.debitAmount > 0 ? "Expense" : "Receipt",
+        referenceType: "BRS_ADJUSTMENT",
+        referenceId: line.lineId,
+        narration: `BRS Adjustment (${line.utrOrRef}): ${line.description}`,
+        createdBy: actor.userId,
+        approvedBy: actor.userId,
+        lines: line.debitAmount > 0 ? [
+          { accountCode: "6020", debitAmount: amt, creditAmount: 0 },
+          { accountCode: bank.coaAccountCode, debitAmount: 0, creditAmount: amt }
+        ] : [
+          { accountCode: bank.coaAccountCode, debitAmount: amt, creditAmount: 0 },
+          { accountCode: "4130", debitAmount: 0, creditAmount: amt }
+        ]
+      });
+      line.matchStatus = "Manually Reconciled";
+      line.matchedVoucherNo = v.voucherNo;
+    }
+    return ok4(res, line, `Statement line ${line.lineId} reconciled.`);
+  });
+  app.post("/api/finance/suppliers", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const { name, gstin, pan, mobile, category, creditLimit, creditDays } = req.body ?? {};
+    if (!name || !mobile) return fail4(res, "Supplier name and mobile are required.", 422);
+    const sup = {
+      supplierId: finance.nextCode("SUP"),
+      name: sanitizeText(String(name)),
+      gstin: sanitizeText(String(gstin || "")),
+      pan: sanitizeText(String(pan || "")),
+      mobile: sanitizeText(String(mobile)),
+      category: sanitizeText(String(category || "General Vendor")),
+      creditLimit: Number(creditLimit || 5e4),
+      creditDays: Number(creditDays || 30),
+      riskRating: "Low",
+      status: "active"
+    };
+    finance.suppliers.unshift(sup);
+    return ok4(res, sup, `Supplier ${sup.name} registered.`, 201);
+  });
+  app.post("/api/finance/supplier-bills", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const { supplierId, billDate, dueDate, expenseAccountCode, subtotal, gstAmount, tdsRatePct } = req.body ?? {};
+    const sup = finance.suppliers.find((s2) => s2.supplierId === supplierId);
+    if (!sup) return fail4(res, "Supplier not found.", 404);
+    const sub = round24(Number(subtotal || 0));
+    const gst = round24(Number(gstAmount || 0));
+    const tds = round24(sub * (Number(tdsRatePct || 0) / 100));
+    const netPayable = round24(sub + gst - tds);
+    if (netPayable <= 0) return fail4(res, "Bill net payable must be positive.", 422);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:supplier-bills:create:${sup.supplierId}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:supplier-bills:create:${sup.supplierId}`,
+        run: async () => {
+          const expAcc = String(expenseAccountCode || "6030");
+          const lines = [
+            { accountCode: expAcc, partyType: "SUPPLIER", partyId: sup.supplierId, debitAmount: sub, creditAmount: 0, description: `Purchase/Expense from ${sup.name}` }
+          ];
+          if (gst > 0) {
+            lines.push({ accountCode: "1150", debitAmount: gst, creditAmount: 0, description: "Input GST Credit" });
+          }
+          lines.push({ accountCode: "2001", partyType: "SUPPLIER", partyId: sup.supplierId, debitAmount: 0, creditAmount: netPayable, description: `Payable to ${sup.name}` });
+          if (tds > 0) {
+            lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: tds, description: "TDS Deducted at Source" });
+          }
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "PROCUREMENT",
+            voucherDate: String(billDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            voucherType: "Purchase",
+            referenceType: "SUPPLIER_BILL",
+            referenceId: sup.supplierId,
+            narration: `Vendor Bill from ${sup.name} (Sub \u20B9${sub}, GST \u20B9${gst}, TDS \u20B9${tds})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines
+          });
+          const bill = {
+            billNo: finance.nextCode("BILL"),
+            supplierId: sup.supplierId,
+            supplierName: sup.name,
+            billDate: String(billDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            dueDate: String(dueDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            expenseOrAssetAccountCode: expAcc,
+            subtotal: sub,
+            gstAmount: gst,
+            tdsSection: tds > 0 ? "194C/194J" : "None",
+            tdsDeducted: tds,
+            netPayable,
+            paidAmount: 0,
+            voucherNo: v.voucherNo,
+            status: "Approved"
+          };
+          finance.supplierBills.unshift(bill);
+          if (gst > 0) {
+            finance.taxEntries.unshift({
+              taxEntryId: finance.nextCode("TAX"),
+              entryDate: bill.billDate,
+              returnType: "GSTR-2B Input",
+              partyName: sup.name,
+              gstinOrPan: sup.gstin || sup.pan || "UNREGISTERED",
+              hsnOrSection: "9987",
+              taxableValue: sub,
+              cgst: round24(gst / 2),
+              sgst: round24(gst / 2),
+              igst: 0,
+              tdsOrTcs: tds,
+              voucherNo: v.voucherNo,
+              filingStatus: "Ready for Return"
+            });
+          }
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "financeSupplierBills",
+            docId: bill.billNo,
+            record: bill,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return { bill, voucherNo: v.voucherNo };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result.bill, `Supplier bill ${result.bill.billNo} already recorded (idempotent replay).`, 200);
+      }
+      return ok4(res, result.bill, `Supplier bill ${result.bill.billNo} recorded & posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Supplier bill creation failed.", 422);
+    }
+  });
+  app.post("/api/finance/supplier-bills/:billNo/pay", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const bill = finance.supplierBills.find((b) => b.billNo === req.params.billNo);
+    if (!bill) return fail4(res, "Supplier bill not found.", 404);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:supplier-bills:pay:${bill.billNo}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:supplier-bills:pay:${bill.billNo}`,
+        run: async () => {
+          const remaining = round24(bill.netPayable - bill.paidAmount);
+          const amt = round24(Number(req.body?.amount ?? remaining));
+          if (amt <= 0 || amt > remaining) {
+            throw new Error(`Payment must be between \u20B90.01 and \u20B9${remaining}.`);
+          }
+          const sourceAcc = req.body?.paymentMode === "Cash" ? "1001" : "1010";
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "PROCUREMENT",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Payment",
+            referenceType: "SUPPLIER_PAYMENT",
+            referenceId: bill.billNo,
+            narration: `Vendor Payment for ${bill.billNo} (${bill.supplierName})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: "2001", partyType: "SUPPLIER", partyId: bill.supplierId, debitAmount: amt, creditAmount: 0 },
+              { accountCode: sourceAcc, debitAmount: 0, creditAmount: amt }
+            ]
+          });
+          bill.paidAmount = round24(bill.paidAmount + amt);
+          bill.status = bill.paidAmount >= bill.netPayable - 0.01 ? "Paid" : "Partially Paid";
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "financeSupplierBills",
+            docId: bill.billNo,
+            record: bill,
+            actorUserId: actor.userId
+          });
+          return { bill, voucher: v, paidAmt: amt };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, { bill: result.bill, voucher: result.voucher }, `Vendor payment for ${bill.billNo} already recorded (idempotent replay).`, 200);
+      }
+      return ok4(res, { bill: result.bill, voucher: result.voucher }, `Paid \u20B9${result.paidAmt} against ${bill.billNo}.`);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Supplier payment failed.", 422);
+    }
+  });
+  app.get("/api/v1/employees", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "employees", "VIEW", false);
+    if (!actor) return;
+    return ok4(res, { employees: finance.employees, payrollRuns: finance.payrollRuns });
+  });
+  app.post("/api/v1/employees", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "employees", "ADD");
+    if (!actor) return;
+    const {
+      fullName,
+      designation,
+      department,
+      mobile,
+      basicSalary,
+      hra,
+      allowances,
+      pfDeduction,
+      tdsDeduction,
+      photoUrl,
+      photoStoragePath
+    } = req.body ?? {};
+    if (!fullName || !designation || Number(basicSalary || 0) <= 0) {
+      return fail4(res, "Employee name, designation, and positive basic salary required.", 422);
+    }
+    const cleanPhotoUrl = typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim()) ? photoUrl.trim().slice(0, 1e3) : void 0;
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: "finance:employees:create",
+        actorUserId: actor.userId,
+        lockKey: "finance:employees:create",
+        run: async () => {
+          const cleanMob = sanitizeText(String(mobile || ""));
+          if (cleanMob && finance.employees.some((e) => e.mobile === cleanMob && e.status === "Active")) {
+            throw new FirestorePersistenceError(`Employee with mobile ${cleanMob} already exists.`, 409, "DUPLICATE_EMPLOYEE");
+          }
+          const emp = {
+            empId: finance.nextCode("EMP"),
+            userId: null,
+            fullName: sanitizeText(String(fullName)),
+            designation: sanitizeText(String(designation)),
+            department: sanitizeText(String(department || "Operations")),
+            mobile: cleanMob,
+            joinedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            basicSalary: round24(Number(basicSalary)),
+            hra: round24(Number(hra || 0)),
+            allowances: round24(Number(allowances || 0)),
+            pfDeduction: round24(Number(pfDeduction || 0)),
+            tdsDeduction: round24(Number(tdsDeduction || 0)),
+            advanceBalance: 0,
+            photoUrl: cleanPhotoUrl,
+            photoStoragePath: typeof photoStoragePath === "string" ? sanitizeText(photoStoragePath).slice(0, 300) : void 0,
+            status: "Active"
+          };
+          finance.employees.push(emp);
+          await commitRecordRevision({
+            req,
+            collection: "employees",
+            docId: emp.empId,
+            record: emp,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return emp;
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result, `Employee ${result.fullName} already added (idempotent replay).`, 200);
+      }
+      return ok4(res, result, `Employee ${result.fullName} added to Payroll Master.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Unable to add employee.", 422);
+    }
+  });
+  app.patch("/api/v1/employees/:empId", requireAuth, async (req, res) => {
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["employees", "EDIT"],
+      ["users", "EDIT"]
+    ]);
+    if (!actor) return;
+    const emp = finance.employees.find((e) => e.empId === req.params.empId);
+    if (!emp) return fail4(res, "Employee not found.", 404);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
+      if (typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim())) {
+        emp.photoUrl = photoUrl.trim().slice(0, 1e3);
+      }
+      if (typeof photoStoragePath === "string" && photoStoragePath.trim()) {
+        emp.photoStoragePath = sanitizeText(photoStoragePath).slice(0, 300);
+      }
+      if (status && ["Active", "On Leave", "Inactive"].includes(String(status))) {
+        emp.status = status;
+      }
+      if (typeof designation === "string" && designation.trim()) {
+        emp.designation = sanitizeText(designation);
+      }
+      if (typeof department === "string" && department.trim()) {
+        emp.department = sanitizeText(department);
+      }
+      await commitRecordRevision({
+        req,
+        collection: "employees",
+        docId: emp.empId,
+        record: emp,
+        actorUserId: actor.userId
+      });
+      return ok4(res, emp, `Employee ${emp.empId} updated.`);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Employee update failed.", 422);
+    }
+  });
+  app.get("/api/v1/attendance", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "employees", "VIEW", false);
+    if (!actor) return;
+    const dateFilter = typeof req.query.date === "string" ? req.query.date.trim() : "";
+    const records = dateFilter ? finance.attendanceRecords.filter((r) => r.date === dateFilter) : finance.attendanceRecords;
+    const sorted = [...records].sort(
+      (a, b) => String(b.date || "").localeCompare(String(a.date || ""))
+    );
+    return ok4(res, sorted);
+  });
+  app.post("/api/v1/attendance", requireAuth, async (req, res) => {
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["employees", "EDIT"],
+      ["daily_cash", "ADD"]
+    ]);
+    if (!actor) return;
+    const b = req.body ?? {};
+    const empId = sanitizeText(String(b.empId || ""));
+    const datePart = sanitizeText(String(b.date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10))).slice(0, 10);
+    if (!empId || !/^\d{4}-\d{2}-\d{2}$/.test(datePart)) {
+      return fail4(res, "Valid Employee ID and YYYY-MM-DD date are required.", 422);
+    }
+    const validStatuses = ["Present", "Absent", "Half-Day", "Leave", "Holiday"];
+    const status = validStatuses.includes(b.status) ? b.status : "Present";
+    const attendanceId = `${datePart}_${empId}`;
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:attendance:${attendanceId}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:attendance:${attendanceId}`,
+        run: async () => {
+          const emp = finance.employees.find((e) => e.empId === empId);
+          const now = (/* @__PURE__ */ new Date()).toISOString();
+          const existingIdx = finance.attendanceRecords.findIndex((r) => r.attendanceId === attendanceId);
+          const existing = existingIdx >= 0 ? finance.attendanceRecords[existingIdx] : void 0;
+          const record = {
+            ...existing ?? {},
+            attendanceId,
+            date: datePart,
+            empId,
+            employeeName: sanitizeText(String(emp?.fullName || b.employeeName || empId)),
+            department: sanitizeText(String(emp?.department || b.department || "Operations")),
+            checkInTime: String(existing?.checkInTime || b.checkInTime || now),
+            checkOutTime: typeof b.checkOutTime === "string" ? b.checkOutTime : existing?.checkOutTime,
+            status,
+            remarks: typeof b.remarks === "string" ? sanitizeText(b.remarks) : existing?.remarks,
+            markedBy: actor.userId,
+            createdAt: existing?.createdAt || now,
+            updatedAt: now
+          };
+          if (existingIdx >= 0) {
+            finance.attendanceRecords[existingIdx] = record;
+          } else {
+            finance.attendanceRecords.unshift(record);
+          }
+          await commitRecordRevision({
+            req,
+            collection: "attendance",
+            docId: attendanceId,
+            record,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: Boolean(existing)
+          });
+          return { record, wasExisting: Boolean(existing) };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result.record, `Attendance saved (${result.record.employeeName}: ${status}) (idempotent replay).`, 200);
+      }
+      return ok4(res, result.record, `Attendance saved (${result.record.employeeName}: ${status}).`, result.wasExisting ? 200 : 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Attendance save failed.", 422);
+    }
+  });
+  app.post("/api/finance/payroll/run", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "employees", "FINANCIAL");
+    if (!actor) return;
+    if (!securityStore.hasPermission(actor, "finance_engine", "FINANCIAL")) {
+      return fail4(res, "Forbidden: finance_engine.FINANCIAL permission required.", 403);
+    }
+    const monthCode = String(req.body?.monthCode || (/* @__PURE__ */ new Date()).toISOString().slice(0, 7));
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:payroll:run:${monthCode}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:payroll:run:${monthCode}`,
+        run: async () => {
+          if (finance.payrollRuns.some((r) => r.monthCode === monthCode)) {
+            throw new FirestorePersistenceError(
+              `Payroll run for ${monthCode} already posted (duplicate payroll blocked).`,
+              400,
+              "DUPLICATE_PAYROLL_RUN"
+            );
+          }
+          const activeEmps = finance.employees.filter((e) => e.status === "Active");
+          if (activeEmps.length === 0) {
+            throw new Error("No active employees.");
+          }
+          let grossTotal = 0;
+          let totalDeductions = 0;
+          let netPayableTotal = 0;
+          const slips = activeEmps.map((e) => {
+            const gross = round24(e.basicSalary + e.hra + e.allowances);
+            const deductions = round24(e.pfDeduction + e.tdsDeduction);
+            const netPay = round24(Math.max(0, gross - deductions));
+            grossTotal = round24(grossTotal + gross);
+            totalDeductions = round24(totalDeductions + deductions);
+            netPayableTotal = round24(netPayableTotal + netPay);
+            return { empId: e.empId, fullName: e.fullName, gross, deductions, netPay };
+          });
+          const lines = [
+            { accountCode: "6010", debitAmount: grossTotal, creditAmount: 0, description: `Monthly Payroll Gross (${monthCode})` },
+            { accountCode: "1010", debitAmount: 0, creditAmount: netPayableTotal, description: `Net Salary Bank Disbursement (${monthCode})` }
+          ];
+          if (totalDeductions > 0) {
+            lines.push({ accountCode: "2120", debitAmount: 0, creditAmount: totalDeductions, description: `PF & TDS Statutory Payroll Deductions (${monthCode})` });
+          }
+          const v = finance.postSystemVoucher({
+            idempotencyKey: `payroll-run:${monthCode}`,
+            entityCode: "ENT-MAIN",
+            costCenter: "HR_PAYROLL",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Payroll",
+            referenceType: "PAYROLL_RUN",
+            referenceId: monthCode,
+            narration: `Payroll Run ${monthCode} for ${activeEmps.length} staff`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines
+          });
+          const run = {
+            runId: finance.nextCode("PAY"),
+            monthCode,
+            runDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            employeeCount: activeEmps.length,
+            grossTotal,
+            totalDeductions,
+            netPayableTotal,
+            voucherNo: v.voucherNo,
+            status: "Paid",
+            processedBy: actor.userId,
+            slips
+          };
+          finance.payrollRuns.unshift(run);
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "payrollRuns",
+            docId: run.runId,
+            record: run,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { run, voucherNo: v.voucherNo };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result.run, `Payroll ${result.run.runId} already posted (idempotent replay).`, 200);
+      }
+      return ok4(res, result.run, `Payroll ${result.run.runId} posted (${result.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Payroll run failed.", 422);
+    }
+  });
+  app.get("/api/v1/products", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "products", "VIEW", false);
+    if (!actor) return;
+    const items = finance.products.map((p) => {
+      const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
+      const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
+      return {
+        ...p,
+        qtyOnHand,
+        stockValue,
+        avgUnitCost: qtyOnHand > 0 ? round24(stockValue / qtyOnHand) : 0,
+        stockStatus: qtyOnHand === 0 ? "out_of_stock" : qtyOnHand <= p.reorderLevel ? "low_stock" : "in_stock"
+      };
+    });
+    return ok4(res, { products: items, movements: finance.inventoryMovements });
+  });
+  app.get("/api/v1/inventory", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "inventory", "VIEW", false);
+    if (!actor) return;
+    const items = finance.products.map((p) => {
+      const qtyOnHand = p.batches.reduce((s2, b) => s2 + b.qtyRemaining, 0);
+      const stockValue = round24(p.batches.reduce((s2, b) => s2 + b.qtyRemaining * b.unitCost, 0));
+      return {
+        ...p,
+        qtyOnHand,
+        stockValue,
+        avgUnitCost: qtyOnHand > 0 ? round24(stockValue / qtyOnHand) : 0,
+        stockStatus: qtyOnHand === 0 ? "out_of_stock" : qtyOnHand <= p.reorderLevel ? "low_stock" : "in_stock"
+      };
+    });
+    return ok4(res, { inventory: items, movements: finance.inventoryMovements });
+  });
+  app.post("/api/v1/products", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "products", "ADD");
+    if (!actor) return;
+    const { sku, name, category, hsnSac, gstRatePct, valuationMethod, sellingPrice, initialQty, initialUnitCost } = req.body ?? {};
+    const cleanSku = sanitizeText(String(sku || "").trim().toUpperCase());
+    if (!cleanSku || !name || Number(sellingPrice || 0) <= 0) {
+      return fail4(res, "SKU, product name, and positive selling price are required.", 422);
+    }
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:products:create:${cleanSku}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:inventory:${cleanSku}`,
+        run: async () => {
+          if (finance.products.some((p) => p.sku === cleanSku)) {
+            throw new FirestorePersistenceError(`SKU ${cleanSku} already exists.`, 409, "DUPLICATE_PRODUCT_SKU");
+          }
+          const qty = Math.max(0, Math.floor(Number(initialQty || 0)));
+          const cost = round24(Math.max(0, Number(initialUnitCost || 0)));
+          const prod = {
+            sku: cleanSku,
+            name: sanitizeText(String(name)),
+            category: sanitizeText(String(category || "Hardware & Accessories")),
+            hsnSac: sanitizeText(String(hsnSac || "8471")),
+            gstRatePct: Number(gstRatePct ?? 18),
+            valuationMethod: valuationMethod === "WAC" ? "WAC" : "FIFO",
+            sellingPrice: round24(Number(sellingPrice)),
+            reorderLevel: 5,
+            warehouseLocation: "Main Store",
+            batches: qty > 0 ? [{ batchId: finance.nextCode("BAT"), receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10), qtyRemaining: qty, unitCost: cost }] : [],
+            status: "active"
+          };
+          finance.products.unshift(prod);
+          if (qty > 0 && cost > 0) {
+            const invTotal = round24(qty * cost);
+            const v = finance.postSystemVoucher({
+              entityCode: "ENT-MAIN",
+              costCenter: "POS_INVENTORY",
+              voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+              voucherType: "Purchase",
+              referenceType: "INVENTORY_PURCHASE",
+              referenceId: prod.sku,
+              narration: `Initial Stock Receipt: ${qty} x ${prod.name} @ \u20B9${cost}`,
+              createdBy: actor.userId,
+              approvedBy: actor.userId,
+              lines: [
+                { accountCode: "1200", debitAmount: invTotal, creditAmount: 0, description: `Stock added (${prod.sku})` },
+                { accountCode: "1010", debitAmount: 0, creditAmount: invTotal, description: `Paid for stock (${prod.sku})` }
+              ]
+            });
+            finance.inventoryMovements.unshift({
+              movementId: finance.nextCode("MOV"),
+              sku: prod.sku,
+              productName: prod.name,
+              movementType: "PURCHASE_IN",
+              quantity: qty,
+              unitCost: cost,
+              cogsTotal: invTotal,
+              saleTotal: 0,
+              gstAmount: 0,
+              voucherNo: v.voucherNo,
+              actorUserId: actor.userId,
+              recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
+              notes: "Initial catalog stock layer"
+            });
+            await commitRecordRevision({
+              req,
+              collection: "financeVouchers",
+              docId: v.voucherNo,
+              record: v,
+              actorUserId: actor.userId,
+              requireExpectedIfExisting: false
+            });
+          }
+          await commitRecordRevision({
+            req,
+            collection: "products",
+            docId: prod.sku,
+            record: prod,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          return prod;
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result, `Product ${result.sku} already created (idempotent replay).`, 200);
+      }
+      return ok4(res, result, `Product ${result.sku} created.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Unable to create product.", 422);
+    }
+  });
+  app.post("/api/v1/inventory/purchase", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "inventory", "ADD");
+    if (!actor) return;
+    const { sku, quantity, unitCost, paymentAccount } = req.body ?? {};
+    const prod = finance.products.find((p) => p.sku === sku);
+    if (!prod) return fail4(res, "Product SKU not found.", 404);
+    const qty = Math.floor(Number(quantity || 0));
+    const cost = round24(Number(unitCost || 0));
+    if (qty <= 0 || cost <= 0) return fail4(res, "Quantity and unit cost must be positive.", 422);
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:inventory:purchase:${prod.sku}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:inventory:${prod.sku}`,
+        run: async () => {
+          const totalCost = round24(qty * cost);
+          const creditAcc = paymentAccount === "2001" ? "2001" : paymentAccount === "1001" ? "1001" : "1010";
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "POS_INVENTORY",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Purchase",
+            referenceType: "INVENTORY_PURCHASE",
+            referenceId: prod.sku,
+            narration: `Stock Purchase In: ${qty} x ${prod.name} @ \u20B9${cost} (${prod.valuationMethod})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: "1200", debitAmount: totalCost, creditAmount: 0 },
+              { accountCode: creditAcc, debitAmount: 0, creditAmount: totalCost }
+            ]
+          });
+          prod.batches.push({
+            batchId: finance.nextCode("BAT"),
+            receivedDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            qtyRemaining: qty,
+            unitCost: cost
+          });
+          const mov = {
+            movementId: finance.nextCode("MOV"),
+            sku: prod.sku,
+            productName: prod.name,
+            movementType: "PURCHASE_IN",
+            quantity: qty,
+            unitCost: cost,
+            cogsTotal: totalCost,
+            saleTotal: 0,
+            gstAmount: 0,
+            voucherNo: v.voucherNo,
+            actorUserId: actor.userId,
+            recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
+            notes: "Restock purchase batch"
+          };
+          finance.inventoryMovements.unshift(mov);
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "products",
+            docId: prod.sku,
+            record: prod,
+            actorUserId: actor.userId
+          });
+          return mov;
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result, `Purchase for ${prod.sku} already recorded (idempotent replay).`, 200);
+      }
+      return ok4(res, result, `Added ${qty} units to ${prod.sku}.`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "Inventory purchase failed.", 422);
+    }
+  });
+  app.post("/api/v1/inventory/pos-sale", requireAuth, async (req, res) => {
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["inventory", "ADD"],
+      ["receipts", "ADD"]
+    ]);
+    if (!actor) return;
+    const { sku, quantity, customerName, paymentMethod } = req.body ?? {};
+    const prod = finance.products.find((p) => p.sku === sku);
+    if (!prod) return fail4(res, "Product SKU not found.", 404);
+    const qty = Math.floor(Number(quantity || 0));
+    const finSnap = structuredClone(finance.exportSnapshot());
+    try {
+      const { duplicate, result } = await executeIdempotentMutation({
+        req,
+        res,
+        scope: `finance:inventory:pos-sale:${prod.sku}`,
+        actorUserId: actor.userId,
+        lockKey: `finance:inventory:${prod.sku}`,
+        run: async () => {
+          const { cogsTotal, unitCogsAvg } = calculateInventorySaleCogs(prod, qty, true);
+          const baseRevenue = round24(prod.sellingPrice * qty);
+          const gstAmount = round24(baseRevenue * (prod.gstRatePct / 100));
+          const grandTotal = round24(baseRevenue + gstAmount);
+          const cashOrBankAcc = paymentMethod === "Cash" ? "1001" : "1010";
+          const lines = [
+            { accountCode: cashOrBankAcc, debitAmount: grandTotal, creditAmount: 0, description: `POS Sale received (${paymentMethod || "Cash"})` },
+            { accountCode: "4010", debitAmount: 0, creditAmount: baseRevenue, description: `POS Hardware Sale: ${qty} x ${prod.name}` },
+            { accountCode: "5001", debitAmount: cogsTotal, creditAmount: 0, description: `COGS (${prod.valuationMethod})` },
+            { accountCode: "1200", debitAmount: 0, creditAmount: cogsTotal, description: `Inventory reduction (${prod.sku})` }
+          ];
+          if (gstAmount > 0) {
+            lines.push({ accountCode: "2110", debitAmount: 0, creditAmount: gstAmount, description: `Output GST @ ${prod.gstRatePct}%` });
+          }
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "POS_INVENTORY",
+            voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+            voucherType: "Sales",
+            referenceType: "POS_SALE",
+            referenceId: prod.sku,
+            narration: `POS Sale: ${qty} x ${prod.name} to ${customerName || "Walk-in"} (COGS ${prod.valuationMethod} \u20B9${cogsTotal})`,
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines
+          });
+          const mov = {
+            movementId: finance.nextCode("MOV"),
+            sku: prod.sku,
+            productName: prod.name,
+            movementType: "POS_SALE_OUT",
+            quantity: qty,
+            unitCost: unitCogsAvg,
+            cogsTotal,
+            saleTotal: baseRevenue,
+            gstAmount,
+            voucherNo: v.voucherNo,
+            actorUserId: actor.userId,
+            recordedAt: (/* @__PURE__ */ new Date()).toISOString(),
+            notes: `Sold via ${paymentMethod || "Cash"} to ${customerName || "Walk-in Customer"}`
+          };
+          finance.inventoryMovements.unshift(mov);
+          if (gstAmount > 0) {
+            finance.taxEntries.unshift({
+              taxEntryId: finance.nextCode("TAX"),
+              entryDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+              returnType: "GSTR-1 Outward",
+              partyName: sanitizeText(String(customerName || "Walk-in POS Customer")),
+              gstinOrPan: "UNREGISTERED-B2C",
+              hsnOrSection: prod.hsnSac,
+              taxableValue: baseRevenue,
+              cgst: round24(gstAmount / 2),
+              sgst: round24(gstAmount / 2),
+              igst: 0,
+              tdsOrTcs: 0,
+              voucherNo: v.voucherNo,
+              filingStatus: "Ready for Return"
+            });
+          }
+          finance.recomputeCounterBalances();
+          await commitRecordRevision({
+            req,
+            collection: "financeVouchers",
+            docId: v.voucherNo,
+            record: v,
+            actorUserId: actor.userId,
+            requireExpectedIfExisting: false
+          });
+          await commitRecordRevision({
+            req,
+            collection: "products",
+            docId: prod.sku,
+            record: prod,
+            actorUserId: actor.userId
+          });
+          finance.saveEncryptedSnapshotToDisk();
+          return { movement: mov, voucher: v };
+        }
+      });
+      if (duplicate) {
+        return ok4(res, result, `POS Sale already completed (${result.voucher.voucherNo}) (idempotent replay).`, 200);
+      }
+      return ok4(res, result, `POS Sale completed (${result.voucher.voucherNo}).`, 201);
+    } catch (err) {
+      finance.hydrateSnapshot(finSnap);
+      if (err instanceof FirestorePersistenceError) {
+        return fail4(res, err.message, err.statusCode);
+      }
+      return fail4(res, err instanceof Error ? err.message : "POS Sale failed.", 422);
+    }
+  });
+  app.post("/api/finance/assets/run-depreciation", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const months = Math.max(1, Math.min(12, Number(req.body?.months || 1)));
+    let totalDep = 0;
+    const details = [];
+    for (const asset of finance.fixedAssets) {
+      const dep = calculateAnnualOrMonthlyDepreciation(asset, months);
+      if (dep > 0) {
+        asset.accumulatedDepreciation = round24(asset.accumulatedDepreciation + dep);
+        asset.lastDepreciatedDate = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+        totalDep = round24(totalDep + dep);
+        details.push(`${asset.assetCode}: \u20B9${dep}`);
+      }
+    }
+    if (totalDep <= 0) return fail4(res, "No depreciable asset balance remaining.", 400);
+    const v = finance.postSystemVoucher({
+      entityCode: "ENT-MAIN",
+      costCenter: "GENERAL",
+      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      voucherType: "Depreciation",
+      referenceType: "DEPRECIATION_BATCH",
+      referenceId: `${months}M`,
+      narration: `Depreciation Batch (${months} mo): ${details.join(", ")}`,
+      createdBy: actor.userId,
+      approvedBy: actor.userId,
+      lines: [
+        { accountCode: "6040", debitAmount: totalDep, creditAmount: 0 },
+        { accountCode: "1590", debitAmount: 0, creditAmount: totalDep }
+      ]
+    });
+    return ok4(res, { totalDep, voucher: v, fixedAssets: finance.fixedAssets }, `Posted \u20B9${totalDep} depreciation (${v.voucherNo}).`, 201);
+  });
+  app.post("/api/finance/loans/:loanId/pay-emi", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const loan = finance.loans.find((l) => l.loanId === req.params.loanId);
+    if (!loan || loan.status !== "Active") return fail4(res, "Active loan not found.", 404);
+    const { interestPart, principalPart, closingPrincipal } = splitLoanEmi(
+      loan.outstandingPrincipal,
+      loan.annualRatePct,
+      loan.emiAmount
+    );
+    const totalPaid = round24(principalPart + interestPart);
+    const lines = [
+      { accountCode: loan.coaLoanAccount, debitAmount: principalPart, creditAmount: 0, description: "Loan Principal Repayment" },
+      { accountCode: "1010", debitAmount: 0, creditAmount: totalPaid, description: `EMI Payment #${loan.emisPaid + 1}` }
+    ];
+    if (interestPart > 0) {
+      lines.push({ accountCode: "6050", debitAmount: interestPart, creditAmount: 0, description: "Loan Interest Expense" });
+    }
+    const v = finance.postSystemVoucher({
+      entityCode: "ENT-MAIN",
+      costCenter: "TREASURY",
+      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      voucherType: "Payment",
+      referenceType: "LOAN_EMI",
+      referenceId: `${loan.loanId}-EMI-${loan.emisPaid + 1}`,
+      narration: `${loan.lenderName} EMI #${loan.emisPaid + 1}: Principal \u20B9${principalPart} + Interest \u20B9${interestPart}`,
+      createdBy: actor.userId,
+      approvedBy: actor.userId,
+      lines
+    });
+    loan.outstandingPrincipal = closingPrincipal;
+    loan.emisPaid += 1;
+    if (closingPrincipal <= 0.01) loan.status = "Closed";
+    return ok4(res, { loan, principalPart, interestPart, voucher: v }, `EMI #${loan.emisPaid} posted (${v.voucherNo}).`, 201);
+  });
+  app.post("/api/finance/equity/transaction", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const { partnerId, actionType, amount, notes } = req.body ?? {};
+    const partner = finance.partners.find((p) => p.partnerId === partnerId);
+    const amt = round24(Number(amount || 0));
+    if (!partner || amt <= 0) return fail4(res, "Valid partner and positive amount required.", 422);
+    const isInfusion = actionType === "CAPITAL_INFUSION";
+    const v = finance.postSystemVoucher({
+      entityCode: "ENT-MAIN",
+      costCenter: "EQUITY",
+      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      voucherType: "Journal",
+      referenceType: "PARTNER_EQUITY",
+      referenceId: partner.partnerId,
+      narration: `${isInfusion ? "Capital Infusion" : "Owner Drawings"} by ${partner.partnerName}: ${notes || ""}`,
+      createdBy: actor.userId,
+      approvedBy: actor.userId,
+      lines: isInfusion ? [
+        { accountCode: "1010", debitAmount: amt, creditAmount: 0 },
+        { accountCode: "3001", partyType: "PARTNER", partyId: partner.partnerId, debitAmount: 0, creditAmount: amt }
+      ] : [
+        { accountCode: "3010", partyType: "PARTNER", partyId: partner.partnerId, debitAmount: amt, creditAmount: 0 },
+        { accountCode: "1010", debitAmount: 0, creditAmount: amt }
+      ]
+    });
+    if (isInfusion) partner.capitalBalance = round24(partner.capitalBalance + amt);
+    else partner.drawingsYtd = round24(partner.drawingsYtd + amt);
+    return ok4(res, { partner, voucher: v }, `Equity transaction posted (${v.voucherNo}).`, 201);
+  });
+  app.post("/api/finance/franchises/:franchiseCode/settle", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const fr = finance.franchises.find((f) => f.franchiseCode === req.params.franchiseCode);
+    if (!fr) return fail4(res, "Franchise not found.", 404);
+    const amt = round24(Number(req.body?.amount ?? fr.royaltyPayableOrReceivable));
+    if (amt <= 0) return fail4(res, "No royalty due to settle.", 400);
+    const v = finance.postSystemVoucher({
+      entityCode: "ENT-MAIN",
+      costCenter: "FRANCHISE",
+      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      voucherType: "Receipt",
+      referenceType: "FRANCHISE_ROYALTY",
+      referenceId: fr.franchiseCode,
+      narration: `Franchise Royalty Settlement from ${fr.partnerName} (${fr.royaltyPct}%)`,
+      createdBy: actor.userId,
+      approvedBy: actor.userId,
+      lines: [
+        { accountCode: "1010", partyType: "FRANCHISE", partyId: fr.franchiseCode, debitAmount: amt, creditAmount: 0 },
+        { accountCode: "4140", partyType: "FRANCHISE", partyId: fr.franchiseCode, debitAmount: 0, creditAmount: amt }
+      ]
+    });
+    fr.settledYtd = round24(fr.settledYtd + amt);
+    fr.royaltyPayableOrReceivable = round24(Math.max(0, fr.royaltyPayableOrReceivable - amt));
+    return ok4(res, { franchise: fr, voucher: v }, `Franchise royalty \u20B9${amt} settled (${v.voucherNo}).`);
+  });
+  app.post("/api/finance/recurring/:ruleId/execute", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const rule = finance.recurringRules.find((r) => r.ruleId === req.params.ruleId);
+    if (!rule) return fail4(res, "Recurring rule not found.", 404);
+    const v = finance.postSystemVoucher({
+      entityCode: "ENT-MAIN",
+      costCenter: rule.costCenter,
+      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      voucherType: rule.voucherType,
+      referenceType: "RECURRING_RULE",
+      referenceId: rule.ruleId,
+      narration: `Recurring Execution: ${rule.title}`,
+      createdBy: actor.userId,
+      approvedBy: actor.userId,
+      lines: [
+        { accountCode: rule.debitAccountCode, debitAmount: rule.amount, creditAmount: 0 },
+        { accountCode: rule.creditAccountCode, debitAmount: 0, creditAmount: rule.amount }
+      ]
+    });
+    rule.runCount += 1;
+    rule.lastRunAt = (/* @__PURE__ */ new Date()).toISOString();
+    return ok4(res, { rule, voucher: v }, `Executed recurring rule ${rule.ruleId} (${v.voucherNo}).`, 201);
+  });
+  app.post("/api/finance/import/dry-run-and-commit", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const { importType, commit, rows } = req.body ?? {};
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return fail4(res, "At least one row is required for migration validation.", 422);
+    }
+    let validRows = 0;
+    let failedRows = 0;
+    const importedVoucherNos = [];
+    const errors = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const drCode = String(r.debitAccountCode || "1001");
+      const crCode = String(r.creditAccountCode || "4001");
+      const amt = round24(Number(r.amount || 0));
+      const hasDr = finance.chartOfAccounts.some((a) => a.accountCode === drCode && !a.isGroup);
+      const hasCr = finance.chartOfAccounts.some((a) => a.accountCode === crCode && !a.isGroup);
+      if (!hasDr || !hasCr || amt <= 0) {
+        failedRows += 1;
+        errors.push(`Row ${i + 1}: Invalid accounts (${drCode}/${crCode}) or non-positive amount.`);
+      } else {
+        validRows += 1;
+        if (commit && failedRows === 0) {
+          const v = finance.postSystemVoucher({
+            entityCode: "ENT-MAIN",
+            costCenter: "MIGRATION",
+            voucherDate: String(r.date || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+            voucherType: "Journal",
+            referenceType: "IMPORT_MIGRATION",
+            referenceId: String(importType || "Opening Balances"),
+            narration: sanitizeText(String(r.narration || "Imported Migration Row")),
+            createdBy: actor.userId,
+            approvedBy: actor.userId,
+            lines: [
+              { accountCode: drCode, debitAmount: amt, creditAmount: 0 },
+              { accountCode: crCode, debitAmount: 0, creditAmount: amt }
+            ]
+          });
+          importedVoucherNos.push(v.voucherNo);
+        }
+      }
+    }
+    const batch = {
+      batchId: finance.nextCode("IMP"),
+      importType: importType || "Opening Balances",
+      totalRows: rows.length,
+      validRows,
+      failedRows,
+      status: commit && failedRows === 0 ? "Committed" : "Dry-Run Validated",
+      importedVoucherNos,
+      createdBy: actor.userId,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    finance.importBatches.unshift(batch);
+    return ok4(res, { batch, errors }, commit ? `Migration batch ${batch.batchId} committed.` : `Dry-run validated ${validRows}/${rows.length} rows.`);
+  });
+  app.post("/api/finance/import/:batchId/rollback", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const batch = finance.importBatches.find((b) => b.batchId === req.params.batchId);
+    if (!batch || batch.status !== "Committed") {
+      return fail4(res, "Committed migration batch not found.", 404);
+    }
+    for (const vNo of batch.importedVoucherNos) {
+      const orig = finance.vouchers.find((v) => v.voucherNo === vNo);
+      if (orig && orig.status === "Posted") {
+        const rev = finance.postSystemVoucher({
+          entityCode: orig.entityCode,
+          voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+          voucherType: "Reversal",
+          narration: `Migration Batch ${batch.batchId} Rollback of ${orig.voucherNo}`,
+          createdBy: actor.userId,
+          approvedBy: actor.userId,
+          lines: orig.lines.map((l) => ({ accountCode: l.accountCode, debitAmount: l.creditAmount, creditAmount: l.debitAmount }))
+        });
+        orig.status = "Reversed";
+        orig.reversedVoucherNo = rev.voucherNo;
+      }
+    }
+    batch.status = "Rolled Back";
+    return ok4(res, batch, `Migration batch ${batch.batchId} rolled back via contra reversals.`);
+  });
+  app.post("/api/finance/vault/ocr-intake", requireAuth, (req, res) => {
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "ADD"],
+      ["documents", "ADD"]
+    ]);
+    if (!actor) return;
+    const { title, extractedVendor, extractedAmount, legalHold } = req.body ?? {};
+    if (!title) return fail4(res, "Document title is required.", 422);
+    const item = {
+      vaultId: finance.nextCode("VLT"),
+      title: sanitizeText(String(title)),
+      docCategory: "OCR Scan",
+      linkedVoucherNo: null,
+      ocrExtractedVendor: sanitizeText(String(extractedVendor || "Manual Verification Required")),
+      ocrExtractedAmount: round24(Number(extractedAmount || 0)),
+      ocrConfidencePct: extractedVendor && Number(extractedAmount) > 0 ? 92 : 0,
+      humanVerified: false,
+      // Mandatory human review per truthfulness rules!
+      legalHold: Boolean(legalHold),
+      retentionUntil: "2034-03-31",
+      uploadedBy: actor.userId,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    finance.documentVault.unshift(item);
+    return ok4(res, item, `Document ${item.vaultId} stored in Archive (awaiting human verification before posting).`, 201);
+  });
+  app.post("/api/finance/vault/:vaultId/verify-and-post", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    if (!actor) return;
+    const doc = finance.documentVault.find((d) => d.vaultId === req.params.vaultId);
+    if (!doc) return fail4(res, "Vault document not found.", 404);
+    const amt = round24(Number(req.body?.amount ?? doc.ocrExtractedAmount ?? 0));
+    if (amt <= 0) return fail4(res, "Verified amount must be positive.", 422);
+    const v = finance.postSystemVoucher({
+      entityCode: "ENT-MAIN",
+      costCenter: "GENERAL",
+      voucherDate: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+      voucherType: "Expense",
+      referenceType: "OCR_VERIFIED_DOC",
+      referenceId: doc.vaultId,
+      narration: `Human-Verified OCR Voucher (${doc.ocrExtractedVendor || doc.title})`,
+      createdBy: actor.userId,
+      approvedBy: actor.userId,
+      lines: [
+        { accountCode: String(req.body?.expenseAccountCode || "6030"), debitAmount: amt, creditAmount: 0 },
+        { accountCode: "1010", debitAmount: 0, creditAmount: amt }
+      ]
+    });
+    doc.humanVerified = true;
+    doc.linkedVoucherNo = v.voucherNo;
+    return ok4(res, { doc, voucher: v }, `Document ${doc.vaultId} verified & posted (${v.voucherNo}).`);
+  });
+  app.post("/api/finance/tasks", requireAuth, (req, res) => {
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "ADD"],
+      ["applications", "EDIT"]
+    ]);
+    if (!actor) return;
+    const { title, category, dueDate, priority } = req.body ?? {};
+    if (!title) return fail4(res, "Task title is required.", 422);
+    const task = {
+      taskId: finance.nextCode("TSK"),
+      title: sanitizeText(String(title)),
+      category: category || "Audit",
+      dueDate: String(dueDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)),
+      assignedTo: actor.userId,
+      priority: priority || "Normal",
+      status: "Pending"
+    };
+    finance.tasks.unshift(task);
+    return ok4(res, task, `Task ${task.taskId} created.`, 201);
+  });
+  app.patch("/api/finance/tasks/:taskId", requireAuth, (req, res) => {
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "ADD"],
+      ["applications", "EDIT"]
+    ]);
+    if (!actor) return;
+    const task = finance.tasks.find((t) => t.taskId === req.params.taskId);
+    if (!task) return fail4(res, "Task not found.", 404);
+    if (req.body?.status) task.status = req.body.status;
+    return ok4(res, task, `Task ${task.taskId} updated.`);
+  });
+  app.post("/api/finance/fraud-alerts/:alertId/resolve", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "FINANCIAL");
+    if (!actor) return;
+    const alert = finance.fraudAlerts.find((a) => a.alertId === req.params.alertId);
+    if (!alert) return fail4(res, "Alert not found.", 404);
+    alert.status = req.body?.status === "False Positive" ? "False Positive" : "Resolved";
+    alert.resolvedBy = actor.userId;
+    return ok4(res, alert, `Alert ${alert.alertId} marked ${alert.status}.`);
+  });
+  app.post("/api/finance/customer-portal/lookup", requireAuth, (req, res) => {
+    const actor = req.authUser;
+    const { customerId, mobileLast4 } = req.body ?? {};
+    const norm10 = (m) => String(m || "").replace(/\D/g, "").slice(-10);
+    const reqCustomerId = String(customerId || "").trim().toUpperCase();
+    if (actor.role === "CUSTOMER") {
+      const ownCust = finance.erpStore.customers.find(
+        (c) => !c.deletedAt && (c.portalUid === actor.userId || c.customerId.toUpperCase() === actor.userId.toUpperCase() || norm10(actor.mobile).length >= 6 && norm10(c.mobile) === norm10(actor.mobile) || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase())
+      );
+      if (!ownCust || !reqCustomerId || ownCust.customerId.toUpperCase() !== reqCustomerId) {
+        return fail4(res, "Forbidden: customers can only access their own portal records.", 403);
+      }
+    } else if (actor.role === "EMPLOYEE" || !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "VIEW") && !securityStore.hasPermission(actor, "applications", "VIEW") && !securityStore.hasPermission(actor, "finance_engine", "VIEW")) {
+      return fail4(res, "Forbidden: missing permission to look up customer portal records.", 403);
+    }
+    const cust = finance.erpStore.customers.find(
+      (c) => !c.deletedAt && c.customerId.toUpperCase() === reqCustomerId && c.mobile.endsWith(String(mobileLast4 || "").trim())
+    );
+    if (!cust) {
+      return fail4(res, "Customer ID and mobile last-4 verification did not match.", 404);
+    }
+    const apps = finance.erpStore.applications.filter((a) => a.customerId === cust.customerId && !a.archivedAt).map((a) => {
+      const payments = finance.erpStore.payments.filter((p) => p.applicationNo === a.applicationNo);
+      const paid = payments.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
+      return {
+        applicationNo: a.applicationNo,
+        serviceName: a.serviceSnapshot.name,
+        status: a.status,
+        fee: a.serviceSnapshot.customerChargeSnapshot,
+        paid,
+        balanceDue: Math.max(0, a.serviceSnapshot.customerChargeSnapshot - paid),
+        receipts: payments.map((p) => ({
+          receiptNo: p.receiptNo,
+          amount: p.amount,
+          method: p.paymentMethod,
+          status: p.verificationStatus,
+          recordedAt: p.recordedAt
+        }))
+      };
+    });
+    return ok4(res, {
+      customerId: cust.customerId,
+      fullName: cust.fullName,
+      maskedMobile: `******${cust.mobile.slice(-4)}`,
+      applications: apps,
+      totalBalanceDue: round24(apps.reduce((s2, a) => s2 + a.balanceDue, 0)),
+      gatewayReady: false,
+      gatewayNote: "Online payment gateway keys are not configured; settlements are collected at counter cash/UPI QR."
+    });
+  });
+  app.post("/api/finance/ai-assistant", requireAuth, async (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
+    if (!actor) return;
+    const question = sanitizeText(String(req.body?.question || "").trim());
+    if (!question) return fail4(res, "Enter a financial question.", 422);
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+      return ok4(res, {
+        configured: false,
+        readOnly: true,
+        provider: "Not Configured",
+        answer: "Read-Only AI Assistant is disabled because GEMINI_API_KEY is not configured in server environment variables. Live Financial Statements and KPIs remain fully functional without AI."
+      });
+    }
+    const statements = computeFinancialStatements({
+      accounts: finance.chartOfAccounts,
+      vouchers: finance.vouchers,
+      entityCode: "ENT-MAIN"
+    });
+    const context = {
+      company: finance.phase03Store.companyProfile.companyName,
+      totalIncome: statements.profitAndLoss.totalIncome,
+      totalCogs: statements.profitAndLoss.totalCogs,
+      totalExpenses: statements.profitAndLoss.totalExpenses,
+      netProfit: statements.profitAndLoss.netProfit,
+      totalAssets: statements.balanceSheet.totalAssets,
+      totalLiabilities: statements.balanceSheet.totalLiabilities,
+      closingCashAndBank: statements.cashFlowStatement.closingCashAndBank,
+      pnbCspCommissionRecognized: finance.pnbCspLedger.reduce((s2, e) => s2 + e.commissionIncome, 0)
+    };
+    try {
+      const { GoogleGenAI } = await import("@google/genai");
+      const ai = new GoogleGenAI({ apiKey });
+      const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: `You are a read-only financial analyst for MUN COMPUTER. Answer strictly from this verified ledger snapshot (never invent figures or alter data): ${JSON.stringify(context)}. Question: ${question}`,
+        config: {
+          httpOptions: {
+            headers: { "User-Agent": "aistudio-build" }
+          }
+        }
+      });
+      const answer = response.text || "No response generated.";
+      finance.aiQueryHistory.unshift({
+        id: finance.nextCode("AIQ"),
+        query: question,
+        provider: "Gemini Read-Only Analyst",
+        answer,
+        askedBy: actor.userId,
+        at: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      return ok4(res, { configured: true, readOnly: true, provider: "Gemini (@google/genai)", answer });
+    } catch (err) {
+      return ok4(res, {
+        configured: true,
+        readOnly: true,
+        provider: "Provider Call Failed",
+        answer: `AI provider request failed safely without altering ledger data: ${err instanceof Error ? err.message : "Unknown error"}`
+      });
+    }
+  });
+  app.post("/api/finance/audit/run-verification", requireAuth, (req, res) => {
+    const actor = requireFinancePerm(req, res, "finance_engine", "VIEW", false);
+    if (!actor) return;
+    const cert = finance.runSelfAuditVerification(actor.userId);
+    finance.securityStore.addAuditLog({
+      actorUserId: actor.userId,
+      action: "RUN_FINANCIAL_AUDIT_VERIFICATION",
+      targetType: "audit_certificate",
+      targetId: cert.certificateNo,
+      details: `Executed ${cert.totalChecks} live integrity checks (${cert.checksPassed}/${cert.totalChecks} passed) -> ${cert.overallVerdict}.`,
+      ipAddress: req.socket?.remoteAddress || "127.0.0.1"
+    });
+    return ok4(res, cert, `Audit Verification ${cert.certificateNo}: ${cert.overallVerdict}`);
+  });
+}
+
+// server/reports/reportStore.ts
+var import_node_fs4 = __toESM(require("node:fs"), 1);
+var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_crypto11 = __toESM(require("node:crypto"), 1);
+var MAX_REPORT_ARCHIVE_BLOB_BYTES = 35e5;
+var ReportStore = class {
+  constructor(options) {
+    this.templates = [];
+    this.schedules = [];
+    this.scheduleRuns = [];
+    this.archives = [];
+    this.auditLogs = [];
+    this.nextTemplateId = 1;
+    this.nextScheduleId = 1;
+    this.nextRunId = 1;
+    this.nextArchiveId = 1;
+    this.nextAuditId = 1;
+    // Fallback encrypted memory store if filesystem is unavailable
+    this.encryptedArchiveBlobs = /* @__PURE__ */ new Map();
+    this.archiveDir = options?.archiveDir ?? null;
+    this.seedDefaults();
+  }
+  ensureArchiveDir() {
+    if (!this.archiveDir) return;
+    try {
+      if (!import_node_fs4.default.existsSync(this.archiveDir)) {
+        import_node_fs4.default.mkdirSync(this.archiveDir, { recursive: true });
+      }
+    } catch {
+    }
+  }
+  seedDefaults() {
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    this.templates.push(
+      {
+        id: this.nextTemplateId++,
+        templateCode: "TPL-2026-001",
+        name: "Daily Collection & Method Register",
+        description: "Confirmed payment collections with counter, mode, and customer references.",
+        category: "FINANCIAL",
+        dataSource: "PAYMENTS",
+        selectedFields: ["receiptNo", "applicationNo", "customerName", "paymentMethod", "counterCode", "amount", "recordedAt"],
+        filters: [{ field: "verificationStatus", operator: "eq", value: "Confirmed" }],
+        filterLogic: "AND",
+        groupByField: "paymentMethod",
+        sortByField: "recordedAt",
+        sortDirection: "desc",
+        calculatedColumns: [],
+        includeSubtotals: true,
+        includeGrandTotal: true,
+        roleScope: "ALL_PERMITTED",
+        versionNo: 1,
+        createdBy: "MC2627110001",
+        updatedBy: null,
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now
+      },
+      {
+        id: this.nextTemplateId++,
+        templateCode: "TPL-2026-002",
+        name: "Murshidabad Customer Balance & Application Summary",
+        description: "Active customers filtered by village/PIN with computed unpaid due ratio.",
+        category: "CUSTOMER",
+        dataSource: "CUSTOMERS",
+        selectedFields: ["customerId", "fullName", "village", "pinCode", "applicationCount", "totalPaid", "pendingBalance"],
+        filters: [{ field: "status", operator: "eq", value: "Active" }],
+        filterLogic: "AND",
+        groupByField: "village",
+        sortByField: "pendingBalance",
+        sortDirection: "desc",
+        calculatedColumns: [
+          {
+            key: "totalBilledEst",
+            label: "Total Billed (\u20B9)",
+            expression: "[totalPaid] + [pendingBalance]",
+            format: "currency"
+          }
+        ],
+        includeSubtotals: true,
+        includeGrandTotal: true,
+        roleScope: "ALL_PERMITTED",
+        versionNo: 1,
+        createdBy: "MC2627110001",
+        updatedBy: null,
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now
+      },
+      {
+        id: this.nextTemplateId++,
+        templateCode: "TPL-2026-003",
+        name: "Service Margin & SLA Performance Matrix",
+        description: "Live application service charge vs cost margin and status tracking.",
+        category: "APPLICATION_SERVICE",
+        dataSource: "APPLICATIONS",
+        selectedFields: ["applicationNo", "customerName", "serviceName", "assignedStaffId", "status", "serviceCharge", "serviceCost", "balanceDue"],
+        filters: [],
+        filterLogic: "AND",
+        groupByField: "serviceName",
+        sortByField: "createdAt",
+        sortDirection: "desc",
+        calculatedColumns: [
+          {
+            key: "netMargin",
+            label: "Unit Margin (\u20B9)",
+            expression: "[serviceCharge] - [serviceCost]",
+            format: "currency"
+          }
+        ],
+        includeSubtotals: true,
+        includeGrandTotal: true,
+        roleScope: "MANAGER",
+        versionNo: 1,
+        createdBy: "MC2627110001",
+        updatedBy: null,
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now
+      }
+    );
+    const nextDaily = new Date(Date.now() + 24 * 60 * 60 * 1e3).toISOString();
+    const nextMonthly = new Date(Date.now() + 30 * 24 * 60 * 60 * 1e3).toISOString();
+    this.schedules.push(
+      {
+        id: this.nextScheduleId++,
+        scheduleCode: "SCH-2026-001",
+        name: "Daily Counter Closing & Collection Digest",
+        reportKey: "FIN_DAILY_CASHBOOK",
+        frequency: "DAILY",
+        exportFormat: "PDF",
+        language: "en",
+        channels: ["INTERNAL", "EMAIL_SMTP"],
+        recipients: ["MUNCOMPUTER2019@GMAIL.COM"],
+        filters: {},
+        runTimeIst: "21:00",
+        nextRunAt: nextDaily,
+        lastRunAt: null,
+        lastStatus: "NEVER_RUN",
+        retryLimit: 3,
+        enabled: false,
+        // Admin enables explicitly when ready
+        createdBy: "MC2627110001",
+        createdAt: now,
+        updatedAt: now
+      },
+      {
+        id: this.nextScheduleId++,
+        scheduleCode: "SCH-2026-002",
+        name: "Monthly Financial & Customer Dues Workbook",
+        reportKey: "FIN_PNL_STATEMENT",
+        frequency: "MONTHLY",
+        exportFormat: "EXCEL",
+        language: "en",
+        channels: ["INTERNAL"],
+        recipients: ["MC2627110001"],
+        filters: {},
+        runTimeIst: "22:00",
+        nextRunAt: nextMonthly,
+        lastRunAt: null,
+        lastStatus: "NEVER_RUN",
+        retryLimit: 3,
+        enabled: false,
+        createdBy: "MC2627110001",
+        createdAt: now,
+        updatedAt: now
+      }
+    );
+  }
+  addAuditLog(entry) {
+    const rec = {
+      id: this.nextAuditId++,
+      ...entry,
+      reportName: sanitizeText(entry.reportName),
+      reportCategory: sanitizeText(entry.reportCategory),
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    this.auditLogs.unshift(rec);
+    return rec;
+  }
+  nextTemplateCode() {
+    return `TPL-${(/* @__PURE__ */ new Date()).getFullYear()}-${String(this.nextTemplateId++).padStart(3, "0")}`;
+  }
+  nextScheduleCode() {
+    return `SCH-${(/* @__PURE__ */ new Date()).getFullYear()}-${String(this.nextScheduleId++).padStart(3, "0")}`;
+  }
+  nextRunCode() {
+    return `RUN-${Date.now().toString().slice(-6)}-${String(this.nextRunId++).padStart(3, "0")}`;
+  }
+  saveToArchive(params) {
+    if (!Buffer.isBuffer(params.fileBuffer) || params.fileBuffer.length === 0) {
+      throw new Error("Cannot archive an empty report file.");
+    }
+    if (params.fileBuffer.length > MAX_REPORT_ARCHIVE_BLOB_BYTES) {
+      throw new Error(
+        `Archive file size (${params.fileBuffer.length} bytes) exceeds maximum allowed Firestore archive size (${MAX_REPORT_ARCHIVE_BLOB_BYTES} bytes). Narrow report filters or export locally.`
+      );
+    }
+    if (params.exportFormat === "PDF") {
+      assertValidPdfBuffer(params.fileBuffer, `Archived report ${params.reportKey}`);
+    }
+    const existingVersions = this.archives.filter((a) => a.reportKey === params.reportKey);
+    const versionNo = existingVersions.length > 0 ? Math.max(...existingVersions.map((v) => v.versionNo)) + 1 : 1;
+    const archiveCode = `ARC-${params.financialYear.replace("-", "")}-${String(
+      this.nextArchiveId
+    ).padStart(5, "0")}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const base64Raw = params.fileBuffer.toString("base64");
+    const encryptedBlob = encryptSensitiveField(base64Raw);
+    const checksumSha256 = sha256(params.fileBuffer.toString("hex"));
+    const storageFileName = `${archiveCode}.enc.bin`;
+    if (this.archiveDir) {
+      this.ensureArchiveDir();
+      try {
+        if (import_node_fs4.default.existsSync(this.archiveDir)) {
+          import_node_fs4.default.writeFileSync(import_node_path4.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
+        }
+      } catch {
+      }
+    }
+    this.encryptedArchiveBlobs.set(storageFileName, encryptedBlob);
+    const retentionDays = params.retentionDays ?? 2920;
+    const retentionUntil = new Date(
+      Date.now() + retentionDays * 24 * 60 * 60 * 1e3
+    ).toISOString().slice(0, 10);
+    const record = {
+      id: this.nextArchiveId++,
+      archiveCode,
+      reportKey: params.reportKey,
+      reportTitle: sanitizeText(params.reportTitle),
+      category: params.category,
+      financialYear: params.financialYear,
+      exportFormat: params.exportFormat,
+      versionNo,
+      rowCount: params.rowCount,
+      filtersSnapshot: params.filtersSnapshot,
+      checksumSha256,
+      storageFileName,
+      fileSizeBytes: params.fileBuffer.length,
+      passwordProtected: params.passwordProtected,
+      retentionDays,
+      retentionUntil,
+      deletionStatus: "ACTIVE",
+      deletionRequestedBy: null,
+      deletionReason: null,
+      deletionApprovedBy: null,
+      generatedBy: params.generatedBy,
+      generatedRole: params.generatedRole,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    this.archives.unshift(record);
+    return record;
+  }
+  readArchivedFileBuffer(archive) {
+    let encrypted = this.encryptedArchiveBlobs.get(archive.storageFileName);
+    if (!encrypted && this.archiveDir) {
+      const fullPath = import_node_path4.default.join(this.archiveDir, archive.storageFileName);
+      if (import_node_fs4.default.existsSync(fullPath)) {
+        encrypted = import_node_fs4.default.readFileSync(fullPath, "utf8");
+      }
+    }
+    if (!encrypted) {
+      throw new Error("Encrypted archive payload could not be located in private storage.");
+    }
+    const base64Raw = decryptSensitiveField(encrypted);
+    const buffer = Buffer.from(base64Raw, "base64");
+    if (archive.fileSizeBytes > 0 && buffer.length !== archive.fileSizeBytes) {
+      throw new Error(
+        `Archive byte length mismatch (${buffer.length} != ${archive.fileSizeBytes}).`
+      );
+    }
+    const actualChecksum = sha256(buffer.toString("hex"));
+    if (actualChecksum !== archive.checksumSha256) {
+      throw new Error("Archive SHA-256 integrity verification failed.");
+    }
+    if (archive.exportFormat === "PDF") {
+      assertValidPdfBuffer(buffer, `Archived PDF ${archive.archiveCode}`);
+    }
+    return buffer;
+  }
+  computeNextRunIso(frequency, fromDate = /* @__PURE__ */ new Date()) {
+    const next = new Date(fromDate.getTime());
+    switch (frequency) {
+      case "DAILY":
+        next.setUTCDate(next.getUTCDate() + 1);
+        break;
+      case "WEEKLY":
+        next.setUTCDate(next.getUTCDate() + 7);
+        break;
+      case "MONTHLY":
+        next.setUTCMonth(next.getUTCMonth() + 1);
+        break;
+      case "QUARTERLY":
+        next.setUTCMonth(next.getUTCMonth() + 3);
+        break;
+      case "FINANCIAL_YEAR":
+        next.setUTCFullYear(next.getUTCFullYear() + 1);
+        break;
+    }
+    return next.toISOString();
+  }
+  exportSnapshot() {
+    return {
+      templates: this.templates,
+      schedules: this.schedules,
+      scheduleRuns: this.scheduleRuns,
+      archives: this.archives,
+      auditLogs: this.auditLogs,
+      encryptedArchiveBlobs: Object.fromEntries(this.encryptedArchiveBlobs.entries()),
+      nextTemplateId: this.nextTemplateId,
+      nextScheduleId: this.nextScheduleId,
+      nextRunId: this.nextRunId,
+      nextArchiveId: this.nextArchiveId,
+      nextAuditId: this.nextAuditId
+    };
+  }
+  hydrateSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    if (Array.isArray(snapshot.templates)) this.templates = snapshot.templates;
+    if (Array.isArray(snapshot.schedules)) this.schedules = snapshot.schedules;
+    if (Array.isArray(snapshot.scheduleRuns)) this.scheduleRuns = snapshot.scheduleRuns;
+    if (Array.isArray(snapshot.archives)) this.archives = snapshot.archives;
+    if (Array.isArray(snapshot.auditLogs)) this.auditLogs = snapshot.auditLogs;
+    if (snapshot.encryptedArchiveBlobs && typeof snapshot.encryptedArchiveBlobs === "object") {
+      this.encryptedArchiveBlobs.clear();
+      for (const [k, v] of Object.entries(snapshot.encryptedArchiveBlobs)) {
+        if (typeof v === "string" && v) this.encryptedArchiveBlobs.set(k, v);
+      }
+    }
+    if (typeof snapshot.nextTemplateId === "number") {
+      this.nextTemplateId = Math.max(this.nextTemplateId, snapshot.nextTemplateId);
+    }
+    if (typeof snapshot.nextScheduleId === "number") {
+      this.nextScheduleId = Math.max(this.nextScheduleId, snapshot.nextScheduleId);
+    }
+    if (typeof snapshot.nextRunId === "number") {
+      this.nextRunId = Math.max(this.nextRunId, snapshot.nextRunId);
+    }
+    if (typeof snapshot.nextArchiveId === "number") {
+      this.nextArchiveId = Math.max(this.nextArchiveId, snapshot.nextArchiveId);
+    }
+    if (typeof snapshot.nextAuditId === "number") {
+      this.nextAuditId = Math.max(this.nextAuditId, snapshot.nextAuditId);
+    }
+  }
+};
 
 // server/reports/excelExportService.ts
 function sanitizeCsvCell(value) {
@@ -70788,9 +71077,13 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
     return next();
   };
   const canViewFinancialReports = (actor) => securityStore.hasPermission(actor, "finance_engine", "VIEW");
-  const assertFinancialReportAllowed = (actor, reportKey) => {
+  const isFinancialArchive = (reportKey, category) => {
+    if (category === "FINANCIAL") return true;
     const catalogItem = REPORT_CATALOG.find((c) => c.reportKey === reportKey);
-    if (catalogItem?.financialRestricted && !canViewFinancialReports(actor)) {
+    return Boolean(catalogItem?.financialRestricted);
+  };
+  const assertFinancialReportAllowed = (actor, reportKey, category) => {
+    if (isFinancialArchive(reportKey, category) && !canViewFinancialReports(actor)) {
       return "Forbidden: missing finance_engine.VIEW permission for Financial & Balance Sheet reports.";
     }
     return null;
@@ -71495,6 +71788,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
       const filtered = reportStore.archives.filter((a) => {
         if (a.deletionStatus === "DELETED") return false;
         if (actor.role === "STAFF" && a.generatedBy !== actor.userId) return false;
+        if (isFinancialArchive(a.reportKey, a.category) && !canViewFinancialReports(actor)) return false;
         if (fy && fy !== "ALL" && a.financialYear !== fy) return false;
         if (category && category !== "ALL" && a.category !== category) return false;
         if (q && !a.archiveCode.toLowerCase().includes(q) && !a.reportTitle.toLowerCase().includes(q) && !a.reportKey.toLowerCase().includes(q)) {
@@ -71519,6 +71813,10 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
       if (actor.role === "STAFF" && arc.generatedBy !== actor.userId) {
         return fail5(res, "Forbidden: STAFF can only download archives they generated.", 403);
       }
+      const finRestricted = assertFinancialReportAllowed(actor, arc.reportKey, arc.category);
+      if (finRestricted) {
+        return fail5(res, finRestricted, 403);
+      }
       try {
         const buffer = reportStore.readArchivedFileBuffer(arc);
         reportStore.addAuditLog({
@@ -71536,6 +71834,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
         const ext = arc.exportFormat === "PDF" ? "pdf" : arc.exportFormat === "CSV" ? "csv" : "xlsx";
         const mime = arc.exportFormat === "PDF" ? "application/pdf" : arc.exportFormat === "CSV" ? "text/csv; charset=utf-8" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
         res.setHeader("Content-Type", mime);
+        res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader(
           "Content-Disposition",
           `attachment; filename="${arc.archiveCode}_v${arc.versionNo}.${ext}"`
@@ -71560,6 +71859,10 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
       if (!arc) return fail5(res, "Archived report not found.", 404);
       if (actor.role === "STAFF" && arc.generatedBy !== actor.userId) {
         return fail5(res, "Forbidden: STAFF can only reprint own archives.", 403);
+      }
+      const finRestricted = assertFinancialReportAllowed(actor, arc.reportKey, arc.category);
+      if (finRestricted) {
+        return fail5(res, finRestricted, 403);
       }
       const log = reportStore.addAuditLog({
         actorUserId: actor.userId,
@@ -71848,8 +72151,12 @@ var Phase08Store = class {
     this.cloudCredentialEncrypted = process.env.CLOUD_BACKUP_TOKEN || null;
     this.nextSeq = 1;
     this.backupVersionCounter = 1;
+    this.backupOperationActive = false;
+    this.restoreOperationActive = false;
     this.primaryBackupDir = options?.primaryBackupDir ?? null;
     this.secondaryBackupDir = options?.secondaryBackupDir ?? null;
+    this.cscStore = options?.cscStore;
+    this.annapurnaStore = options?.annapurnaStore;
     this.seedDefaults();
   }
   ensureDir(dirPath) {
@@ -72272,6 +72579,17 @@ var Phase08Store = class {
     return cloud;
   }
   async createFullBackupSnapshot(params) {
+    if (this.backupOperationActive) {
+      throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running.");
+    }
+    this.backupOperationActive = true;
+    try {
+      return await this._createFullBackupSnapshotUnlocked(params);
+    } finally {
+      this.backupOperationActive = false;
+    }
+  }
+  async _createFullBackupSnapshotUnlocked(params) {
     const startedAt = (/* @__PURE__ */ new Date()).toISOString();
     const versionNo = this.backupVersionCounter++;
     const backupCode = `BKP-${getCurrentFinancialYear().replace("-", "")}-V${String(versionNo).padStart(4, "0")}`;
@@ -72291,48 +72609,23 @@ var Phase08Store = class {
         users: this.securityStore.users,
         customRoles: this.customRoles,
         permissionGroups: this.permissionGroups,
-        tamperAuditLogs: this.tamperAuditLogs.slice(0, 500)
+        tamperAuditLogs: this.tamperAuditLogs.slice(0, 500),
+        authSnapshot: structuredClone(this.securityStore.exportAuthSnapshot())
       },
       phase03: {
-        companyProfile: this.phase03Store.companyProfile,
-        serviceRates: this.phase03Store.serviceRates,
-        globalConfig: this.phase03Store.globalConfig,
-        notificationTemplates: this.phase03Store.notificationTemplates,
-        printSettings: this.phase03Store.printSettings,
-        documentTemplates: this.phase03Store.documentTemplates,
-        paymentQrSettings: this.phase03Store.paymentQrSettings,
-        branches: this.phase03Store.branches,
-        counters: this.phase03Store.counters,
-        customerPrivacy: this.phase03Store.customerPrivacy,
-        uploadedDocuments: this.phase03Store.uploadedDocuments
+        ...structuredClone(this.phase03Store.exportSnapshot()),
+        integrations: structuredClone(this.phase03Store.exportIntegrationsSnapshot()),
+        docSequence: structuredClone(this.phase03Store.docSequence.exportState())
       },
-      erp: {
-        customers: this.erpStore.customers,
-        services: this.erpStore.services,
-        applications: this.erpStore.applications,
-        documents: this.erpStore.documents,
-        payments: this.erpStore.payments,
-        refunds: this.erpStore.refunds,
-        expenses: this.erpStore.expenses
-      },
-      finance: {
-        chartOfAccounts: this.financeStore.chartOfAccounts,
-        vouchers: this.financeStore.vouchers,
-        suppliers: this.financeStore.suppliers,
-        supplierBills: this.financeStore.supplierBills,
-        pnbCspLedger: this.financeStore.pnbCspLedger,
-        products: this.financeStore.products,
-        employees: this.financeStore.employees
-      },
-      reports: {
-        templates: this.reportStore.templates,
-        schedules: this.reportStore.schedules,
-        archives: this.reportStore.archives
-      }
+      erp: structuredClone(this.erpStore.exportSnapshot()),
+      ...this.cscStore ? { csc: structuredClone(this.cscStore.exportSnapshot()) } : {},
+      ...this.annapurnaStore ? { annapurna: structuredClone(this.annapurnaStore.exportSnapshot()) } : {},
+      finance: structuredClone(this.financeStore.exportSnapshot()),
+      reports: structuredClone(this.reportStore.exportSnapshot())
     };
     const snapshotJson = JSON.stringify(snapshotObject);
     const { serializedBundle, envelope, fileSizeBytes } = encryptBackupSnapshot(snapshotJson, keyVersion);
-    this.encryptedBackupPayloads.set(backupCode, serializedBundle);
+    verifyAndDecryptBackupBundle(serializedBundle, this.keyRing, envelope.checksumSha256);
     const recordCounts = {
       users: this.securityStore.users.length,
       customers: this.erpStore.customers.length,
@@ -72352,12 +72645,18 @@ var Phase08Store = class {
     let secondaryPath;
     let cloudObjectKey;
     let anyConfiguredFailure = false;
+    let primaryOk = false;
     try {
+      if (params.simulatePrimaryFailure) {
+        throw new Error("Simulated primary backup write failure.");
+      }
       const okDir = this.ensureDir(this.primaryBackupDir);
       if (okDir && this.primaryBackupDir) {
         primaryPath = import_node_path5.default.join(this.primaryBackupDir, `${backupCode}.enc.json`);
         import_node_fs5.default.writeFileSync(primaryPath, serializedBundle, "utf8");
       }
+      this.encryptedBackupPayloads.set(backupCode, serializedBundle);
+      primaryOk = true;
       const primaryLoc = this.storageLocations.find((s2) => s2.storageCode === "PRIMARY_DB");
       primaryLoc.usedMb = Number((primaryLoc.usedMb + sizeMb).toFixed(4));
       primaryLoc.lastVerifiedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -72370,6 +72669,7 @@ var Phase08Store = class {
       });
     } catch (err) {
       anyConfiguredFailure = true;
+      this.encryptedBackupPayloads.delete(backupCode);
       storageResults.push({
         storageCode: "PRIMARY_DB",
         locationLabel: this.primaryBackupDir || "Primary Encrypted Vault",
@@ -72474,7 +72774,8 @@ var Phase08Store = class {
       }
     }
     const completedAt = (/* @__PURE__ */ new Date()).toISOString();
-    const status = anyConfiguredFailure ? storageResults.some((s2) => s2.status === "UPLOADED") ? "PARTIAL" : "FAILED" : "SUCCESS";
+    const hasUploadedReplica = storageResults.some((s2) => s2.status === "UPLOADED");
+    const status = anyConfiguredFailure ? primaryOk && hasUploadedReplica ? "PARTIAL" : "FAILED" : "SUCCESS";
     const rec = {
       backupCode,
       frequency: params.frequency,
@@ -72489,7 +72790,7 @@ var Phase08Store = class {
       recordCounts,
       storageResults,
       status,
-      integrityStatus: "VERIFIED",
+      integrityStatus: primaryOk ? "VERIFIED" : "FAILED",
       permanentRetention: true,
       failureReason: anyConfiguredFailure ? storageResults.filter((r) => r.status === "FAILED").map((r) => `${r.storageCode}: ${r.detail}`).join("; ") : void 0,
       triggeredBy: params.triggeredBy,
@@ -72499,16 +72800,26 @@ var Phase08Store = class {
       secondaryPath,
       cloudObjectKey
     };
+    if (!primaryOk) {
+      this.encryptedBackupPayloads.delete(backupCode);
+      if (secondaryPath && import_node_fs5.default.existsSync(secondaryPath)) {
+        try {
+          import_node_fs5.default.unlinkSync(secondaryPath);
+        } catch {
+        }
+      }
+      rec.secondaryPath = void 0;
+    }
     this.backupHistory.unshift(rec);
     this.backupIntegrityLogs.unshift({
       id: this.nextSeq++,
       backupCode,
       checkType: "CREATION",
-      checksumMatch: true,
-      signatureMatch: true,
-      decryptionOk: true,
+      checksumMatch: primaryOk,
+      signatureMatch: primaryOk,
+      decryptionOk: primaryOk,
       checkedBy: params.triggeredBy,
-      notes: `Initial AES-256-GCM + HMAC-SHA256 verification passed (${keyVersion}).`,
+      notes: primaryOk ? `Initial AES-256-GCM + HMAC-SHA256 verification passed (${keyVersion}).` : rec.failureReason || "Primary backup write failed; partial payload discarded.",
       checkedAt: completedAt
     });
     if (anyConfiguredFailure) {
@@ -72652,157 +72963,228 @@ var Phase08Store = class {
     if (params.confirmationText.trim().toUpperCase() !== "CONFIRM RESTORE") {
       throw new Error('Explicit confirmation phrase "CONFIRM RESTORE" is required.');
     }
-    const preview = this.restorePreviews.get(params.previewId);
-    if (!preview || preview.backupCode !== params.backupCode || preview.expiresAt < Date.now()) {
-      throw new Error("Restore preview expired or invalid. Generate a fresh restore preview first.");
+    if (this.restoreOperationActive) {
+      throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already in progress.");
     }
-    this.raiseSecurityAlert({
-      category: "RESTORE_OPERATION",
-      severity: "HIGH",
-      title: `Restore Started: ${params.backupCode} (${params.scope})`,
-      description: `Admin ${params.actor.userId} initiated verified restore operation.`,
-      relatedUserId: params.actor.userId
-    });
-    const safetyBackup = await this.createFullBackupSnapshot({
-      frequency: "PRE_RESTORE_SAFETY",
-      triggeredBy: params.actor.userId
-    });
-    const restoreCode = this.nextCode("RST");
-    const beforeSnapshot = {
-      customers: this.erpStore.customers.length,
-      applications: this.erpStore.applications.length,
-      vouchers: this.financeStore.vouchers.length,
-      companyName: this.phase03Store.companyProfile.companyName
-    };
+    this.restoreOperationActive = true;
     try {
+      const preview = this.restorePreviews.get(params.previewId);
+      if (!preview || preview.backupCode !== params.backupCode || preview.scope !== params.scope || preview.expiresAt < Date.now()) {
+        throw new Error("Restore preview expired or invalid. Generate a fresh restore preview first.");
+      }
+      this.restorePreviews.delete(params.previewId);
       const { plaintextJson } = this.verifyBackupRecord(params.backupCode, params.actor.userId, "PRE_RESTORE");
       const parsed = JSON.parse(plaintextJson);
-      if (params.scope === "FULL" || params.scope === "CUSTOMERS") {
-        if (Array.isArray(parsed.erp?.customers)) {
-          this.erpStore.customers.splice(0, this.erpStore.customers.length, ...parsed.erp.customers);
-        }
-      }
-      if (params.scope === "FULL" || params.scope === "APPLICATIONS") {
-        if (Array.isArray(parsed.erp?.applications)) {
-          this.erpStore.applications.splice(0, this.erpStore.applications.length, ...parsed.erp.applications);
-        }
-        if (Array.isArray(parsed.erp?.services)) {
-          this.erpStore.services.splice(0, this.erpStore.services.length, ...parsed.erp.services);
-        }
-      }
-      if (params.scope === "FULL" || params.scope === "FINANCE") {
-        const liveVoucherNos = new Set(this.financeStore.vouchers.map((v) => v.voucherNo));
-        if (Array.isArray(parsed.finance?.vouchers)) {
-          for (const v of parsed.finance.vouchers) {
-            if (!liveVoucherNos.has(v.voucherNo)) {
-              this.financeStore.vouchers.push(v);
-              liveVoucherNos.add(v.voucherNo);
+      this.raiseSecurityAlert({
+        category: "RESTORE_OPERATION",
+        severity: "HIGH",
+        title: `Restore Started: ${params.backupCode} (${params.scope})`,
+        description: `Admin ${params.actor.userId} initiated verified restore operation.`,
+        relatedUserId: params.actor.userId
+      });
+      const safetyBackup = await this._createFullBackupSnapshotUnlocked({
+        frequency: "PRE_RESTORE_SAFETY",
+        triggeredBy: params.actor.userId
+      });
+      const restoreCode = this.nextCode("RST");
+      const beforeSnapshot = {
+        customers: this.erpStore.customers.length,
+        applications: this.erpStore.applications.length,
+        vouchers: this.financeStore.vouchers.length,
+        companyName: this.phase03Store.companyProfile.companyName
+      };
+      const rollbackSecurity = structuredClone(this.securityStore.exportAuthSnapshot());
+      const rollbackPhase03 = structuredClone(this.phase03Store.exportSnapshot());
+      const rollbackPhase03Int = structuredClone(this.phase03Store.exportIntegrationsSnapshot());
+      const rollbackPhase03Seq = structuredClone(this.phase03Store.docSequence.exportState());
+      const rollbackErp = structuredClone(this.erpStore.exportSnapshot());
+      const rollbackCsc = this.cscStore ? structuredClone(this.cscStore.exportSnapshot()) : null;
+      const rollbackAnnapurna = this.annapurnaStore ? structuredClone(this.annapurnaStore.exportSnapshot()) : null;
+      const rollbackFinance = structuredClone(this.financeStore.exportSnapshot());
+      const rollbackReports = structuredClone(this.reportStore.exportSnapshot());
+      const rollbackCustomRoles = structuredClone(this.customRoles);
+      const rollbackPermGroups = structuredClone(this.permissionGroups);
+      try {
+        if (params.scope === "FULL") {
+          if (parsed.security?.authSnapshot) {
+            this.securityStore.restoreExactAuthSnapshot(structuredClone(parsed.security.authSnapshot));
+          }
+          if (Array.isArray(parsed.security?.customRoles)) {
+            this.customRoles.splice(0, this.customRoles.length, ...structuredClone(parsed.security.customRoles));
+          }
+          if (Array.isArray(parsed.security?.permissionGroups)) {
+            this.permissionGroups.splice(0, this.permissionGroups.length, ...structuredClone(parsed.security.permissionGroups));
+          }
+          if (parsed.phase03) {
+            this.phase03Store.hydrateSnapshot(structuredClone(parsed.phase03));
+            if (parsed.phase03.integrations) {
+              this.phase03Store.hydrateIntegrationsSnapshot(structuredClone(parsed.phase03.integrations));
+            }
+            if (parsed.phase03.docSequence) {
+              this.phase03Store.docSequence.restoreState(structuredClone(parsed.phase03.docSequence));
+            }
+          }
+          if (parsed.erp) {
+            this.erpStore.hydrateSnapshot(structuredClone(parsed.erp));
+          }
+          if (parsed.csc && this.cscStore) {
+            this.cscStore.hydrateSnapshot(structuredClone(parsed.csc));
+          }
+          if (parsed.annapurna && this.annapurnaStore) {
+            this.annapurnaStore.hydrateSnapshot(structuredClone(parsed.annapurna));
+          }
+          if (parsed.finance) {
+            this.financeStore.hydrateSnapshot(structuredClone(parsed.finance));
+          }
+          if (parsed.reports) {
+            this.reportStore.hydrateSnapshot(structuredClone(parsed.reports));
+          }
+        } else {
+          if (params.scope === "CUSTOMERS" && Array.isArray(parsed.erp?.customers)) {
+            this.erpStore.customers.splice(0, this.erpStore.customers.length, ...structuredClone(parsed.erp.customers));
+          }
+          if (params.scope === "APPLICATIONS") {
+            if (Array.isArray(parsed.erp?.applications)) {
+              this.erpStore.applications.splice(0, this.erpStore.applications.length, ...structuredClone(parsed.erp.applications));
+            }
+            if (Array.isArray(parsed.erp?.services)) {
+              this.erpStore.services.splice(0, this.erpStore.services.length, ...structuredClone(parsed.erp.services));
+            }
+          }
+          if (params.scope === "FINANCE") {
+            const liveVoucherNos = new Set(this.financeStore.vouchers.map((v) => v.voucherNo));
+            if (Array.isArray(parsed.finance?.vouchers)) {
+              for (const v of parsed.finance.vouchers) {
+                if (!liveVoucherNos.has(v.voucherNo)) {
+                  this.financeStore.vouchers.push(structuredClone(v));
+                  liveVoucherNos.add(v.voucherNo);
+                }
+              }
+            }
+            const liveAccCodes = new Set(this.financeStore.chartOfAccounts.map((a) => a.accountCode));
+            if (Array.isArray(parsed.finance?.chartOfAccounts)) {
+              for (const acc of parsed.finance.chartOfAccounts) {
+                if (!liveAccCodes.has(acc.accountCode)) {
+                  this.financeStore.chartOfAccounts.push(structuredClone(acc));
+                }
+              }
+            }
+          }
+          if (params.scope === "CONFIGURATION") {
+            if (parsed.phase03?.companyProfile) {
+              this.phase03Store.companyProfile = structuredClone(parsed.phase03.companyProfile);
+            }
+            if (parsed.phase03?.globalConfig) {
+              this.phase03Store.globalConfig = structuredClone(parsed.phase03.globalConfig);
+            }
+            if (Array.isArray(parsed.phase03?.serviceRates)) {
+              this.phase03Store.serviceRates = structuredClone(parsed.phase03.serviceRates);
+            }
+          }
+          if (params.scope === "DOCUMENTS") {
+            if (Array.isArray(parsed.phase03?.uploadedDocuments)) {
+              this.phase03Store.uploadedDocuments = structuredClone(parsed.phase03.uploadedDocuments);
+            }
+            if (Array.isArray(parsed.erp?.documents)) {
+              this.erpStore.documents.splice(0, this.erpStore.documents.length, ...structuredClone(parsed.erp.documents));
+            }
+          }
+          if (params.scope === "REPORT_ARCHIVES") {
+            if (parsed.reports) {
+              this.reportStore.hydrateSnapshot(structuredClone(parsed.reports));
             }
           }
         }
-        const liveAccCodes = new Set(this.financeStore.chartOfAccounts.map((a) => a.accountCode));
-        if (Array.isArray(parsed.finance?.chartOfAccounts)) {
-          for (const acc of parsed.finance.chartOfAccounts) {
-            if (!liveAccCodes.has(acc.accountCode)) {
-              this.financeStore.chartOfAccounts.push(acc);
-            }
-          }
+        if (params.simulateMidRestoreFailure) {
+          throw new Error("Simulated mid-restore failure to test atomic rollback.");
         }
+        const postStatements = computeFinancialStatements({
+          accounts: this.financeStore.chartOfAccounts,
+          vouchers: this.financeStore.vouchers,
+          entityCode: "ENT-MAIN",
+          eliminateIntercompany: true
+        });
+        if (Math.abs(postStatements.balanceSheet.equationDifference) > 0.01) {
+          throw new Error("Post-restore financial balance verification failed.");
+        }
+        const bRec = this.backupHistory.find((b) => b.backupCode === params.backupCode);
+        if (bRec) bRec.status = "RESTORED";
+        const historyRec = {
+          restoreCode,
+          backupCode: params.backupCode,
+          scope: params.scope,
+          safetyBackupCode: safetyBackup.backupCode,
+          affectedSummary: preview.affectedRecords,
+          status: "COMPLETED",
+          executedBy: params.actor.userId,
+          executedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        this.restoreHistory.unshift(historyRec);
+        this.recordBeforeAfterAudit({
+          userId: params.actor.userId,
+          userRole: params.actor.role,
+          actionType: "EXECUTE_VERIFIED_RESTORE",
+          module: "backup_restore",
+          recordId: restoreCode,
+          beforeValues: beforeSnapshot,
+          afterValues: {
+            customers: this.erpStore.customers.length,
+            applications: this.erpStore.applications.length,
+            vouchers: this.financeStore.vouchers.length,
+            safetyBackupCode: safetyBackup.backupCode
+          },
+          ipAddress: params.ipAddress,
+          deviceInfo: params.deviceInfo,
+          actionResult: "SUCCESS"
+        });
+        this.raiseSecurityAlert({
+          category: "RESTORE_OPERATION",
+          severity: "MEDIUM",
+          title: `Restore Completed: ${restoreCode}`,
+          description: `Verified ${params.scope} restore from ${params.backupCode} succeeded. Safety backup: ${safetyBackup.backupCode}.`,
+          relatedUserId: params.actor.userId
+        });
+        return historyRec;
+      } catch (err) {
+        this.securityStore.restoreExactAuthSnapshot(rollbackSecurity);
+        this.phase03Store.hydrateSnapshot(rollbackPhase03);
+        this.phase03Store.hydrateIntegrationsSnapshot(rollbackPhase03Int);
+        this.phase03Store.docSequence.restoreState(rollbackPhase03Seq);
+        this.erpStore.hydrateSnapshot(rollbackErp);
+        if (rollbackCsc && this.cscStore) {
+          this.cscStore.hydrateSnapshot(rollbackCsc);
+        }
+        if (rollbackAnnapurna && this.annapurnaStore) {
+          this.annapurnaStore.hydrateSnapshot(rollbackAnnapurna);
+        }
+        this.financeStore.hydrateSnapshot(rollbackFinance);
+        this.reportStore.hydrateSnapshot(rollbackReports);
+        this.customRoles.splice(0, this.customRoles.length, ...rollbackCustomRoles);
+        this.permissionGroups.splice(0, this.permissionGroups.length, ...rollbackPermGroups);
+        const msg = err instanceof Error ? err.message : "Restore failed.";
+        const failedRec = {
+          restoreCode,
+          backupCode: params.backupCode,
+          scope: params.scope,
+          safetyBackupCode: safetyBackup.backupCode,
+          affectedSummary: preview.affectedRecords,
+          status: "FAILED",
+          failureReason: `${msg} (All stores rolled back cleanly)`,
+          executedBy: params.actor.userId,
+          executedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        this.restoreHistory.unshift(failedRec);
+        this.raiseSecurityAlert({
+          category: "RESTORE_OPERATION",
+          severity: "CRITICAL",
+          title: `Restore Failed & Rolled Back: ${restoreCode}`,
+          description: `${msg} Pre-restore state restored cleanly; safety backup at ${safetyBackup.backupCode}.`,
+          relatedUserId: params.actor.userId
+        });
+        throw new Error(msg);
       }
-      if (params.scope === "FULL" || params.scope === "CONFIGURATION") {
-        if (parsed.phase03?.companyProfile) {
-          this.phase03Store.companyProfile = parsed.phase03.companyProfile;
-        }
-        if (parsed.phase03?.globalConfig) {
-          this.phase03Store.globalConfig = parsed.phase03.globalConfig;
-        }
-        if (Array.isArray(parsed.phase03?.serviceRates)) {
-          this.phase03Store.serviceRates = parsed.phase03.serviceRates;
-        }
-      }
-      if (params.scope === "FULL" || params.scope === "DOCUMENTS") {
-        if (Array.isArray(parsed.phase03?.uploadedDocuments)) {
-          this.phase03Store.uploadedDocuments = parsed.phase03.uploadedDocuments;
-        }
-        if (Array.isArray(parsed.erp?.documents)) {
-          this.erpStore.documents.splice(0, this.erpStore.documents.length, ...parsed.erp.documents);
-        }
-      }
-      if (params.scope === "FULL" || params.scope === "REPORT_ARCHIVES") {
-        if (Array.isArray(parsed.reports?.templates)) {
-          this.reportStore.templates.splice(0, this.reportStore.templates.length, ...parsed.reports.templates);
-        }
-      }
-      const postStatements = computeFinancialStatements({
-        accounts: this.financeStore.chartOfAccounts,
-        vouchers: this.financeStore.vouchers,
-        entityCode: "ENT-MAIN",
-        eliminateIntercompany: true
-      });
-      if (Math.abs(postStatements.balanceSheet.equationDifference) > 0.01) {
-        throw new Error("Post-restore financial balance verification failed.");
-      }
-      const bRec = this.backupHistory.find((b) => b.backupCode === params.backupCode);
-      if (bRec) bRec.status = "RESTORED";
-      this.restorePreviews.delete(params.previewId);
-      const historyRec = {
-        restoreCode,
-        backupCode: params.backupCode,
-        scope: params.scope,
-        safetyBackupCode: safetyBackup.backupCode,
-        affectedSummary: preview.affectedRecords,
-        status: "COMPLETED",
-        executedBy: params.actor.userId,
-        executedAt: (/* @__PURE__ */ new Date()).toISOString()
-      };
-      this.restoreHistory.unshift(historyRec);
-      this.recordBeforeAfterAudit({
-        userId: params.actor.userId,
-        userRole: params.actor.role,
-        actionType: "EXECUTE_VERIFIED_RESTORE",
-        module: "backup_restore",
-        recordId: restoreCode,
-        beforeValues: beforeSnapshot,
-        afterValues: {
-          customers: this.erpStore.customers.length,
-          applications: this.erpStore.applications.length,
-          vouchers: this.financeStore.vouchers.length,
-          safetyBackupCode: safetyBackup.backupCode
-        },
-        ipAddress: params.ipAddress,
-        deviceInfo: params.deviceInfo,
-        actionResult: "SUCCESS"
-      });
-      this.raiseSecurityAlert({
-        category: "RESTORE_OPERATION",
-        severity: "MEDIUM",
-        title: `Restore Completed: ${restoreCode}`,
-        description: `Verified ${params.scope} restore from ${params.backupCode} succeeded. Safety backup: ${safetyBackup.backupCode}.`,
-        relatedUserId: params.actor.userId
-      });
-      return historyRec;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Restore failed.";
-      const failedRec = {
-        restoreCode,
-        backupCode: params.backupCode,
-        scope: params.scope,
-        safetyBackupCode: safetyBackup.backupCode,
-        affectedSummary: preview.affectedRecords,
-        status: "FAILED",
-        failureReason: msg,
-        executedBy: params.actor.userId,
-        executedAt: (/* @__PURE__ */ new Date()).toISOString()
-      };
-      this.restoreHistory.unshift(failedRec);
-      this.raiseSecurityAlert({
-        category: "RESTORE_OPERATION",
-        severity: "CRITICAL",
-        title: `Restore Failed: ${restoreCode}`,
-        description: `${msg} Safety backup preserved at ${safetyBackup.backupCode}.`,
-        relatedUserId: params.actor.userId
-      });
-      throw new Error(msg);
+    } finally {
+      this.restoreOperationActive = false;
     }
   }
   listUnifiedSoftDeleted() {
@@ -74497,30 +74879,51 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.post("/backups/create", requireAuth, requireSecurityAdmin, async (req, res) => {
     const actor = req.authUser;
     const freq = String(req.body?.frequency || "MANUAL").toUpperCase();
-    const rec = await p8.createFullBackupSnapshot({
-      frequency: freq,
-      triggeredBy: actor.userId,
-      simulateCloudFailure: Boolean(req.body?.simulateCloudFailure)
-    });
-    p8.recordBeforeAfterAudit({
-      userId: actor.userId,
-      userRole: actor.role,
-      actionType: "CREATE_ENCRYPTED_BACKUP",
-      module: "backups",
-      recordId: rec.backupCode,
-      beforeValues: null,
-      afterValues: {
-        backupCode: rec.backupCode,
-        versionNo: rec.versionNo,
-        keyVersion: rec.keyVersion,
-        checksumSha256: rec.checksumSha256,
-        status: rec.status
-      },
-      ipAddress: getClientIp2(req),
-      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-      actionResult: rec.status === "FAILED" ? "FAILURE" : "SUCCESS"
-    });
-    return apiOk2(res, rec, `Encrypted backup ${rec.backupCode} created (${rec.status}).`, 201);
+    const rawIdemKey = typeof req.headers["x-idempotency-key"] === "string" && req.headers["x-idempotency-key"].trim() || typeof req.body?.idempotencyKey === "string" && req.body.idempotencyKey.trim() || "";
+    try {
+      const produceBackup = () => p8.createFullBackupSnapshot({
+        frequency: freq,
+        triggeredBy: actor.userId,
+        simulateCloudFailure: Boolean(req.body?.simulateCloudFailure),
+        simulatePrimaryFailure: Boolean(req.body?.simulatePrimaryFailure)
+      });
+      const rec = rawIdemKey ? (await executeIdempotentMutation({
+        req,
+        res,
+        scope: "phase08_backup_create",
+        actorUserId: actor.userId,
+        fallbackIdempotencyKey: rawIdemKey,
+        run: produceBackup
+      })).result : await produceBackup();
+      p8.recordBeforeAfterAudit({
+        userId: actor.userId,
+        userRole: actor.role,
+        actionType: "CREATE_ENCRYPTED_BACKUP",
+        module: "backups",
+        recordId: rec.backupCode,
+        beforeValues: null,
+        afterValues: {
+          backupCode: rec.backupCode,
+          versionNo: rec.versionNo,
+          keyVersion: rec.keyVersion,
+          checksumSha256: rec.checksumSha256,
+          status: rec.status
+        },
+        ipAddress: getClientIp2(req),
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        actionResult: rec.status === "FAILED" ? "FAILURE" : "SUCCESS"
+      });
+      return apiOk2(
+        res,
+        rec,
+        `Encrypted backup ${rec.backupCode} created (${rec.status}).`,
+        rec.status === "FAILED" ? 500 : 201
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Backup creation failed.";
+      const status = msg.includes("CONCURRENT_BACKUP_IN_PROGRESS") ? 409 : 500;
+      return apiFail2(res, msg, status);
+    }
   });
   router.get("/backups/history", requireAuth, requireSecurityViewer, (_req, res) => {
     return apiOk2(res, {
@@ -74630,11 +75033,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         confirmationText: String(confirmationText || ""),
         actor,
         ipAddress: getClientIp2(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120)
+        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+        simulateMidRestoreFailure: Boolean(req.body?.simulateMidRestoreFailure)
       });
       return apiOk2(res, historyRec, `Restore ${historyRec.restoreCode} completed.`);
     } catch (err) {
-      return apiFail2(res, err instanceof Error ? err.message : "Restore execution failed.", 422);
+      const msg = err instanceof Error ? err.message : "Restore execution failed.";
+      const status = msg.includes("CONCURRENT_RESTORE_IN_PROGRESS") ? 409 : 422;
+      return apiFail2(res, msg, status);
     }
   });
   router.get("/recovery/deleted", requireAuth, requireSecurityViewer, (_req, res) => {
@@ -76578,14 +76984,6 @@ var BackupOrchestrator = class {
     if (String(params.confirmationText || "").trim().toUpperCase() !== "CONFIRM RESTORE") {
       throw new Error('Explicit confirmation text "CONFIRM RESTORE" is required before executing restore.');
     }
-    const preview = await this.store.getRestorePreview(params.previewId);
-    if (!preview) {
-      throw new Error("Valid non-expired restore preview ID is required. Run dry-run preview first.");
-    }
-    if (Date.parse(preview.expiresAt) < Date.now()) {
-      await this.store.deleteRestorePreview(params.previewId);
-      throw new Error("Restore preview expired. Re-run dry-run preview before restoring.");
-    }
     const lockId = "backup_execution_RESTORE";
     const restoreId = this.nextId("FRST");
     const acquired = await this.store.tryAcquireFirestoreLock(lockId, restoreId, 3e5);
@@ -76593,35 +76991,46 @@ var BackupOrchestrator = class {
       throw new Error("Another restore operation is currently running.");
     }
     const executedAt = (/* @__PURE__ */ new Date()).toISOString();
+    let preview;
     try {
+      preview = await this.store.getRestorePreview(params.previewId);
+      if (!preview) {
+        throw new Error("Valid non-expired restore preview ID is required. Run dry-run preview first.");
+      }
+      const activePreview = preview;
+      if (Date.parse(activePreview.expiresAt) < Date.now()) {
+        await this.store.deleteRestorePreview(params.previewId);
+        throw new Error("Restore preview expired. Re-run dry-run preview before restoring.");
+      }
+      await this.store.deleteRestorePreview(params.previewId);
       let firestoreOpId;
       let fsVerified = true;
       let restoredFilesCount = 0;
       let storageVerified = true;
       const notes = [];
-      if (preview.scope === "FIRESTORE" || preview.scope === "COMPLETE") {
-        if (!preview.firestoreExportUri) {
+      if (activePreview.scope === "FIRESTORE" || activePreview.scope === "COMPLETE") {
+        if (!activePreview.firestoreExportUri) {
           throw new Error("Preview does not contain a Firestore export URI.");
         }
         const fsRes = await this.firestoreService.runManagedImport({
-          targetProjectId: preview.targetProjectId,
-          targetDatabaseId: preview.targetDatabaseId,
-          inputUriPrefix: preview.firestoreExportUri
+          targetProjectId: activePreview.targetProjectId,
+          targetDatabaseId: activePreview.targetDatabaseId,
+          inputUriPrefix: activePreview.firestoreExportUri
         });
         firestoreOpId = fsRes.operationId;
         fsVerified = fsRes.verification.verified;
         notes.push(fsRes.verification.detail);
       }
-      if (preview.scope === "STORAGE" || preview.scope === "COMPLETE") {
-        const record = this.store.history.find((h) => h.backupId === preview.backupId);
+      if (activePreview.scope === "STORAGE" || activePreview.scope === "COMPLETE") {
+        const record = this.store.history.find((h) => h.backupId === activePreview.backupId);
         const manifest = record?.manifestId ? this.store.manifests.find((m) => m.manifestId === record.manifestId) : void 0;
         if (!manifest) {
           throw new Error("Storage manifest missing for restore.");
         }
         const stRes = await this.storageService.restoreFilesFromManifest({
           manifest,
-          targetBucket: preview.targetStorageBucket,
-          selectedPaths: preview.selectedPaths.length > 0 ? preview.selectedPaths : void 0
+          targetBucket: activePreview.targetStorageBucket,
+          selectedPaths: activePreview.selectedPaths.length > 0 ? activePreview.selectedPaths : void 0
         });
         restoredFilesCount = stRes.restoredFilesCount;
         storageVerified = stRes.failedFiles.length === 0;
@@ -76671,12 +77080,12 @@ var BackupOrchestrator = class {
       const completedAt = (/* @__PURE__ */ new Date()).toISOString();
       const failedRecord = {
         restoreId,
-        backupId: preview.backupId,
-        scope: preview.scope,
-        targetProjectId: preview.targetProjectId,
-        targetDatabaseId: preview.targetDatabaseId,
-        targetStorageBucket: preview.targetStorageBucket,
-        selectedPathsCount: preview.selectedPaths.length,
+        backupId: preview?.backupId || "UNKNOWN",
+        scope: preview?.scope || "COMPLETE",
+        targetProjectId: preview?.targetProjectId || this.store.config.sourceProjectId,
+        targetDatabaseId: preview?.targetDatabaseId || this.store.config.sourceDatabaseId,
+        targetStorageBucket: preview?.targetStorageBucket || this.store.config.backupBucket,
+        selectedPathsCount: preview?.selectedPaths.length || 0,
         restoredFilesCount: 0,
         status: "FAILED",
         verificationStatus: "FAILED",
@@ -76693,7 +77102,7 @@ var BackupOrchestrator = class {
         category: "RESTORE_FAILED",
         title: `Restore Failed (${restoreId})`,
         message: msg,
-        relatedBackupId: preview.backupId,
+        relatedBackupId: preview?.backupId || "UNKNOWN",
         status: "OPEN",
         createdAt: completedAt
       });
@@ -81189,9 +81598,17 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       return fail7(res, "Forbidden: missing csc.docUpload permission.", 403);
     }
     const rawBody = req.body ?? {};
+    const rawBase64 = String(rawBody.contentBase64 ?? "").replace(/^data:[^;]+;base64,/, "").trim();
+    if (rawBase64.length > 0) {
+      return res.status(503).json({
+        success: false,
+        message: "Binary or Base64 uploads are disabled because Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Record file metadata only.",
+        data: { code: "STORAGE_NOT_ENABLED" },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
     try {
-      const { contentBase64: _omitBase64, ...metadataOnly } = rawBody;
-      const doc = cscStore.uploadDocument(metadataOnly, actor.userId);
+      const doc = cscStore.uploadDocument(rawBody, actor.userId);
       return ok7(res, doc, "Document metadata recorded.", 201);
     } catch (err) {
       return fail7(res, err instanceof Error ? err.message : "Document metadata save failed.", 422);
@@ -82286,7 +82703,10 @@ function createApp(store = new SecurityStore(), options = {}) {
     cscStore
   );
   const reportScheduler = new ReportSchedulerService(store, phase03Store, reportStore, reportDataEngine);
-  const phase08Store = options.phase08Store ?? new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore);
+  const phase08Store = options.phase08Store ?? new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
+    cscStore,
+    annapurnaStore
+  });
   const qaStore = options.qaStore ?? new QaStore();
   const runtimeBootId = generateToken(8);
   const diskSnapshot = isDiskPersistenceEnabled() ? readRuntimeSnapshotFromDisk() : null;

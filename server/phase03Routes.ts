@@ -811,34 +811,47 @@ export function registerPhase03Routes(
         return apiFail(res, 'Backup integrity verification failed.', 400);
       }
 
-      const decrypted = JSON.parse(decryptSensitiveField(record.encryptedPayload));
-      if (decrypted.companyProfile) p3.companyProfile = decrypted.companyProfile;
-      if (decrypted.globalConfig) p3.globalConfig = decrypted.globalConfig;
-      if (Array.isArray(decrypted.serviceRates)) p3.serviceRates = decrypted.serviceRates;
-      if (Array.isArray(decrypted.notificationTemplates)) {
-        p3.notificationTemplates = decrypted.notificationTemplates;
-      }
-      if (decrypted.printSettings) p3.printSettings = decrypted.printSettings;
-      if (Array.isArray(decrypted.documentTemplates)) {
-        p3.documentTemplates = decrypted.documentTemplates;
-      }
-      if (decrypted.paymentQrSettings) p3.paymentQrSettings = decrypted.paymentQrSettings;
-      if (decrypted.securityPolicy) p3.securityPolicy = decrypted.securityPolicy;
-      if (Array.isArray(decrypted.branches)) p3.branches = decrypted.branches;
-      if (Array.isArray(decrypted.counters)) p3.counters = decrypted.counters;
-      if (decrypted.customerPrivacy) p3.customerPrivacy = decrypted.customerPrivacy;
-      record.status = 'Restored';
+      const preRestoreSnap = structuredClone(p3.exportSnapshot());
+      try {
+        const decrypted = JSON.parse(decryptSensitiveField(record.encryptedPayload));
+        if (!decrypted || typeof decrypted !== 'object') {
+          throw new Error('Decrypted backup payload is not a valid configuration object.');
+        }
+        if (decrypted.companyProfile) p3.companyProfile = decrypted.companyProfile;
+        if (decrypted.globalConfig) p3.globalConfig = decrypted.globalConfig;
+        if (Array.isArray(decrypted.serviceRates)) p3.serviceRates = decrypted.serviceRates;
+        if (Array.isArray(decrypted.notificationTemplates)) {
+          p3.notificationTemplates = decrypted.notificationTemplates;
+        }
+        if (decrypted.printSettings) p3.printSettings = decrypted.printSettings;
+        if (Array.isArray(decrypted.documentTemplates)) {
+          p3.documentTemplates = decrypted.documentTemplates;
+        }
+        if (decrypted.paymentQrSettings) p3.paymentQrSettings = decrypted.paymentQrSettings;
+        if (decrypted.securityPolicy) p3.securityPolicy = decrypted.securityPolicy;
+        if (Array.isArray(decrypted.branches)) p3.branches = decrypted.branches;
+        if (Array.isArray(decrypted.counters)) p3.counters = decrypted.counters;
+        if (decrypted.customerPrivacy) p3.customerPrivacy = decrypted.customerPrivacy;
+        record.status = 'Restored';
 
-      securityStore.addAuditLog({
-        actorUserId: actor.userId,
-        action: 'RESTORE_ENCRYPTED_BACKUP',
-        targetType: 'backup',
-        targetId: record.backupCode,
-        details: `Verified checksum and restored configuration snapshot ${record.backupCode}.`,
-        ipAddress: req.socket?.remoteAddress || '127.0.0.1',
-      });
+        securityStore.addAuditLog({
+          actorUserId: actor.userId,
+          action: 'RESTORE_ENCRYPTED_BACKUP',
+          targetType: 'backup',
+          targetId: record.backupCode,
+          details: `Verified checksum and restored configuration snapshot ${record.backupCode}.`,
+          ipAddress: req.socket?.remoteAddress || '127.0.0.1',
+        });
 
-      return apiOk(res, { restored: true, backupCode: record.backupCode }, 'Backup verified and restored.');
+        return apiOk(res, { restored: true, backupCode: record.backupCode }, 'Backup verified and restored.');
+      } catch (err) {
+        p3.hydrateSnapshot(preRestoreSnap);
+        return apiFail(
+          res,
+          err instanceof Error ? `Backup restore rolled back safely: ${err.message}` : 'Backup restore failed and rolled back.',
+          400
+        );
+      }
     }
   );
 

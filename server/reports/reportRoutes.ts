@@ -125,9 +125,14 @@ export function registerReportRoutes(
   const canViewFinancialReports = (actor: ServerUser): boolean =>
     securityStore.hasPermission(actor, 'finance_engine', 'VIEW');
 
-  const assertFinancialReportAllowed = (actor: ServerUser, reportKey: string): string | null => {
+  const isFinancialArchive = (reportKey: string, category?: string): boolean => {
+    if (category === 'FINANCIAL') return true;
     const catalogItem = REPORT_CATALOG.find((c) => c.reportKey === reportKey);
-    if (catalogItem?.financialRestricted && !canViewFinancialReports(actor)) {
+    return Boolean(catalogItem?.financialRestricted);
+  };
+
+  const assertFinancialReportAllowed = (actor: ServerUser, reportKey: string, category?: string): string | null => {
+    if (isFinancialArchive(reportKey, category) && !canViewFinancialReports(actor)) {
       return 'Forbidden: missing finance_engine.VIEW permission for Financial & Balance Sheet reports.';
     }
     return null;
@@ -942,6 +947,7 @@ export function registerReportRoutes(
       const filtered = reportStore.archives.filter((a) => {
         if (a.deletionStatus === 'DELETED') return false;
         if (actor.role === 'STAFF' && a.generatedBy !== actor.userId) return false;
+        if (isFinancialArchive(a.reportKey, a.category) && !canViewFinancialReports(actor)) return false;
         if (fy && fy !== 'ALL' && a.financialYear !== fy) return false;
         if (category && category !== 'ALL' && a.category !== category) return false;
         if (
@@ -972,6 +978,10 @@ export function registerReportRoutes(
       if (actor.role === 'STAFF' && arc.generatedBy !== actor.userId) {
         return fail(res, 'Forbidden: STAFF can only download archives they generated.', 403);
       }
+      const finRestricted = assertFinancialReportAllowed(actor, arc.reportKey, arc.category);
+      if (finRestricted) {
+        return fail(res, finRestricted, 403);
+      }
 
       try {
         const buffer = reportStore.readArchivedFileBuffer(arc);
@@ -996,6 +1006,7 @@ export function registerReportRoutes(
               ? 'text/csv; charset=utf-8'
               : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
         res.setHeader('Content-Type', mime);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader(
           'Content-Disposition',
           `attachment; filename="${arc.archiveCode}_v${arc.versionNo}.${ext}"`
@@ -1021,6 +1032,10 @@ export function registerReportRoutes(
       if (!arc) return fail(res, 'Archived report not found.', 404);
       if (actor.role === 'STAFF' && arc.generatedBy !== actor.userId) {
         return fail(res, 'Forbidden: STAFF can only reprint own archives.', 403);
+      }
+      const finRestricted = assertFinancialReportAllowed(actor, arc.reportKey, arc.category);
+      if (finRestricted) {
+        return fail(res, finRestricted, 403);
       }
       const log = reportStore.addAuditLog({
         actorUserId: actor.userId,

@@ -59,20 +59,25 @@ interface PendingDocOp {
   delete?: boolean;
 }
 
-const MAX_FIRESTORE_DOC_BYTES = 900_000;
+export const MAX_FIRESTORE_DOC_BYTES = 900_000;
 const SHARD_TARGET_BYTES = 360_000;
-const BLOB_SHARD_LIMIT = 400_000;
+export const BLOB_SHARD_LIMIT = 400_000;
+export const MAX_FIRESTORE_CHUNKED_BLOB_BYTES = 4_500_000;
 const MAX_BATCH_OPS = 400;
 
-function splitStringChunks(serialized: string, maxBytes = BLOB_SHARD_LIMIT): string[] {
+export function splitStringChunks(serialized: string, maxBytes = BLOB_SHARD_LIMIT): string[] {
   if (!serialized) return [];
-  if (Buffer.byteLength(serialized, 'utf8') <= maxBytes) return [serialized];
+  const effectiveMax = Math.max(16, Math.floor(maxBytes));
+  if (Buffer.byteLength(serialized, 'utf8') <= effectiveMax) return [serialized];
   const chunks: string[] = [];
   let cursor = 0;
   while (cursor < serialized.length) {
-    let end = Math.min(serialized.length, cursor + maxBytes);
-    while (end > cursor + 1 && Buffer.byteLength(serialized.slice(cursor, end), 'utf8') > maxBytes) {
+    let end = Math.min(serialized.length, cursor + effectiveMax);
+    while (end > cursor + 1 && Buffer.byteLength(serialized.slice(cursor, end), 'utf8') > effectiveMax) {
       end -= Math.max(1, Math.floor((end - cursor) / 8));
+    }
+    if (end <= cursor) {
+      end = cursor + 1;
     }
     chunks.push(serialized.slice(cursor, end));
     cursor = end;
@@ -80,7 +85,204 @@ function splitStringChunks(serialized: string, maxBytes = BLOB_SHARD_LIMIT): str
   return chunks;
 }
 
-function pushShardedBundleOps(
+export interface ChunkedBlobDocSpec {
+  collection: string;
+  id: string;
+  data: Record<string, unknown>;
+}
+
+export function buildChunkedBlobOps(params: {
+  parentCollection: string;
+  chunkCollection: string;
+  parentId: string;
+  idFieldName: 'storageFileName' | 'backupCode';
+  blobFieldName: 'encryptedBlob' | 'serializedBundle';
+  rawKey: string;
+  payload: string;
+  maxTotalBytes?: number;
+  shardBytes?: number;
+  extraParentFields?: Record<string, unknown>;
+}): ChunkedBlobDocSpec[] {
+  const maxAllowed = params.maxTotalBytes ?? MAX_FIRESTORE_CHUNKED_BLOB_BYTES;
+  const totalBytes = Buffer.byteLength(params.payload, 'utf8');
+  if (totalBytes > maxAllowed) {
+    throw new FirestorePersistenceError(
+      `Payload ${params.parentCollection}/${params.parentId} (${totalBytes} bytes) exceeds ${maxAllowed} byte inline Firestore chunk limit (STORAGE_NOT_ENABLED).`,
+      503,
+      'STORAGE_NOT_ENABLED'
+    );
+  }
+  const shardLimit = params.shardBytes ?? BLOB_SHARD_LIMIT;
+  const bundleSha256 = crypto.createHash('sha256').update(params.payload, 'utf8').digest('hex');
+  const now = new Date().toISOString();
+  const safeParent = sanitizeKey(params.parentId);
+  const ops: ChunkedBlobDocSpec[] = [];
+
+  if (totalBytes <= shardLimit) {
+    ops.push({
+      collection: params.parentCollection,
+      id: params.parentId,
+      data: {
+        ...(params.extraParentFields ?? {}),
+        [params.idFieldName]: params.rawKey,
+        [params.blobFieldName]: params.payload,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        totalBytes,
+        bundleSha256,
+        updatedAt: now,
+      },
+    });
+    return ops;
+  }
+
+  const chunks = splitStringChunks(params.payload, shardLimit);
+  const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, '0')}`);
+  chunks.forEach((chunkData, idx) => {
+    ops.push({
+      collection: params.chunkCollection,
+      id: chunkIds[idx],
+      data: {
+        parentId: safeParent,
+        [params.idFieldName]: params.rawKey,
+        chunkIndex: idx,
+        chunkCount: chunks.length,
+        bundleSha256,
+        chunkData,
+        updatedAt: now,
+      },
+    });
+  });
+  ops.push({
+    collection: params.parentCollection,
+    id: params.parentId,
+    data: {
+      ...(params.extraParentFields ?? {}),
+      [params.idFieldName]: params.rawKey,
+      [params.blobFieldName]: null,
+      sharded: true,
+      chunkCollection: params.chunkCollection,
+      chunkCount: chunks.length,
+      chunkIds,
+      totalBytes,
+      bundleSha256,
+      updatedAt: now,
+    },
+  });
+  return ops;
+}
+
+export function reconstructChunkedBlobFromDocs(params: {
+  parentCollection: string;
+  parentId: string;
+  manifest: Record<string, unknown>;
+  blobFieldName: 'encryptedBlob' | 'serializedBundle';
+  chunkDocsById: Map<string, Record<string, unknown>>;
+}): string | null {
+  const { parentCollection, parentId, manifest, blobFieldName, chunkDocsById } = params;
+  const inlineVal = manifest[blobFieldName];
+  if (typeof inlineVal === 'string' && inlineVal.length > 0 && manifest.sharded !== true) {
+    if (
+      typeof manifest.totalBytes === 'number' &&
+      Buffer.byteLength(inlineVal, 'utf8') !== manifest.totalBytes
+    ) {
+      throw new FirestorePersistenceError(
+        `Byte length mismatch in ${parentCollection}/${parentId}.`,
+        503,
+        'FIRESTORE_CHUNK_CORRUPT'
+      );
+    }
+    if (typeof manifest.bundleSha256 === 'string' && manifest.bundleSha256) {
+      const actualSha = crypto.createHash('sha256').update(inlineVal, 'utf8').digest('hex');
+      if (actualSha !== manifest.bundleSha256) {
+        throw new FirestorePersistenceError(
+          `SHA-256 checksum mismatch in ${parentCollection}/${parentId}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
+      }
+    }
+    return inlineVal;
+  }
+
+  if (manifest.sharded === true) {
+    const chunkIds = Array.isArray(manifest.chunkIds) ? (manifest.chunkIds as string[]) : [];
+    if (chunkIds.length === 0) {
+      throw new FirestorePersistenceError(
+        `Sharded manifest ${parentCollection}/${parentId} has zero chunkIds.`,
+        503,
+        'FIRESTORE_CHUNK_MISSING'
+      );
+    }
+    if (typeof manifest.chunkCount === 'number' && manifest.chunkCount !== chunkIds.length) {
+      throw new FirestorePersistenceError(
+        `Chunk count mismatch in manifest ${parentCollection}/${parentId}: expected ${manifest.chunkCount}, found ${chunkIds.length} references.`,
+        503,
+        'FIRESTORE_CHUNK_ORDER_INVALID'
+      );
+    }
+
+    const seenIndices = new Set<number>();
+    const parts: string[] = [];
+    for (let i = 0; i < chunkIds.length; i += 1) {
+      const cid = sanitizeKey(String(chunkIds[i] ?? ''));
+      const chunkDoc = cid ? chunkDocsById.get(cid) : undefined;
+      if (!chunkDoc || typeof chunkDoc.chunkData !== 'string') {
+        throw new FirestorePersistenceError(
+          `Missing chunk ${chunkIds[i]} (${i + 1}/${chunkIds.length}) for ${parentCollection}/${parentId}.`,
+          503,
+          'FIRESTORE_CHUNK_MISSING'
+        );
+      }
+      if (typeof chunkDoc.chunkIndex === 'number') {
+        if (seenIndices.has(chunkDoc.chunkIndex) || chunkDoc.chunkIndex !== i) {
+          throw new FirestorePersistenceError(
+            `Chunk ordering or duplicate error at index ${i} (got ${chunkDoc.chunkIndex}) for ${parentCollection}/${parentId}.`,
+            503,
+            'FIRESTORE_CHUNK_ORDER_INVALID'
+          );
+        }
+        seenIndices.add(chunkDoc.chunkIndex);
+      }
+      if (typeof chunkDoc.chunkCount === 'number' && chunkDoc.chunkCount !== chunkIds.length) {
+        throw new FirestorePersistenceError(
+          `Chunk metadata count mismatch (${chunkDoc.chunkCount} != ${chunkIds.length}) for ${parentCollection}/${parentId}.`,
+          503,
+          'FIRESTORE_CHUNK_ORDER_INVALID'
+        );
+      }
+      parts.push(chunkDoc.chunkData);
+    }
+
+    const joined = parts.join('');
+    if (
+      typeof manifest.totalBytes === 'number' &&
+      Buffer.byteLength(joined, 'utf8') !== manifest.totalBytes
+    ) {
+      throw new FirestorePersistenceError(
+        `Reconstructed byte length mismatch for ${parentCollection}/${parentId}: expected ${manifest.totalBytes}, got ${Buffer.byteLength(joined, 'utf8')}.`,
+        503,
+        'FIRESTORE_CHUNK_CORRUPT'
+      );
+    }
+    if (typeof manifest.bundleSha256 === 'string' && manifest.bundleSha256) {
+      const actualSha = crypto.createHash('sha256').update(joined, 'utf8').digest('hex');
+      if (actualSha !== manifest.bundleSha256) {
+        throw new FirestorePersistenceError(
+          `Reconstructed SHA-256 checksum mismatch for ${parentCollection}/${parentId}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
+      }
+    }
+    return joined;
+  }
+
+  return null;
+}
+
+export function pushShardedBundleOps(
   ops: PendingDocOp[],
   opts: {
     manifestCollection: string;
@@ -90,20 +292,32 @@ function pushShardedBundleOps(
   }
 ): void {
   const inlineFields: Record<string, unknown> = {};
-  const shardRefs: Record<string, { type: 'array' | 'object'; shardIds: string[]; count?: number }> = {};
+  const shardRefs: Record<
+    string,
+    {
+      type: 'array' | 'object';
+      shardIds: string[];
+      count?: number;
+      chunkCount?: number;
+      totalBytes?: number;
+      bundleSha256?: string;
+    }
+  > = {};
 
   for (const [key, val] of Object.entries(opts.bundle)) {
     if (val === undefined) continue;
-    const valBytes = Buffer.byteLength(JSON.stringify(val) ?? 'null', 'utf8');
+    const valJson = JSON.stringify(val) ?? 'null';
+    const valBytes = Buffer.byteLength(valJson, 'utf8');
     if (Array.isArray(val)) {
       const shardIds: string[] = [];
       let currentChunk: unknown[] = [];
       let currentBytes = 2;
+      const chunkOps: PendingDocOp[] = [];
       const flushChunk = () => {
         const idx = shardIds.length;
         const shardId = `${opts.manifestId}__${key}__${String(idx).padStart(4, '0')}`;
         shardIds.push(shardId);
-        ops.push({
+        chunkOps.push({
           collection: opts.shardCollection,
           id: shardId,
           data: {
@@ -120,11 +334,17 @@ function pushShardedBundleOps(
       for (const item of val) {
         const itemJson = JSON.stringify(item) ?? 'null';
         const itemBytes = Buffer.byteLength(itemJson, 'utf8') + 2;
+        if (itemBytes > MAX_FIRESTORE_DOC_BYTES - 4096) {
+          throw new FirestorePersistenceError(
+            `Single array item in ${opts.manifestCollection}/${opts.manifestId}.${key} (${itemBytes} bytes) exceeds 900KB Firestore limit.`,
+            503,
+            'STORAGE_NOT_ENABLED'
+          );
+        }
         if (currentChunk.length > 0 && currentBytes + itemBytes > SHARD_TARGET_BYTES) {
           flushChunk();
         }
         if (itemBytes > SHARD_TARGET_BYTES) {
-          // Single item still must fit under 900KB Firestore limit; isolate it in its own shard doc
           currentChunk.push(item);
           flushChunk();
         } else {
@@ -135,9 +355,23 @@ function pushShardedBundleOps(
       if (currentChunk.length > 0 || shardIds.length === 0) {
         flushChunk();
       }
-      shardRefs[key] = { type: 'array', shardIds, count: val.length };
+      for (const op of chunkOps) {
+        if (op.data) {
+          op.data.chunkCount = chunkOps.length;
+        }
+        ops.push(op);
+      }
+      shardRefs[key] = { type: 'array', shardIds, count: val.length, chunkCount: chunkOps.length };
     } else if (val && typeof val === 'object' && valBytes > 24_000) {
-      const serialized = JSON.stringify(val);
+      const serialized = valJson;
+      if (valBytes > MAX_FIRESTORE_CHUNKED_BLOB_BYTES) {
+        throw new FirestorePersistenceError(
+          `Section ${opts.manifestCollection}/${opts.manifestId}.${key} (${valBytes} bytes) exceeds ${MAX_FIRESTORE_CHUNKED_BLOB_BYTES} byte chunked limit.`,
+          503,
+          'STORAGE_NOT_ENABLED'
+        );
+      }
+      const bundleSha256 = crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
       const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
       const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, '0')}`);
       chunks.forEach((chunkData, idx) => {
@@ -150,11 +384,18 @@ function pushShardedBundleOps(
             kind: 'json',
             chunkIndex: idx,
             chunkCount: chunks.length,
+            bundleSha256,
             chunkData,
           },
         });
       });
-      shardRefs[key] = { type: 'object', shardIds };
+      shardRefs[key] = {
+        type: 'object',
+        shardIds,
+        chunkCount: chunks.length,
+        totalBytes: valBytes,
+        bundleSha256,
+      };
     } else {
       inlineFields[key] = val;
     }
@@ -174,7 +415,7 @@ function pushShardedBundleOps(
   });
 }
 
-function reconstructShardedBundle(
+export function reconstructShardedBundle(
   legacyDoc: Record<string, unknown> | undefined,
   manifestDoc: Record<string, unknown> | undefined,
   shardDocs: Array<{ id: string; data: Record<string, unknown> }>
@@ -194,41 +435,136 @@ function reconstructShardedBundle(
 
   const shardRefs = (manifestDoc.shardRefs ?? {}) as Record<
     string,
-    { type?: 'array' | 'object'; shardIds?: string[] }
+    {
+      type?: 'array' | 'object';
+      shardIds?: string[];
+      count?: number;
+      chunkCount?: number;
+      totalBytes?: number;
+      bundleSha256?: string;
+    }
   >;
   for (const [key, ref] of Object.entries(shardRefs)) {
     const ids = Array.isArray(ref?.shardIds) ? ref.shardIds : [];
     if (ids.length === 0) continue;
+    if (typeof ref.chunkCount === 'number' && ref.chunkCount !== ids.length) {
+      throw new FirestorePersistenceError(
+        `Sharded section ${key} chunkCount mismatch (${ref.chunkCount} != ${ids.length}).`,
+        503,
+        'FIRESTORE_CHUNK_ORDER_INVALID'
+      );
+    }
     if (ref.type === 'array') {
       const merged: unknown[] = [];
-      for (const sid of ids) {
+      const seenIdx = new Set<number>();
+      for (let i = 0; i < ids.length; i += 1) {
+        const sid = ids[i];
         const sData = shardById.get(sanitizeKey(sid));
-        if (sData && Array.isArray(sData.items)) {
-          merged.push(...sData.items);
+        if (!sData || !Array.isArray(sData.items)) {
+          throw new FirestorePersistenceError(
+            `Missing array shard ${sid} for section ${key}.`,
+            503,
+            'FIRESTORE_CHUNK_MISSING'
+          );
         }
+        if (typeof sData.chunkIndex === 'number') {
+          if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
+            throw new FirestorePersistenceError(
+              `Array shard order/duplicate mismatch at index ${i} (got ${sData.chunkIndex}) for section ${key}.`,
+              503,
+              'FIRESTORE_CHUNK_ORDER_INVALID'
+            );
+          }
+          seenIdx.add(sData.chunkIndex);
+        }
+        if (typeof sData.chunkCount === 'number' && sData.chunkCount !== ids.length) {
+          throw new FirestorePersistenceError(
+            `Array shard chunkCount mismatch for section ${key}.`,
+            503,
+            'FIRESTORE_CHUNK_ORDER_INVALID'
+          );
+        }
+        merged.push(...sData.items);
+      }
+      if (typeof ref.count === 'number' && merged.length !== ref.count) {
+        throw new FirestorePersistenceError(
+          `Array item count mismatch for section ${key}: expected ${ref.count}, reconstructed ${merged.length}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
       }
       base[key] = merged;
     } else if (ref.type === 'object') {
       const parts: string[] = [];
-      let complete = true;
-      for (const sid of ids) {
+      const seenIdx = new Set<number>();
+      for (let i = 0; i < ids.length; i += 1) {
+        const sid = ids[i];
         const sData = shardById.get(sanitizeKey(sid));
         if (!sData || typeof sData.chunkData !== 'string') {
-          complete = false;
-          break;
+          throw new FirestorePersistenceError(
+            `Missing object shard ${sid} for section ${key}.`,
+            503,
+            'FIRESTORE_CHUNK_MISSING'
+          );
+        }
+        if (typeof sData.chunkIndex === 'number') {
+          if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
+            throw new FirestorePersistenceError(
+              `Object shard order/duplicate mismatch at index ${i} (got ${sData.chunkIndex}) for section ${key}.`,
+              503,
+              'FIRESTORE_CHUNK_ORDER_INVALID'
+            );
+          }
+          seenIdx.add(sData.chunkIndex);
+        }
+        if (typeof sData.chunkCount === 'number' && sData.chunkCount !== ids.length) {
+          throw new FirestorePersistenceError(
+            `Object shard chunkCount mismatch for section ${key}.`,
+            503,
+            'FIRESTORE_CHUNK_ORDER_INVALID'
+          );
         }
         parts.push(sData.chunkData);
       }
-      if (complete && parts.length > 0) {
-        try {
-          base[key] = JSON.parse(parts.join(''));
-        } catch {
-          // Retain legacy value if malformed
+      const joined = parts.join('');
+      if (typeof ref.totalBytes === 'number' && Buffer.byteLength(joined, 'utf8') !== ref.totalBytes) {
+        throw new FirestorePersistenceError(
+          `Object shard byte length mismatch for section ${key}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
+      }
+      if (typeof ref.bundleSha256 === 'string' && ref.bundleSha256) {
+        const actualSha = crypto.createHash('sha256').update(joined, 'utf8').digest('hex');
+        if (actualSha !== ref.bundleSha256) {
+          throw new FirestorePersistenceError(
+            `Object shard SHA-256 mismatch for section ${key}.`,
+            503,
+            'FIRESTORE_CHUNK_CORRUPT'
+          );
         }
+      }
+      try {
+        base[key] = JSON.parse(joined);
+      } catch {
+        throw new FirestorePersistenceError(
+          `Corrupted JSON payload in sharded section ${key}.`,
+          503,
+          'FIRESTORE_CHUNK_CORRUPT'
+        );
       }
     }
   }
   return base;
+}
+
+export function validateBatchOpsSizes(ops: PendingDocOp[]): void {
+  for (const op of ops) {
+    if (op.delete || !op.data) continue;
+    const cleanId = sanitizeKey(op.id);
+    const cleanData = stripUndefinedDeep(op.data);
+    assertDocWithinLimit(op.collection, cleanId, cleanData);
+  }
 }
 
 // Per-process hash cache keyed by `${collection}/${docId}` so only mutated/new/removed documents
@@ -545,6 +881,9 @@ async function flushOpsInBatches(
 ): Promise<void> {
   if (ops.length === 0) return;
 
+  // Validate ALL pending operations upfront before committing batch 0 (prevents partial multi-batch state).
+  validateBatchOpsSizes(ops);
+
   for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
     const slice = ops.slice(i, i + MAX_BATCH_OPS);
     await assertRequiredAdminFirestoreWrite(`${context}[${i}:${i + slice.length}]`, async () => {
@@ -556,7 +895,6 @@ async function flushOpsInBatches(
           batch.delete(ref);
         } else if (op.data) {
           const cleanData = stripUndefinedDeep(op.data);
-          assertDocWithinLimit(op.collection, cleanId, cleanData);
           batch.set(ref, cleanData, { merge: true });
         }
       }
@@ -992,46 +1330,16 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     collectArrayDocs(ops, 'reportTemplates', rep.templates, (t) => String(t.templateCode || t.id));
     collectArrayDocs(ops, 'reportArchives', rep.archives, (a) => String(a.archiveCode || a.id));
     for (const [k, v] of Object.entries(repSnap.encryptedArchiveBlobs)) {
-      const totalBytes = Buffer.byteLength(v, 'utf8');
-      if (totalBytes <= BLOB_SHARD_LIMIT) {
-        ops.push({
-          collection: 'reportArchiveBlobs',
-          id: k,
-          data: { storageFileName: k, encryptedBlob: v, sharded: false, totalBytes, updatedAt: new Date().toISOString() },
-        });
-      } else {
-        const safeParent = sanitizeKey(k);
-        const chunks = splitStringChunks(v, BLOB_SHARD_LIMIT);
-        const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, '0')}`);
-        chunks.forEach((chunkData, idx) => {
-          ops.push({
-            collection: 'reportArchiveBlobChunks',
-            id: chunkIds[idx],
-            data: {
-              parentId: safeParent,
-              storageFileName: k,
-              chunkIndex: idx,
-              chunkCount: chunks.length,
-              chunkData,
-              updatedAt: new Date().toISOString(),
-            },
-          });
-        });
-        ops.push({
-          collection: 'reportArchiveBlobs',
-          id: k,
-          data: {
-            storageFileName: k,
-            encryptedBlob: null,
-            sharded: true,
-            chunkCollection: 'reportArchiveBlobChunks',
-            chunkCount: chunks.length,
-            chunkIds,
-            totalBytes,
-            updatedAt: new Date().toISOString(),
-          },
-        });
-      }
+      const blobOps = buildChunkedBlobOps({
+        parentCollection: 'reportArchiveBlobs',
+        chunkCollection: 'reportArchiveBlobChunks',
+        parentId: k,
+        idFieldName: 'storageFileName',
+        blobFieldName: 'encryptedBlob',
+        rawKey: k,
+        payload: v,
+      });
+      ops.push(...blobOps);
     }
     collectArrayDocs(ops, 'reportSchedules', rep.schedules, (s) => String(s.scheduleCode || s.id));
     collectArrayDocs(ops, 'reportScheduleRuns', rep.scheduleRuns.slice(0, 400), (r) =>
@@ -1076,46 +1384,16 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       String(r.restoreCode)
     );
     for (const [k, v] of p8Snap.encryptedBackupPayloads) {
-      const totalBytes = Buffer.byteLength(v, 'utf8');
-      if (totalBytes <= BLOB_SHARD_LIMIT) {
-        ops.push({
-          collection: 'phase08_backup_bundles',
-          id: k,
-          data: { backupCode: k, serializedBundle: v, sharded: false, totalBytes, updatedAt: new Date().toISOString() },
-        });
-      } else {
-        const safeParent = sanitizeKey(k);
-        const chunks = splitStringChunks(v, BLOB_SHARD_LIMIT);
-        const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, '0')}`);
-        chunks.forEach((chunkData, idx) => {
-          ops.push({
-            collection: 'phase08_backup_bundle_chunks',
-            id: chunkIds[idx],
-            data: {
-              parentId: safeParent,
-              backupCode: k,
-              chunkIndex: idx,
-              chunkCount: chunks.length,
-              chunkData,
-              updatedAt: new Date().toISOString(),
-            },
-          });
-        });
-        ops.push({
-          collection: 'phase08_backup_bundles',
-          id: k,
-          data: {
-            backupCode: k,
-            serializedBundle: null,
-            sharded: true,
-            chunkCollection: 'phase08_backup_bundle_chunks',
-            chunkCount: chunks.length,
-            chunkIds,
-            totalBytes,
-            updatedAt: new Date().toISOString(),
-          },
-        });
-      }
+      const blobOps = buildChunkedBlobOps({
+        parentCollection: 'phase08_backup_bundles',
+        chunkCollection: 'phase08_backup_bundle_chunks',
+        parentId: k,
+        idFieldName: 'backupCode',
+        blobFieldName: 'serializedBundle',
+        rawKey: k,
+        payload: v,
+      });
+      ops.push(...blobOps);
     }
     pushShardedBundleOps(ops, {
       manifestCollection: 'systemSecurityConfig',
@@ -1955,22 +2233,15 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   const repBlobMap: Record<string, string> = {};
   for (const b of repBlobsDocs) {
     const fname = String(b.data.storageFileName || b.id);
-    if (typeof b.data.encryptedBlob === 'string' && b.data.encryptedBlob) {
-      repBlobMap[fname] = b.data.encryptedBlob;
-    } else if (b.data.sharded === true && Array.isArray(b.data.chunkIds)) {
-      const parts: string[] = [];
-      let complete = true;
-      for (const cid of b.data.chunkIds as string[]) {
-        const c = repBlobChunkMap.get(sanitizeKey(cid));
-        if (!c || typeof c.chunkData !== 'string') {
-          complete = false;
-          break;
-        }
-        parts.push(c.chunkData);
-      }
-      if (complete && parts.length > 0) {
-        repBlobMap[fname] = parts.join('');
-      }
+    const reconstructed = reconstructChunkedBlobFromDocs({
+      parentCollection: 'reportArchiveBlobs',
+      parentId: fname,
+      manifest: b.data,
+      blobFieldName: 'encryptedBlob',
+      chunkDocsById: repBlobChunkMap,
+    });
+    if (reconstructed) {
+      repBlobMap[fname] = reconstructed;
     }
   }
   stores.reportStore.hydrateSnapshot({
@@ -1993,22 +2264,15 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   const p8Payloads: Array<[string, string]> = [];
   for (const d of p8BundlesDocs) {
     const code = String(d.data.backupCode || d.id);
-    if (typeof d.data.serializedBundle === 'string' && d.data.serializedBundle) {
-      p8Payloads.push([code, d.data.serializedBundle]);
-    } else if (d.data.sharded === true && Array.isArray(d.data.chunkIds)) {
-      const parts: string[] = [];
-      let complete = true;
-      for (const cid of d.data.chunkIds as string[]) {
-        const c = p8ChunkMap.get(sanitizeKey(cid));
-        if (!c || typeof c.chunkData !== 'string') {
-          complete = false;
-          break;
-        }
-        parts.push(c.chunkData);
-      }
-      if (complete && parts.length > 0) {
-        p8Payloads.push([code, parts.join('')]);
-      }
+    const reconstructed = reconstructChunkedBlobFromDocs({
+      parentCollection: 'phase08_backup_bundles',
+      parentId: code,
+      manifest: d.data,
+      blobFieldName: 'serializedBundle',
+      chunkDocsById: p8ChunkMap,
+    });
+    if (reconstructed) {
+      p8Payloads.push([code, reconstructed]);
     }
   }
   stores.phase08Store.hydrateSnapshot({
@@ -2152,7 +2416,14 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   const clean = (reqPath || '').split('?')[0];
   if (READ_ONLY_POST_PATHS.has(clean)) return [];
   if (clean.startsWith('/api/system/') && clean !== '/api/system/runtime-snapshot/restore') return [];
-  if (clean === '/api/v1/security/purge-demo-data') return ['all'];
+  if (
+    clean === '/api/v1/security/purge-demo-data' ||
+    clean === '/api/v1/security/restore/execute' ||
+    clean === '/api/security/restore/execute' ||
+    clean === '/api/phase08/restore/execute'
+  ) {
+    return ['all'];
+  }
 
   if (
     [

@@ -24,6 +24,7 @@ import {
   syncSessionRecordToFirebase,
   syncUserRecordToFirebase,
 } from '../firebaseAdminDb.js';
+import { executeIdempotentMutation } from '../firestoreRepo.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -1221,32 +1222,75 @@ export function registerPhase08Routes(
       | 'WEEKLY'
       | 'MONTHLY'
       | 'FINANCIAL_YEAR';
-    const rec = await p8.createFullBackupSnapshot({
-      frequency: freq,
-      triggeredBy: actor.userId,
-      simulateCloudFailure: Boolean(req.body?.simulateCloudFailure),
-    });
+    const rawIdemKey =
+      (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) ||
+      (typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()) ||
+      '';
+    try {
+      const produceBackup = () =>
+        p8.createFullBackupSnapshot({
+          frequency: freq,
+          triggeredBy: actor.userId,
+          simulateCloudFailure: Boolean(req.body?.simulateCloudFailure),
+          simulatePrimaryFailure: Boolean(req.body?.simulatePrimaryFailure),
+        });
 
-    p8.recordBeforeAfterAudit({
-      userId: actor.userId,
-      userRole: actor.role,
-      actionType: 'CREATE_ENCRYPTED_BACKUP',
-      module: 'backups',
-      recordId: rec.backupCode,
-      beforeValues: null,
-      afterValues: {
-        backupCode: rec.backupCode,
-        versionNo: rec.versionNo,
-        keyVersion: rec.keyVersion,
-        checksumSha256: rec.checksumSha256,
-        status: rec.status,
-      },
-      ipAddress: getClientIp(req),
-      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-      actionResult: rec.status === 'FAILED' ? 'FAILURE' : 'SUCCESS',
-    });
+      let duplicateReplay = false;
+      let rec: Awaited<ReturnType<typeof produceBackup>>;
+      if (rawIdemKey) {
+        const out = await executeIdempotentMutation({
+          req,
+          res,
+          scope: 'phase08_backup_create',
+          actorUserId: actor.userId,
+          fallbackIdempotencyKey: rawIdemKey,
+          run: produceBackup,
+        });
+        duplicateReplay = out.duplicate;
+        rec = out.result;
+      } else {
+        rec = await produceBackup();
+      }
 
-    return apiOk(res, rec, `Encrypted backup ${rec.backupCode} created (${rec.status}).`, 201);
+      if (!duplicateReplay) {
+        p8.recordBeforeAfterAudit({
+          userId: actor.userId,
+          userRole: actor.role,
+          actionType: 'CREATE_ENCRYPTED_BACKUP',
+          module: 'backups',
+          recordId: rec.backupCode,
+          beforeValues: null,
+          afterValues: {
+            backupCode: rec.backupCode,
+            versionNo: rec.versionNo,
+            keyVersion: rec.keyVersion,
+            checksumSha256: rec.checksumSha256,
+            status: rec.status,
+          },
+          ipAddress: getClientIp(req),
+          deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+          actionResult: rec.status === 'FAILED' ? 'FAILURE' : 'SUCCESS',
+        });
+      }
+
+      return apiOk(
+        res,
+        rec,
+        duplicateReplay
+          ? `Idempotent replay: encrypted backup ${rec.backupCode} already created (${rec.status}).`
+          : `Encrypted backup ${rec.backupCode} created (${rec.status}).`,
+        rec.status === 'FAILED' ? 500 : duplicateReplay ? 200 : 201
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Backup creation failed.';
+      const status =
+        err instanceof FirestorePersistenceError
+          ? err.statusCode
+          : msg.includes('CONCURRENT_BACKUP_IN_PROGRESS')
+            ? 409
+            : 500;
+      return apiFail(res, msg, status);
+    }
   });
 
   router.get('/backups/history', requireAuth, requireSecurityViewer, (_req, res) => {
@@ -1361,6 +1405,8 @@ export function registerPhase08Routes(
       return apiFail(res, 'backupCode and previewId are required.', 422);
     }
     try {
+      const isTestRuntime =
+        process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT);
       const historyRec = await p8.executeRestore({
         backupCode: String(backupCode),
         previewId: String(previewId),
@@ -1369,10 +1415,21 @@ export function registerPhase08Routes(
         actor,
         ipAddress: getClientIp(req),
         deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+        simulateMidRestoreFailure: Boolean(req.body?.simulateMidRestoreFailure),
+        simulateRollbackStepFailure: isTestRuntime
+          ? req.body?.simulateRollbackStepFailure
+          : undefined,
       });
       return apiOk(res, historyRec, `Restore ${historyRec.restoreCode} completed.`);
     } catch (err) {
-      return apiFail(res, err instanceof Error ? err.message : 'Restore execution failed.', 422);
+      const msg = err instanceof Error ? err.message : 'Restore execution failed.';
+      const status =
+        err instanceof FirestorePersistenceError
+          ? err.statusCode
+          : msg.includes('CONCURRENT_RESTORE_IN_PROGRESS')
+            ? 409
+            : 422;
+      return apiFail(res, msg, status);
     }
   });
 

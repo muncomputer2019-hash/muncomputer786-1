@@ -767,15 +767,6 @@ export class BackupOrchestrator {
       throw new Error('Explicit confirmation text "CONFIRM RESTORE" is required before executing restore.');
     }
 
-    const preview = await this.store.getRestorePreview(params.previewId);
-    if (!preview) {
-      throw new Error('Valid non-expired restore preview ID is required. Run dry-run preview first.');
-    }
-    if (Date.parse(preview.expiresAt) < Date.now()) {
-      await this.store.deleteRestorePreview(params.previewId);
-      throw new Error('Restore preview expired. Re-run dry-run preview before restoring.');
-    }
-
     const lockId = 'backup_execution_RESTORE';
     const restoreId = this.nextId('FRST');
     const acquired = await this.store.tryAcquireFirestoreLock(lockId, restoreId, 300_000);
@@ -784,29 +775,41 @@ export class BackupOrchestrator {
     }
 
     const executedAt = new Date().toISOString();
+    let preview: RestorePreviewResult | undefined;
     try {
+      preview = await this.store.getRestorePreview(params.previewId);
+      if (!preview) {
+        throw new Error('Valid non-expired restore preview ID is required. Run dry-run preview first.');
+      }
+      const activePreview = preview;
+      if (Date.parse(activePreview.expiresAt) < Date.now()) {
+        await this.store.deleteRestorePreview(params.previewId);
+        throw new Error('Restore preview expired. Re-run dry-run preview before restoring.');
+      }
+      // Consume preview atomically under lock so duplicate/replayed calls fail cleanly
+      await this.store.deleteRestorePreview(params.previewId);
       let firestoreOpId: string | undefined;
       let fsVerified = true;
       let restoredFilesCount = 0;
       let storageVerified = true;
       const notes: string[] = [];
 
-      if (preview.scope === 'FIRESTORE' || preview.scope === 'COMPLETE') {
-        if (!preview.firestoreExportUri) {
+      if (activePreview.scope === 'FIRESTORE' || activePreview.scope === 'COMPLETE') {
+        if (!activePreview.firestoreExportUri) {
           throw new Error('Preview does not contain a Firestore export URI.');
         }
         const fsRes = await this.firestoreService.runManagedImport({
-          targetProjectId: preview.targetProjectId,
-          targetDatabaseId: preview.targetDatabaseId,
-          inputUriPrefix: preview.firestoreExportUri,
+          targetProjectId: activePreview.targetProjectId,
+          targetDatabaseId: activePreview.targetDatabaseId,
+          inputUriPrefix: activePreview.firestoreExportUri,
         });
         firestoreOpId = fsRes.operationId;
         fsVerified = fsRes.verification.verified;
         notes.push(fsRes.verification.detail);
       }
 
-      if (preview.scope === 'STORAGE' || preview.scope === 'COMPLETE') {
-        const record = this.store.history.find((h) => h.backupId === preview.backupId);
+      if (activePreview.scope === 'STORAGE' || activePreview.scope === 'COMPLETE') {
+        const record = this.store.history.find((h) => h.backupId === activePreview.backupId);
         const manifest = record?.manifestId
           ? this.store.manifests.find((m) => m.manifestId === record.manifestId)
           : undefined;
@@ -815,8 +818,8 @@ export class BackupOrchestrator {
         }
         const stRes = await this.storageService.restoreFilesFromManifest({
           manifest,
-          targetBucket: preview.targetStorageBucket,
-          selectedPaths: preview.selectedPaths.length > 0 ? preview.selectedPaths : undefined,
+          targetBucket: activePreview.targetStorageBucket,
+          selectedPaths: activePreview.selectedPaths.length > 0 ? activePreview.selectedPaths : undefined,
         });
         restoredFilesCount = stRes.restoredFilesCount;
         storageVerified = stRes.failedFiles.length === 0;
@@ -870,12 +873,12 @@ export class BackupOrchestrator {
       const completedAt = new Date().toISOString();
       const failedRecord: SystemRestoreHistoryRecord = {
         restoreId,
-        backupId: preview.backupId,
-        scope: preview.scope,
-        targetProjectId: preview.targetProjectId,
-        targetDatabaseId: preview.targetDatabaseId,
-        targetStorageBucket: preview.targetStorageBucket,
-        selectedPathsCount: preview.selectedPaths.length,
+        backupId: preview?.backupId || 'UNKNOWN',
+        scope: preview?.scope || 'COMPLETE',
+        targetProjectId: preview?.targetProjectId || this.store.config.sourceProjectId,
+        targetDatabaseId: preview?.targetDatabaseId || this.store.config.sourceDatabaseId,
+        targetStorageBucket: preview?.targetStorageBucket || this.store.config.backupBucket,
+        selectedPathsCount: preview?.selectedPaths.length || 0,
         restoredFilesCount: 0,
         status: 'FAILED',
         verificationStatus: 'FAILED',
@@ -892,7 +895,7 @@ export class BackupOrchestrator {
         category: 'RESTORE_FAILED',
         title: `Restore Failed (${restoreId})`,
         message: msg,
-        relatedBackupId: preview.backupId,
+        relatedBackupId: preview?.backupId || 'UNKNOWN',
         status: 'OPEN',
         createdAt: completedAt,
       });

@@ -419,8 +419,8 @@ test('CSC Parts 8-12 & Compliance: 17 statuses, Grievances/RTI, MMSBY/NPCI/Cyber
     assert.equal(custRes.body.data.aadhaarMasked, 'XXXX-XXXX-4321');
     const customerId = custRes.body.data.customerId;
 
-    // Upload & verify Private Document
-    const docRes = await requestApi(
+    // Inline Base64 upload is blocked (503 STORAGE_NOT_ENABLED); metadata-only document registration + verify succeeds
+    const blockedDocRes = await requestApi(
       baseUrl,
       'POST',
       '/api/csc/documents',
@@ -431,6 +431,23 @@ test('CSC Parts 8-12 & Compliance: 17 statuses, Grievances/RTI, MMSBY/NPCI/Cyber
         mimeType: 'application/pdf',
         fileSizeBytes: 540,
         contentBase64: SAMPLE_DOC_B64,
+      },
+      adminCookies
+    );
+    assert.equal(blockedDocRes.status, 503);
+    assert.equal(blockedDocRes.body.data.code, 'STORAGE_NOT_ENABLED');
+
+    const docRes = await requestApi(
+      baseUrl,
+      'POST',
+      '/api/csc/documents',
+      {
+        customerId,
+        category: 'Ration Card',
+        docName: 'Ration_Scan.pdf',
+        mimeType: 'application/pdf',
+        fileSizeBytes: 540,
+        storagePath: `csc-documents/${customerId}/Ration_Scan.pdf`,
       },
       adminCookies
     );

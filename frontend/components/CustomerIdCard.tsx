@@ -1175,7 +1175,15 @@ export async function renderCustomerIdCardPdfBlob(card: CustomerCardData): Promi
     compress: true,
   });
   doc.addImage(pngDataUrl, 'PNG', 0, 0, CR80_WIDTH_MM, CR80_HEIGHT_MM, undefined, 'FAST');
-  return doc.output('blob');
+  const blob = doc.output('blob');
+  if (!blob || blob.size < 32) {
+    throw new Error('Customer ID Card PDF generation failed: empty PDF blob.');
+  }
+  const head = await blob.slice(0, 5).text();
+  if (!head.startsWith('%PDF-')) {
+    throw new Error('Customer ID Card PDF generation failed: invalid PDF signature.');
+  }
+  return blob;
 }
 
 export async function downloadCustomerPvcCardPdf(card: CustomerCardData): Promise<string> {

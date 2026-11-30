@@ -766,10 +766,12 @@ export class ReportDataEngine {
         }
         return inDateRange(c.createdAt, filters);
       });
+      let sumApps = 0;
       let sumPaid = 0;
       let sumDue = 0;
       const rows = list.map((c) => {
         const st = this.getCustomerFinancialStats(c.customerId);
+        sumApps += st.appCount;
         sumPaid += st.netCollected;
         sumDue += st.due;
         return {
@@ -788,6 +790,12 @@ export class ReportDataEngine {
       });
       return {
         ...base,
+        summaryCards: [
+          { label: 'Total Customers', value: String(rows.length) },
+          { label: 'Total Applications', value: String(sumApps) },
+          { label: 'Total Paid', value: formatINRServer(round2(sumPaid)) },
+          { label: 'Total Due', value: formatINRServer(round2(sumDue)) },
+        ],
         columns: [
           { key: 'customerId', label: 'Customer ID', labelBn: 'গ্রাহক আইডি', type: 'text' },
           { key: 'fullName', label: 'Customer Name', labelBn: 'গ্রাহকের নাম', type: 'text' },
@@ -802,7 +810,7 @@ export class ReportDataEngine {
           { key: 'createdAt', label: 'Registered', type: 'date' },
         ],
         rows,
-        totals: { customerCount: rows.length, netCollected: round2(sumPaid), due: round2(sumDue) },
+        totals: { customerCount: rows.length, appCount: sumApps, netCollected: round2(sumPaid), due: round2(sumDue) },
       };
     }
 

@@ -652,7 +652,13 @@ export const CustomReportBuilderPage: React.FC<CustomReportBuilderPageProps> = (
                     onClick={() =>
                       reportApi
                         .exportPdf({ customExecution: buildRequestPayload(), saveToArchive: true })
-                        .then(() => onShowToast('success', 'Custom PDF Exported & Archived'))
+                        .then((res) =>
+                          onShowToast(
+                            'success',
+                            res.archiveCode ? 'Custom PDF Exported & Archived' : 'Custom PDF Downloaded',
+                            res.archiveCode ? `Archive ID: ${res.archiveCode}` : res.filename
+                          )
+                        )
                         .catch((e) => onShowToast('error', 'Export failed', e.message))
                     }
                     icon={<FileDown className="h-3.5 w-3.5" />}
@@ -665,7 +671,13 @@ export const CustomReportBuilderPage: React.FC<CustomReportBuilderPageProps> = (
                     onClick={() =>
                       reportApi
                         .exportExcel({ customExecution: buildRequestPayload(), format: 'xlsx', saveToArchive: true })
-                        .then(() => onShowToast('success', 'Custom Excel Exported & Archived'))
+                        .then((res) =>
+                          onShowToast(
+                            'success',
+                            res.archiveCode ? 'Custom Excel Exported & Archived' : 'Custom Excel Downloaded',
+                            res.archiveCode ? `Archive ID: ${res.archiveCode}` : res.filename
+                          )
+                        )
                         .catch((e) => onShowToast('error', 'Export failed', e.message))
                     }
                     icon={<FileSpreadsheet className="h-3.5 w-3.5" />}
