@@ -1006,8 +1006,12 @@ export class Phase03Store {
     };
   }
 
-  public hydrateSnapshot(snapshot?: Partial<ReturnType<Phase03Store['exportSnapshot']>> | null): void {
+  public hydrateSnapshot(
+    snapshot?: Partial<ReturnType<Phase03Store['exportSnapshot']>> | null,
+    opts?: { exactRestore?: boolean }
+  ): void {
     if (!snapshot || typeof snapshot !== 'object') return;
+    const exact = Boolean(opts?.exactRestore);
     if (snapshot.companyProfile) this.companyProfile = snapshot.companyProfile;
     if (Array.isArray(snapshot.serviceRates)) this.serviceRates = snapshot.serviceRates;
     if (Array.isArray(snapshot.completedRateSnapshots)) {
@@ -1056,19 +1060,19 @@ export class Phase03Store {
       this.lastSuccessfulBackupAt = snapshot.lastSuccessfulBackupAt;
     }
     if (typeof snapshot.nextHistoryId === 'number') {
-      this.nextHistoryId = Math.max(this.nextHistoryId, snapshot.nextHistoryId);
+      this.nextHistoryId = exact ? snapshot.nextHistoryId : Math.max(this.nextHistoryId, snapshot.nextHistoryId);
     }
     if (typeof snapshot.nextProposalNum === 'number') {
-      this.nextProposalNum = Math.max(this.nextProposalNum, snapshot.nextProposalNum);
+      this.nextProposalNum = exact ? snapshot.nextProposalNum : Math.max(this.nextProposalNum, snapshot.nextProposalNum);
     }
     if (typeof snapshot.nextRateId === 'number') {
-      this.nextRateId = Math.max(this.nextRateId, snapshot.nextRateId);
+      this.nextRateId = exact ? snapshot.nextRateId : Math.max(this.nextRateId, snapshot.nextRateId);
     }
     if (typeof snapshot.nextBackupId === 'number') {
-      this.nextBackupId = Math.max(this.nextBackupId, snapshot.nextBackupId);
+      this.nextBackupId = exact ? snapshot.nextBackupId : Math.max(this.nextBackupId, snapshot.nextBackupId);
     }
     if (typeof snapshot.nextClosingId === 'number') {
-      this.nextClosingId = Math.max(this.nextClosingId, snapshot.nextClosingId);
+      this.nextClosingId = exact ? snapshot.nextClosingId : Math.max(this.nextClosingId, snapshot.nextClosingId);
     }
   }
 }

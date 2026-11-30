@@ -14,7 +14,11 @@ export class ReportSchedulerService {
     private readonly securityStore: SecurityStore,
     private readonly phase03Store: Phase03Store,
     private readonly reportStore: ReportStore,
-    private readonly dataEngine: ReportDataEngine
+    private readonly dataEngine: ReportDataEngine,
+    private readonly hooks?: {
+      onBeforeTick?: () => Promise<void>;
+      onAfterCommit?: () => Promise<void>;
+    }
   ) {}
 
   public start(intervalMs = 60_000): void {
@@ -38,12 +42,20 @@ export class ReportSchedulerService {
     if (this.isTicking) return;
     this.isTicking = true;
     try {
+      if (this.hooks?.onBeforeTick) {
+        await this.hooks.onBeforeTick();
+      }
       const nowIso = new Date().toISOString();
       const due = this.reportStore.schedules.filter(
         (s) => s.enabled && s.nextRunAt <= nowIso
       );
-      for (const sched of due) {
-        await this.executeSchedule(sched.scheduleCode, 'SCHEDULER_DAEMON', 1);
+      if (due.length > 0) {
+        for (const sched of due) {
+          await this.executeSchedule(sched.scheduleCode, 'SCHEDULER_DAEMON', 1);
+        }
+        if (this.hooks?.onAfterCommit) {
+          await this.hooks.onAfterCommit();
+        }
       }
     } finally {
       this.isTicking = false;

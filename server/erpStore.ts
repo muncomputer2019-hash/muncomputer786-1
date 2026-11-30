@@ -812,8 +812,12 @@ export class ErpStore {
     };
   }
 
-  public hydrateSnapshot(snapshot?: Partial<ErpSnapshot> | null): void {
+  public hydrateSnapshot(
+    snapshot?: Partial<ErpSnapshot> | null,
+    opts?: { exactRestore?: boolean }
+  ): void {
     if (!snapshot || typeof snapshot !== 'object') return;
+    const exact = Boolean(opts?.exactRestore);
 
     this.deletedServiceIds = new Set(
       Array.isArray(snapshot.deletedServiceIds) ? snapshot.deletedServiceIds.filter(Boolean) : []
@@ -904,18 +908,26 @@ export class ErpStore {
       for (const [k, v] of Object.entries(snapshot.nextIds)) {
         if (k in this.nextIds && typeof v === 'number' && Number.isFinite(v)) {
           const typedKey = k as keyof typeof this.nextIds;
-          this.nextIds[typedKey] = Math.max(this.nextIds[typedKey], v);
+          this.nextIds[typedKey] = exact ? v : Math.max(this.nextIds[typedKey], v);
         }
       }
     }
     if (snapshot.serviceCodeSequences && typeof snapshot.serviceCodeSequences === 'object') {
+      if (exact) {
+        for (const k of Object.keys(this.serviceCodeSequences)) {
+          delete this.serviceCodeSequences[k];
+        }
+      }
       for (const [k, v] of Object.entries(snapshot.serviceCodeSequences)) {
         if (typeof v === 'number' && Number.isFinite(v)) {
-          this.serviceCodeSequences[k] = Math.max(this.serviceCodeSequences[k] ?? 0, v);
+          this.serviceCodeSequences[k] = exact ? v : Math.max(this.serviceCodeSequences[k] ?? 0, v);
         }
       }
     }
     if (Array.isArray(snapshot.issuedServiceCodes)) {
+      if (exact) {
+        this.issuedServiceCodes.clear();
+      }
       for (const code of snapshot.issuedServiceCodes) {
         if (typeof code === 'string' && code) this.issuedServiceCodes.add(code);
       }
@@ -977,9 +989,16 @@ export class ErpStore {
       this.campaignAuditLogs = snapshot.campaignAuditLogs.filter((a) => a && typeof a.auditId === 'string');
     }
     if (snapshot.appointmentTokenSequences && typeof snapshot.appointmentTokenSequences === 'object') {
+      if (exact) {
+        for (const k of Object.keys(this.appointmentTokenSequences)) {
+          delete this.appointmentTokenSequences[k];
+        }
+      }
       for (const [dt, seq] of Object.entries(snapshot.appointmentTokenSequences)) {
         if (typeof seq === 'number' && Number.isFinite(seq)) {
-          this.appointmentTokenSequences[dt] = Math.max(this.appointmentTokenSequences[dt] ?? 0, seq);
+          this.appointmentTokenSequences[dt] = exact
+            ? seq
+            : Math.max(this.appointmentTokenSequences[dt] ?? 0, seq);
         }
       }
     }

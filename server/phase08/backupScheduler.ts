@@ -4,7 +4,13 @@ import { BackupScheduleFrequency } from './phase08Types.js';
 export class BackupSchedulerService {
   private timer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(private readonly p8: Phase08Store) {}
+  constructor(
+    private readonly p8: Phase08Store,
+    private readonly hooks?: {
+      onBeforeTick?: () => Promise<void>;
+      onAfterCommit?: () => Promise<void>;
+    }
+  ) {}
 
   public start(intervalMs = 120_000): void {
     if (this.timer) return;
@@ -24,12 +30,20 @@ export class BackupSchedulerService {
   }
 
   public async tick(): Promise<void> {
+    if (this.hooks?.onBeforeTick) {
+      await this.hooks.onBeforeTick();
+    }
     const now = Date.now();
+    let executed = false;
     for (const sched of this.p8.backupSchedules) {
       if (!sched.enabled) continue;
       if (Date.parse(sched.nextRunAt) <= now) {
         await this.executeSchedule(sched.scheduleCode, 'SYSTEM_BACKUP_SCHEDULER');
+        executed = true;
       }
+    }
+    if (executed && this.hooks?.onAfterCommit) {
+      await this.hooks.onAfterCommit();
     }
   }
 

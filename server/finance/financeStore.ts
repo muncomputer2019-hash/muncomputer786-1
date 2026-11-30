@@ -1211,8 +1211,12 @@ export class FinanceStore {
     };
   }
 
-  public hydrateSnapshot(snapshot?: ReturnType<FinanceStore['exportSnapshot']> | null): void {
+  public hydrateSnapshot(
+    snapshot?: ReturnType<FinanceStore['exportSnapshot']> | null,
+    opts?: { exactRestore?: boolean }
+  ): void {
     if (!snapshot || typeof snapshot !== 'object') return;
+    const exact = Boolean(opts?.exactRestore);
     if (Array.isArray(snapshot.entities)) this.entities = snapshot.entities;
     if (Array.isArray(snapshot.fiscalYears)) this.fiscalYears = snapshot.fiscalYears;
     if (Array.isArray(snapshot.fiscalPeriods)) this.fiscalPeriods = snapshot.fiscalPeriods;
@@ -1260,12 +1264,17 @@ export class FinanceStore {
     }
     if (Array.isArray(snapshot.aiQueryHistory)) this.aiQueryHistory = snapshot.aiQueryHistory;
     if (typeof snapshot.voucherCounter === 'number') {
-      this.voucherCounter = Math.max(this.voucherCounter, snapshot.voucherCounter);
+      this.voucherCounter = exact
+        ? snapshot.voucherCounter
+        : Math.max(this.voucherCounter, snapshot.voucherCounter);
     }
     if (snapshot.seqCounters && typeof snapshot.seqCounters === 'object') {
+      if (exact) {
+        this.seqCounters = {};
+      }
       for (const [k, v] of Object.entries(snapshot.seqCounters)) {
         if (typeof v === 'number' && Number.isFinite(v)) {
-          this.seqCounters[k] = Math.max(this.seqCounters[k] ?? 0, v);
+          this.seqCounters[k] = exact ? v : Math.max(this.seqCounters[k] ?? 0, v);
         }
       }
     }

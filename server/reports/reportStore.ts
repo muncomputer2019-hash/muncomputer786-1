@@ -375,8 +375,12 @@ export class ReportStore {
     };
   }
 
-  public hydrateSnapshot(snapshot?: ReturnType<ReportStore['exportSnapshot']> | null): void {
+  public hydrateSnapshot(
+    snapshot?: ReturnType<ReportStore['exportSnapshot']> | null,
+    opts?: { exactRestore?: boolean }
+  ): void {
     if (!snapshot || typeof snapshot !== 'object') return;
+    const exact = Boolean(opts?.exactRestore);
     if (Array.isArray(snapshot.templates)) this.templates = snapshot.templates;
     if (Array.isArray(snapshot.schedules)) this.schedules = snapshot.schedules;
     if (Array.isArray(snapshot.scheduleRuns)) this.scheduleRuns = snapshot.scheduleRuns;
@@ -389,19 +393,29 @@ export class ReportStore {
       }
     }
     if (typeof snapshot.nextTemplateId === 'number') {
-      this.nextTemplateId = Math.max(this.nextTemplateId, snapshot.nextTemplateId);
+      this.nextTemplateId = exact
+        ? snapshot.nextTemplateId
+        : Math.max(this.nextTemplateId, snapshot.nextTemplateId);
     }
     if (typeof snapshot.nextScheduleId === 'number') {
-      this.nextScheduleId = Math.max(this.nextScheduleId, snapshot.nextScheduleId);
+      this.nextScheduleId = exact
+        ? snapshot.nextScheduleId
+        : Math.max(this.nextScheduleId, snapshot.nextScheduleId);
     }
     if (typeof snapshot.nextRunId === 'number') {
-      this.nextRunId = Math.max(this.nextRunId, snapshot.nextRunId);
+      this.nextRunId = exact
+        ? snapshot.nextRunId
+        : Math.max(this.nextRunId, snapshot.nextRunId);
     }
     if (typeof snapshot.nextArchiveId === 'number') {
-      this.nextArchiveId = Math.max(this.nextArchiveId, snapshot.nextArchiveId);
+      this.nextArchiveId = exact
+        ? snapshot.nextArchiveId
+        : Math.max(this.nextArchiveId, snapshot.nextArchiveId);
     }
     if (typeof snapshot.nextAuditId === 'number') {
-      this.nextAuditId = Math.max(this.nextAuditId, snapshot.nextAuditId);
+      this.nextAuditId = exact
+        ? snapshot.nextAuditId
+        : Math.max(this.nextAuditId, snapshot.nextAuditId);
     }
   }
 }

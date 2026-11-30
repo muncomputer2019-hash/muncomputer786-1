@@ -1220,8 +1220,12 @@ export class QaStore {
     };
   }
 
-  public hydrateSnapshot(snapshot?: ReturnType<QaStore['exportSnapshot']> | null): void {
+  public hydrateSnapshot(
+    snapshot?: ReturnType<QaStore['exportSnapshot']> | null,
+    opts?: { exactRestore?: boolean }
+  ): void {
     if (!snapshot || typeof snapshot !== 'object') return;
+    const exact = Boolean(opts?.exactRestore);
     if (Array.isArray(snapshot.environments) && snapshot.environments.length > 0) {
       this.environments.splice(0, this.environments.length, ...snapshot.environments);
     }
@@ -1278,7 +1282,7 @@ export class QaStore {
       this.bugNotifications.splice(0, this.bugNotifications.length, ...snapshot.bugNotifications);
     }
     if (typeof snapshot.nextSeq === 'number' && Number.isFinite(snapshot.nextSeq)) {
-      this.nextSeq = Math.max(this.nextSeq, snapshot.nextSeq);
+      this.nextSeq = exact ? snapshot.nextSeq : Math.max(this.nextSeq, snapshot.nextSeq);
     }
   }
 }

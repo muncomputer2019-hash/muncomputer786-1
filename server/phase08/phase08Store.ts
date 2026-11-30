@@ -817,7 +817,19 @@ export class Phase08Store {
         users: this.securityStore.users,
         customRoles: this.customRoles,
         permissionGroups: this.permissionGroups,
-        tamperAuditLogs: this.tamperAuditLogs.slice(0, 500),
+        temporaryPermissions: structuredClone(this.temporaryPermissions),
+        permissionChangeRequests: structuredClone(this.permissionChangeRequests),
+        registeredDevices: Array.from(this.registeredDevices.entries()),
+        tamperAuditLogs: structuredClone(this.tamperAuditLogs),
+        lastAuditHash: this.lastAuditHash,
+        otpLogs: structuredClone(this.otpLogs),
+        backupSchedules: structuredClone(this.backupSchedules),
+        deletedRecords: structuredClone(this.deletedRecords),
+        dataRecoveryLogs: structuredClone(this.dataRecoveryLogs),
+        securityAlerts: structuredClone(this.securityAlerts),
+        securityIncidents: structuredClone(this.securityIncidents),
+        adminSecurityNotifications: structuredClone(this.adminSecurityNotifications),
+        nextSeq: this.nextSeq,
         passwordHistory: Array.from(this.passwordHistory.entries()),
         authSnapshot: structuredClone(this.securityStore.exportAuthSnapshot()),
       },
@@ -1287,11 +1299,29 @@ export class Phase08Store {
       const rollbackQa = this.qaStore ? structuredClone(this.qaStore.exportSnapshot()) : null;
       const rollbackCustomRoles = structuredClone(this.customRoles);
       const rollbackPermGroups = structuredClone(this.permissionGroups);
+      const rollbackTempPermissions = structuredClone(this.temporaryPermissions);
+      const rollbackPermRequests = structuredClone(this.permissionChangeRequests);
+      const rollbackRegisteredDevices = Array.from(this.registeredDevices.entries()).map(
+        ([k, v]) => [k, structuredClone(v)] as [string, RegisteredDeviceRecord]
+      );
+      const rollbackTamperLogs = structuredClone(this.tamperAuditLogs);
+      const rollbackLastAuditHash = this.lastAuditHash;
+      const rollbackOtpLogs = structuredClone(this.otpLogs);
+      const rollbackBackupSchedules = structuredClone(this.backupSchedules);
+      const rollbackDeletedRecords = structuredClone(this.deletedRecords);
+      const rollbackDataRecoveryLogs = structuredClone(this.dataRecoveryLogs);
+      const rollbackSecurityAlerts = structuredClone(this.securityAlerts);
+      const rollbackSecurityIncidents = structuredClone(this.securityIncidents);
+      const rollbackAdminNotifications = structuredClone(this.adminSecurityNotifications);
+      const rollbackNextSeq = this.nextSeq;
 
       try {
         if (params.scope === 'FULL') {
           if (parsed.security?.authSnapshot) {
             this.securityStore.restoreExactAuthSnapshot(structuredClone(parsed.security.authSnapshot));
+          }
+          if (parsed.security?.settings) {
+            this.settings = structuredClone(parsed.security.settings);
           }
           if (Array.isArray(parsed.security?.passwordHistory)) {
             this.passwordHistory.clear();
@@ -1307,8 +1337,54 @@ export class Phase08Store {
           if (Array.isArray(parsed.security?.permissionGroups)) {
             this.permissionGroups.splice(0, this.permissionGroups.length, ...structuredClone(parsed.security.permissionGroups));
           }
+          if (Array.isArray(parsed.security?.temporaryPermissions)) {
+            this.temporaryPermissions.splice(0, this.temporaryPermissions.length, ...structuredClone(parsed.security.temporaryPermissions));
+          }
+          if (Array.isArray(parsed.security?.permissionChangeRequests)) {
+            this.permissionChangeRequests.splice(0, this.permissionChangeRequests.length, ...structuredClone(parsed.security.permissionChangeRequests));
+          }
+          if (Array.isArray(parsed.security?.registeredDevices)) {
+            this.registeredDevices.clear();
+            for (const [k, v] of parsed.security.registeredDevices) {
+              if (k && v) this.registeredDevices.set(k, structuredClone(v));
+            }
+          }
+          if (Array.isArray(parsed.security?.tamperAuditLogs)) {
+            this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...structuredClone(parsed.security.tamperAuditLogs));
+          }
+          if (typeof parsed.security?.lastAuditHash === 'string' && parsed.security.lastAuditHash) {
+            this.lastAuditHash = parsed.security.lastAuditHash;
+          }
+          if (Array.isArray(parsed.security?.otpLogs)) {
+            this.otpLogs.splice(0, this.otpLogs.length, ...structuredClone(parsed.security.otpLogs));
+          }
+          if (Array.isArray(parsed.security?.backupSchedules)) {
+            this.backupSchedules.splice(0, this.backupSchedules.length, ...structuredClone(parsed.security.backupSchedules));
+          }
+          if (Array.isArray(parsed.security?.deletedRecords)) {
+            this.deletedRecords.splice(0, this.deletedRecords.length, ...structuredClone(parsed.security.deletedRecords));
+          }
+          if (Array.isArray(parsed.security?.dataRecoveryLogs)) {
+            this.dataRecoveryLogs.splice(0, this.dataRecoveryLogs.length, ...structuredClone(parsed.security.dataRecoveryLogs));
+          }
+          if (Array.isArray(parsed.security?.securityAlerts)) {
+            this.securityAlerts.splice(0, this.securityAlerts.length, ...structuredClone(parsed.security.securityAlerts));
+          }
+          if (Array.isArray(parsed.security?.securityIncidents)) {
+            this.securityIncidents.splice(0, this.securityIncidents.length, ...structuredClone(parsed.security.securityIncidents));
+          }
+          if (Array.isArray(parsed.security?.adminSecurityNotifications)) {
+            this.adminSecurityNotifications.splice(
+              0,
+              this.adminSecurityNotifications.length,
+              ...structuredClone(parsed.security.adminSecurityNotifications)
+            );
+          }
+          if (typeof parsed.security?.nextSeq === 'number') {
+            this.nextSeq = parsed.security.nextSeq;
+          }
           if (parsed.phase03) {
-            this.phase03Store.hydrateSnapshot(structuredClone(parsed.phase03));
+            this.phase03Store.hydrateSnapshot(structuredClone(parsed.phase03), { exactRestore: true });
             if (parsed.phase03.integrations) {
               this.phase03Store.hydrateIntegrationsSnapshot(structuredClone(parsed.phase03.integrations));
             }
@@ -1317,22 +1393,22 @@ export class Phase08Store {
             }
           }
           if (parsed.erp) {
-            this.erpStore.hydrateSnapshot(structuredClone(parsed.erp));
+            this.erpStore.hydrateSnapshot(structuredClone(parsed.erp), { exactRestore: true });
           }
           if (parsed.csc && this.cscStore) {
-            this.cscStore.hydrateSnapshot(structuredClone(parsed.csc));
+            this.cscStore.hydrateSnapshot(structuredClone(parsed.csc), { exactRestore: true });
           }
           if (parsed.annapurna && this.annapurnaStore) {
-            this.annapurnaStore.hydrateSnapshot(structuredClone(parsed.annapurna));
+            this.annapurnaStore.hydrateSnapshot(structuredClone(parsed.annapurna), { exactRestore: true });
           }
           if (parsed.finance) {
-            this.financeStore.hydrateSnapshot(structuredClone(parsed.finance));
+            this.financeStore.hydrateSnapshot(structuredClone(parsed.finance), { exactRestore: true });
           }
           if (parsed.reports) {
-            this.reportStore.hydrateSnapshot(structuredClone(parsed.reports));
+            this.reportStore.hydrateSnapshot(structuredClone(parsed.reports), { exactRestore: true });
           }
           if (parsed.qa && this.qaStore) {
-            this.qaStore.hydrateSnapshot(structuredClone(parsed.qa));
+            this.qaStore.hydrateSnapshot(structuredClone(parsed.qa), { exactRestore: true });
           }
         } else {
           if (params.scope === 'CUSTOMERS' && Array.isArray(parsed.erp?.customers)) {
@@ -1475,23 +1551,43 @@ export class Phase08Store {
           }
           this.customRoles.splice(0, this.customRoles.length, ...rollbackCustomRoles);
           this.permissionGroups.splice(0, this.permissionGroups.length, ...rollbackPermGroups);
+          this.temporaryPermissions.splice(0, this.temporaryPermissions.length, ...rollbackTempPermissions);
+          this.permissionChangeRequests.splice(0, this.permissionChangeRequests.length, ...rollbackPermRequests);
+          this.registeredDevices.clear();
+          for (const [k, v] of rollbackRegisteredDevices) {
+            this.registeredDevices.set(k, v);
+          }
+          this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...rollbackTamperLogs);
+          this.lastAuditHash = rollbackLastAuditHash;
+          this.otpLogs.splice(0, this.otpLogs.length, ...rollbackOtpLogs);
+          this.backupSchedules.splice(0, this.backupSchedules.length, ...rollbackBackupSchedules);
+          this.deletedRecords.splice(0, this.deletedRecords.length, ...rollbackDeletedRecords);
+          this.dataRecoveryLogs.splice(0, this.dataRecoveryLogs.length, ...rollbackDataRecoveryLogs);
+          this.securityAlerts.splice(0, this.securityAlerts.length, ...rollbackSecurityAlerts);
+          this.securityIncidents.splice(0, this.securityIncidents.length, ...rollbackSecurityIncidents);
+          this.adminSecurityNotifications.splice(
+            0,
+            this.adminSecurityNotifications.length,
+            ...rollbackAdminNotifications
+          );
+          this.nextSeq = rollbackNextSeq;
         });
         runRollbackStep('phase03', () => {
-          this.phase03Store.hydrateSnapshot(rollbackPhase03);
+          this.phase03Store.hydrateSnapshot(rollbackPhase03, { exactRestore: true });
           this.phase03Store.hydrateIntegrationsSnapshot(rollbackPhase03Int);
           this.phase03Store.docSequence.restoreState(rollbackPhase03Seq);
         });
-        runRollbackStep('erp', () => this.erpStore.hydrateSnapshot(rollbackErp));
+        runRollbackStep('erp', () => this.erpStore.hydrateSnapshot(rollbackErp, { exactRestore: true }));
         if (rollbackCsc && this.cscStore) {
-          runRollbackStep('csc', () => this.cscStore!.hydrateSnapshot(rollbackCsc));
+          runRollbackStep('csc', () => this.cscStore!.hydrateSnapshot(rollbackCsc, { exactRestore: true }));
         }
         if (rollbackAnnapurna && this.annapurnaStore) {
-          runRollbackStep('annapurna', () => this.annapurnaStore!.hydrateSnapshot(rollbackAnnapurna));
+          runRollbackStep('annapurna', () => this.annapurnaStore!.hydrateSnapshot(rollbackAnnapurna, { exactRestore: true }));
         }
-        runRollbackStep('finance', () => this.financeStore.hydrateSnapshot(rollbackFinance));
-        runRollbackStep('reports', () => this.reportStore.hydrateSnapshot(rollbackReports));
+        runRollbackStep('finance', () => this.financeStore.hydrateSnapshot(rollbackFinance, { exactRestore: true }));
+        runRollbackStep('reports', () => this.reportStore.hydrateSnapshot(rollbackReports, { exactRestore: true }));
         if (rollbackQa && this.qaStore) {
-          runRollbackStep('qa', () => this.qaStore!.hydrateSnapshot(rollbackQa));
+          runRollbackStep('qa', () => this.qaStore!.hydrateSnapshot(rollbackQa, { exactRestore: true }));
         }
 
         const msg = err instanceof Error ? err.message : 'Restore failed.';
@@ -2117,8 +2213,12 @@ export class Phase08Store {
     };
   }
 
-  public hydrateSnapshot(snapshot?: ReturnType<Phase08Store['exportSnapshot']> | null): void {
+  public hydrateSnapshot(
+    snapshot?: ReturnType<Phase08Store['exportSnapshot']> | null,
+    opts?: { exactRestore?: boolean }
+  ): void {
     if (!snapshot || typeof snapshot !== 'object') return;
+    const exact = Boolean(opts?.exactRestore);
     if (snapshot.settings) this.settings = snapshot.settings;
     if (Array.isArray(snapshot.keyRing)) this.keyRing.splice(0, this.keyRing.length, ...snapshot.keyRing);
     if (Array.isArray(snapshot.otpLogs)) this.otpLogs.splice(0, this.otpLogs.length, ...snapshot.otpLogs);
@@ -2142,7 +2242,10 @@ export class Phase08Store {
     if (Array.isArray(snapshot.registeredDevices)) {
       this.registeredDevices.clear();
       for (const [k, v] of snapshot.registeredDevices) {
-        if (k && v) this.registeredDevices.set(k, v);
+        if (k && v) {
+          const normalizedKey = v.userId && v.deviceId ? `${v.userId}:${v.deviceId}` : k;
+          this.registeredDevices.set(normalizedKey, v);
+        }
       }
     }
     if (Array.isArray(snapshot.customRoles)) {
@@ -2220,9 +2323,18 @@ export class Phase08Store {
         // Ignore stale credential if master key changed
       }
     }
-    if (typeof snapshot.nextSeq === 'number') this.nextSeq = Math.max(this.nextSeq, snapshot.nextSeq);
-    if (typeof snapshot.backupVersionCounter === 'number') {
-      this.backupVersionCounter = Math.max(this.backupVersionCounter, snapshot.backupVersionCounter);
+    if (typeof snapshot.nextSeq === 'number') {
+      this.nextSeq = exact ? snapshot.nextSeq : Math.max(this.nextSeq, snapshot.nextSeq);
+    }
+    const maxHydratedVersionNo = this.backupHistory.reduce(
+      (max, b) => (typeof b?.versionNo === 'number' && Number.isFinite(b.versionNo) ? Math.max(max, b.versionNo) : max),
+      0
+    );
+    if (exact && typeof snapshot.backupVersionCounter === 'number') {
+      this.backupVersionCounter = Math.max(snapshot.backupVersionCounter, maxHydratedVersionNo + 1);
+    } else {
+      const snapCounter = typeof snapshot.backupVersionCounter === 'number' ? snapshot.backupVersionCounter : 1;
+      this.backupVersionCounter = Math.max(this.backupVersionCounter, snapCounter, maxHydratedVersionNo + 1);
     }
   }
 }

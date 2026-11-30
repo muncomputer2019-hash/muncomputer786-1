@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import * as OTPAuth from 'otpauth';
 import { SecurityStore } from '../server/securityStore';
-import { hmacOtp } from '../server/crypto';
+import { decryptTotpSecret, hmacOtp } from '../server/crypto';
 
 const secretCache = new WeakMap<SecurityStore, Map<string, string>>();
 const passwordCache = new WeakMap<SecurityStore, Map<string, string>>();
@@ -174,11 +174,14 @@ export async function performFourLayerLogin(
   if (stepSms.body?.data?.manualSecret) {
     storeSecrets.set(canonicalUserId, stepSms.body.data.manualSecret);
   }
+  const userObj = store.findUserByUserId(canonicalUserId);
+  if (!storeSecrets.get(canonicalUserId) && userObj?.totpSecretEncrypted) {
+    storeSecrets.set(canonicalUserId, decryptTotpSecret(userObj.totpSecretEncrypted));
+  }
   const secret = storeSecrets.get(canonicalUserId);
   assert.ok(secret, `Expected TOTP secret to be cached for ${canonicalUserId}`);
 
   // Reset lastTotpStepUsed in tests so multiple logins within 30s window succeed cleanly
-  const userObj = store.findUserByUserId(canonicalUserId);
   if (userObj) {
     userObj.lastTotpStepUsed = undefined;
   }

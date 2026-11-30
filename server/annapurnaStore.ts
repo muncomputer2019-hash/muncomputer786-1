@@ -96,13 +96,18 @@ export class AnnapurnaStore {
     };
   }
 
-  public hydrateSnapshot(snap?: AnnapurnaSnapshot | null): void {
+  public hydrateSnapshot(
+    snap?: AnnapurnaSnapshot | null,
+    opts?: { exactRestore?: boolean }
+  ): void {
     if (!snap || typeof snap !== 'object') return;
     if (Array.isArray(snap.cases)) {
       this.cases = JSON.parse(JSON.stringify(snap.cases)) as AnnapurnaCaseRecord[];
     }
     if (typeof snap.caseCounter === 'number' && Number.isFinite(snap.caseCounter)) {
-      this.caseCounter = Math.max(this.caseCounter, snap.caseCounter);
+      this.caseCounter = opts?.exactRestore
+        ? snap.caseCounter
+        : Math.max(this.caseCounter, snap.caseCounter);
     }
   }
 

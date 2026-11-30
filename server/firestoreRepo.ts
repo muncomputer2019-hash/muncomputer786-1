@@ -1372,7 +1372,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       ops,
       'registeredDevices',
       Array.from(p8.registeredDevices.values()),
-      (d) => `${String(d.userId)}_${String(d.deviceHash)}`
+      (d) => `${String(d.userId)}_${String(d.deviceId)}`
     );
     collectArrayDocs(ops, 'deletedRecords', p8.deletedRecords, (r) => String(r.deletionCode));
     collectArrayDocs(ops, 'securityAlerts', p8.securityAlerts, (a) => String(a.alertCode));
@@ -1463,6 +1463,8 @@ const DOMAIN_SYNCED_COLLECTIONS: Record<Exclude<RepoDomain, 'all'>, string[]> = 
   security: ['departments', 'managerServiceAssignments', 'staffServiceRequests', 'staffServicePermissions'],
   phase03: ['serviceRates', 'branches', 'counters', 'settingsProposals', 'dailyCashClosings'],
   erp: [
+    'erp_customer_tombstones',
+    'deleted_services',
     'serviceCategories',
     'serviceSubcategories',
     'services',
@@ -1495,8 +1497,8 @@ const DOMAIN_SYNCED_COLLECTIONS: Record<Exclude<RepoDomain, 'all'>, string[]> = 
     'payrollRuns',
     'products',
   ],
-  reports: ['reportTemplates', 'reportArchives', 'reportSchedules'],
-  phase08: ['deletedRecords', 'securityAlerts', 'securityIncidents', 'systemBackups'],
+  reports: ['reportTemplates', 'reportArchives', 'reportArchiveBlobs', 'reportArchiveBlobChunks', 'reportSchedules'],
+  phase08: ['registeredDevices', 'deletedRecords', 'securityAlerts', 'securityIncidents', 'systemBackups'],
   qa: ['qaTestCases', 'qaBugs', 'qaReconciliations', 'qaBackupDrills', 'qaUatSessions', 'qaReleases'],
 };
 
@@ -1556,14 +1558,30 @@ export async function commitDomainToFirestore(
     }
   }
   // Scoped cleanup for shared collections (also gated on full hydration)
-  if (isHydrated && (domain === 'all' || domain === 'erp')) {
+  if (isHydrated && (domain === 'all' || domain === 'erp' || domain === 'csc')) {
     const prevCusts = colIdMap.get('erp_customers');
     const curCusts = currentIdsByCol.get('erp_customers') ?? new Set<string>();
     if (prevCusts) {
       for (const prevId of prevCusts) {
-        if (!prevId.startsWith('CSC-') && !curCusts.has(prevId)) {
+        const matchesScope =
+          domain === 'all' ||
+          (domain === 'erp' && !prevId.startsWith('CSC-')) ||
+          (domain === 'csc' && prevId.startsWith('CSC-'));
+        if (matchesScope && !curCusts.has(prevId)) {
           changedOps.push({ collection: 'erp_customers', id: prevId, delete: true });
           deletedKeys.push({ col: 'erp_customers', id: prevId, key: makeDocKey('erp_customers', prevId) });
+        }
+      }
+    }
+  }
+  if (isHydrated && domain === 'all') {
+    const prevDocs = colIdMap.get('uploadedDocuments');
+    const curDocs = currentIdsByCol.get('uploadedDocuments') ?? new Set<string>();
+    if (prevDocs) {
+      for (const prevId of prevDocs) {
+        if (!curDocs.has(prevId)) {
+          changedOps.push({ collection: 'uploadedDocuments', id: prevId, delete: true });
+          deletedKeys.push({ col: 'uploadedDocuments', id: prevId, key: makeDocKey('uploadedDocuments', prevId) });
         }
       }
     }
@@ -1990,6 +2008,13 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
             .map((d) => d.data as never),
         }
       : {}),
+    ...(sysBackupsDocs.some((d) => typeof d.data.storageTarget === 'string' && typeof d.data.versionNo !== 'number')
+      ? {
+          backupLogs: sysBackupsDocs
+            .filter((d) => typeof d.data.storageTarget === 'string' && typeof d.data.versionNo !== 'number')
+            .map((d) => d.data as never),
+        }
+      : {}),
   });
   if (masterMap.get('integrationsConfig')) {
     stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get('integrationsConfig') as never);
@@ -2275,13 +2300,17 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
       p8Payloads.push([code, reconstructed]);
     }
   }
+  const isPhase08BackupDoc = (d: { id: string; data: Record<string, unknown> }) =>
+    String(d.id).startsWith('BAK-') ||
+    (typeof d.data.versionNo === 'number' && typeof d.data.financialYear === 'string');
+  const hydratedPhase08Backups = sysBackupsDocs.filter(isPhase08BackupDoc);
   stores.phase08Store.hydrateSnapshot({
     ...p8Core,
     ...(auditLogsDocs.length > 0 ? { tamperAuditLogs: auditLogsDocs.map((d) => d.data as never) } : {}),
     ...(regDevicesDocs.length > 0
       ? {
           registeredDevices: regDevicesDocs.map((d) => [
-            `${String(d.data.userId)}_${String(d.data.deviceHash)}`,
+            `${String(d.data.userId)}:${String(d.data.deviceId)}`,
             d.data,
           ]),
         }
@@ -2293,16 +2322,16 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     ...(secIncidentsDocs.length > 0
       ? { securityIncidents: secIncidentsDocs.map((d) => d.data as never) }
       : {}),
-    ...(sysBackupsDocs.some((d) => String(d.id).startsWith('BAK-'))
-      ? {
-          backupHistory: sysBackupsDocs
-            .filter((d) => String(d.id).startsWith('BAK-'))
-            .map((d) => d.data as never),
-        }
+    ...(hydratedPhase08Backups.length > 0
+      ? { backupHistory: hydratedPhase08Backups.map((d) => d.data as never) }
       : {}),
     ...(sysRestoreDocs.length > 0 ? { restoreHistory: sysRestoreDocs.map((d) => d.data as never) } : {}),
     ...(p8Payloads.length > 0 ? { encryptedBackupPayloads: p8Payloads } : {}),
   } as never);
+  const latestP8Success = stores.phase08Store.backupHistory.find((b) => b.status === 'SUCCESS');
+  if (!stores.phase03Store.lastSuccessfulBackupAt && latestP8Success?.completedAt) {
+    stores.phase03Store.lastSuccessfulBackupAt = latestP8Success.completedAt;
+  }
 
   // Hydrate Phase 09 QA (sharded bundle + legacy qaRegistryState fallback)
   const legacyQaReg = qaRegDocs.find((d) => d.id === 'qaRegistryState')?.data;
@@ -2382,20 +2411,20 @@ export function restoreDomainSnapshots(
 ): void {
   if (!snap) return;
   if (snap.security) stores.securityStore.restoreExactAuthSnapshot(snap.security);
-  if (snap.phase03) stores.phase03Store.hydrateSnapshot(snap.phase03);
+  if (snap.phase03) stores.phase03Store.hydrateSnapshot(snap.phase03, { exactRestore: true });
   if (snap.phase03Integrations) {
     stores.phase03Store.hydrateIntegrationsSnapshot(snap.phase03Integrations);
   }
   if (snap.phase03DocSequence) {
     stores.phase03Store.docSequence.restoreState(snap.phase03DocSequence);
   }
-  if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp);
-  if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc);
-  if (snap.annapurna) stores.annapurnaStore.hydrateSnapshot(snap.annapurna);
-  if (snap.finance) stores.financeStore.hydrateSnapshot(snap.finance);
-  if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports);
-  if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08);
-  if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa);
+  if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp, { exactRestore: true });
+  if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc, { exactRestore: true });
+  if (snap.annapurna) stores.annapurnaStore.hydrateSnapshot(snap.annapurna, { exactRestore: true });
+  if (snap.finance) stores.financeStore.hydrateSnapshot(snap.finance, { exactRestore: true });
+  if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports, { exactRestore: true });
+  if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08, { exactRestore: true });
+  if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa, { exactRestore: true });
 }
 
 const READ_ONLY_POST_PATHS = new Set<string>([

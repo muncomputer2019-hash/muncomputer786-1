@@ -2643,8 +2643,12 @@ export class CscStore {
     };
   }
 
-  public hydrateSnapshot(snapshot?: ReturnType<CscStore['exportSnapshot']> | null): void {
+  public hydrateSnapshot(
+    snapshot?: ReturnType<CscStore['exportSnapshot']> | null,
+    opts?: { exactRestore?: boolean }
+  ): void {
     if (!snapshot || typeof snapshot !== 'object') return;
+    const exact = Boolean(opts?.exactRestore);
     this.deletedSlabIds = new Set(
       Array.isArray(snapshot.deletedSlabIds) ? snapshot.deletedSlabIds.filter(Boolean) : []
     );
@@ -2695,14 +2699,14 @@ export class CscStore {
 
     if (snapshot.sequences && typeof snapshot.sequences === 'object') {
       const s = snapshot.sequences;
-      if (typeof s.orderSeq === 'number') this.orderSeq = Math.max(this.orderSeq, s.orderSeq);
-      if (typeof s.pvcOrderSeq === 'number') this.pvcOrderSeq = Math.max(this.pvcOrderSeq, s.pvcOrderSeq);
-      if (typeof s.grievanceSeq === 'number') this.grievanceSeq = Math.max(this.grievanceSeq, s.grievanceSeq);
-      if (typeof s.receiptSeq === 'number') this.receiptSeq = Math.max(this.receiptSeq, s.receiptSeq);
-      if (typeof s.docSeq === 'number') this.docSeq = Math.max(this.docSeq, s.docSeq);
-      if (typeof s.customSvcSeq === 'number') this.customSvcSeq = Math.max(this.customSvcSeq, s.customSvcSeq);
-      if (typeof s.shopSeq === 'number') this.shopSeq = Math.max(this.shopSeq, s.shopSeq);
-      if (typeof s.custSeq === 'number') this.custSeq = Math.max(this.custSeq, s.custSeq);
+      if (typeof s.orderSeq === 'number') this.orderSeq = exact ? s.orderSeq : Math.max(this.orderSeq, s.orderSeq);
+      if (typeof s.pvcOrderSeq === 'number') this.pvcOrderSeq = exact ? s.pvcOrderSeq : Math.max(this.pvcOrderSeq, s.pvcOrderSeq);
+      if (typeof s.grievanceSeq === 'number') this.grievanceSeq = exact ? s.grievanceSeq : Math.max(this.grievanceSeq, s.grievanceSeq);
+      if (typeof s.receiptSeq === 'number') this.receiptSeq = exact ? s.receiptSeq : Math.max(this.receiptSeq, s.receiptSeq);
+      if (typeof s.docSeq === 'number') this.docSeq = exact ? s.docSeq : Math.max(this.docSeq, s.docSeq);
+      if (typeof s.customSvcSeq === 'number') this.customSvcSeq = exact ? s.customSvcSeq : Math.max(this.customSvcSeq, s.customSvcSeq);
+      if (typeof s.shopSeq === 'number') this.shopSeq = exact ? s.shopSeq : Math.max(this.shopSeq, s.shopSeq);
+      if (typeof s.custSeq === 'number') this.custSeq = exact ? s.custSeq : Math.max(this.custSeq, s.custSeq);
     }
 
     // Automatically clean up any legacy same-name duplicate CSC services on hydration

@@ -225,7 +225,14 @@ export function createApp(
     reportStore,
     cscStore
   );
-  const reportScheduler = new ReportSchedulerService(store, phase03Store, reportStore, reportDataEngine);
+  let coldHydrationPromise: Promise<void> | null = null;
+  let coldHydrationStatus: 'idle' | 'hydrating' | 'ready' | 'failed' = 'idle';
+  let ensureColdHydratedFn: () => Promise<void> = async () => {};
+  let persistAndCommitDomainFn: (domain: 'reports' | 'phase08') => Promise<void> = async () => {};
+  const reportScheduler = new ReportSchedulerService(store, phase03Store, reportStore, reportDataEngine, {
+    onBeforeTick: () => ensureColdHydratedFn(),
+    onAfterCommit: () => persistAndCommitDomainFn('reports'),
+  });
   const phase08Store =
     options.phase08Store ??
     new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
@@ -306,7 +313,50 @@ export function createApp(
     };
     saveRuntimeStoresToDisk(erpStore, phase03Store, extraOpts);
   };
-  const backupScheduler = new BackupSchedulerService(phase08Store);
+  ensureColdHydratedFn = async () => {
+    await preloadFirebaseAdminModules();
+    if (!isFirebaseAdminActive() || isTestRuntimeWithoutEmulator()) return;
+    if (coldHydrationStatus !== 'ready' || !firebaseRuntimeHydrationAttempted) {
+      if (!coldHydrationPromise) {
+        coldHydrationStatus = 'hydrating';
+        coldHydrationPromise = (async () => {
+          try {
+            await hydrateAuthStateFromFirebase(store);
+            const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
+            firebaseRuntimeHydrationAttempted = true;
+            coldHydrationStatus = 'ready';
+            if (hydrated) {
+              wasHydratedOnBoot = true;
+              runtimeWarm = true;
+              runtimeRevision = Math.max(1, runtimeRevision);
+              runtimeSavedAt = runtimeSavedAt || new Date().toISOString();
+            }
+          } catch (err) {
+            coldHydrationStatus = 'failed';
+            coldHydrationPromise = null;
+            firebaseRuntimeHydrationAttempted = false;
+            throw err;
+          }
+        })();
+      }
+      await coldHydrationPromise;
+    } else {
+      await hydrateAuthStateFromFirebase(store);
+    }
+  };
+  persistAndCommitDomainFn = async (domain: 'reports' | 'phase08') => {
+    persistRuntimeState();
+    if (domain === 'phase08') {
+      persistSecurityState();
+    }
+    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator() && coldHydrationStatus === 'ready') {
+      await commitDomainToFirestore(domain, storeBundle);
+    }
+  };
+  const backupScheduler = new BackupSchedulerService(phase08Store, {
+    onBeforeTick: () => ensureColdHydratedFn(),
+    onAfterCommit: () => persistAndCommitDomainFn('phase08'),
+  });
   app.locals.cscStore = cscStore;
   app.locals.annapurnaStore = annapurnaStore;
 
@@ -576,8 +626,6 @@ export function createApp(
   });
 
   // Hydrate persistent auth & dedicated Firestore ERP collections once on cold-start without silent bailout
-  let coldHydrationPromise: Promise<void> | null = null;
-  let coldHydrationStatus: 'idle' | 'hydrating' | 'ready' | 'failed' = 'idle';
   app.use('/api/', async (req, res, next) => {
     const cleanPath = (req.path || '').split('?')[0];
     if (
@@ -595,32 +643,8 @@ export function createApp(
         const isAuthEndpoint = cleanPath.startsWith('/auth/');
         if (isAuthEndpoint) {
           await hydrateAuthStateFromFirebase(store);
-        } else if (coldHydrationStatus !== 'ready' || !firebaseRuntimeHydrationAttempted) {
-          if (!coldHydrationPromise) {
-            coldHydrationStatus = 'hydrating';
-            coldHydrationPromise = (async () => {
-              try {
-                await hydrateAuthStateFromFirebase(store);
-                const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
-                firebaseRuntimeHydrationAttempted = true;
-                coldHydrationStatus = 'ready';
-                if (hydrated) {
-                  wasHydratedOnBoot = true;
-                  runtimeWarm = true;
-                  runtimeRevision = Math.max(1, runtimeRevision);
-                  runtimeSavedAt = runtimeSavedAt || new Date().toISOString();
-                }
-              } catch (err) {
-                coldHydrationStatus = 'failed';
-                coldHydrationPromise = null;
-                firebaseRuntimeHydrationAttempted = false;
-                throw err;
-              }
-            })();
-          }
-          await coldHydrationPromise;
         } else {
-          await hydrateAuthStateFromFirebase(store);
+          await ensureColdHydratedFn();
         }
       }
       return next();
