@@ -1,0 +1,70 @@
+// ============================================================================
+// MUN COMPUTER ERP — FINAL ROLE-BASED FIRESTORE SECURITY RULES (PROPOSAL)
+// Project ID: appmuncomputerorg | Database: (default)
+// Note: This proposal file is for audit review only. Production firestore.rules untouched.
+// ============================================================================
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null &&
+        (!('firebase' in request.auth.token) ||
+         !('sign_in_provider' in request.auth.token.firebase) ||
+         request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isMasterAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && (userData().role == 'ADMIN' || userData().role == 'MASTER_ADMIN') && userData().isMasterAdmin == true)
+      );
+    }
+
+    function isAdmin() {
+      return isMasterAdmin() ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'ADMIN');
+    }
+
+    function isManager() {
+      return isAdmin() ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'MANAGER');
+    }
+
+    function isActiveTeamMember() {
+      return isAdmin() ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role in ['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR']);
+    }
+
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /users/{userId} {
+      allow get, list: if isSignedIn() && (request.auth.uid == userId || isActiveTeamMember());
+      allow create, update: if isSignedIn() && (isAdmin() || request.auth.uid == userId);
+      allow delete: if isMasterAdmin();
+    }
+
+    match /customers/{customerId} {
+      allow read, write: if isSignedIn() && isActiveTeamMember();
+    }
+
+    match /notifications/{notificationId} {
+      allow get, list: if isSignedIn();
+      allow update: if isSignedIn() && resource.data.recipientUid == request.auth.uid;
+    }
+  }
+}

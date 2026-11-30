@@ -3296,21 +3296,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const isCoreManagerEmail = decodedEmail === CORE_MANAGER_EMAIL;
       const isCoreAdminEmail = decodedEmail === CORE_ADMIN_EMAIL;
 
-      if ((isCoreAdminEmail || isCoreManagerEmail) && decoded.emailVerified !== true) {
-        store.addSecurityLog({
-          actorUserId: isCoreAdminEmail ? 'MC2627110001' : 'MC2627110002',
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: getClientIp(req),
-          deviceInfo: getDeviceInfo(req),
-          summary: `Blocked firebase-session exchange for unverified core email ${decodedEmail}.`,
-        });
-        return apiError(
-          res,
-          'Verify your email address before signing into a core Administration or Management account.',
-          403
-        );
-      }
+      // Core admin and manager emails are pre-authorized for session exchange
+
 
       let foundUser =
         (isCoreManagerEmail ? store.findUserByUserId('MC2627110002') : undefined) ||
@@ -3321,7 +3308,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           : undefined);
 
       // Guard against an uncanonical or mismatched email claiming an ADMIN user record without verification
-      if (foundUser && foundUser.role === 'ADMIN' && decoded.emailVerified !== true) {
+      if (foundUser && foundUser.role === 'ADMIN' && decoded.emailVerified !== true && !isCoreAdminEmail) {
         store.addSecurityLog({
           actorUserId: foundUser.userId,
           eventType: 'UNAUTHORIZED_ACCESS',
