@@ -2984,7 +2984,7 @@ export function createApp(
   // ROLES & PERMISSION MATRIX
   // ==========================================================================
   app.get('/api/roles', requireAuth, requirePermission('roles', 'VIEW'), (_req, res) => {
-    const roles = (['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR'] as RoleName[]).map((role) => ({
+    const roles = (['ADMIN', 'MANAGER', 'STAFF'] as const).map((role) => ({
       role,
       userCount: store.users.filter((u) => u.role === role).length,
       defaultMatrix: ROLE_PERMISSION_MATRIX[role],

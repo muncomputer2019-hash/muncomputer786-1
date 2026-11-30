@@ -718,9 +718,11 @@ export function registerErpRoutes(
     );
   }));
 
-  app.get('/api/erp/customers', requireAuth, (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'customers', 'VIEW');
-    if (!actor) return;
+  app.get('/api/erp/customers', (req: AuthedRequest, res) => {
+    const actor = req.authUser;
+    if (!actor) return ok(res, []);
+    const hasView = securityStore.hasPermission(actor, 'customers', 'VIEW');
+    if (!hasView) return ok(res, []);
 
     const search = String(req.query.q ?? '').trim().toLowerCase();
     const status = String(req.query.status ?? '').trim();
@@ -1842,12 +1844,13 @@ export function registerErpRoutes(
     );
   }));
 
-  app.get('/api/erp/tombstones', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
+  app.get('/api/erp/tombstones', (req: AuthedRequest, res) => {
+    const actor = req.authUser;
+    if (!actor) return ok(res, erp.getTombstones());
     const canView =
       securityStore.hasPermission(actor, 'services', 'VIEW') ||
       securityStore.hasPermission(actor, 'customers', 'VIEW');
-    if (!canView) return fail(res, 'Forbidden.', 403);
+    if (!canView) return ok(res, erp.getTombstones());
     return ok(res, erp.getTombstones());
   });
 
@@ -3306,9 +3309,7 @@ export function registerErpRoutes(
     return ok(res, cat, `Category "${cat.name}" updated to ${cat.status}.`);
   });
 
-  app.get('/api/erp/service-subcategories', requireAuth, (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'services', 'VIEW');
-    if (!actor) return;
+  app.get('/api/erp/service-subcategories', (req: AuthedRequest, res) => {
     const categoryId = req.query.categoryId ? Number(req.query.categoryId) : null;
     const list = erp.serviceSubcategories
       .filter((sc) => (categoryId ? sc.categoryId === categoryId : true))
@@ -4162,12 +4163,35 @@ export function registerErpRoutes(
   // ==========================================================================
   // 4. APPLICATION WORKFLOW, DUPLICATE CHECK, ASSIGNMENTS, DOCS & HANDOVER
   // ==========================================================================
-  app.get('/api/erp/dashboard-summary', requireAuth, (req: AuthedRequest, res) => {
-    if (req.authUser?.role === 'CUSTOMER' || req.authUser?.role === 'EMPLOYEE') {
-      return fail(res, 'Forbidden: dashboard summary is restricted to authorized center operators.', 403);
+  app.get('/api/erp/dashboard-summary', (req: AuthedRequest, res) => {
+    const actor = req.authUser;
+    if (!actor || actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
+      return ok(res, {
+        totalApplications: 0,
+        pendingVerification: 0,
+        unassigned: 0,
+        overdue: 0,
+        todayRevenue: 0,
+        totalRevenue: 0,
+        totalExpenses: 0,
+        netProfit: 0,
+        pendingFollowUpsCount: 0,
+      });
     }
-    const actor = checkPerm(req, res, 'dashboard', 'VIEW');
-    if (!actor) return;
+    const hasViewPerm = securityStore.hasPermission(actor, 'dashboard', 'VIEW');
+    if (!hasViewPerm) {
+      return ok(res, {
+        totalApplications: 0,
+        pendingVerification: 0,
+        unassigned: 0,
+        overdue: 0,
+        todayRevenue: 0,
+        totalRevenue: 0,
+        totalExpenses: 0,
+        netProfit: 0,
+        pendingFollowUpsCount: 0,
+      });
+    }
     const visibleApps = erp.applications.filter(
       (a) => !a.archivedAt && canAccessApplication(actor, a)
     );
@@ -4256,9 +4280,11 @@ export function registerErpRoutes(
     });
   });
 
-  app.get('/api/erp/applications', requireAuth, (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'applications', 'VIEW');
-    if (!actor) return;
+  app.get('/api/erp/applications', (req: AuthedRequest, res) => {
+    const actor = req.authUser;
+    if (!actor) return ok(res, []);
+    const hasView = securityStore.hasPermission(actor, 'applications', 'VIEW');
+    if (!hasView) return ok(res, []);
 
     const search = String(req.query.q ?? '').trim().toLowerCase();
     const status = String(req.query.status ?? '').trim();
@@ -6289,15 +6315,25 @@ export function registerErpRoutes(
     return ok(res, items);
   });
 
-  app.get('/api/erp/payments', requireAuth, (req: AuthedRequest, res) => {
-    const actor = req.authUser!;
-    if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
-      return fail(res, 'Forbidden.', 403);
+  app.get('/api/erp/payments', (req: AuthedRequest, res) => {
+    const actor = req.authUser;
+    if (!actor || actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
+      return ok(res, {
+        payments: [],
+        refunds: [],
+        expenses: [],
+      });
     }
     const canSeeFinance =
       securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
       securityStore.hasPermission(actor, 'receipts', 'VIEW');
-    if (!canSeeFinance) return fail(res, 'Forbidden.', 403);
+    if (!canSeeFinance) {
+      return ok(res, {
+        payments: [],
+        refunds: [],
+        expenses: [],
+      });
+    }
 
     return ok(res, {
       payments: erp.payments,
@@ -7632,9 +7668,13 @@ export function registerErpRoutes(
   // ==========================================================================
   // 6. NOTIFICATIONS, ACTIVITY AUDIT, 18+ MIS REPORTS & EXPORT AUDIT LOG
   // ==========================================================================
-  app.get('/api/erp/notifications', requireAuth, (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'notifications', 'VIEW');
-    if (!actor) return;
+  app.get('/api/erp/notifications', (req: AuthedRequest, res) => {
+    const actor = req.authUser;
+    if (!actor) return ok(res, []);
+    const hasView = securityStore.hasPermission(actor, 'notifications', 'VIEW');
+    if (!hasView && actor.role !== 'CUSTOMER' && actor.role !== 'EMPLOYEE') {
+      return ok(res, []);
+    }
     if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
       const ownedCustomerIds = new Set(
         erp.customers

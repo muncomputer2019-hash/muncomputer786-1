@@ -4,7 +4,7 @@ import type {
 } from '../shared/appointmentHelpers.js';
 export type { AppointmentHolidayRecord, ServiceAppointmentSetting };
 
-export type RoleName = 'ADMIN' | 'MANAGER' | 'STAFF' | 'AUDITOR' | 'CUSTOMER' | 'EMPLOYEE';
+export type RoleName = 'ADMIN' | 'MANAGER' | 'STAFF' | 'CUSTOMER' | 'AUDITOR' | 'EMPLOYEE';
 
 // 12 Official Application Statuses (Section 7 / Section 24)
 export type ErpApplicationStatus =

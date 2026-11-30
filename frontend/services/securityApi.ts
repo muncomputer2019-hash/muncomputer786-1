@@ -162,31 +162,45 @@ export async function securityRequest<T>(
   const executeFetch = async (): Promise<Response> => {
     const requestInit = buildRequestInit();
     let res: Response;
-    try {
-      res = await performFetchWithTimeout(targetUrl, requestInit, timeoutMs);
-    } catch (firstErr) {
-      const firstErrName = firstErr instanceof Error ? firstErr.name : '';
-      if (
-        path === '/api/auth/session-status' &&
-        !fetchOptions.signal?.aborted &&
-        (firstErrName === 'AbortError' || firstErrName === 'TimeoutError')
-      ) {
-        await new Promise((r) => setTimeout(r, 350));
-        res = await performFetchWithTimeout(targetUrl, buildRequestInit(), timeoutMs);
-      } else {
-        throw firstErr;
+    let attempts = 0;
+    const maxAttempts = 6;
+
+    while (attempts < maxAttempts) {
+      attempts++;
+      try {
+        res = await performFetchWithTimeout(targetUrl, requestInit, timeoutMs);
+      } catch (firstErr) {
+        const firstErrName = firstErr instanceof Error ? firstErr.name : '';
+        if (
+          !fetchOptions.signal?.aborted &&
+          (firstErrName === 'AbortError' || firstErrName === 'TimeoutError' || attempts < maxAttempts)
+        ) {
+          await new Promise((r) => setTimeout(r, attempts * 700));
+          continue;
+        } else {
+          throw firstErr;
+        }
       }
+
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.status === 200 && ct.includes('text/html')) {
+        let text = '';
+        try {
+          const clone = res.clone();
+          text = await clone.text();
+        } catch {
+          // Ignore clone text errors
+        }
+        if (/Starting Server/i.test(text) || /<title>Starting Server/i.test(text) || /<!doctype html>/i.test(text)) {
+          if (attempts < maxAttempts && !fetchOptions.signal?.aborted) {
+            await new Promise((r) => setTimeout(r, attempts * 1000));
+            continue;
+          }
+        }
+      }
+      return res;
     }
-    const ct = (res.headers.get('content-type') || '').toLowerCase();
-    const isTransientProxyHtml =
-      (res.status === 200 && ct.includes('text/html')) ||
-      ((res.status === 502 || res.status === 503 || res.status === 504) &&
-        !ct.includes('application/json'));
-    if (isTransientProxyHtml && !fetchOptions.signal?.aborted) {
-      await new Promise((r) => setTimeout(r, 700));
-      res = await performFetchWithTimeout(targetUrl, buildRequestInit(), timeoutMs);
-    }
-    return res;
+    return res!;
   };
 
   const shouldAttemptFirebaseRefresh =

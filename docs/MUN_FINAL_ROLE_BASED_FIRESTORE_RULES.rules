@@ -1,16 +1,21 @@
 // ============================================================================
-// MUN COMPUTER ERP — FINAL ROLE-BASED FIRESTORE SECURITY RULES (PROPOSAL)
+// MUN COMPUTER ERP — FINAL THREE-ROLE STRICT FIRESTORE SECURITY RULES (PROPOSAL)
 // Project ID: appmuncomputerorg | Database: (default)
-// Note: This proposal file is for audit review only. Production firestore.rules untouched.
+// Roles: ADMIN (Single Root UID), MANAGER, STAFF (Strict Non-Inheritance)
 // ============================================================================
 
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // Default deny-all
     match /{document=**} {
       allow read, write: if false;
     }
 
+    // ------------------------------------------------------------------------
+    // AUTHENTICATION & ROLE HELPER FUNCTIONS (STRICT NON-INHERITANCE)
+    // ------------------------------------------------------------------------
     function isSignedIn() {
       return request.auth != null &&
         (!('firebase' in request.auth.token) ||
@@ -18,53 +23,418 @@ service cloud.firestore {
          request.auth.token.firebase.sign_in_provider != 'anonymous');
     }
 
-    function hasUserDoc() {
-      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    function hasUserDoc(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid));
     }
 
-    function userData() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    function getUserData(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data;
     }
 
-    function isMasterAdmin() {
-      return isSignedIn() && (
-        request.auth.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
-        (hasUserDoc() && userData().status == 'ACTIVE' && (userData().role == 'ADMIN' || userData().role == 'MASTER_ADMIN') && userData().isMasterAdmin == true)
-      );
+    function myUserData() {
+      return getUserData(request.auth.uid);
     }
 
+    function isActiveUser() {
+      return isSignedIn() && hasUserDoc(request.auth.uid) && myUserData().status == 'ACTIVE';
+    }
+
+    // Exactly one ADMIN: Only UID Tdzhlv7hycUNYItrcI9G0nAWf112 can have ADMIN privileges.
+    // Must have ACTIVE status and role == 'ADMIN'.
     function isAdmin() {
-      return isMasterAdmin() ||
-        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'ADMIN');
+      return isSignedIn() &&
+        request.auth.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        hasUserDoc(request.auth.uid) &&
+        myUserData().status == 'ACTIVE' &&
+        myUserData().role == 'ADMIN';
     }
 
+    // Manager check: Requires ACTIVE status and role == 'MANAGER' (excluding root admin UID).
     function isManager() {
-      return isAdmin() ||
-        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'MANAGER');
+      return isSignedIn() &&
+        request.auth.uid != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        hasUserDoc(request.auth.uid) &&
+        myUserData().status == 'ACTIVE' &&
+        myUserData().role == 'MANAGER';
     }
 
-    function isActiveTeamMember() {
-      return isAdmin() ||
-        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role in ['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR']);
+    // Staff check: Strict non-inheritance (STAFF only)
+    function isStaff() {
+      return isSignedIn() &&
+        request.auth.uid != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        hasUserDoc(request.auth.uid) &&
+        myUserData().status == 'ACTIVE' &&
+        myUserData().role == 'STAFF';
     }
 
+    // ------------------------------------------------------------------------
+    // CONNECTION TEST
+    // ------------------------------------------------------------------------
     match /test/connection {
       allow get: if isSignedIn();
     }
 
+    // ------------------------------------------------------------------------
+    // 1. USERS COLLECTION (ROOT ADMIN PROTECTION, MANAGER SCOPE, AFFECTED KEYS)
+    // ------------------------------------------------------------------------
     match /users/{userId} {
-      allow get, list: if isSignedIn() && (request.auth.uid == userId || isActiveTeamMember());
-      allow create, update: if isSignedIn() && (isAdmin() || request.auth.uid == userId);
-      allow delete: if isMasterAdmin();
+      allow get, list: if isSignedIn() && (
+        request.auth.uid == userId ||
+        isAdmin() ||
+        (isManager() && exists(/databases/$(database)/documents/users/$(userId)) && get(/databases/$(database)/documents/users/$(userId)).data.role == 'STAFF')
+      );
+
+      // User creation:
+      // - Root Admin document (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112') cannot be created via client-side bootstrap (must be provisioned via Admin SDK / console).
+      // - ADMIN can create MANAGER and STAFF only.
+      // - MANAGER can create STAFF only (cannot create ADMIN or MANAGER, cannot modify staff permissions/roles).
+      allow create: if isSignedIn() && (
+        (isAdmin() && request.resource.data.role in ['MANAGER', 'STAFF'] && request.auth.uid != userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112') ||
+        (isManager() && request.resource.data.role == 'STAFF' && request.auth.uid != userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' && request.resource.data.customPermissions == null)
+      );
+
+      // User updates:
+      // - Root Admin document cannot be modified to change role/status/permissions by anyone.
+      // - Admin updating other user profiles (MANAGER or STAFF): can manage status, role (except ADMIN), and profile fields.
+      // - Manager updating STAFF profiles: profile fields only (cannot change role, status, customPermissions).
+      // - User updating own profile: profile fields only.
+      allow update: if isSignedIn() && (
+        // Protect Root Admin document from any role/status tampering
+        (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112' && isAdmin() &&
+         request.resource.data.role == 'ADMIN' &&
+         request.resource.data.status == 'ACTIVE' &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'address', 'branch', 'emergencyContact', 'mobile', 'profilePhotoUrl', 'updatedAt'])) ||
+        // Admin updating other user profiles (MANAGER or STAFF)
+        (isAdmin() && request.auth.uid != userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+         request.resource.data.role != 'ADMIN' &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'address', 'branch', 'emergencyContact', 'mobile', 'profilePhotoUrl', 'status', 'role', 'customPermissions', 'designation', 'departmentCode', 'updatedAt'])) ||
+        // Manager updating STAFF profiles only (cannot change role, status, customPermissions)
+        (isManager() && resource.data.role == 'STAFF' && request.resource.data.role == 'STAFF' &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'address', 'branch', 'emergencyContact', 'mobile', 'profilePhotoUrl', 'updatedAt']) &&
+         request.resource.data.status == resource.data.status &&
+         request.resource.data.customPermissions == resource.data.customPermissions) ||
+        // User updating own profile (separate profile editing from role/status/customPermissions)
+        (request.auth.uid == userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'address', 'branch', 'emergencyContact', 'mobile', 'profilePhotoUrl', 'updatedAt']) &&
+         request.resource.data.role == resource.data.role &&
+         request.resource.data.status == resource.data.status &&
+         request.resource.data.customPermissions == resource.data.customPermissions)
+      );
+
+      allow delete: if isAdmin() && request.auth.uid != userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112';
+
+      match /private/{docId} {
+        allow read, write: if isSignedIn() && request.auth.uid == userId;
+      }
+      match /otpChallenges/{challengeId} {
+        // Blocker Fix: Deny direct client read/write access to OTP secrets and challenges (backend-only via Admin SDK).
+        allow read, write: if false;
+      }
     }
 
-    match /customers/{customerId} {
-      allow read, write: if isSignedIn() && isActiveTeamMember();
+    match /admins/{userId} {
+      allow read: if isSignedIn() && (isAdmin() || (isManager() && request.auth.uid == userId));
+      allow write: if false;
     }
 
+    // ------------------------------------------------------------------------
+    // 2. NOTIFICATIONS COLLECTION (SENDER & RECIPIENT VALIDATION)
+    // ------------------------------------------------------------------------
     match /notifications/{notificationId} {
-      allow get, list: if isSignedIn();
-      allow update: if isSignedIn() && resource.data.recipientUid == request.auth.uid;
+      allow get, list: if isSignedIn() && (resource.data.recipientUid == request.auth.uid || isAdmin() || isManager());
+      
+      // Validate recipient existence, senderUid against authenticated UID, and required fields/types
+      allow create: if isSignedIn() && (isAdmin() || isManager()) &&
+        request.resource.data.senderUid == request.auth.uid &&
+        request.resource.data.recipientUid is string &&
+        exists(/databases/$(database)/documents/users/$(request.resource.data.recipientUid)) &&
+        request.resource.data.message is string;
+
+      // Lock sender, recipient and message after creation. Validate read/readAt field types.
+      allow update: if isSignedIn() && (
+        (resource.data.recipientUid == request.auth.uid &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'updatedAt']) &&
+         request.resource.data.recipientUid == resource.data.recipientUid &&
+         request.resource.data.senderUid == resource.data.senderUid &&
+         request.resource.data.message == resource.data.message &&
+         request.resource.data.read is bool)
+      );
+      
+      allow delete: if isAdmin();
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. SESSIONS COLLECTION (IMMUTABLE OWNERSHIP & BACKEND ADMINISTRATION)
+    // ------------------------------------------------------------------------
+    match /sessions/{sessionId} {
+      allow get, list: if isSignedIn() && (isAdmin() || (hasUserDoc(request.auth.uid) && resource.data.userId == request.auth.uid));
+      
+      // Enforce immutable ownership, prevent arbitrary session creation and privilege escalation
+      allow create: if isSignedIn() && (
+        request.resource.data.userId == request.auth.uid && 
+        request.resource.data.status is string && 
+        request.resource.data.expiresAt is string
+      );
+
+      // Prevent users from changing protected session status or ownership
+      allow update: if isSignedIn() && (
+        resource.data.userId == request.auth.uid && 
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'expiresAt', 'updatedAt']) &&
+        request.resource.data.status is string
+      );
+
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. CORE ERP MODULES & BACKEND-ONLY LOGS
+    // ------------------------------------------------------------------------
+    match /customers/{customerId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+
+    match /serviceCategories/{categoryId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /serviceSubcategories/{subId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /services/{serviceId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /products/{productId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+
+    match /applications/{applicationNo} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      
+      match /documents/{docId} {
+        allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      }
+      match /follow_ups/{followUpId} {
+        allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      }
+      match /notes/{noteId} {
+        allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      }
+    }
+
+    match /payments/{transactionId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /receipts/{receiptNo} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+
+    match /invoices/{invoiceNo} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+
+    match /expenses/{voucherNo} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /refunds/{refundId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /daily_cash/{recordId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+
+    match /dailyCashClosings/{closingCode} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /finance_engine/{docId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /employees/{empId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /payrollRuns/{runId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /reports/{reportId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /settings/{settingId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && isAdmin();
+    }
+
+    match /sequences/{seqId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. BACKEND-ONLY AUDIT & SECURITY LOGS (ALLOW READ, DENY ALL CLIENT WRITES)
+    // ------------------------------------------------------------------------
+    match /audit_logs/{logId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager());
+      allow create, update, delete: if false;
+    }
+
+    match /auditLogs/{auditUuid} {
+      allow read: if isSignedIn() && (isAdmin() || isManager());
+      allow create, update, delete: if false;
+    }
+
+    match /security_logs/{logId} {
+      allow read: if isSignedIn() && isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /securityLogs/{logId} {
+      allow read: if isSignedIn() && isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /serviceApprovalLogs/{logId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager());
+      allow create, update, delete: if false;
+    }
+
+    match /system_backup_audit_logs/{logId} {
+      allow read: if isSignedIn() && isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /departments/{departmentCode} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && isAdmin();
+    }
+
+    match /managerServiceAssignments/{assignmentId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager());
+      allow write: if isSignedIn() && isAdmin();
+    }
+
+    match /staffServiceRequests/{requestId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /staffServicePermissions/{permissionId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /systemBackups/{backupCode} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    match /system_backup_config/{docId} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    match /system_backup_jobs/{jobId} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    match /system_backup_history/{backupId} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    match /system_backup_manifests/{manifestId} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    match /system_restore_history/{restoreId} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    match /system_backup_alerts/{alertId} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    match /system_backup_audit_logs/{logId} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    match /system_backup_locks/{lockId} {
+      allow read, write: if isSignedIn() && isAdmin();
+    }
+
+    // CSC, PVC, Grievance, and additional modules with backend-only history/audit writes
+    match /cscCustomCategories/{catId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+    match /cscServiceOverrides/{serviceId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+    match /cscRateHistory/{entryId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager());
+      allow create, update, delete: if false;
+    }
+    match /pvcSlabs/{slabId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+    match /pvcRateHistory/{entryId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager());
+      allow create, update, delete: if false;
+    }
+    match /wholesaleShops/{shopId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+    match /cscOrders/{orderId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+    match /pvcOrders/{orderId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+    match /cscGrievances/{trackingId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+    match /cscDocuments/{docId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+    
+    // Service Rates: STAFF may read only, ADMIN & MANAGER may write
+    match /serviceRates/{rateId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && (isAdmin() || isManager());
+    }
+
+    match /appointments/{appointmentId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+    match /rewardSettings/{settingId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+      allow write: if isSignedIn() && isAdmin();
+    }
+    match /rewardScratchCards/{cardId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    }
+    match /rewardReferralEarnings/{earningId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+    match /rewardLedger/{ledgerId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    }
+    // Reward Audit Logs: Backend-only writes
+    match /rewardAuditLogs/{auditId} {
+      allow read: if isSignedIn() && (isAdmin() || isManager());
+      allow create, update, delete: if false;
+    }
+    match /annapurnaCases/{caseId} {
+      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
     }
   }
 }

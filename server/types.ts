@@ -1,4 +1,4 @@
-export type RoleName = 'ADMIN' | 'MANAGER' | 'STAFF' | 'AUDITOR' | 'CUSTOMER' | 'EMPLOYEE';
+export type RoleName = 'ADMIN' | 'MANAGER' | 'STAFF' | 'CUSTOMER' | 'AUDITOR' | 'EMPLOYEE';
 
 export type AccountStatus =
   | 'PENDING'
