@@ -458,16 +458,6 @@ export const cscApi = {
     });
   },
 
-  provisionCustomerPortal(customerId: string, password: string) {
-    return apiRequest<{ userId: string; customerId: string; alreadyLinked?: boolean }>(
-      `/api/csc/customers/${encodeURIComponent(customerId)}/portal-account`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ password }),
-      }
-    );
-  },
-
   getCscOrders(params?: { moduleTag?: string; status?: string }) {
     const q = new URLSearchParams();
     if (params?.moduleTag) q.set('moduleTag', params.moduleTag);

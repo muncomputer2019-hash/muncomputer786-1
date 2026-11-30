@@ -106,8 +106,12 @@ test('Phase 05 Financial Engine: Double-Entry, Period Lock, Maker-Checker, PNB C
   try {
     const adminCookies = await loginAs(baseUrl, securityStore, 'MC2627110001', '8101352105');
     const managerCookies = await loginAs(baseUrl, securityStore, 'MC2627110002', 'Manager@2026!');
-    const createdAuditor = await createTestUser(baseUrl, adminCookies, { role: 'AUDITOR' });
-    const auditorCookies = await loginAs(baseUrl, securityStore, createdAuditor.userId, createdAuditor.password);
+    const createdReadOnlyStaff = await createTestUser(baseUrl, adminCookies, { role: 'STAFF' });
+    const roRec = securityStore.findUserByUserId(createdReadOnlyStaff.userId)!;
+    roRec.customPermissions['finance_engine.VIEW'] = true;
+    roRec.customPermissions['finance_engine.EXPORT'] = true;
+    roRec.customPermissions['receipts.ADD'] = false;
+    const auditorCookies = await loginAs(baseUrl, securityStore, createdReadOnlyStaff.userId, createdReadOnlyStaff.password);
 
     // 1. Initial Trial Balance & Balance Sheet Equations
     const ov1 = await requestApi(baseUrl, 'GET', '/api/finance/overview?entityCode=ENT-MAIN', undefined, adminCookies);
@@ -414,7 +418,7 @@ test('Phase 05 Financial Engine: Double-Entry, Period Lock, Maker-Checker, PNB C
     assert.equal(verifyPost.status, 200);
     assert.equal(verifyPost.body.data.doc.humanVerified, true);
 
-    // 10. AUDITOR Role Read-Only Enforcement
+    // 10. Read-Only STAFF Enforcement (finance_engine.VIEW + EXPORT, receipts.ADD=false)
     const audRead = await requestApi(baseUrl, 'GET', '/api/finance/overview?entityCode=ALL', undefined, auditorCookies);
     assert.equal(audRead.status, 200);
     assert.equal(audRead.body.data.statements.trialBalance.isBalanced, true);

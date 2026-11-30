@@ -213,7 +213,7 @@ export function registerCscRoutes(
   const hasOperatorPerm = (actor: ServerUser, perm: OperatorPermissionKey): boolean => {
     if (actor.status !== 'ACTIVE') return false;
     if (securityStore.isMasterAdminUser(actor)) return true;
-    if (actor.role === 'CUSTOMER') return false;
+    if (!['ADMIN', 'MANAGER', 'STAFF'].includes(actor.role)) return false;
     const effective = securityStore.getEffectivePermissions(actor);
     return Boolean(effective[perm]);
   };
@@ -221,7 +221,7 @@ export function registerCscRoutes(
   const canEditRates = (actor: ServerUser): boolean => {
     if (actor.status !== 'ACTIVE') return false;
     if (securityStore.isMasterAdminUser(actor)) return true;
-    if (actor.role === 'CUSTOMER') return false;
+    if (!['ADMIN', 'MANAGER', 'STAFF'].includes(actor.role)) return false;
     const effective = securityStore.getEffectivePermissions(actor);
     return Boolean(effective['csc.rateEdit']);
   };
@@ -303,9 +303,8 @@ export function registerCscRoutes(
   app.get('/api/csc/dashboard-kpis', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
-      actor.role === 'CUSTOMER' ||
+      !['ADMIN', 'MANAGER', 'STAFF'].includes(actor.role) ||
       (!hasOperatorPerm(actor, 'csc.reportView') &&
-        !hasOperatorPerm(actor, 'csc.orderCreate') &&
         !securityStore.hasPermission(actor, 'reports', 'VIEW'))
     ) {
       return fail(res, 'Forbidden: Admin/Operator dashboard KPIs are not available for this account.', 403);
@@ -985,75 +984,19 @@ export function registerCscRoutes(
 
   app.post('/api/csc/customers/:customerId/portal-account', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (!hasOperatorPerm(actor, 'csc.customerReg') && !securityStore.hasPermission(actor, 'customers', 'ADD')) {
-      return fail(res, 'Forbidden: missing csc.customerReg permission.', 403);
-    }
-    const cust = cscStore.customers.find((c) => c.customerId === req.params.customerId);
-    if (!cust) return fail(res, 'Customer not found.', 404);
-    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    const pwdErr = validateStrongPassword(password);
-    if (pwdErr) {
-      return fail(res, pwdErr, 422);
-    }
-    const existing = securityStore.users.find((u) => u.mobile === cust.mobile || u.userId === cust.portalUid);
-    if (existing) {
-      return ok(res, { userId: existing.userId, alreadyLinked: true }, 'Customer portal login already linked.');
-    }
-    const uid = await securityStore.sequenceService.allocateNext('CUSTOMER');
-    const now = new Date().toISOString();
-    const prevPortalUid = cust.portalUid;
-    const prevUpdatedAt = cust.updatedAt;
-    const portalUser: ServerUser = {
-      id: securityStore.users.length + 1,
-      userId: uid,
-      fullName: cust.fullName,
-      role: 'CUSTOMER',
-      mobile: cust.mobile,
-      email: cust.email || undefined,
-      address: cust.address,
-      passwordHash: hashPassword(password),
-      passwordAlgo: 'bcrypt-12',
-      branch: 'Citizen Portal',
-      status: 'ACTIVE',
-      mobileVerified: true,
-      emailVerified: Boolean(cust.email),
-      failedLoginAttempts: 0,
-      lockedUntil: null,
-      createdBy: actor.userId,
-      createdAt: now,
-      updatedAt: now,
-      passwordChangedAt: now,
-      customPermissions: {},
-    };
-    securityStore.users.unshift(portalUser);
-    cust.portalUid = uid;
-    cust.updatedAt = now;
-    try {
-      await assertRequiredAdminFirestoreWrite(`auth_users/${portalUser.userId}`, () =>
-        syncUserRecordToFirebase(portalUser)
-      );
-    } catch (err) {
-      const idx = securityStore.users.findIndex((u) => u.userId === portalUser.userId);
-      if (idx !== -1) securityStore.users.splice(idx, 1);
-      cust.portalUid = prevPortalUid;
-      cust.updatedAt = prevUpdatedAt;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail(res, err instanceof Error ? err.message : 'Unable to persist customer portal user to Cloud Firestore.', status);
-    }
-    persistSecurityState?.();
-    onPersistRuntime?.();
-    if (phase03Store && portalUser.mobile) {
-      void sendFast2SmsTemplateMessage({
-        mobile: portalUser.mobile,
-        purpose: 'ACCOUNT_REGISTRATION',
-        variables: [uid, portalUser.fullName],
-        fallbackText: `MUN COMPUTER: Customer Portal account created. User ID: ${uid}.`,
-        runtimeConfig: phase03Store.getSmsGatewayConfig(),
-      }).catch((err) => {
-        console.warn('[Fast2SMS Warning] portal account SMS:', err instanceof Error ? err.message : 'SMS send failed');
-      });
-    }
-    return ok(res, { userId: uid, customerId: cust.customerId }, 'Customer portal account provisioned.', 201);
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: 'UNAUTHORIZED_ACCESS',
+      result: 'BLOCKED',
+      ipAddress: req.ip || req.socket?.remoteAddress || '127.0.0.1',
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Blocked attempt by ${actor.userId} to provision disabled CUSTOMER portal login for ${req.params.customerId}.`,
+    });
+    return fail(
+      res,
+      'Customer portal login provisioning is disabled under the three-role security architecture (ADMIN, MANAGER, STAFF). Manage customers strictly as CRM business records via /api/csc/customers.',
+      403
+    );
   });
 
   // ==========================================================================

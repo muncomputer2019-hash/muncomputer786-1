@@ -399,8 +399,8 @@ test('Permanent persistence across restarts: Admin set-password, restart-safe fo
         'POST',
         '/api/v1/security/custom-roles',
         {
-          roleName: 'Branch Auditor Plus',
-          baseRole: 'AUDITOR',
+          roleName: 'Branch Reviewer Plus',
+          baseRole: 'STAFF',
           description: 'Persisted custom role across restart',
           permissions: { 'reports.EXPORT': true },
         },
@@ -583,7 +583,7 @@ test('Permanent persistence across restarts: Admin set-password, restart-safe fo
         admin2.cookies
       );
       assert.equal(rolesAfter.status, 200);
-      assert.ok(rolesAfter.body.data.some((r: any) => r.roleName === 'Branch Auditor Plus'));
+      assert.ok(rolesAfter.body.data.some((r: any) => r.roleName === 'Branch Reviewer Plus'));
 
       const verifyBkp = await requestJson(
         baseUrl2,

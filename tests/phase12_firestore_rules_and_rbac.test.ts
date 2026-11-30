@@ -13,7 +13,7 @@ import { ErpStore } from '../server/erpStore';
 import { FinanceStore } from '../server/finance/financeStore';
 import { ReportStore } from '../server/reports/reportStore';
 import { Phase08Store } from '../server/phase08/phase08Store';
-import { createTestUser, performFourLayerLogin, postJson } from './testAuthHelper';
+import { createTestUser, performFourLayerLogin, postJson, seedLegacyTestUser } from './testAuthHelper';
 
 const MASTER_ADMIN_UID = 'Tdzhlv7hycUNYItrcI9G0nAWf112';
 const MASTER_ADMIN_EMAIL = 'sarminakhatun482@gmail.com';
@@ -351,27 +351,40 @@ test('Phase 12 Role Matrix (Master Admin, Secondary Admin, Manager, Staff): Dyna
     const master = await performFourLayerLogin(baseUrl, h.store, 'MC2627110001', '8101352105');
     const manager = await performFourLayerLogin(baseUrl, h.store, 'MC2627110002', 'Manager@2026!');
 
+    // Verify POST /api/users strictly blocks secondary ADMIN, MASTER_ADMIN, and legacy login roles
+    for (const blockedRole of ['ADMIN', 'MASTER_ADMIN', 'AUDITOR', 'CUSTOMER', 'EMPLOYEE']) {
+      const blockedCreate = await postJson(
+        baseUrl,
+        '/api/users',
+        {
+          fullName: `Blocked ${blockedRole}`,
+          role: blockedRole,
+          mobile: `+91987654${Math.floor(1000 + Math.random() * 8999)}`,
+          email: `blocked.${blockedRole.toLowerCase()}@muncomputer.local`,
+          address: 'Domkal Branch',
+          departmentCode: 'DEPT-ADM',
+          password: 'SecondaryAdmin@2026!',
+          confirmPassword: 'SecondaryAdmin@2026!',
+        },
+        {
+          Cookie: Object.entries(master.cookies).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('; '),
+          'X-CSRF-Token': master.cookies.mun_csrf,
+        }
+      );
+      assert.equal(blockedCreate.status, 403, `POST /api/users must block creating ${blockedRole}`);
+    }
+
+    // Seed pre-existing secondary ADMIN record directly in store to verify Master Admin protection boundaries
     const secAdminPwd = 'SecondaryAdmin@2026!';
-    const secAdminCreate = await postJson(
-      baseUrl,
-      '/api/users',
-      {
-        fullName: 'Secondary Admin Test',
-        role: 'ADMIN',
-        mobile: '+919876543219',
-        email: 'sec.admin@muncomputer.local',
-        address: 'Domkal Branch',
-        departmentCode: 'DEPT-ADM',
-        password: secAdminPwd,
-        confirmPassword: secAdminPwd,
-      },
-      {
-        Cookie: Object.entries(master.cookies).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('; '),
-        'X-CSRF-Token': master.cookies.mun_csrf,
-      }
-    );
-    assert.equal(secAdminCreate.status, 201);
-    const secondaryAdminId = secAdminCreate.body.data.user.userId;
+    const secAdminSeeded = seedLegacyTestUser(h.store, {
+      role: 'ADMIN',
+      fullName: 'Legacy Secondary Admin',
+      mobile: '+919876543219',
+      email: 'sec.admin@muncomputer.local',
+      password: secAdminPwd,
+      departmentCode: 'DEPT-ADM',
+    });
+    const secondaryAdminId = secAdminSeeded.userId;
     const secondaryAdmin = await performFourLayerLogin(baseUrl, h.store, secondaryAdminId, secAdminPwd);
 
     const staffCreated = await createTestUser(baseUrl, master.cookies, { role: 'STAFF' });
@@ -720,35 +733,25 @@ test('Phase 12 Part 2.2 Backend RBAC & Remote Session Hardening: Auditor/Employe
       role: 'STAFF',
       password: 'StaffSec@2026#9',
     });
-    const auditorCreated = await createTestUser(baseUrl, master.cookies, {
+    const auditorCreated = seedLegacyTestUser(h.store, {
       role: 'AUDITOR',
       password: 'AuditorSec@2026#9',
     });
-    const custCreated = await createTestUser(baseUrl, master.cookies, {
+    const custCreated = seedLegacyTestUser(h.store, {
       role: 'CUSTOMER',
       password: 'CustSec@2026#9',
     });
-    const empRes = await reqApi(
-      baseUrl,
-      'POST',
-      '/api/users',
-      {
-        fullName: 'Phase12 EMPLOYEE',
-        role: 'EMPLOYEE',
-        mobile: '+919831000103',
-        email: 'phase12.employee.103@muncomputer.local',
-        address: 'Domkal Service Desk, Murshidabad',
-        departmentCode: 'DEPT-CSC',
-        password: 'EmpSec@2026#9',
-        confirmPassword: 'EmpSec@2026#9',
-      },
-      master.cookies
-    );
-    assert.equal(empRes.status, 201, `Failed to create EMPLOYEE: ${empRes.text}`);
+    const empSeeded = seedLegacyTestUser(h.store, {
+      role: 'EMPLOYEE',
+      fullName: 'Phase12 EMPLOYEE',
+      mobile: '+919831000103',
+      email: 'phase12.employee.103@muncomputer.local',
+      password: 'EmpSec@2026#9',
+    });
 
     const staff = await performFourLayerLogin(baseUrl, h.store, staffCreated.userId, staffCreated.password);
     const auditor = await performFourLayerLogin(baseUrl, h.store, auditorCreated.userId, auditorCreated.password);
-    const emp = await performFourLayerLogin(baseUrl, h.store, empRes.json.data.user.userId, 'EmpSec@2026#9');
+    const emp = await performFourLayerLogin(baseUrl, h.store, empSeeded.userId, 'EmpSec@2026#9');
     const cust = await performFourLayerLogin(baseUrl, h.store, custCreated.userId, custCreated.password);
 
     // 1. POST /api/erp/customers/sync: AUDITOR & CUSTOMER denied (403); STAFF allowed (200)
@@ -821,7 +824,7 @@ test('Phase 12 Part 2.2 Backend RBAC & Remote Session Hardening: Auditor/Employe
     );
     assert.equal(staffSnap.status, 403);
 
-    // 5. CSC / PVC endpoint hardening & weak portal password rejection
+    // 5. CSC / PVC endpoint hardening & disabled customer portal-account rejection (403)
     const staffPvcReports = await reqApi(baseUrl, 'GET', '/api/csc/pvc/reports', undefined, staff.cookies);
     assert.equal(staffPvcReports.status, 403);
     const empCscOrders = await reqApi(baseUrl, 'GET', '/api/csc/orders', undefined, emp.cookies);
@@ -843,14 +846,14 @@ test('Phase 12 Part 2.2 Backend RBAC & Remote Session Hardening: Auditor/Employe
       master.cookies
     );
     assert.equal(cscCust.status, 201);
-    const weakPortal = await reqApi(
+    const disabledPortal = await reqApi(
       baseUrl,
       'POST',
       `/api/csc/customers/${cscCust.json.data.customerId}/portal-account`,
-      { password: 'password123' },
+      { password: 'StrongPortal@2026!' },
       master.cookies
     );
-    assert.equal(weakPortal.status, 422);
+    assert.equal(disabledPortal.status, 403);
 
     // 6. Cross-instance /api/auth/session-status remote Firebase revocation
     const activeStatus = await reqApi(baseUrl, 'GET', '/api/auth/session-status', undefined, staff.cookies);

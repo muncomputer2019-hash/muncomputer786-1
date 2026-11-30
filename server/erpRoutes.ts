@@ -718,11 +718,9 @@ export function registerErpRoutes(
     );
   }));
 
-  app.get('/api/erp/customers', (req: AuthedRequest, res) => {
-    const actor = req.authUser;
-    if (!actor) return ok(res, []);
-    const hasView = securityStore.hasPermission(actor, 'customers', 'VIEW');
-    if (!hasView) return ok(res, []);
+  app.get('/api/erp/customers', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'customers', 'VIEW');
+    if (!actor) return;
 
     const search = String(req.query.q ?? '').trim().toLowerCase();
     const status = String(req.query.status ?? '').trim();
@@ -1844,13 +1842,14 @@ export function registerErpRoutes(
     );
   }));
 
-  app.get('/api/erp/tombstones', (req: AuthedRequest, res) => {
-    const actor = req.authUser;
-    if (!actor) return ok(res, erp.getTombstones());
+  app.get('/api/erp/tombstones', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
     const canView =
       securityStore.hasPermission(actor, 'services', 'VIEW') ||
       securityStore.hasPermission(actor, 'customers', 'VIEW');
-    if (!canView) return ok(res, erp.getTombstones());
+    if (!canView) {
+      return fail(res, 'Forbidden: Missing customers.VIEW or services.VIEW permission.', 403);
+    }
     return ok(res, erp.getTombstones());
   });
 
@@ -3309,7 +3308,15 @@ export function registerErpRoutes(
     return ok(res, cat, `Category "${cat.name}" updated to ${cat.status}.`);
   });
 
-  app.get('/api/erp/service-subcategories', (req: AuthedRequest, res) => {
+  app.get('/api/erp/service-subcategories', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const canView =
+      securityStore.hasPermission(actor, 'services', 'VIEW') ||
+      securityStore.hasPermission(actor, 'applications', 'VIEW') ||
+      securityStore.hasPermission(actor, 'appointments', 'VIEW');
+    if (!canView) {
+      return fail(res, 'Forbidden: Missing services.VIEW permission.', 403);
+    }
     const categoryId = req.query.categoryId ? Number(req.query.categoryId) : null;
     const list = erp.serviceSubcategories
       .filter((sc) => (categoryId ? sc.categoryId === categoryId : true))
@@ -4163,34 +4170,14 @@ export function registerErpRoutes(
   // ==========================================================================
   // 4. APPLICATION WORKFLOW, DUPLICATE CHECK, ASSIGNMENTS, DOCS & HANDOVER
   // ==========================================================================
-  app.get('/api/erp/dashboard-summary', (req: AuthedRequest, res) => {
-    const actor = req.authUser;
-    if (!actor || actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
-      return ok(res, {
-        totalApplications: 0,
-        pendingVerification: 0,
-        unassigned: 0,
-        overdue: 0,
-        todayRevenue: 0,
-        totalRevenue: 0,
-        totalExpenses: 0,
-        netProfit: 0,
-        pendingFollowUpsCount: 0,
-      });
-    }
-    const hasViewPerm = securityStore.hasPermission(actor, 'dashboard', 'VIEW');
-    if (!hasViewPerm) {
-      return ok(res, {
-        totalApplications: 0,
-        pendingVerification: 0,
-        unassigned: 0,
-        overdue: 0,
-        todayRevenue: 0,
-        totalRevenue: 0,
-        totalExpenses: 0,
-        netProfit: 0,
-        pendingFollowUpsCount: 0,
-      });
+  app.get('/api/erp/dashboard-summary', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (
+      actor.role === 'CUSTOMER' ||
+      actor.role === 'EMPLOYEE' ||
+      !securityStore.hasPermission(actor, 'dashboard', 'VIEW')
+    ) {
+      return fail(res, 'Forbidden: Missing dashboard.VIEW permission.', 403);
     }
     const visibleApps = erp.applications.filter(
       (a) => !a.archivedAt && canAccessApplication(actor, a)
@@ -4280,11 +4267,9 @@ export function registerErpRoutes(
     });
   });
 
-  app.get('/api/erp/applications', (req: AuthedRequest, res) => {
-    const actor = req.authUser;
-    if (!actor) return ok(res, []);
-    const hasView = securityStore.hasPermission(actor, 'applications', 'VIEW');
-    if (!hasView) return ok(res, []);
+  app.get('/api/erp/applications', requireAuth, (req: AuthedRequest, res) => {
+    const actor = checkPerm(req, res, 'applications', 'VIEW');
+    if (!actor) return;
 
     const search = String(req.query.q ?? '').trim().toLowerCase();
     const status = String(req.query.status ?? '').trim();
@@ -6315,24 +6300,15 @@ export function registerErpRoutes(
     return ok(res, items);
   });
 
-  app.get('/api/erp/payments', (req: AuthedRequest, res) => {
-    const actor = req.authUser;
-    if (!actor || actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
-      return ok(res, {
-        payments: [],
-        refunds: [],
-        expenses: [],
-      });
-    }
+  app.get('/api/erp/payments', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
     const canSeeFinance =
-      securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
-      securityStore.hasPermission(actor, 'receipts', 'VIEW');
+      actor.role !== 'CUSTOMER' &&
+      actor.role !== 'EMPLOYEE' &&
+      (securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
+        securityStore.hasPermission(actor, 'receipts', 'VIEW'));
     if (!canSeeFinance) {
-      return ok(res, {
-        payments: [],
-        refunds: [],
-        expenses: [],
-      });
+      return fail(res, 'Forbidden: Missing transactions.VIEW or receipts.VIEW permission.', 403);
     }
 
     return ok(res, {
@@ -7668,12 +7644,11 @@ export function registerErpRoutes(
   // ==========================================================================
   // 6. NOTIFICATIONS, ACTIVITY AUDIT, 18+ MIS REPORTS & EXPORT AUDIT LOG
   // ==========================================================================
-  app.get('/api/erp/notifications', (req: AuthedRequest, res) => {
-    const actor = req.authUser;
-    if (!actor) return ok(res, []);
+  app.get('/api/erp/notifications', requireAuth, (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
     const hasView = securityStore.hasPermission(actor, 'notifications', 'VIEW');
     if (!hasView && actor.role !== 'CUSTOMER' && actor.role !== 'EMPLOYEE') {
-      return ok(res, []);
+      return fail(res, 'Forbidden: Missing notifications.VIEW permission.', 403);
     }
     if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
       const ownedCustomerIds = new Set(

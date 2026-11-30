@@ -683,7 +683,7 @@ export function createApp(
     return next();
   };
 
-  const VALID_ROLES: RoleName[] = ['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR', 'CUSTOMER', 'EMPLOYEE'];
+  const VALID_ROLES: RoleName[] = ['ADMIN', 'MANAGER', 'STAFF'];
 
   const evaluateSessionToken = (
     req: Request,
@@ -726,10 +726,13 @@ export function createApp(
               : parsed.r && VALID_ROLES.includes(parsed.r as RoleName)
                 ? (parsed.r as RoleName)
                 : undefined;
+          const isAllowedColdStartRole =
+            resolvedRole &&
+            (resolvedRole !== 'ADMIN' || parsed.u === 'MC2627110001');
           if (
             parsed.sid &&
             parsed.u &&
-            resolvedRole &&
+            isAllowedColdStartRole &&
             parsed.ca &&
             typeof parsed.ea === 'number' &&
             typeof parsed.mea === 'number' &&
@@ -805,6 +808,9 @@ export function createApp(
     if (!user || user.status !== 'ACTIVE') {
       session.status = 'REVOKED';
       return { ok: false, status: 401, message: 'User account is not active.' };
+    }
+    if (user.role === 'ADMIN' && !store.isMasterAdminUser(user)) {
+      return { ok: false, status: 403, message: 'Forbidden: Only the single designated Root ADMIN may hold ADMIN sessions.' };
     }
 
     // Propagate server-signed password-change clearance across cold starts / serverless instances
@@ -1458,8 +1464,8 @@ export function createApp(
 
   app.get('/api/users/id-prefix-preview', requireAuth, (req: AuthedRequest, res) => {
     const roleParam = String(req.query.role ?? 'STAFF').toUpperCase() as RoleName;
-    if (!['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR', 'CUSTOMER'].includes(roleParam)) {
-      return apiError(res, 'Invalid role parameter.', 400);
+    if (!['ADMIN', 'MANAGER', 'STAFF'].includes(roleParam)) {
+      return apiError(res, 'Invalid role parameter. Only ADMIN, MANAGER, and STAFF roles are supported.', 400);
     }
     const prefix = store.sequenceService.getPrefixPreview(roleParam);
     return apiSuccess(res, {
@@ -1503,34 +1509,46 @@ export function createApp(
         profilePhotoUrl,
       } = req.body ?? {};
 
-      const targetRole = String(role ?? 'STAFF').toUpperCase() as RoleName;
-      if (!['ADMIN', 'MANAGER', 'STAFF', 'EMPLOYEE', 'AUDITOR', 'CUSTOMER'].includes(targetRole)) {
-        return apiError(res, 'Invalid target role.', 422);
+      const targetRole = String(role ?? 'STAFF').toUpperCase() as RoleName | 'MASTER_ADMIN';
+      if (targetRole === 'ADMIN' || targetRole === 'MASTER_ADMIN') {
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'UNAUTHORIZED_ACCESS',
+          result: 'BLOCKED',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Blocked ${actor.role} ${actor.userId} from creating secondary ${targetRole} login account.`,
+        });
+        return apiError(
+          res,
+          'Creating secondary ADMIN or MASTER_ADMIN accounts is disabled. Only the single designated Root ADMIN exists.',
+          403
+        );
+      }
+      if (['AUDITOR', 'CUSTOMER', 'EMPLOYEE'].includes(targetRole)) {
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'UNAUTHORIZED_ACCESS',
+          result: 'BLOCKED',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Blocked ${actor.role} ${actor.userId} from provisioning disabled legacy login role ${targetRole}.`,
+        });
+        return apiError(
+          res,
+          `Legacy login role ${targetRole} is disabled. Only MANAGER and STAFF login accounts may be created; manage CRM customers and HR employees as business records.`,
+          403
+        );
+      }
+      if (!['MANAGER', 'STAFF'].includes(targetRole)) {
+        return apiError(res, 'Invalid target role. Only MANAGER and STAFF login accounts are supported.', 422);
       }
 
-      // Role creation permission matrix (Master Admin exclusive for ADMIN; MANAGER/AUDITOR require Master Admin or users.MANAGE)
+      // Three-role creation matrix: Root ADMIN creates MANAGER/STAFF; MANAGER requests STAFF (approval required); STAFF cannot create login accounts
       if (store.isMasterAdminUser(actor)) {
-        // MASTER_ADMIN can create ADMIN, MANAGER, STAFF, EMPLOYEE, AUDITOR, CUSTOMER
-      } else if (actor.role === 'ADMIN') {
-        if (!store.hasPermission(actor, 'users', 'ADD')) {
-          return apiError(res, 'Forbidden: users.ADD permission required to create accounts.', 403);
-        }
-        if (targetRole === 'ADMIN') {
-          store.addSecurityLog({
-            actorUserId: actor.userId,
-            eventType: 'UNAUTHORIZED_ACCESS',
-            result: 'BLOCKED',
-            ipAddress: getClientIp(req),
-            deviceInfo: getDeviceInfo(req),
-            summary: `Secondary Admin ${actor.userId} blocked from creating ADMIN account.`,
-          });
-          return apiError(res, 'Only Master Admin can create ADMIN accounts.', 403);
-        }
-        if (['MANAGER', 'AUDITOR'].includes(targetRole) && !store.hasPermission(actor, 'users', 'MANAGE')) {
-          return apiError(res, `Explicit users.MANAGE permission required to create ${targetRole} accounts.`, 403);
-        }
+        // Root ADMIN authorized to provision MANAGER or STAFF
       } else if (actor.role === 'MANAGER') {
-        if (!['STAFF', 'EMPLOYEE'].includes(targetRole)) {
+        if (targetRole !== 'STAFF') {
           store.addSecurityLog({
             actorUserId: actor.userId,
             eventType: 'UNAUTHORIZED_ACCESS',
@@ -1539,22 +1557,18 @@ export function createApp(
             deviceInfo: getDeviceInfo(req),
             summary: `Manager ${actor.userId} blocked from creating ${targetRole} account.`,
           });
-          return apiError(res, 'Managers can only create STAFF and EMPLOYEE accounts.', 403);
-        }
-      } else if (actor.role === 'STAFF') {
-        if (targetRole !== 'EMPLOYEE') {
-          store.addSecurityLog({
-            actorUserId: actor.userId,
-            eventType: 'UNAUTHORIZED_ACCESS',
-            result: 'BLOCKED',
-            ipAddress: getClientIp(req),
-            deviceInfo: getDeviceInfo(req),
-            summary: `Staff ${actor.userId} blocked from creating ${targetRole} account.`,
-          });
-          return apiError(res, 'Staff can only create EMPLOYEE accounts.', 403);
+          return apiError(res, 'Managers can only submit STAFF registration requests.', 403);
         }
       } else {
-        return apiError(res, 'You do not have permission to create user accounts.', 403);
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'UNAUTHORIZED_ACCESS',
+          result: 'BLOCKED',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Blocked ${actor.role} ${actor.userId} from creating ${targetRole} login account.`,
+        });
+        return apiError(res, 'Only Root ADMIN or authorized MANAGER can initiate user account creation.', 403);
       }
 
       const errors: Record<string, string[]> = {};
@@ -2648,7 +2662,10 @@ export function createApp(
 
   app.post('/api/registration-requests', authRateLimiter, requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    if (!store.hasPermission(actor, 'users', 'ADD')) {
+    if (
+      !store.hasPermission(actor, 'users', 'ADD') ||
+      (!store.isMasterAdminUser(actor) && actor.role !== 'MANAGER')
+    ) {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: 'UNAUTHORIZED_ACCESS',
@@ -2662,6 +2679,20 @@ export function createApp(
         'Forbidden: users.ADD permission required to initiate staff onboarding requests.',
         403
       );
+    }
+    const requestedRoleInput = String(req.body?.requestedRole ?? req.body?.role ?? 'STAFF')
+      .trim()
+      .toUpperCase();
+    if (requestedRoleInput !== 'STAFF') {
+      store.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'UNAUTHORIZED_ACCESS',
+        result: 'BLOCKED',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: `Blocked ${actor.userId} from submitting non-STAFF registration request (${requestedRoleInput}).`,
+      });
+      return apiError(res, 'Only STAFF onboarding registration requests are permitted.', 403);
     }
 
     const {
@@ -2810,8 +2841,11 @@ export function createApp(
       if (reqRecord.status !== 'PENDING' && reqRecord.status !== 'CORRECTION_REQUIRED') {
         return apiError(res, `Request is already ${reqRecord.status}.`, 400);
       }
-      if (reqRecord.requestedRole !== 'STAFF' && !store.isMasterAdminUser(actor)) {
-        return apiError(res, 'Only Master Admin can approve non-Staff requests.', 403);
+      if (reqRecord.requestedRole !== 'STAFF') {
+        return apiError(res, 'Legacy or privileged roles cannot be provisioned via registration approval.', 403);
+      }
+      if (!store.isMasterAdminUser(actor)) {
+        return apiError(res, 'Only Root Master Admin can approve onboarding registration requests.', 403);
       }
 
       const issuedUserId = await store.sequenceService.allocateNext(
@@ -3313,8 +3347,7 @@ export function createApp(
 
     const canViewAllScopes =
       store.isMasterAdminUser(actor) ||
-      store.hasPermission(actor, 'permissions', 'MANAGE') ||
-      (actor.role === 'AUDITOR' && store.hasPermission(actor, 'permissions', 'VIEW'));
+      store.hasPermission(actor, 'permissions', 'MANAGE');
 
     const managerAssignments = canViewAllScopes
       ? store.managerServiceAssignments

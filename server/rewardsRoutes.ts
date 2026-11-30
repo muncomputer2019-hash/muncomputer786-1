@@ -196,6 +196,13 @@ export function registerRewardsRoutes(
       if (!linked || (customerId && linked.customerId !== customerId)) {
         return fail(res, 'Forbidden: customers can only preview discounts for their own wallet.', 403);
       }
+    } else if (
+      !securityStore.hasPermission(actor, 'customers', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'applications', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'receipts', 'VIEW') &&
+      !securityStore.hasPermission(actor, 'invoices', 'VIEW')
+    ) {
+      return fail(res, 'Forbidden: missing customers.VIEW or applications.VIEW permission.', 403);
     }
 
     const breakdown = previewInvoiceRewards(erp, {

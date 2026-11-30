@@ -69,9 +69,12 @@ test('Workflow 1 & 2: Repeat-visit Customer 360 profile + Receipt Edit + GL Sync
     const adminSession = await performFourLayerLogin(baseUrl, securityStore, 'MC2627110001', '8101352105');
     const adminCookies = adminSession.cookies;
 
-    const auditorUser = await createTestUser(baseUrl, adminCookies, { role: 'AUDITOR' });
+    const readOnlyStaff = await createTestUser(baseUrl, adminCookies, { role: 'STAFF' });
+    const roRec = securityStore.findUserByUserId(readOnlyStaff.userId)!;
+    roRec.customPermissions['receipts.ADD'] = false;
+    roRec.customPermissions['transactions.ADD'] = false;
     const auditorCookies = (
-      await performFourLayerLogin(baseUrl, securityStore, auditorUser.userId, auditorUser.password)
+      await performFourLayerLogin(baseUrl, securityStore, readOnlyStaff.userId, readOnlyStaff.password)
     ).cookies;
 
     const managerCookies = (

@@ -108,10 +108,13 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 1. MASTER SETTINGS OVERVIEW & USER LANGUAGE PREFERENCE
   // ==========================================================================
-  app.get('/api/master-settings/overview', (req: AuthedRequest, res) => {
-    const user = req.authUser;
-    const userLang = user ? (p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage) : p3.globalConfig.defaultLanguage;
-    const hasSettingsView = user ? securityStore.hasPermission(user, 'settings', 'VIEW') : false;
+  app.get('/api/master-settings/overview', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!['ADMIN', 'MANAGER', 'STAFF'].includes(user.role)) {
+      return apiFail(res, 'Forbidden: Master settings access requires an authorized ERP role.', 403);
+    }
+    const userLang = p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage;
+    const hasSettingsView = securityStore.hasPermission(user, 'settings', 'VIEW');
 
     return apiOk(res, {
       companyProfile: p3.companyProfile,
@@ -124,11 +127,11 @@ export function registerPhase03Routes(
       paymentQrSettings: p3.paymentQrSettings,
       notificationTemplates: p3.notificationTemplates,
       branches: p3.branches,
-      counters: user && user.status === 'ACTIVE' && user.role !== 'CUSTOMER'
+      counters: user.status === 'ACTIVE'
         ? (hasSettingsView ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId))
         : [],
       customerPrivacy: p3.customerPrivacy,
-      dashboardPreferences: user && user.role === 'ADMIN' ? p3.dashboardPreferences.ADMIN : p3.dashboardPreferences.STAFF,
+      dashboardPreferences: user.role === 'ADMIN' ? p3.dashboardPreferences.ADMIN : p3.dashboardPreferences.STAFF,
       reportSettings: p3.reportSettings,
       maintenanceSettings: p3.maintenanceSettings,
       documentCounters: {},
@@ -202,7 +205,11 @@ export function registerPhase03Routes(
   // ==========================================================================
   // 3. SERVICE RATE MANAGEMENT (PROFIT FORMULA, VERSIONING, SNAPSHOTS)
   // ==========================================================================
-  app.get('/api/service-rates', (req: AuthedRequest, res) => {
+  app.get('/api/service-rates', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!['ADMIN', 'MANAGER', 'STAFF'].includes(user.role)) {
+      return apiFail(res, 'Forbidden: Service rate access requires an authorized ERP role.', 403);
+    }
     return apiOk(res, {
       rates: p3.serviceRates,
       completedSnapshots: p3.completedRateSnapshots,
@@ -964,9 +971,8 @@ export function registerPhase03Routes(
     return apiOk(res, target, `Counter ${target.counterCode} updated.`);
   });
 
-  app.get('/api/daily-cash', (req: AuthedRequest, res) => {
-    const user = req.authUser;
-    if (!user) return apiOk(res, []);
+  app.get('/api/daily-cash', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
     if (!securityStore.hasPermission(user, 'daily_cash', 'VIEW')) {
       return apiFail(res, 'Forbidden: Missing daily_cash.VIEW permission.', 403);
     }

@@ -368,19 +368,15 @@ test('Phase 5 Tasks 2, 4, 5, 6: Zero self-bootstrap, email verification, SMS bac
     });
     assert.equal(suspendedRes.status, 403);
 
+    // 5b. Legacy CUSTOMER login role recovery is rejected (403) under strict 3-role security model
     const custRes = await postJson('/api/auth/firebase-session', {
       firebaseIdToken: 'tok-provisioned-customer',
     });
-    assert.equal(custRes.status, 200);
-    assert.equal(custRes.json?.data?.user?.role, 'CUSTOMER');
-    const custBearer = custRes.json?.data?.accessToken as string;
-    const custCsrf = custRes.json?.data?.csrfToken as string;
+    assert.equal(custRes.status, 403);
 
-    // 6. Protected GET /api/master-settings/overview blocks CUSTOMER & reveals zero Fast2SMS keys
-    const custOverview = await fetch(`${baseUrl}/api/master-settings/overview`, {
-      headers: { Authorization: `Bearer ${custBearer}` },
-    });
-    assert.equal(custOverview.status, 403);
+    // 6. Protected GET /api/master-settings/overview enforces auth & reveals zero Fast2SMS keys
+    const unauthOverview = await fetch(`${baseUrl}/api/master-settings/overview`);
+    assert.equal(unauthOverview.status, 401);
 
     const staffOverview = await fetch(`${baseUrl}/api/master-settings/overview`, {
       headers: { Authorization: `Bearer ${staffBearer}` },
@@ -455,9 +451,9 @@ test('Phase 5 Tasks 2, 4, 5, 6: Zero self-bootstrap, email verification, SMS bac
         contentType: 'image/png',
         imageOnly: true,
       },
-      { Authorization: `Bearer ${custBearer}`, 'X-CSRF-Token': custCsrf }
+      { Authorization: 'Bearer tok-provisioned-customer' }
     );
-    assert.equal(custAppUpload.status, 403);
+    assert.equal(custAppUpload.status, 401);
 
     const staffCustomerPhotoUpload = await postJson(
       '/api/erp/storage/upload',

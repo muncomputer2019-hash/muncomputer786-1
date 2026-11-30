@@ -86,9 +86,10 @@ export const ALL_PERMISSION_TYPES: PermissionType[] = [
 ];
 
 /**
- * Default Three Primary Operational Roles + Read-Only Auditor + Isolated Customer Matrix
+ * Core ERP Three-Role Matrix (ADMIN, MANAGER, STAFF) + Legacy Read-Only/Isolated Fallback Guards.
+ * Non-core roles never inherit STAFF write permissions.
  */
-export const ROLE_PERMISSION_MATRIX: Record<'ADMIN' | 'MANAGER' | 'STAFF', Record<ModuleKey, PermissionType[]>> = {
+export const ROLE_PERMISSION_MATRIX: Record<RoleName, Record<ModuleKey, PermissionType[]>> = {
   ADMIN: {
     dashboard: ['VIEW', 'EXPORT', 'PRINT'],
     customers: ['VIEW', 'ADD', 'EDIT', 'PRINT', 'EXPORT'],
@@ -176,6 +177,94 @@ export const ROLE_PERMISSION_MATRIX: Record<'ADMIN' | 'MANAGER' | 'STAFF', Recor
     service_rate_proposals: [],
     csc_portal: [],
   },
+  // Legacy compatibility matrices: strictly isolated / read-only, never mapped to STAFF writes
+  EMPLOYEE: {
+    dashboard: ['VIEW'],
+    customers: ['VIEW'],
+    services: ['VIEW'],
+    applications: ['VIEW', 'EXECUTE'],
+    appointments: ['VIEW'],
+    transactions: [],
+    receipts: ['VIEW'],
+    invoices: ['VIEW'],
+    expenses: [],
+    daily_cash: [],
+    finance_engine: [],
+    employees: [],
+    products: ['VIEW'],
+    inventory: ['VIEW'],
+    documents: ['VIEW'],
+    notifications: ['VIEW'],
+    reports: [],
+    users: [],
+    roles: [],
+    permissions: [],
+    approvals: [],
+    approval_history: [],
+    security_logs: [],
+    settings: [],
+    settings_proposal: [],
+    service_rate_proposals: [],
+    csc_portal: [],
+  },
+  AUDITOR: {
+    dashboard: ['VIEW', 'PRINT'],
+    customers: ['VIEW'],
+    services: ['VIEW'],
+    applications: ['VIEW'],
+    appointments: ['VIEW'],
+    transactions: ['VIEW', 'PRINT', 'EXPORT'],
+    receipts: ['VIEW', 'PRINT'],
+    invoices: ['VIEW', 'PRINT'],
+    expenses: ['VIEW', 'PRINT'],
+    daily_cash: ['VIEW', 'PRINT'],
+    finance_engine: ['VIEW', 'PRINT', 'EXPORT'],
+    employees: ['VIEW'],
+    products: ['VIEW'],
+    inventory: ['VIEW'],
+    documents: ['VIEW'],
+    notifications: ['VIEW'],
+    reports: ['VIEW', 'PRINT', 'EXPORT'],
+    users: ['VIEW'],
+    roles: ['VIEW'],
+    permissions: ['VIEW'],
+    approvals: ['VIEW'],
+    approval_history: ['VIEW', 'EXPORT'],
+    security_logs: ['VIEW', 'EXPORT'],
+    settings: ['VIEW'],
+    settings_proposal: ['VIEW'],
+    service_rate_proposals: ['VIEW'],
+    csc_portal: [],
+  },
+  CUSTOMER: {
+    dashboard: ['VIEW'],
+    customers: [],
+    services: ['VIEW'],
+    applications: [],
+    appointments: [],
+    transactions: [],
+    receipts: [],
+    invoices: [],
+    expenses: [],
+    daily_cash: [],
+    finance_engine: [],
+    employees: [],
+    products: [],
+    inventory: [],
+    documents: [],
+    notifications: ['VIEW'],
+    reports: [],
+    users: [],
+    roles: [],
+    permissions: [],
+    approvals: [],
+    approval_history: [],
+    security_logs: [],
+    settings: [],
+    settings_proposal: [],
+    service_rate_proposals: [],
+    csc_portal: ['VIEW'],
+  },
 };
 
 export const REPORT_PERMISSION_KEYS = [
@@ -210,7 +299,7 @@ export const CSC_OPERATOR_PERMISSION_KEYS = [
 export type CscOperatorPermissionKey = (typeof CSC_OPERATOR_PERMISSION_KEYS)[number];
 
 export const DEFAULT_CSC_PERMISSION_MATRIX: Record<
-  'ADMIN' | 'MANAGER' | 'STAFF',
+  RoleName,
   Record<CscOperatorPermissionKey, boolean>
 > = {
   ADMIN: {
@@ -252,10 +341,49 @@ export const DEFAULT_CSC_PERMISSION_MATRIX: Record<
     'csc.reportView': false,
     'csc.rateEdit': false,
   },
+  EMPLOYEE: {
+    'csc.customerReg': false,
+    'csc.orderCreate': false,
+    'csc.appEntry': false,
+    'csc.docUpload': false,
+    'csc.paymentEntry': false,
+    'csc.receiptPrint': false,
+    'csc.statusUpdate': false,
+    'csc.pvcOrderEntry': false,
+    'csc.customerSearch': false,
+    'csc.reportView': false,
+    'csc.rateEdit': false,
+  },
+  AUDITOR: {
+    'csc.customerReg': false,
+    'csc.orderCreate': false,
+    'csc.appEntry': false,
+    'csc.docUpload': false,
+    'csc.paymentEntry': false,
+    'csc.receiptPrint': false,
+    'csc.statusUpdate': false,
+    'csc.pvcOrderEntry': false,
+    'csc.customerSearch': false,
+    'csc.reportView': true,
+    'csc.rateEdit': false,
+  },
+  CUSTOMER: {
+    'csc.customerReg': false,
+    'csc.orderCreate': false,
+    'csc.appEntry': false,
+    'csc.docUpload': false,
+    'csc.paymentEntry': false,
+    'csc.receiptPrint': false,
+    'csc.statusUpdate': false,
+    'csc.pvcOrderEntry': false,
+    'csc.customerSearch': false,
+    'csc.reportView': false,
+    'csc.rateEdit': false,
+  },
 };
 
 export const DEFAULT_REPORT_PERMISSION_MATRIX: Record<
-  'ADMIN' | 'MANAGER' | 'STAFF',
+  RoleName,
   Record<ReportGranularPermissionKey, boolean>
 > = {
   ADMIN: {
@@ -283,6 +411,42 @@ export const DEFAULT_REPORT_PERMISSION_MATRIX: Record<
     'report.audit.view': false,
   },
   STAFF: {
+    'report.view': false,
+    'report.create': false,
+    'report.update': false,
+    'report.delete': false,
+    'report.export.pdf': false,
+    'report.export.excel': false,
+    'report.print': false,
+    'report.schedule': false,
+    'report.archive.view': false,
+    'report.audit.view': false,
+  },
+  EMPLOYEE: {
+    'report.view': false,
+    'report.create': false,
+    'report.update': false,
+    'report.delete': false,
+    'report.export.pdf': false,
+    'report.export.excel': false,
+    'report.print': false,
+    'report.schedule': false,
+    'report.archive.view': false,
+    'report.audit.view': false,
+  },
+  AUDITOR: {
+    'report.view': true,
+    'report.create': false,
+    'report.update': false,
+    'report.delete': false,
+    'report.export.pdf': true,
+    'report.export.excel': true,
+    'report.print': true,
+    'report.schedule': false,
+    'report.archive.view': true,
+    'report.audit.view': true,
+  },
+  CUSTOMER: {
     'report.view': false,
     'report.create': false,
     'report.update': false,
@@ -674,8 +838,8 @@ export class SecurityStore {
 
   public getEffectivePermissions(user: ServerUser): Record<string, boolean> {
     const isMaster = this.isMasterAdminUser(user);
-    const safeRole = (['ADMIN', 'MANAGER', 'STAFF'].includes(user.role) ? user.role : 'STAFF') as 'ADMIN' | 'MANAGER' | 'STAFF';
-    const roleMatrix = ROLE_PERMISSION_MATRIX[safeRole];
+    const hasKnownRole = Object.prototype.hasOwnProperty.call(ROLE_PERMISSION_MATRIX, user.role);
+    const roleMatrix = hasKnownRole ? ROLE_PERMISSION_MATRIX[user.role] : undefined;
     const effective: Record<string, boolean> = {};
 
     for (const mod of ALL_MODULES) {
@@ -684,7 +848,7 @@ export class SecurityStore {
         const key = `${mod}.${perm}`;
         if (isMaster) {
           effective[key] = true;
-        } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, key)) {
+        } else if (hasKnownRole && Object.prototype.hasOwnProperty.call(user.customPermissions, key)) {
           effective[key] = Boolean(user.customPermissions[key]);
         } else {
           effective[key] = allowed.includes(perm);
@@ -692,22 +856,22 @@ export class SecurityStore {
       }
     }
 
-    const reportDefaults = DEFAULT_REPORT_PERMISSION_MATRIX[safeRole];
+    const reportDefaults = hasKnownRole ? DEFAULT_REPORT_PERMISSION_MATRIX[user.role] : undefined;
     for (const rKey of REPORT_PERMISSION_KEYS) {
       if (isMaster) {
         effective[rKey] = true;
-      } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, rKey)) {
+      } else if (hasKnownRole && Object.prototype.hasOwnProperty.call(user.customPermissions, rKey)) {
         effective[rKey] = Boolean(user.customPermissions[rKey]);
       } else {
         effective[rKey] = Boolean(reportDefaults?.[rKey]);
       }
     }
 
-    const cscDefaults = DEFAULT_CSC_PERMISSION_MATRIX[safeRole];
+    const cscDefaults = hasKnownRole ? DEFAULT_CSC_PERMISSION_MATRIX[user.role] : undefined;
     for (const cKey of CSC_OPERATOR_PERMISSION_KEYS) {
       if (isMaster) {
         effective[cKey] = true;
-      } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, cKey)) {
+      } else if (hasKnownRole && Object.prototype.hasOwnProperty.call(user.customPermissions, cKey)) {
         effective[cKey] = Boolean(user.customPermissions[cKey]);
       } else {
         effective[cKey] = Boolean(cscDefaults?.[cKey]);

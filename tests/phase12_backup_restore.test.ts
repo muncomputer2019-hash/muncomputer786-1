@@ -13,7 +13,7 @@ import type {
   GcsBackupStorageAdapter,
   GcsObjectInfo,
 } from '../server/backup/backupTypes';
-import { createTestUser, performFourLayerLogin } from './testAuthHelper';
+import { createTestUser, performFourLayerLogin, seedLegacyTestUser } from './testAuthHelper';
 
 function cookieHeader(cookies: Record<string, string>): string {
   return Object.entries(cookies)
@@ -472,9 +472,9 @@ test('5. BackupOrchestrator preview single-use consumption, RBAC across all 6 ro
     const manager = await performFourLayerLogin(baseUrl, store, 'MC2627110002', 'Manager@2026!');
 
     const staffUser = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF', fullName: 'BR Staff' });
-    const empUser = await createTestUser(baseUrl, admin.cookies, { role: 'EMPLOYEE' as any, fullName: 'BR Employee' });
-    const auditorUser = await createTestUser(baseUrl, admin.cookies, { role: 'AUDITOR', fullName: 'BR Auditor' });
-    const custUser = await createTestUser(baseUrl, admin.cookies, { role: 'CUSTOMER', fullName: 'BR Customer' });
+    const empUser = seedLegacyTestUser(store, { role: 'EMPLOYEE', fullName: 'BR Employee' });
+    const auditorUser = seedLegacyTestUser(store, { role: 'AUDITOR', fullName: 'BR Auditor' });
+    const custUser = seedLegacyTestUser(store, { role: 'CUSTOMER', fullName: 'BR Customer' });
 
     const staff = await performFourLayerLogin(baseUrl, store, staffUser.userId, staffUser.password);
     const employee = await performFourLayerLogin(baseUrl, store, empUser.userId, empUser.password);

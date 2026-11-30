@@ -766,9 +766,9 @@ export function registerPhase08Routes(
     if (!roleName || String(roleName).trim().length < 2) {
       return apiFail(res, 'Role name is required.', 422);
     }
-    const base = String(baseRole || 'STAFF').toUpperCase() as 'MANAGER' | 'STAFF' | 'AUDITOR';
-    if (!['MANAGER', 'STAFF', 'AUDITOR'].includes(base)) {
-      return apiFail(res, 'Custom roles must inherit from MANAGER, STAFF, or AUDITOR.', 422);
+    const base = String(baseRole || 'STAFF').toUpperCase() as 'MANAGER' | 'STAFF';
+    if (!['MANAGER', 'STAFF'].includes(base)) {
+      return apiFail(res, 'Custom roles must inherit from MANAGER or STAFF.', 422);
     }
     const cleanPerms: Record<string, boolean> = {};
     if (permissions && typeof permissions === 'object') {

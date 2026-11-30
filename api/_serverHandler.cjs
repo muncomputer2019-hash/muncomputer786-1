@@ -4,11 +4,20 @@ var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
-var __esm = (fn, res) => function __init() {
-  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+var __esm = (fn, res, err) => function __init() {
+  if (err) throw err[0];
+  try {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  } catch (e) {
+    throw err = [e], e;
+  }
 };
 var __commonJS = (cb, mod) => function __require() {
-  return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  try {
+    return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  } catch (e) {
+    throw mod = 0, e;
+  }
 };
 var __export = (target, all) => {
   for (var name in all)
@@ -994,9 +1003,9 @@ var require_setprototypeof = __commonJS({
   }
 });
 
-// node_modules/statuses/codes.json
+// node_modules/body-parser/node_modules/http-errors/node_modules/statuses/codes.json
 var require_codes = __commonJS({
-  "node_modules/statuses/codes.json"(exports2, module2) {
+  "node_modules/body-parser/node_modules/http-errors/node_modules/statuses/codes.json"(exports2, module2) {
     module2.exports = {
       "100": "Continue",
       "101": "Switching Protocols",
@@ -1065,9 +1074,9 @@ var require_codes = __commonJS({
   }
 });
 
-// node_modules/statuses/index.js
+// node_modules/body-parser/node_modules/http-errors/node_modules/statuses/index.js
 var require_statuses = __commonJS({
-  "node_modules/statuses/index.js"(exports2, module2) {
+  "node_modules/body-parser/node_modules/http-errors/node_modules/statuses/index.js"(exports2, module2) {
     "use strict";
     var codes = require_codes();
     module2.exports = status;
@@ -1195,9 +1204,9 @@ var require_toidentifier = __commonJS({
   }
 });
 
-// node_modules/http-errors/index.js
+// node_modules/body-parser/node_modules/http-errors/index.js
 var require_http_errors = __commonJS({
-  "node_modules/http-errors/index.js"(exports2, module2) {
+  "node_modules/body-parser/node_modules/http-errors/index.js"(exports2, module2) {
     "use strict";
     var deprecate = require_depd()("http-errors");
     var setPrototypeOf = require_setprototypeof();
@@ -1354,7 +1363,7 @@ var require_http_errors = __commonJS({
       });
     }
     function toClassName(name) {
-      return name.substr(-5) !== "Error" ? name + "Error" : name;
+      return name.slice(-5) === "Error" ? name : name + "Error";
     }
   }
 });
@@ -1866,6 +1875,312 @@ var require_destroy = __commonJS({
       if (typeof this.fd === "number") {
         this.close();
       }
+    }
+  }
+});
+
+// node_modules/raw-body/node_modules/http-errors/node_modules/statuses/codes.json
+var require_codes2 = __commonJS({
+  "node_modules/raw-body/node_modules/http-errors/node_modules/statuses/codes.json"(exports2, module2) {
+    module2.exports = {
+      "100": "Continue",
+      "101": "Switching Protocols",
+      "102": "Processing",
+      "103": "Early Hints",
+      "200": "OK",
+      "201": "Created",
+      "202": "Accepted",
+      "203": "Non-Authoritative Information",
+      "204": "No Content",
+      "205": "Reset Content",
+      "206": "Partial Content",
+      "207": "Multi-Status",
+      "208": "Already Reported",
+      "226": "IM Used",
+      "300": "Multiple Choices",
+      "301": "Moved Permanently",
+      "302": "Found",
+      "303": "See Other",
+      "304": "Not Modified",
+      "305": "Use Proxy",
+      "307": "Temporary Redirect",
+      "308": "Permanent Redirect",
+      "400": "Bad Request",
+      "401": "Unauthorized",
+      "402": "Payment Required",
+      "403": "Forbidden",
+      "404": "Not Found",
+      "405": "Method Not Allowed",
+      "406": "Not Acceptable",
+      "407": "Proxy Authentication Required",
+      "408": "Request Timeout",
+      "409": "Conflict",
+      "410": "Gone",
+      "411": "Length Required",
+      "412": "Precondition Failed",
+      "413": "Payload Too Large",
+      "414": "URI Too Long",
+      "415": "Unsupported Media Type",
+      "416": "Range Not Satisfiable",
+      "417": "Expectation Failed",
+      "418": "I'm a Teapot",
+      "421": "Misdirected Request",
+      "422": "Unprocessable Entity",
+      "423": "Locked",
+      "424": "Failed Dependency",
+      "425": "Too Early",
+      "426": "Upgrade Required",
+      "428": "Precondition Required",
+      "429": "Too Many Requests",
+      "431": "Request Header Fields Too Large",
+      "451": "Unavailable For Legal Reasons",
+      "500": "Internal Server Error",
+      "501": "Not Implemented",
+      "502": "Bad Gateway",
+      "503": "Service Unavailable",
+      "504": "Gateway Timeout",
+      "505": "HTTP Version Not Supported",
+      "506": "Variant Also Negotiates",
+      "507": "Insufficient Storage",
+      "508": "Loop Detected",
+      "509": "Bandwidth Limit Exceeded",
+      "510": "Not Extended",
+      "511": "Network Authentication Required"
+    };
+  }
+});
+
+// node_modules/raw-body/node_modules/http-errors/node_modules/statuses/index.js
+var require_statuses2 = __commonJS({
+  "node_modules/raw-body/node_modules/http-errors/node_modules/statuses/index.js"(exports2, module2) {
+    "use strict";
+    var codes = require_codes2();
+    module2.exports = status;
+    status.message = codes;
+    status.code = createMessageToStatusCodeMap(codes);
+    status.codes = createStatusCodeList(codes);
+    status.redirect = {
+      300: true,
+      301: true,
+      302: true,
+      303: true,
+      305: true,
+      307: true,
+      308: true
+    };
+    status.empty = {
+      204: true,
+      205: true,
+      304: true
+    };
+    status.retry = {
+      502: true,
+      503: true,
+      504: true
+    };
+    function createMessageToStatusCodeMap(codes2) {
+      var map = {};
+      Object.keys(codes2).forEach(function forEachCode(code) {
+        var message2 = codes2[code];
+        var status2 = Number(code);
+        map[message2.toLowerCase()] = status2;
+      });
+      return map;
+    }
+    function createStatusCodeList(codes2) {
+      return Object.keys(codes2).map(function mapCode(code) {
+        return Number(code);
+      });
+    }
+    function getStatusCode(message2) {
+      var msg = message2.toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(status.code, msg)) {
+        throw new Error('invalid status message: "' + message2 + '"');
+      }
+      return status.code[msg];
+    }
+    function getStatusMessage(code) {
+      if (!Object.prototype.hasOwnProperty.call(status.message, code)) {
+        throw new Error("invalid status code: " + code);
+      }
+      return status.message[code];
+    }
+    function status(code) {
+      if (typeof code === "number") {
+        return getStatusMessage(code);
+      }
+      if (typeof code !== "string") {
+        throw new TypeError("code must be a number or string");
+      }
+      var n = parseInt(code, 10);
+      if (!isNaN(n)) {
+        return getStatusMessage(n);
+      }
+      return getStatusCode(code);
+    }
+  }
+});
+
+// node_modules/raw-body/node_modules/http-errors/index.js
+var require_http_errors2 = __commonJS({
+  "node_modules/raw-body/node_modules/http-errors/index.js"(exports2, module2) {
+    "use strict";
+    var deprecate = require_depd()("http-errors");
+    var setPrototypeOf = require_setprototypeof();
+    var statuses = require_statuses2();
+    var inherits = require_inherits();
+    var toIdentifier = require_toidentifier();
+    module2.exports = createError;
+    module2.exports.HttpError = createHttpErrorConstructor();
+    module2.exports.isHttpError = createIsHttpErrorFunction(module2.exports.HttpError);
+    populateConstructorExports(module2.exports, statuses.codes, module2.exports.HttpError);
+    function codeClass(status) {
+      return Number(String(status).charAt(0) + "00");
+    }
+    function createError() {
+      var err;
+      var msg;
+      var status = 500;
+      var props = {};
+      for (var i = 0; i < arguments.length; i++) {
+        var arg = arguments[i];
+        var type = typeof arg;
+        if (type === "object" && arg instanceof Error) {
+          err = arg;
+          status = err.status || err.statusCode || status;
+        } else if (type === "number" && i === 0) {
+          status = arg;
+        } else if (type === "string") {
+          msg = arg;
+        } else if (type === "object") {
+          props = arg;
+        } else {
+          throw new TypeError("argument #" + (i + 1) + " unsupported type " + type);
+        }
+      }
+      if (typeof status === "number" && (status < 400 || status >= 600)) {
+        deprecate("non-error status code; use only 4xx or 5xx status codes");
+      }
+      if (typeof status !== "number" || !statuses.message[status] && (status < 400 || status >= 600)) {
+        status = 500;
+      }
+      var HttpError = createError[status] || createError[codeClass(status)];
+      if (!err) {
+        err = HttpError ? new HttpError(msg) : new Error(msg || statuses.message[status]);
+        Error.captureStackTrace(err, createError);
+      }
+      if (!HttpError || !(err instanceof HttpError) || err.status !== status) {
+        err.expose = status < 500;
+        err.status = err.statusCode = status;
+      }
+      for (var key in props) {
+        if (key !== "status" && key !== "statusCode") {
+          err[key] = props[key];
+        }
+      }
+      return err;
+    }
+    function createHttpErrorConstructor() {
+      function HttpError() {
+        throw new TypeError("cannot construct abstract class");
+      }
+      inherits(HttpError, Error);
+      return HttpError;
+    }
+    function createClientErrorConstructor(HttpError, name, code) {
+      var className = toClassName(name);
+      function ClientError(message2) {
+        var msg = message2 != null ? message2 : statuses.message[code];
+        var err = new Error(msg);
+        Error.captureStackTrace(err, ClientError);
+        setPrototypeOf(err, ClientError.prototype);
+        Object.defineProperty(err, "message", {
+          enumerable: true,
+          configurable: true,
+          value: msg,
+          writable: true
+        });
+        Object.defineProperty(err, "name", {
+          enumerable: false,
+          configurable: true,
+          value: className,
+          writable: true
+        });
+        return err;
+      }
+      inherits(ClientError, HttpError);
+      nameFunc(ClientError, className);
+      ClientError.prototype.status = code;
+      ClientError.prototype.statusCode = code;
+      ClientError.prototype.expose = true;
+      return ClientError;
+    }
+    function createIsHttpErrorFunction(HttpError) {
+      return function isHttpError(val) {
+        if (!val || typeof val !== "object") {
+          return false;
+        }
+        if (val instanceof HttpError) {
+          return true;
+        }
+        return val instanceof Error && typeof val.expose === "boolean" && typeof val.statusCode === "number" && val.status === val.statusCode;
+      };
+    }
+    function createServerErrorConstructor(HttpError, name, code) {
+      var className = toClassName(name);
+      function ServerError(message2) {
+        var msg = message2 != null ? message2 : statuses.message[code];
+        var err = new Error(msg);
+        Error.captureStackTrace(err, ServerError);
+        setPrototypeOf(err, ServerError.prototype);
+        Object.defineProperty(err, "message", {
+          enumerable: true,
+          configurable: true,
+          value: msg,
+          writable: true
+        });
+        Object.defineProperty(err, "name", {
+          enumerable: false,
+          configurable: true,
+          value: className,
+          writable: true
+        });
+        return err;
+      }
+      inherits(ServerError, HttpError);
+      nameFunc(ServerError, className);
+      ServerError.prototype.status = code;
+      ServerError.prototype.statusCode = code;
+      ServerError.prototype.expose = false;
+      return ServerError;
+    }
+    function nameFunc(func, name) {
+      var desc = Object.getOwnPropertyDescriptor(func, "name");
+      if (desc && desc.configurable) {
+        desc.value = name;
+        Object.defineProperty(func, "name", desc);
+      }
+    }
+    function populateConstructorExports(exports3, codes, HttpError) {
+      codes.forEach(function forEachCode(code) {
+        var CodeError;
+        var name = toIdentifier(statuses.message[code]);
+        switch (codeClass(code)) {
+          case 400:
+            CodeError = createClientErrorConstructor(HttpError, name, code);
+            break;
+          case 500:
+            CodeError = createServerErrorConstructor(HttpError, name, code);
+            break;
+        }
+        if (CodeError) {
+          exports3[code] = CodeError;
+          exports3[name] = CodeError;
+        }
+      });
+    }
+    function toClassName(name) {
+      return name.slice(-5) === "Error" ? name : name + "Error";
     }
   }
 });
@@ -5342,7 +5657,7 @@ var require_raw_body = __commonJS({
     "use strict";
     var asyncHooks = tryRequireAsyncHooks();
     var bytes = require_bytes();
-    var createError = require_http_errors();
+    var createError = require_http_errors2();
     var iconv = require_lib();
     var unpipe = require_unpipe();
     module2.exports = getRawBody;
@@ -5704,6 +6019,12 @@ var require_read = __commonJS({
       req._body = true;
       var encoding = opts.encoding !== null ? opts.encoding : null;
       var verify = opts.verify;
+      if (verify && encoding !== null && !iconv.encodingExists(encoding)) {
+        return next(createError(415, 'unsupported charset "' + encoding.toUpperCase() + '"', {
+          charset: encoding.toLowerCase(),
+          type: "charset.unsupported"
+        }));
+      }
       try {
         stream = contentstream(req, debug, opts.inflate);
         length = stream.length;
@@ -5713,12 +6034,6 @@ var require_read = __commonJS({
       }
       opts.length = length;
       opts.encoding = verify ? null : encoding;
-      if (opts.encoding === null && encoding !== null && !iconv.encodingExists(encoding)) {
-        return next(createError(415, 'unsupported charset "' + encoding.toUpperCase() + '"', {
-          charset: encoding.toLowerCase(),
-          type: "charset.unsupported"
-        }));
-      }
       debug("read body");
       getBody(stream, opts, function(error, body) {
         if (error) {
@@ -5739,6 +6054,17 @@ var require_read = __commonJS({
             next(createError(400, _error));
           });
           return;
+        }
+        if (stream !== req) {
+          if (typeof req.unpipe === "function") {
+            req.unpipe(stream);
+          } else {
+            unpipe(req);
+          }
+          stream.on("error", function() {
+          });
+          destroy(stream, true);
+          req.resume();
         }
         if (verify) {
           try {
@@ -14679,12 +15005,15 @@ var require_json = __commonJS({
     var JSON_SYNTAX_REGEXP = /#+/g;
     function json(options) {
       var opts = options || {};
-      var limit = typeof opts.limit !== "number" ? bytes.parse(opts.limit || "100kb") : opts.limit;
+      var limit = typeof opts.limit === "undefined" || opts.limit === null ? 102400 : bytes.parse(opts.limit);
       var inflate = opts.inflate !== false;
       var reviver = opts.reviver;
       var strict = opts.strict !== false;
       var type = opts.type || "application/json";
       var verify = opts.verify || false;
+      if (limit === null) {
+        throw new TypeError('option limit "' + String(opts.limit) + '" is invalid');
+      }
       if (verify !== false && typeof verify !== "function") {
         throw new TypeError("option verify must be function");
       }
@@ -14749,10 +15078,7 @@ var require_json = __commonJS({
       var index = str.indexOf(char);
       var partial = "";
       if (index !== -1) {
-        partial = str.substring(0, index) + JSON_SYNTAX_CHAR;
-        for (var i = index + 1; i < str.length; i++) {
-          partial += JSON_SYNTAX_CHAR;
-        }
+        partial = str.substring(0, index) + new Array(str.length - index + 1).join(JSON_SYNTAX_CHAR);
       }
       try {
         JSON.parse(partial);
@@ -14809,9 +15135,12 @@ var require_raw = __commonJS({
     function raw(options) {
       var opts = options || {};
       var inflate = opts.inflate !== false;
-      var limit = typeof opts.limit !== "number" ? bytes.parse(opts.limit || "100kb") : opts.limit;
+      var limit = typeof opts.limit === "undefined" || opts.limit === null ? 102400 : bytes.parse(opts.limit);
       var type = opts.type || "application/octet-stream";
       var verify = opts.verify || false;
+      if (limit === null) {
+        throw new TypeError('option limit "' + String(opts.limit) + '" is invalid');
+      }
       if (verify !== false && typeof verify !== "function") {
         throw new TypeError("option verify must be function");
       }
@@ -14867,9 +15196,12 @@ var require_text = __commonJS({
       var opts = options || {};
       var defaultCharset = opts.defaultCharset || "utf-8";
       var inflate = opts.inflate !== false;
-      var limit = typeof opts.limit !== "number" ? bytes.parse(opts.limit || "100kb") : opts.limit;
+      var limit = typeof opts.limit === "undefined" || opts.limit === null ? 102400 : bytes.parse(opts.limit);
       var type = opts.type || "text/plain";
       var verify = opts.verify || false;
+      if (limit === null) {
+        throw new TypeError('option limit "' + String(opts.limit) + '" is invalid');
+      }
       if (verify !== false && typeof verify !== "function") {
         throw new TypeError("option verify must be function");
       }
@@ -16951,12 +17283,39 @@ var require_utils = __commonJS({
   "node_modules/qs/lib/utils.js"(exports2, module2) {
     "use strict";
     var formats = require_formats();
+    var getSideChannel = require_side_channel();
+    var defineProperty = require_es_define_property();
     var has = Object.prototype.hasOwnProperty;
     var isArray = Array.isArray;
+    var overflowChannel = getSideChannel();
+    var markOverflow = function markOverflow2(obj, maxIndex) {
+      overflowChannel.set(obj, maxIndex);
+      return obj;
+    };
+    var isOverflow = function isOverflow2(obj) {
+      return overflowChannel.has(obj);
+    };
+    var getMaxIndex = function getMaxIndex2(obj) {
+      return overflowChannel.get(obj);
+    };
+    var setMaxIndex = function setMaxIndex2(obj, maxIndex) {
+      overflowChannel.set(obj, maxIndex);
+    };
+    var conflictChannel = getSideChannel();
+    var markConflict = function markConflict2(obj, maxIndex) {
+      conflictChannel.set(obj, maxIndex);
+      return obj;
+    };
+    var isConflict = function isConflict2(obj) {
+      return conflictChannel.has(obj);
+    };
+    var getConflictIndex = function getConflictIndex2(obj) {
+      return conflictChannel.get(obj);
+    };
     var hexTable = (function() {
       var array = [];
       for (var i = 0; i < 256; ++i) {
-        array.push("%" + ((i < 16 ? "0" : "") + i.toString(16)).toUpperCase());
+        array[array.length] = "%" + ((i < 16 ? "0" : "") + i.toString(16)).toUpperCase();
       }
       return array;
     })();
@@ -16968,7 +17327,7 @@ var require_utils = __commonJS({
           var compacted = [];
           for (var j = 0; j < obj.length; ++j) {
             if (typeof obj[j] !== "undefined") {
-              compacted.push(obj[j]);
+              compacted[compacted.length] = obj[j];
             }
           }
           item.obj[item.prop] = compacted;
@@ -16976,7 +17335,7 @@ var require_utils = __commonJS({
       }
     };
     var arrayToObject = function arrayToObject2(source, options) {
-      var obj = options && options.plainObjects ? /* @__PURE__ */ Object.create(null) : {};
+      var obj = options && options.plainObjects ? { __proto__: null } : {};
       for (var i = 0; i < source.length; ++i) {
         if (typeof source[i] !== "undefined") {
           obj[i] = source[i];
@@ -16984,28 +17343,101 @@ var require_utils = __commonJS({
       }
       return obj;
     };
+    var setProperty = function setProperty2(obj, key, value) {
+      if (key === "__proto__" && defineProperty) {
+        defineProperty(obj, key, {
+          configurable: true,
+          enumerable: true,
+          value,
+          writable: true
+        });
+      } else {
+        obj[key] = value;
+      }
+    };
+    var maxNumericIndex = function maxNumericIndex2(obj, min) {
+      var max = min;
+      var keys = Object.keys(obj);
+      for (var i = 0; i < keys.length; ++i) {
+        var num = parseInt(keys[i], 10);
+        if (String(num) === keys[i] && num > max) {
+          max = num;
+        }
+      }
+      return max;
+    };
+    var limitedPair = function limitedPair2(first, second, options) {
+      var pair = [first, second];
+      if (options && typeof options.arrayLimit === "number" && pair.length > options.arrayLimit) {
+        if (options.throwOnLimitExceeded) {
+          throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+        }
+        return markOverflow(arrayToObject(pair, options), 1);
+      }
+      return pair;
+    };
     var merge = function merge2(target, source, options) {
       if (!source) {
         return target;
       }
-      if (typeof source !== "object") {
+      if (typeof source !== "object" && typeof source !== "function") {
         if (isArray(target)) {
-          target.push(source);
+          var nextIndex = target.length;
+          if (options && typeof options.arrayLimit === "number" && nextIndex >= options.arrayLimit) {
+            if (options.throwOnLimitExceeded) {
+              throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+            }
+            return markOverflow(arrayToObject(target.concat(source), options), nextIndex);
+          }
+          target[nextIndex] = source;
         } else if (target && typeof target === "object") {
-          if (options && (options.plainObjects || options.allowPrototypes) || !has.call(Object.prototype, source)) {
+          if (isOverflow(target)) {
+            var newIndex = getMaxIndex(target) + 1;
+            target[newIndex] = source;
+            setMaxIndex(target, newIndex);
+          } else if (options && options.strictMerge && isConflict(target)) {
+            var nextConflict = getConflictIndex(target) + 1;
+            if (options.throwOnLimitExceeded && typeof options.arrayLimit === "number" && nextConflict >= options.arrayLimit) {
+              throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+            }
+            target[nextConflict] = source;
+            markConflict(target, nextConflict);
+          } else if (options && options.strictMerge) {
+            var conflict = limitedPair(target, source, options);
+            return isArray(conflict) ? markConflict(conflict, 1) : conflict;
+          } else if (options && (options.plainObjects || options.allowPrototypes) || !has.call(Object.prototype, source)) {
             target[source] = true;
           }
         } else {
-          return [target, source];
+          return limitedPair(target, source, options);
         }
         return target;
       }
       if (!target || typeof target !== "object") {
-        return [target].concat(source);
+        if (isOverflow(source)) {
+          var sourceKeys = Object.keys(source);
+          var result = options && options.plainObjects ? { __proto__: null, 0: target } : { 0: target };
+          for (var m = 0; m < sourceKeys.length; m++) {
+            var oldKey = parseInt(sourceKeys[m], 10);
+            result[oldKey + 1] = source[sourceKeys[m]];
+          }
+          return markOverflow(result, getMaxIndex(source) + 1);
+        }
+        var combined = [target].concat(source);
+        if (options && typeof options.arrayLimit === "number" && combined.length > options.arrayLimit) {
+          if (options.throwOnLimitExceeded) {
+            throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+          }
+          return markOverflow(arrayToObject(combined, options), combined.length - 1);
+        }
+        return combined;
       }
       var mergeTarget = target;
       if (isArray(target) && !isArray(source)) {
         mergeTarget = arrayToObject(target, options);
+        if (isConflict(target)) {
+          markConflict(mergeTarget, target.length - 1);
+        }
       }
       if (isArray(target) && isArray(source)) {
         source.forEach(function(item, i) {
@@ -17014,31 +17446,55 @@ var require_utils = __commonJS({
             if (targetItem && typeof targetItem === "object" && item && typeof item === "object") {
               target[i] = merge2(targetItem, item, options);
             } else {
-              target.push(item);
+              target[target.length] = item;
             }
           } else {
             target[i] = item;
           }
         });
+        if (options && typeof options.arrayLimit === "number" && target.length > options.arrayLimit) {
+          if (options.throwOnLimitExceeded) {
+            throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+          }
+          return markOverflow(arrayToObject(target, options), target.length - 1);
+        }
         return target;
       }
       return Object.keys(source).reduce(function(acc, key) {
         var value = source[key];
         if (has.call(acc, key)) {
-          acc[key] = merge2(acc[key], value, options);
+          setProperty(acc, key, merge2(acc[key], value, options));
         } else {
-          acc[key] = value;
+          setProperty(acc, key, value);
+        }
+        if (isOverflow(source) && !isOverflow(acc)) {
+          markOverflow(acc, maxNumericIndex(acc, getMaxIndex(source)));
+        }
+        if (isOverflow(acc)) {
+          var keyNum = parseInt(key, 10);
+          if (String(keyNum) === key && keyNum >= 0 && keyNum > getMaxIndex(acc)) {
+            setMaxIndex(acc, keyNum);
+          }
+        }
+        if (isConflict(acc)) {
+          var conflictKey = parseInt(key, 10);
+          if (String(conflictKey) === key && conflictKey > getConflictIndex(acc)) {
+            markConflict(acc, conflictKey);
+          }
         }
         return acc;
       }, mergeTarget);
     };
     var assign = function assignSingleSource(target, source) {
       return Object.keys(source).reduce(function(acc, key) {
-        acc[key] = source[key];
+        setProperty(acc, key, source[key]);
         return acc;
       }, target);
     };
-    var decode2 = function(str, decoder2, charset) {
+    var decode2 = function(str, defaultDecoder, charset) {
+      if (typeof str === "string" && str.indexOf("%") === -1) {
+        return str.indexOf("+") === -1 ? str : str.replace(/\+/g, " ");
+      }
       var strWithoutPlus = str.replace(/\+/g, " ");
       if (charset === "iso-8859-1") {
         return strWithoutPlus.replace(/%[0-9a-f]{2}/gi, unescape);
@@ -17049,6 +17505,52 @@ var require_utils = __commonJS({
         return strWithoutPlus;
       }
     };
+    var hasToPrimitive = typeof Symbol === "function" && typeof Symbol.toPrimitive === "symbol";
+    var arrayJoin = Array.prototype.join;
+    var arrayToString = Array.prototype.toString;
+    var objectToString = Object.prototype.toString;
+    var toCoercible = function toCoercible2(value, joining) {
+      if (!value || typeof value !== "object" && typeof value !== "function") {
+        return value;
+      }
+      if (hasToPrimitive && value[Symbol.toPrimitive] != null) {
+        return value;
+      }
+      if (isArray(value) && value.toString === arrayToString && value.join === arrayJoin) {
+        var ancestors = joining || getSideChannel();
+        if (ancestors.has(value)) {
+          return "";
+        }
+        ancestors.set(value, true);
+        var copy;
+        for (var i = 0; i < value.length; i += 1) {
+          var item = value[i];
+          var coerced = toCoercible2(item, ancestors);
+          if (!copy && coerced !== item) {
+            copy = [];
+            for (var j = 0; j < i; j += 1) {
+              copy[j] = value[j];
+            }
+          }
+          if (copy) {
+            copy[i] = coerced;
+          }
+        }
+        ancestors["delete"](value);
+        return copy || value;
+      }
+      if (typeof value.toString === "function") {
+        return value;
+      }
+      var valueOf = value.valueOf;
+      if (typeof valueOf === "function") {
+        var primitive = valueOf.call(value);
+        if (!primitive || typeof primitive !== "object" && typeof primitive !== "function") {
+          return String(primitive);
+        }
+      }
+      return objectToString.call(value);
+    };
     var limit = 1024;
     var encode3 = function encode4(str, defaultEncoder, charset, kind, format) {
       if (str.length === 0) {
@@ -17058,16 +17560,23 @@ var require_utils = __commonJS({
       if (typeof str === "symbol") {
         string = Symbol.prototype.toString.call(str);
       } else if (typeof str !== "string") {
-        string = String(str);
+        string = String(toCoercible(str));
       }
       if (charset === "iso-8859-1") {
         return escape(string).replace(/%u[0-9a-f]{4}/gi, function($0) {
           return "%26%23" + parseInt($0.slice(2), 16) + "%3B";
-        });
+        }).replace(/\+/g, "%2B");
       }
       var out = "";
       for (var j = 0; j < string.length; j += limit) {
         var segment = string.length >= limit ? string.slice(j, j + limit) : string;
+        if (j + limit < string.length) {
+          var last = segment.charCodeAt(segment.length - 1);
+          if (last >= 55296 && last <= 56319) {
+            segment = segment.slice(0, -1);
+            j -= 1;
+          }
+        }
         var arr = [];
         for (var i = 0; i < segment.length; ++i) {
           var c = segment.charCodeAt(i);
@@ -17097,7 +17606,7 @@ var require_utils = __commonJS({
     };
     var compact = function compact2(value) {
       var queue = [{ obj: { o: value }, prop: "o" }];
-      var refs = [];
+      var refs = getSideChannel();
       for (var i = 0; i < queue.length; ++i) {
         var item = queue[i];
         var obj = item.obj[item.prop];
@@ -17105,9 +17614,9 @@ var require_utils = __commonJS({
         for (var j = 0; j < keys.length; ++j) {
           var key = keys[j];
           var val = obj[key];
-          if (typeof val === "object" && val !== null && refs.indexOf(val) === -1) {
-            queue.push({ obj, prop: key });
-            refs.push(val);
+          if (typeof val === "object" && val !== null && !refs.has(val)) {
+            queue[queue.length] = { obj, prop: key };
+            refs.set(val, true);
           }
         }
       }
@@ -17121,16 +17630,36 @@ var require_utils = __commonJS({
       if (!obj || typeof obj !== "object") {
         return false;
       }
-      return !!(obj.constructor && obj.constructor.isBuffer && obj.constructor.isBuffer(obj));
+      return !!(obj.constructor && typeof obj.constructor.isBuffer === "function" && obj.constructor.isBuffer(obj));
     };
-    var combine = function combine2(a, b) {
-      return [].concat(a, b);
+    var combine = function combine2(a, b, arrayLimit, plainObjects, throwOnLimitExceeded) {
+      if (isOverflow(a)) {
+        if (throwOnLimitExceeded) {
+          throw new RangeError("Array limit exceeded. Only " + arrayLimit + " element" + (arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+        }
+        var bValues = isArray(b) ? b : [b];
+        var newIndex = getMaxIndex(a);
+        for (var i = 0; i < bValues.length; ++i) {
+          newIndex += 1;
+          a[newIndex] = bValues[i];
+        }
+        setMaxIndex(a, newIndex);
+        return a;
+      }
+      var result = [].concat(a, b);
+      if (result.length > arrayLimit) {
+        if (throwOnLimitExceeded) {
+          throw new RangeError("Array limit exceeded. Only " + arrayLimit + " element" + (arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+        }
+        return markOverflow(arrayToObject(result, { plainObjects }), result.length - 1);
+      }
+      return result;
     };
     var maybeMap = function maybeMap2(val, fn) {
       if (isArray(val)) {
         var mapped = [];
         for (var i = 0; i < val.length; i += 1) {
-          mapped.push(fn(val[i]));
+          mapped[mapped.length] = fn(val[i]);
         }
         return mapped;
       }
@@ -17144,9 +17673,12 @@ var require_utils = __commonJS({
       decode: decode2,
       encode: encode3,
       isBuffer,
+      isOverflow,
       isRegExp,
+      markOverflow,
       maybeMap,
-      merge
+      merge,
+      toCoercible
     };
   }
 });
@@ -17185,11 +17717,14 @@ var require_stringify = __commonJS({
       arrayFormat: "indices",
       charset: "utf-8",
       charsetSentinel: false,
+      commaRoundTrip: false,
       delimiter: "&",
+      depth: Infinity,
       encode: true,
       encodeDotInKeys: false,
       encoder: utils.encode,
       encodeValuesOnly: false,
+      filter: void 0,
       format: defaultFormat,
       formatter: formats.formatters[defaultFormat],
       // deprecated
@@ -17204,8 +17739,11 @@ var require_stringify = __commonJS({
       return typeof v === "string" || typeof v === "number" || typeof v === "boolean" || typeof v === "symbol" || typeof v === "bigint";
     };
     var sentinel = {};
-    var stringify = function stringify2(object, prefix, generateArrayPrefix, commaRoundTrip, allowEmptyArrays, strictNullHandling, skipNulls, encodeDotInKeys, encoder2, filter, sort, allowDots, serializeDate, format, formatter, encodeValuesOnly, charset, sideChannel) {
+    var stringify = function stringify2(object, prefix, generateArrayPrefix, commaRoundTrip, allowEmptyArrays, strictNullHandling, skipNulls, encodeDotInKeys, encoder2, filter, sort, allowDots, serializeDate, format, formatter, encodeValuesOnly, charset, sideChannel, depth, currentDepth) {
       var obj = object;
+      if (currentDepth > depth) {
+        throw new RangeError("Input depth exceeded depth option of " + depth);
+      }
       var tmpSc = sideChannel;
       var step = 0;
       var findFlag = false;
@@ -17223,9 +17761,8 @@ var require_stringify = __commonJS({
           step = 0;
         }
       }
-      if (typeof filter === "function") {
-        obj = filter(prefix, obj);
-      } else if (obj instanceof Date) {
+      obj = typeof filter === "function" ? filter(prefix, obj) : obj;
+      if (obj instanceof Date) {
         obj = serializeDate(obj);
       } else if (generateArrayPrefix === "comma" && isArray(obj)) {
         obj = utils.maybeMap(obj, function(value2) {
@@ -17237,7 +17774,7 @@ var require_stringify = __commonJS({
       }
       if (obj === null) {
         if (strictNullHandling) {
-          return encoder2 && !encodeValuesOnly ? encoder2(prefix, defaults.encoder, charset, "key", format) : prefix;
+          return formatter(encoder2 && !encodeValuesOnly ? encoder2(prefix, defaults.encoder, charset, "key", format) : prefix);
         }
         obj = "";
       }
@@ -17255,27 +17792,29 @@ var require_stringify = __commonJS({
       var objKeys;
       if (generateArrayPrefix === "comma" && isArray(obj)) {
         if (encodeValuesOnly && encoder2) {
-          obj = utils.maybeMap(obj, encoder2);
+          obj = utils.maybeMap(obj, function(v) {
+            return v == null ? v : encoder2(v, defaults.encoder, charset, "value", format);
+          });
         }
-        objKeys = [{ value: obj.length > 0 ? obj.join(",") || null : void 0 }];
+        objKeys = [{ value: obj.length > 0 ? utils.toCoercible(obj).join(",") || null : void 0 }];
       } else if (isArray(filter)) {
         objKeys = filter;
       } else {
         var keys = Object.keys(obj);
         objKeys = sort ? keys.sort(sort) : keys;
       }
-      var encodedPrefix = encodeDotInKeys ? prefix.replace(/\./g, "%2E") : prefix;
+      var encodedPrefix = String(prefix);
       var adjustedPrefix = commaRoundTrip && isArray(obj) && obj.length === 1 ? encodedPrefix + "[]" : encodedPrefix;
-      if (allowEmptyArrays && isArray(obj) && obj.length === 0) {
-        return adjustedPrefix + "[]";
+      if (allowEmptyArrays && isArray(obj) && obj.length === 0 && Object.keys(obj).length === 0) {
+        return formatter(encoder2 && !encodeValuesOnly ? encoder2(adjustedPrefix, defaults.encoder, charset, "key", format) : adjustedPrefix) + "[]";
       }
       for (var j = 0; j < objKeys.length; ++j) {
         var key = objKeys[j];
-        var value = typeof key === "object" && typeof key.value !== "undefined" ? key.value : obj[key];
+        var value = typeof key === "object" && key && typeof key.value !== "undefined" ? key.value : obj[key];
         if (skipNulls && value === null) {
           continue;
         }
-        var encodedKey = allowDots && encodeDotInKeys ? key.replace(/\./g, "%2E") : key;
+        var encodedKey = allowDots && encodeDotInKeys ? String(key).replace(/\./g, "%2E") : String(key);
         var keyPrefix = isArray(obj) ? typeof generateArrayPrefix === "function" ? generateArrayPrefix(adjustedPrefix, encodedKey) : adjustedPrefix : adjustedPrefix + (allowDots ? "." + encodedKey : "[" + encodedKey + "]");
         sideChannel.set(object, step);
         var valueSideChannel = getSideChannel();
@@ -17298,7 +17837,9 @@ var require_stringify = __commonJS({
           formatter,
           encodeValuesOnly,
           charset,
-          valueSideChannel
+          valueSideChannel,
+          depth,
+          currentDepth + 1
         ));
       }
       return values;
@@ -17333,7 +17874,7 @@ var require_stringify = __commonJS({
         filter = opts.filter;
       }
       var arrayFormat;
-      if (opts.arrayFormat in arrayPrefixGenerators) {
+      if (has.call(arrayPrefixGenerators, opts.arrayFormat)) {
         arrayFormat = opts.arrayFormat;
       } else if ("indices" in opts) {
         arrayFormat = opts.indices ? "indices" : "repeat";
@@ -17351,8 +17892,9 @@ var require_stringify = __commonJS({
         arrayFormat,
         charset,
         charsetSentinel: typeof opts.charsetSentinel === "boolean" ? opts.charsetSentinel : defaults.charsetSentinel,
-        commaRoundTrip: opts.commaRoundTrip,
+        commaRoundTrip: !!opts.commaRoundTrip,
         delimiter: typeof opts.delimiter === "undefined" ? defaults.delimiter : opts.delimiter,
+        depth: typeof opts.depth === "number" ? opts.depth : defaults.depth,
         encode: typeof opts.encode === "boolean" ? opts.encode : defaults.encode,
         encodeDotInKeys: typeof opts.encodeDotInKeys === "boolean" ? opts.encodeDotInKeys : defaults.encodeDotInKeys,
         encoder: typeof opts.encoder === "function" ? opts.encoder : defaults.encoder,
@@ -17393,12 +17935,17 @@ var require_stringify = __commonJS({
       var sideChannel = getSideChannel();
       for (var i = 0; i < objKeys.length; ++i) {
         var key = objKeys[i];
-        if (options.skipNulls && obj[key] === null) {
+        if (typeof key === "undefined" || key === null) {
           continue;
         }
+        var value = obj[key];
+        if (options.skipNulls && value === null) {
+          continue;
+        }
+        var encodedKey = options.encodeDotInKeys ? String(key).replace(/\./g, "%2E") : String(key);
         pushToArray(keys, stringify(
-          obj[key],
-          key,
+          value,
+          encodedKey,
           generateArrayPrefix,
           commaRoundTrip,
           options.allowEmptyArrays,
@@ -17414,16 +17961,18 @@ var require_stringify = __commonJS({
           options.formatter,
           options.encodeValuesOnly,
           options.charset,
-          sideChannel
+          sideChannel,
+          options.depth,
+          0
         ));
       }
       var joined = keys.join(options.delimiter);
       var prefix = options.addQueryPrefix === true ? "?" : "";
       if (options.charsetSentinel) {
         if (options.charset === "iso-8859-1") {
-          prefix += "utf8=%26%2310003%3B&";
+          prefix += "utf8=%26%2310003%3B" + options.delimiter;
         } else {
-          prefix += "utf8=%E2%9C%93&";
+          prefix += "utf8=%E2%9C%93" + options.delimiter;
         }
       }
       return joined.length > 0 ? prefix + joined : "";
@@ -17435,9 +17984,53 @@ var require_stringify = __commonJS({
 var require_parse = __commonJS({
   "node_modules/qs/lib/parse.js"(exports2, module2) {
     "use strict";
+    var getSideChannel = require_side_channel();
     var utils = require_utils();
     var has = Object.prototype.hasOwnProperty;
     var isArray = Array.isArray;
+    var getPrototypeOf = Object.getPrototypeOf;
+    var isPlainContainer = function isPlainContainer2(value) {
+      if (!value || typeof value !== "object") {
+        return false;
+      }
+      if (isArray(value)) {
+        return true;
+      }
+      var proto = getPrototypeOf(value);
+      return proto === Object.prototype || proto === null;
+    };
+    var emptyCopyOf = function emptyCopyOf2(value) {
+      if (isArray(value)) {
+        var arr = [];
+        arr.length = value.length;
+        return arr;
+      }
+      return getPrototypeOf(value) === null ? { __proto__: null } : {};
+    };
+    var copyInput = function copyInput2(input) {
+      var copies = getSideChannel();
+      var result = {};
+      var queue = [{ source: input, target: result }];
+      for (var i = 0; i < queue.length; ++i) {
+        var source = queue[i].source;
+        var target = queue[i].target;
+        var keys = Object.keys(source);
+        for (var j = 0; j < keys.length; ++j) {
+          var value = source[keys[j]];
+          if (isPlainContainer(value)) {
+            if (!copies.has(value)) {
+              var copy = emptyCopyOf(value);
+              copies.set(value, copy);
+              queue[queue.length] = { source: value, target: copy };
+            }
+            target[keys[j]] = copies.get(value);
+          } else {
+            target[keys[j]] = value;
+          }
+        }
+      }
+      return result;
+    };
     var defaults = {
       allowDots: false,
       allowEmptyArrays: false,
@@ -17458,16 +18051,32 @@ var require_parse = __commonJS({
       parseArrays: true,
       plainObjects: false,
       strictDepth: false,
-      strictNullHandling: false
+      strictMerge: true,
+      strictNullHandling: false,
+      throwOnLimitExceeded: false
     };
     var interpretNumericEntities = function(str) {
       return str.replace(/&#(\d+);/g, function($0, numberStr) {
         return String.fromCharCode(parseInt(numberStr, 10));
       });
     };
-    var parseArrayValue = function(val, options) {
+    var parseArrayValue = function(val, options, currentArrayLength) {
       if (val && typeof val === "string" && options.comma && val.indexOf(",") > -1) {
+        if (options.throwOnLimitExceeded) {
+          var commaCount = 0;
+          var commaIndex = val.indexOf(",");
+          while (commaIndex > -1) {
+            commaCount += 1;
+            if (commaCount >= options.arrayLimit) {
+              throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+            }
+            commaIndex = val.indexOf(",", commaIndex + 1);
+          }
+        }
         return val.split(",");
+      }
+      if (options.throwOnLimitExceeded && currentArrayLength >= options.arrayLimit) {
+        throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
       }
       return val;
     };
@@ -17478,7 +18087,13 @@ var require_parse = __commonJS({
       var cleanStr = options.ignoreQueryPrefix ? str.replace(/^\?/, "") : str;
       cleanStr = cleanStr.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
       var limit = options.parameterLimit === Infinity ? void 0 : options.parameterLimit;
-      var parts = cleanStr.split(options.delimiter, limit);
+      var parts = cleanStr.split(
+        options.delimiter,
+        options.throwOnLimitExceeded && typeof limit !== "undefined" ? limit + 1 : limit
+      );
+      if (options.throwOnLimitExceeded && typeof limit !== "undefined" && parts.length > limit) {
+        throw new RangeError("Parameter limit exceeded. Only " + limit + " parameter" + (limit === 1 ? "" : "s") + " allowed.");
+      }
       var skipIndex = -1;
       var i;
       var charset = options.charset;
@@ -17502,51 +18117,91 @@ var require_parse = __commonJS({
         var part = parts[i];
         var bracketEqualsPos = part.indexOf("]=");
         var pos = bracketEqualsPos === -1 ? part.indexOf("=") : bracketEqualsPos + 1;
-        var key, val;
+        var isEmptyBracketKey = pos > 1 && part.slice(pos - 2, pos) === "[]";
+        var key;
+        var val;
         if (pos === -1) {
           key = options.decoder(part, defaults.decoder, charset, "key");
           val = options.strictNullHandling ? null : "";
         } else {
           key = options.decoder(part.slice(0, pos), defaults.decoder, charset, "key");
-          val = utils.maybeMap(
-            parseArrayValue(part.slice(pos + 1), options),
-            function(encodedVal) {
-              return options.decoder(encodedVal, defaults.decoder, charset, "value");
-            }
-          );
+          if (key !== null) {
+            val = utils.maybeMap(
+              parseArrayValue(
+                part.slice(pos + 1),
+                options,
+                isArray(obj[key]) ? obj[key].length : 0
+              ),
+              function(encodedVal) {
+                return options.decoder(encodedVal, defaults.decoder, charset, "value");
+              }
+            );
+          }
         }
         if (val && options.interpretNumericEntities && charset === "iso-8859-1") {
-          val = interpretNumericEntities(val);
+          val = interpretNumericEntities(String(val));
         }
-        if (part.indexOf("[]=") > -1) {
+        if (isEmptyBracketKey) {
           val = isArray(val) ? [val] : val;
         }
-        var existing = has.call(obj, key);
-        if (existing && options.duplicates === "combine") {
-          obj[key] = utils.combine(obj[key], val);
-        } else if (!existing || options.duplicates === "last") {
-          obj[key] = val;
+        if (options.comma && isArray(val) && val.length > options.arrayLimit) {
+          val = utils.combine([], val, options.arrayLimit, options.plainObjects, options.throwOnLimitExceeded);
+        }
+        if (key !== null) {
+          var existing = has.call(obj, key);
+          if (existing && (options.duplicates === "combine" || isEmptyBracketKey)) {
+            obj[key] = utils.combine(
+              obj[key],
+              val,
+              options.arrayLimit,
+              options.plainObjects,
+              options.throwOnLimitExceeded
+            );
+          } else if (!existing || options.duplicates === "last") {
+            obj[key] = val;
+          }
         }
       }
       return obj;
     };
     var parseObject = function(chain, val, options, valuesParsed) {
-      var leaf = valuesParsed ? val : parseArrayValue(val, options);
+      var currentArrayLength = 0;
+      if (chain.length > 0 && chain[chain.length - 1] === "[]") {
+        var parentKey = chain.slice(0, -1).join("");
+        currentArrayLength = Array.isArray(val) && val[parentKey] ? val[parentKey].length : 0;
+      }
+      var leaf = valuesParsed ? val : parseArrayValue(val, options, currentArrayLength);
       for (var i = chain.length - 1; i >= 0; --i) {
         var obj;
         var root = chain[i];
         if (root === "[]" && options.parseArrays) {
-          obj = options.allowEmptyArrays && (leaf === "" || options.strictNullHandling && leaf === null) ? [] : [].concat(leaf);
+          if (utils.isOverflow(leaf)) {
+            obj = leaf;
+          } else {
+            obj = options.allowEmptyArrays && (leaf === "" || options.strictNullHandling && leaf === null) ? [] : utils.combine(
+              [],
+              leaf,
+              options.arrayLimit,
+              options.plainObjects,
+              options.throwOnLimitExceeded
+            );
+          }
         } else {
-          obj = options.plainObjects ? /* @__PURE__ */ Object.create(null) : {};
+          obj = options.plainObjects ? { __proto__: null } : {};
           var cleanRoot = root.charAt(0) === "[" && root.charAt(root.length - 1) === "]" ? root.slice(1, -1) : root;
           var decodedRoot = options.decodeDotInKeys ? cleanRoot.replace(/%2E/g, ".") : cleanRoot;
           var index = parseInt(decodedRoot, 10);
+          var isValidArrayIndex = !isNaN(index) && root !== decodedRoot && String(index) === decodedRoot && index >= 0 && options.parseArrays;
           if (!options.parseArrays && decodedRoot === "") {
             obj = { 0: leaf };
-          } else if (!isNaN(index) && root !== decodedRoot && String(index) === decodedRoot && index >= 0 && (options.parseArrays && index <= options.arrayLimit)) {
+          } else if (isValidArrayIndex && index < options.arrayLimit) {
             obj = [];
             obj[index] = leaf;
+          } else if (isValidArrayIndex && options.throwOnLimitExceeded) {
+            throw new RangeError("Array limit exceeded. Only " + options.arrayLimit + " element" + (options.arrayLimit === 1 ? "" : "s") + " allowed in an array.");
+          } else if (isValidArrayIndex) {
+            obj[index] = leaf;
+            utils.markOverflow(obj, index);
           } else if (decodedRoot !== "__proto__") {
             obj[decodedRoot] = leaf;
           }
@@ -17555,39 +18210,101 @@ var require_parse = __commonJS({
       }
       return leaf;
     };
-    var parseKeys = function parseQueryStringKeys(givenKey, val, options, valuesParsed) {
-      if (!givenKey) {
-        return;
+    var topLevelDotsToBrackets = function topLevelDotsToBrackets2(key) {
+      var result = "";
+      var depth = 0;
+      for (var i = 0; i < key.length; i += 1) {
+        var cu = key.charCodeAt(i);
+        if (cu === 91) {
+          depth += 1;
+          result += "[";
+        } else if (cu === 93) {
+          if (depth > 0) {
+            depth -= 1;
+          }
+          result += "]";
+        } else if (cu === 46 && depth === 0 && i + 1 < key.length && key.charCodeAt(i + 1) !== 46 && key.charCodeAt(i + 1) !== 91) {
+          var start = i + 1;
+          var j = start;
+          while (j < key.length && key.charCodeAt(j) !== 46 && key.charCodeAt(j) !== 91) {
+            j += 1;
+          }
+          result += "[" + key.slice(start, j) + "]";
+          i = j - 1;
+        } else {
+          result += key.charAt(i);
+        }
       }
-      var key = options.allowDots ? givenKey.replace(/\.([^.[]+)/g, "[$1]") : givenKey;
-      var brackets = /(\[[^[\]]*])/;
-      var child = /(\[[^[\]]*])/g;
-      var segment = options.depth > 0 && brackets.exec(key);
-      var parent = segment ? key.slice(0, segment.index) : key;
-      var keys = [];
+      return result;
+    };
+    var splitKeyIntoSegments = function splitKeyIntoSegments2(originalKey, options) {
+      var key = options.allowDots ? topLevelDotsToBrackets(originalKey) : originalKey;
+      if (options.depth <= 0) {
+        if (!options.plainObjects && has.call(Object.prototype, key)) {
+          if (!options.allowPrototypes) {
+            return;
+          }
+        }
+        return [key];
+      }
+      var segments = [];
+      var first = key.indexOf("[");
+      var parent = first >= 0 ? key.slice(0, first) : key;
       if (parent) {
         if (!options.plainObjects && has.call(Object.prototype, parent)) {
           if (!options.allowPrototypes) {
             return;
           }
         }
-        keys.push(parent);
+        segments[segments.length] = parent;
       }
-      var i = 0;
-      while (options.depth > 0 && (segment = child.exec(key)) !== null && i < options.depth) {
-        i += 1;
-        if (!options.plainObjects && has.call(Object.prototype, segment[1].slice(1, -1))) {
-          if (!options.allowPrototypes) {
-            return;
+      var n = key.length;
+      var open = first;
+      var collected = 0;
+      while (open >= 0 && collected < options.depth) {
+        var level = 1;
+        var i = open + 1;
+        var close = -1;
+        while (i < n && close < 0) {
+          var cu = key.charCodeAt(i);
+          if (cu === 91) {
+            level += 1;
+          } else if (cu === 93) {
+            level -= 1;
+            if (level === 0) {
+              close = i;
+            }
           }
+          i += 1;
         }
-        keys.push(segment[1]);
+        if (close < 0) {
+          segments[segments.length] = "[" + key.slice(open) + "]";
+          return segments;
+        }
+        var seg = key.slice(open, close + 1);
+        var content = seg.slice(1, -1);
+        if (!options.plainObjects && has.call(Object.prototype, content) && !options.allowPrototypes) {
+          return;
+        }
+        segments[segments.length] = seg;
+        collected += 1;
+        open = key.indexOf("[", close + 1);
       }
-      if (segment) {
+      if (open >= 0) {
         if (options.strictDepth === true) {
           throw new RangeError("Input depth exceeded depth option of " + options.depth + " and strictDepth is true");
         }
-        keys.push("[" + key.slice(segment.index) + "]");
+        segments[segments.length] = "[" + key.slice(open) + "]";
+      }
+      return segments;
+    };
+    var parseKeys = function parseQueryStringKeys(givenKey, val, options, valuesParsed) {
+      if (!givenKey) {
+        return;
+      }
+      var keys = splitKeyIntoSegments(givenKey, options);
+      if (!keys) {
+        return;
       }
       return parseObject(keys, val, options, valuesParsed);
     };
@@ -17606,6 +18323,9 @@ var require_parse = __commonJS({
       }
       if (typeof opts.charset !== "undefined" && opts.charset !== "utf-8" && opts.charset !== "iso-8859-1") {
         throw new TypeError("The charset option must be either utf-8, iso-8859-1, or undefined");
+      }
+      if (typeof opts.throwOnLimitExceeded !== "undefined" && typeof opts.throwOnLimitExceeded !== "boolean") {
+        throw new TypeError("`throwOnLimitExceeded` option must be a boolean");
       }
       var charset = typeof opts.charset === "undefined" ? defaults.charset : opts.charset;
       var duplicates = typeof opts.duplicates === "undefined" ? defaults.duplicates : opts.duplicates;
@@ -17634,16 +18354,18 @@ var require_parse = __commonJS({
         parseArrays: opts.parseArrays !== false,
         plainObjects: typeof opts.plainObjects === "boolean" ? opts.plainObjects : defaults.plainObjects,
         strictDepth: typeof opts.strictDepth === "boolean" ? !!opts.strictDepth : defaults.strictDepth,
-        strictNullHandling: typeof opts.strictNullHandling === "boolean" ? opts.strictNullHandling : defaults.strictNullHandling
+        strictMerge: typeof opts.strictMerge === "boolean" ? !!opts.strictMerge : defaults.strictMerge,
+        strictNullHandling: typeof opts.strictNullHandling === "boolean" ? opts.strictNullHandling : defaults.strictNullHandling,
+        throwOnLimitExceeded: typeof opts.throwOnLimitExceeded === "boolean" ? opts.throwOnLimitExceeded : false
       };
     };
     module2.exports = function(str, opts) {
       var options = normalizeParseOptions(opts);
       if (str === "" || str === null || typeof str === "undefined") {
-        return options.plainObjects ? /* @__PURE__ */ Object.create(null) : {};
+        return options.plainObjects ? { __proto__: null } : {};
       }
-      var tempObj = typeof str === "string" ? parseValues(str, options) : str;
-      var obj = options.plainObjects ? /* @__PURE__ */ Object.create(null) : {};
+      var tempObj = typeof str === "string" ? parseValues(str, options) : copyInput(str);
+      var obj = options.plainObjects ? { __proto__: null } : {};
       var keys = Object.keys(tempObj);
       for (var i = 0; i < keys.length; ++i) {
         var key = keys[i];
@@ -17693,10 +18415,12 @@ var require_urlencoded = __commonJS({
       }
       var extended = opts.extended !== false;
       var inflate = opts.inflate !== false;
-      var limit = typeof opts.limit !== "number" ? bytes.parse(opts.limit || "100kb") : opts.limit;
+      var limit = typeof opts.limit === "undefined" || opts.limit === null ? 102400 : bytes.parse(opts.limit);
       var type = opts.type || "application/x-www-form-urlencoded";
       var verify = opts.verify || false;
-      var depth = typeof opts.depth !== "number" ? Number(opts.depth || 32) : opts.depth;
+      if (limit === null) {
+        throw new TypeError('option limit "' + String(opts.limit) + '" is invalid');
+      }
       if (verify !== false && typeof verify !== "function") {
         throw new TypeError("option verify must be function");
       }
@@ -17737,14 +18461,13 @@ var require_urlencoded = __commonJS({
           encoding: charset,
           inflate,
           limit,
-          verify,
-          depth
+          verify
         });
       };
     }
     function extendedparser(options) {
       var parameterLimit = options.parameterLimit !== void 0 ? options.parameterLimit : 1e3;
-      var depth = typeof options.depth !== "number" ? Number(options.depth || 32) : options.depth;
+      var depth = options.depth !== void 0 ? options.depth : 32;
       var parse = parser("qs");
       if (isNaN(parameterLimit) || parameterLimit < 1) {
         throw new TypeError("option parameterLimit must be a positive number");
@@ -17793,14 +18516,14 @@ var require_urlencoded = __commonJS({
     }
     function parameterCount(body, limit) {
       var count = 0;
-      var index = 0;
-      while ((index = body.indexOf("&", index)) !== -1) {
+      var index = -1;
+      do {
         count++;
-        index++;
-        if (count === limit) {
+        if (count > limit) {
           return void 0;
         }
-      }
+        index = body.indexOf("&", index + 1);
+      } while (index !== -1);
       return count;
     }
     function parser(name) {
@@ -18523,6 +19246,148 @@ var require_parseurl = __commonJS({
   }
 });
 
+// node_modules/statuses/codes.json
+var require_codes3 = __commonJS({
+  "node_modules/statuses/codes.json"(exports2, module2) {
+    module2.exports = {
+      "100": "Continue",
+      "101": "Switching Protocols",
+      "102": "Processing",
+      "103": "Early Hints",
+      "200": "OK",
+      "201": "Created",
+      "202": "Accepted",
+      "203": "Non-Authoritative Information",
+      "204": "No Content",
+      "205": "Reset Content",
+      "206": "Partial Content",
+      "207": "Multi-Status",
+      "208": "Already Reported",
+      "226": "IM Used",
+      "300": "Multiple Choices",
+      "301": "Moved Permanently",
+      "302": "Found",
+      "303": "See Other",
+      "304": "Not Modified",
+      "305": "Use Proxy",
+      "307": "Temporary Redirect",
+      "308": "Permanent Redirect",
+      "400": "Bad Request",
+      "401": "Unauthorized",
+      "402": "Payment Required",
+      "403": "Forbidden",
+      "404": "Not Found",
+      "405": "Method Not Allowed",
+      "406": "Not Acceptable",
+      "407": "Proxy Authentication Required",
+      "408": "Request Timeout",
+      "409": "Conflict",
+      "410": "Gone",
+      "411": "Length Required",
+      "412": "Precondition Failed",
+      "413": "Payload Too Large",
+      "414": "URI Too Long",
+      "415": "Unsupported Media Type",
+      "416": "Range Not Satisfiable",
+      "417": "Expectation Failed",
+      "418": "I'm a Teapot",
+      "421": "Misdirected Request",
+      "422": "Unprocessable Entity",
+      "423": "Locked",
+      "424": "Failed Dependency",
+      "425": "Too Early",
+      "426": "Upgrade Required",
+      "428": "Precondition Required",
+      "429": "Too Many Requests",
+      "431": "Request Header Fields Too Large",
+      "451": "Unavailable For Legal Reasons",
+      "500": "Internal Server Error",
+      "501": "Not Implemented",
+      "502": "Bad Gateway",
+      "503": "Service Unavailable",
+      "504": "Gateway Timeout",
+      "505": "HTTP Version Not Supported",
+      "506": "Variant Also Negotiates",
+      "507": "Insufficient Storage",
+      "508": "Loop Detected",
+      "509": "Bandwidth Limit Exceeded",
+      "510": "Not Extended",
+      "511": "Network Authentication Required"
+    };
+  }
+});
+
+// node_modules/statuses/index.js
+var require_statuses3 = __commonJS({
+  "node_modules/statuses/index.js"(exports2, module2) {
+    "use strict";
+    var codes = require_codes3();
+    module2.exports = status;
+    status.message = codes;
+    status.code = createMessageToStatusCodeMap(codes);
+    status.codes = createStatusCodeList(codes);
+    status.redirect = {
+      300: true,
+      301: true,
+      302: true,
+      303: true,
+      305: true,
+      307: true,
+      308: true
+    };
+    status.empty = {
+      204: true,
+      205: true,
+      304: true
+    };
+    status.retry = {
+      502: true,
+      503: true,
+      504: true
+    };
+    function createMessageToStatusCodeMap(codes2) {
+      var map = {};
+      Object.keys(codes2).forEach(function forEachCode(code) {
+        var message2 = codes2[code];
+        var status2 = Number(code);
+        map[message2.toLowerCase()] = status2;
+      });
+      return map;
+    }
+    function createStatusCodeList(codes2) {
+      return Object.keys(codes2).map(function mapCode(code) {
+        return Number(code);
+      });
+    }
+    function getStatusCode(message2) {
+      var msg = message2.toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(status.code, msg)) {
+        throw new Error('invalid status message: "' + message2 + '"');
+      }
+      return status.code[msg];
+    }
+    function getStatusMessage(code) {
+      if (!Object.prototype.hasOwnProperty.call(status.message, code)) {
+        throw new Error("invalid status code: " + code);
+      }
+      return status.message[code];
+    }
+    function status(code) {
+      if (typeof code === "number") {
+        return getStatusMessage(code);
+      }
+      if (typeof code !== "string") {
+        throw new TypeError("code must be a number or string");
+      }
+      var n = parseInt(code, 10);
+      if (!isNaN(n)) {
+        return getStatusMessage(n);
+      }
+      return getStatusCode(code);
+    }
+  }
+});
+
 // node_modules/finalhandler/index.js
 var require_finalhandler = __commonJS({
   "node_modules/finalhandler/index.js"(exports2, module2) {
@@ -18532,7 +19397,7 @@ var require_finalhandler = __commonJS({
     var escapeHtml = require_escape_html();
     var onFinished = require_on_finished();
     var parseUrl = require_parseurl();
-    var statuses = require_statuses();
+    var statuses = require_statuses3();
     var unpipe = require_unpipe();
     var DOUBLE_SPACE_REGEXP = /\x20{2}/g;
     var NEWLINE_REGEXP = /\n/g;
@@ -19193,6 +20058,7 @@ var require_path_to_regexp = __commonJS({
           }
           pos = offset + match.length;
           if (match === "*") {
+            backtrack = "";
             extraOffset += 3;
             return "(.*)";
           }
@@ -19213,6 +20079,7 @@ var require_path_to_regexp = __commonJS({
             offset: offset + extraOffset
           });
           var result = "(?:" + format + slash + capture + (star ? "((?:[/" + format + "].+?)?)" : "") + ")" + optional;
+          backtrack = "";
           extraOffset += result.length - match.length;
           return result;
         }
@@ -20237,6 +21104,170 @@ var require_content_disposition = __commonJS({
   }
 });
 
+// node_modules/http-errors/index.js
+var require_http_errors3 = __commonJS({
+  "node_modules/http-errors/index.js"(exports2, module2) {
+    "use strict";
+    var deprecate = require_depd()("http-errors");
+    var setPrototypeOf = require_setprototypeof();
+    var statuses = require_statuses3();
+    var inherits = require_inherits();
+    var toIdentifier = require_toidentifier();
+    module2.exports = createError;
+    module2.exports.HttpError = createHttpErrorConstructor();
+    module2.exports.isHttpError = createIsHttpErrorFunction(module2.exports.HttpError);
+    populateConstructorExports(module2.exports, statuses.codes, module2.exports.HttpError);
+    function codeClass(status) {
+      return Number(String(status).charAt(0) + "00");
+    }
+    function createError() {
+      var err;
+      var msg;
+      var status = 500;
+      var props = {};
+      for (var i = 0; i < arguments.length; i++) {
+        var arg = arguments[i];
+        var type = typeof arg;
+        if (type === "object" && arg instanceof Error) {
+          err = arg;
+          status = err.status || err.statusCode || status;
+        } else if (type === "number" && i === 0) {
+          status = arg;
+        } else if (type === "string") {
+          msg = arg;
+        } else if (type === "object") {
+          props = arg;
+        } else {
+          throw new TypeError("argument #" + (i + 1) + " unsupported type " + type);
+        }
+      }
+      if (typeof status === "number" && (status < 400 || status >= 600)) {
+        deprecate("non-error status code; use only 4xx or 5xx status codes");
+      }
+      if (typeof status !== "number" || !statuses.message[status] && (status < 400 || status >= 600)) {
+        status = 500;
+      }
+      var HttpError = createError[status] || createError[codeClass(status)];
+      if (!err) {
+        err = HttpError ? new HttpError(msg) : new Error(msg || statuses.message[status]);
+        Error.captureStackTrace(err, createError);
+      }
+      if (!HttpError || !(err instanceof HttpError) || err.status !== status) {
+        err.expose = status < 500;
+        err.status = err.statusCode = status;
+      }
+      for (var key in props) {
+        if (key !== "status" && key !== "statusCode") {
+          err[key] = props[key];
+        }
+      }
+      return err;
+    }
+    function createHttpErrorConstructor() {
+      function HttpError() {
+        throw new TypeError("cannot construct abstract class");
+      }
+      inherits(HttpError, Error);
+      return HttpError;
+    }
+    function createClientErrorConstructor(HttpError, name, code) {
+      var className = toClassName(name);
+      function ClientError(message2) {
+        var msg = message2 != null ? message2 : statuses.message[code];
+        var err = new Error(msg);
+        Error.captureStackTrace(err, ClientError);
+        setPrototypeOf(err, ClientError.prototype);
+        Object.defineProperty(err, "message", {
+          enumerable: true,
+          configurable: true,
+          value: msg,
+          writable: true
+        });
+        Object.defineProperty(err, "name", {
+          enumerable: false,
+          configurable: true,
+          value: className,
+          writable: true
+        });
+        return err;
+      }
+      inherits(ClientError, HttpError);
+      nameFunc(ClientError, className);
+      ClientError.prototype.status = code;
+      ClientError.prototype.statusCode = code;
+      ClientError.prototype.expose = true;
+      return ClientError;
+    }
+    function createIsHttpErrorFunction(HttpError) {
+      return function isHttpError(val) {
+        if (!val || typeof val !== "object") {
+          return false;
+        }
+        if (val instanceof HttpError) {
+          return true;
+        }
+        return val instanceof Error && typeof val.expose === "boolean" && typeof val.statusCode === "number" && val.status === val.statusCode;
+      };
+    }
+    function createServerErrorConstructor(HttpError, name, code) {
+      var className = toClassName(name);
+      function ServerError(message2) {
+        var msg = message2 != null ? message2 : statuses.message[code];
+        var err = new Error(msg);
+        Error.captureStackTrace(err, ServerError);
+        setPrototypeOf(err, ServerError.prototype);
+        Object.defineProperty(err, "message", {
+          enumerable: true,
+          configurable: true,
+          value: msg,
+          writable: true
+        });
+        Object.defineProperty(err, "name", {
+          enumerable: false,
+          configurable: true,
+          value: className,
+          writable: true
+        });
+        return err;
+      }
+      inherits(ServerError, HttpError);
+      nameFunc(ServerError, className);
+      ServerError.prototype.status = code;
+      ServerError.prototype.statusCode = code;
+      ServerError.prototype.expose = false;
+      return ServerError;
+    }
+    function nameFunc(func, name) {
+      var desc = Object.getOwnPropertyDescriptor(func, "name");
+      if (desc && desc.configurable) {
+        desc.value = name;
+        Object.defineProperty(func, "name", desc);
+      }
+    }
+    function populateConstructorExports(exports3, codes, HttpError) {
+      codes.forEach(function forEachCode(code) {
+        var CodeError;
+        var name = toIdentifier(statuses.message[code]);
+        switch (codeClass(code)) {
+          case 400:
+            CodeError = createClientErrorConstructor(HttpError, name, code);
+            break;
+          case 500:
+            CodeError = createServerErrorConstructor(HttpError, name, code);
+            break;
+        }
+        if (CodeError) {
+          exports3[code] = CodeError;
+          exports3[name] = CodeError;
+        }
+      });
+    }
+    function toClassName(name) {
+      return name.substr(-5) !== "Error" ? name + "Error" : name;
+    }
+  }
+});
+
 // node_modules/send/node_modules/debug/node_modules/ms/index.js
 var require_ms4 = __commonJS({
   "node_modules/send/node_modules/debug/node_modules/ms/index.js"(exports2, module2) {
@@ -21053,7 +22084,7 @@ var require_range_parser = __commonJS({
 var require_send = __commonJS({
   "node_modules/send/index.js"(exports2, module2) {
     "use strict";
-    var createError = require_http_errors();
+    var createError = require_http_errors3();
     var debug = require_src4()("send");
     var deprecate = require_depd()("send");
     var destroy = require_destroy();
@@ -21067,7 +22098,7 @@ var require_send = __commonJS({
     var onFinished = require_on_finished();
     var parseRange = require_range_parser();
     var path9 = require("path");
-    var statuses = require_statuses();
+    var statuses = require_statuses3();
     var Stream = require("stream");
     var util = require("util");
     var extname = path9.extname;
@@ -22566,7 +23597,8 @@ var require_utils2 = __commonJS({
     }
     function parseExtendedQueryString(str) {
       return qs.parse(str, {
-        allowPrototypes: true
+        allowPrototypes: true,
+        arrayLimit: 1e3
       });
     }
     function newObject() {
@@ -23567,7 +24599,7 @@ var require_request = __commonJS({
       var method = this.method;
       var res = this.res;
       var status = res.statusCode;
-      if ("GET" !== method && "HEAD" !== method) return false;
+      if ("GET" !== method && "HEAD" !== method && "QUERY" !== method) return false;
       if (status >= 200 && status < 300 || 304 === status) {
         return fresh(this.headers, {
           "etag": res.get("ETag"),
@@ -23858,7 +24890,7 @@ var require_response = __commonJS({
     "use strict";
     var Buffer2 = require_safe_buffer().Buffer;
     var contentDisposition = require_content_disposition();
-    var createError = require_http_errors();
+    var createError = require_http_errors3();
     var deprecate = require_depd()("express");
     var encodeUrl = require_encodeurl();
     var escapeHtml = require_escape_html();
@@ -23866,7 +24898,7 @@ var require_response = __commonJS({
     var isAbsolute = require_utils2().isAbsolute;
     var onFinished = require_on_finished();
     var path9 = require("path");
-    var statuses = require_statuses();
+    var statuses = require_statuses3();
     var merge = require_utils_merge();
     var sign = require_cookie_signature().sign;
     var normalizeType = require_utils2().normalizeType;
@@ -39223,12 +40255,13 @@ var ROLE_PERMISSION_MATRIX = {
     service_rate_proposals: [],
     csc_portal: []
   },
+  // Legacy compatibility matrices: strictly isolated / read-only, never mapped to STAFF writes
   EMPLOYEE: {
     dashboard: ["VIEW"],
     customers: ["VIEW"],
     services: ["VIEW"],
     applications: ["VIEW", "EXECUTE"],
-    appointments: ["VIEW", "EXECUTE"],
+    appointments: ["VIEW"],
     transactions: [],
     receipts: ["VIEW"],
     invoices: ["VIEW"],
@@ -39257,7 +40290,7 @@ var ROLE_PERMISSION_MATRIX = {
     customers: ["VIEW"],
     services: ["VIEW"],
     applications: ["VIEW"],
-    appointments: ["VIEW", "PRINT", "EXPORT"],
+    appointments: ["VIEW"],
     transactions: ["VIEW", "PRINT", "EXPORT"],
     receipts: ["VIEW", "PRINT"],
     invoices: ["VIEW", "PRINT"],
@@ -39802,7 +40835,8 @@ var SecurityStore = class {
   }
   getEffectivePermissions(user) {
     const isMaster = this.isMasterAdminUser(user);
-    const roleMatrix = ROLE_PERMISSION_MATRIX[user.role];
+    const hasKnownRole = Object.prototype.hasOwnProperty.call(ROLE_PERMISSION_MATRIX, user.role);
+    const roleMatrix = hasKnownRole ? ROLE_PERMISSION_MATRIX[user.role] : void 0;
     const effective = {};
     for (const mod of ALL_MODULES) {
       const allowed = roleMatrix?.[mod] ?? [];
@@ -39810,28 +40844,28 @@ var SecurityStore = class {
         const key = `${mod}.${perm}`;
         if (isMaster) {
           effective[key] = true;
-        } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, key)) {
+        } else if (hasKnownRole && Object.prototype.hasOwnProperty.call(user.customPermissions, key)) {
           effective[key] = Boolean(user.customPermissions[key]);
         } else {
           effective[key] = allowed.includes(perm);
         }
       }
     }
-    const reportDefaults = DEFAULT_REPORT_PERMISSION_MATRIX[user.role];
+    const reportDefaults = hasKnownRole ? DEFAULT_REPORT_PERMISSION_MATRIX[user.role] : void 0;
     for (const rKey of REPORT_PERMISSION_KEYS) {
       if (isMaster) {
         effective[rKey] = true;
-      } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, rKey)) {
+      } else if (hasKnownRole && Object.prototype.hasOwnProperty.call(user.customPermissions, rKey)) {
         effective[rKey] = Boolean(user.customPermissions[rKey]);
       } else {
         effective[rKey] = Boolean(reportDefaults?.[rKey]);
       }
     }
-    const cscDefaults = DEFAULT_CSC_PERMISSION_MATRIX[user.role];
+    const cscDefaults = hasKnownRole ? DEFAULT_CSC_PERMISSION_MATRIX[user.role] : void 0;
     for (const cKey of CSC_OPERATOR_PERMISSION_KEYS) {
       if (isMaster) {
         effective[cKey] = true;
-      } else if (Object.prototype.hasOwnProperty.call(user.customPermissions, cKey)) {
+      } else if (hasKnownRole && Object.prototype.hasOwnProperty.call(user.customPermissions, cKey)) {
         effective[cKey] = Boolean(user.customPermissions[cKey]);
       } else {
         effective[cKey] = Boolean(cscDefaults?.[cKey]);
@@ -42315,13 +43349,11 @@ function parsePrivacyDeviceMetadata(userAgent, clientDeviceLabel) {
 var CHALLENGE_TTL_MS = 15 * 6e4;
 var CORE_ADMIN_EMAIL = "sarminakhatun482@gmail.com";
 var CORE_MANAGER_EMAIL = "mamunreja482@gmail.com";
+var CORE_ROOT_ADMIN_UID = "Tdzhlv7hycUNYItrcI9G0nAWf112";
 var VALID_ROLES = /* @__PURE__ */ new Set([
   "ADMIN",
   "MANAGER",
-  "STAFF",
-  "AUDITOR",
-  "CUSTOMER",
-  "EMPLOYEE"
+  "STAFF"
 ]);
 function extractTenDigitIndianMobile(raw) {
   if (!raw) return null;
@@ -42566,7 +43598,7 @@ function registerAuthRoutes(deps) {
         const roleVal = String(fsDoc.role || "").toUpperCase();
         const statusVal = String(fsDoc.status || "PENDING").toUpperCase();
         const hasValidProvisionedRole = VALID_ROLES.has(roleVal);
-        const allowAdminRoleRecovery = roleVal !== "ADMIN" || decodedFb.emailVerified === true && fbEmailLower !== CORE_MANAGER_EMAIL && fsDoc.userId !== "MC2627110002";
+        const allowAdminRoleRecovery = roleVal !== "ADMIN" || decodedFb.emailVerified === true && (decodedFb.uid === CORE_ROOT_ADMIN_UID || fbEmailLower === CORE_ADMIN_EMAIL || fsDoc.userId === "MC2627110001") && fbEmailLower !== CORE_MANAGER_EMAIL && fsDoc.userId !== "MC2627110002";
         if (matchesIdentifier && hasValidProvisionedRole && allowAdminRoleRecovery) {
           const nowIso = (/* @__PURE__ */ new Date()).toISOString();
           const normalizedStatus = ["PENDING", "ACTIVE", "SUSPENDED", "DEACTIVATED", "REJECTED"].includes(statusVal) ? statusVal : "PENDING";
@@ -45109,32 +46141,18 @@ function registerAuthRoutes(deps) {
       const decodedEmail = typeof decoded.email === "string" ? decoded.email.trim().toLowerCase() : "";
       const isCoreManagerEmail = decodedEmail === CORE_MANAGER_EMAIL;
       const isCoreAdminEmail = decodedEmail === CORE_ADMIN_EMAIL;
-      if ((isCoreAdminEmail || isCoreManagerEmail) && decoded.emailVerified !== true) {
-        store.addSecurityLog({
-          actorUserId: isCoreAdminEmail ? "MC2627110001" : "MC2627110002",
-          eventType: "UNAUTHORIZED_ACCESS",
-          result: "BLOCKED",
-          ipAddress: getClientIp7(req),
-          deviceInfo: getDeviceInfo2(req),
-          summary: `Blocked firebase-session exchange for unverified core email ${decodedEmail}.`
-        });
-        return apiError2(
-          res,
-          "Verify your email address before signing into a core Administration or Management account.",
-          403
-        );
-      }
       let foundUser = (isCoreManagerEmail ? store.findUserByUserId("MC2627110002") : void 0) || (isCoreAdminEmail ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) || (decodedEmail ? store.users.find((u) => u.email && u.email.toLowerCase() === decodedEmail) : void 0);
-      if (foundUser && foundUser.role === "ADMIN" && decoded.emailVerified !== true) {
+      if ((foundUser && (foundUser.role === "ADMIN" || foundUser.role === "MANAGER") || isCoreAdminEmail || isCoreManagerEmail) && decoded.emailVerified !== true) {
+        const actorId = foundUser?.userId || (isCoreAdminEmail ? "MC2627110001" : "MC2627110002");
         store.addSecurityLog({
-          actorUserId: foundUser.userId,
+          actorUserId: actorId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
           ipAddress: getClientIp7(req),
           deviceInfo: getDeviceInfo2(req),
-          summary: `Blocked firebase-session for ADMIN ${foundUser.userId}: email_verified is false.`
+          summary: `Blocked firebase-session for ${foundUser?.role || (isCoreAdminEmail ? "ADMIN" : "MANAGER")} ${actorId}: email_verified is false.`
         });
-        return apiError2(res, "Verified email is required for ADMIN session synchronization.", 403);
+        return apiError2(res, "Verified email is required for ADMIN and MANAGER session synchronization.", 403);
       }
       let user;
       if (!foundUser) {
@@ -45190,10 +46208,10 @@ function registerAuthRoutes(deps) {
           if (statusVal !== "ACTIVE") {
             return apiError2(res, "User account is not active.", 403);
           }
-          if (roleVal === "ADMIN" && (decoded.emailVerified !== true || decodedEmail === CORE_MANAGER_EMAIL || fsDoc.userId === "MC2627110002")) {
+          if (roleVal === "ADMIN" && (decoded.emailVerified !== true || decoded.uid !== CORE_ROOT_ADMIN_UID && decodedEmail !== CORE_ADMIN_EMAIL && fsDoc.userId !== "MC2627110001" || decodedEmail === CORE_MANAGER_EMAIL || fsDoc.userId === "MC2627110002") || roleVal === "MANAGER" && decoded.emailVerified !== true) {
             return apiError2(
               res,
-              "ADMIN accounts require a verified email and valid Admin provisioning.",
+              "ADMIN and MANAGER accounts require a verified email and valid Root Admin provisioning.",
               403
             );
           }
@@ -45357,7 +46375,8 @@ function registerAuthRoutes(deps) {
       if (!matchedUser && !isCoreAdminEmail && !isCoreManagerEmail) {
         const fsDoc = await fetchFsUserDoc(decoded.uid, bearerToken);
         const roleVal = String(fsDoc?.role || "").toUpperCase();
-        if (fsDoc && VALID_ROLES.has(roleVal)) {
+        const allowAdminRecovery = roleVal !== "ADMIN" || decoded.emailVerified === true && (decoded.uid === CORE_ROOT_ADMIN_UID || decodedEmail === CORE_ADMIN_EMAIL || fsDoc?.userId === "MC2627110001") && decodedEmail !== CORE_MANAGER_EMAIL && fsDoc?.userId !== "MC2627110002";
+        if (fsDoc && VALID_ROLES.has(roleVal) && allowAdminRecovery) {
           provisionedRole = roleVal;
           provisionedStatus = String(fsDoc.status || "PENDING").toUpperCase();
         }
@@ -48716,18 +49735,11 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   };
   app.get("/api/master-settings/overview", requireAuth, (req, res) => {
     const user = req.authUser;
-    if (user.status !== "ACTIVE" || user.role === "CUSTOMER") {
-      securityStore.addSecurityLog({
-        actorUserId: user.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: req.socket?.remoteAddress || "127.0.0.1",
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${user.role} (${user.status}) from accessing /api/master-settings/overview.`
-      });
-      return apiFail(res, "Forbidden: Customer accounts cannot access master settings overview.", 403);
+    if (!["ADMIN", "MANAGER", "STAFF"].includes(user.role)) {
+      return apiFail(res, "Forbidden: Master settings access requires an authorized ERP role.", 403);
     }
     const userLang = p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage;
+    const hasSettingsView = securityStore.hasPermission(user, "settings", "VIEW");
     return apiOk(res, {
       companyProfile: p3.companyProfile,
       globalConfig: p3.globalConfig,
@@ -48739,18 +49751,13 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       paymentQrSettings: p3.paymentQrSettings,
       notificationTemplates: p3.notificationTemplates,
       branches: p3.branches,
-      counters: securityStore.hasPermission(user, "settings", "VIEW") ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId),
+      counters: user.status === "ACTIVE" ? hasSettingsView ? p3.counters : p3.counters.filter((c) => c.assignedUserId === user.userId) : [],
       customerPrivacy: p3.customerPrivacy,
-      dashboardPreferences: user.role === "AUDITOR" ? p3.dashboardPreferences.MANAGER : user.role === "EMPLOYEE" ? p3.dashboardPreferences.STAFF : p3.dashboardPreferences[user.role],
+      dashboardPreferences: user.role === "ADMIN" ? p3.dashboardPreferences.ADMIN : p3.dashboardPreferences.STAFF,
       reportSettings: p3.reportSettings,
-      maintenanceSettings: securityStore.isMasterAdminUser(user) || securityStore.hasPermission(user, "settings", "MANAGE") ? p3.maintenanceSettings : {
-        maintenanceMode: p3.maintenanceSettings.maintenanceMode,
-        maintenanceMessage: p3.maintenanceSettings.maintenanceMessage
-      },
-      documentCounters: p3.docSequence.getCountersSnapshot(p3.globalConfig.prefixes),
-      pendingProposalsCount: p3.settingsProposals.filter(
-        (p) => p.approvalStatus === "Pending"
-      ).length
+      maintenanceSettings: p3.maintenanceSettings,
+      documentCounters: {},
+      pendingProposalsCount: 0
     });
   });
   app.put("/api/master-settings/user-language", requireAuth, (req, res) => {
@@ -48810,9 +49817,8 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   );
   app.get("/api/service-rates", requireAuth, (req, res) => {
     const user = req.authUser;
-    if (user.status !== "ACTIVE" || user.role === "CUSTOMER" || !securityStore.hasPermission(user, "services", "VIEW") && !securityStore.hasPermission(user, "settings", "VIEW")) {
-      logUnauthorized(user, req);
-      return apiFail(res, "Forbidden: insufficient permissions to view internal service rates.", 403);
+    if (!["ADMIN", "MANAGER", "STAFF"].includes(user.role)) {
+      return apiFail(res, "Forbidden: Service rate access requires an authorized ERP role.", 403);
     }
     return apiOk(res, {
       rates: p3.serviceRates,
@@ -52921,7 +53927,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.get("/api/erp/tombstones", requireAuth, (req, res) => {
     const actor = req.authUser;
     const canView = securityStore.hasPermission(actor, "services", "VIEW") || securityStore.hasPermission(actor, "customers", "VIEW");
-    if (!canView) return fail(res, "Forbidden.", 403);
+    if (!canView) {
+      return fail(res, "Forbidden: Missing customers.VIEW or services.VIEW permission.", 403);
+    }
     return ok(res, erp.getTombstones());
   });
   app.post("/api/erp/customers/sync", requireAuth, safeAsyncHandler(async (req, res) => {
@@ -54105,8 +55113,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, cat, `Category "${cat.name}" updated to ${cat.status}.`);
   });
   app.get("/api/erp/service-subcategories", requireAuth, (req, res) => {
-    const actor = checkPerm(req, res, "services", "VIEW");
-    if (!actor) return;
+    const actor = req.authUser;
+    const canView = securityStore.hasPermission(actor, "services", "VIEW") || securityStore.hasPermission(actor, "applications", "VIEW") || securityStore.hasPermission(actor, "appointments", "VIEW");
+    if (!canView) {
+      return fail(res, "Forbidden: Missing services.VIEW permission.", 403);
+    }
     const categoryId = req.query.categoryId ? Number(req.query.categoryId) : null;
     const list = erp.serviceSubcategories.filter((sc) => categoryId ? sc.categoryId === categoryId : true).sort((a, b) => a.categoryId - b.categoryId || a.displayOrder - b.displayOrder || a.id - b.id);
     return ok(res, list);
@@ -54794,11 +55805,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, def, "Reference field configuration updated (historical values retained).");
   });
   app.get("/api/erp/dashboard-summary", requireAuth, (req, res) => {
-    if (req.authUser?.role === "CUSTOMER" || req.authUser?.role === "EMPLOYEE") {
-      return fail(res, "Forbidden: dashboard summary is restricted to authorized center operators.", 403);
+    const actor = req.authUser;
+    if (actor.role === "CUSTOMER" || actor.role === "EMPLOYEE" || !securityStore.hasPermission(actor, "dashboard", "VIEW")) {
+      return fail(res, "Forbidden: Missing dashboard.VIEW permission.", 403);
     }
-    const actor = checkPerm(req, res, "dashboard", "VIEW");
-    if (!actor) return;
     const visibleApps = erp.applications.filter(
       (a) => !a.archivedAt && canAccessApplication(actor, a)
     );
@@ -56567,11 +57577,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.get("/api/erp/payments", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role === "CUSTOMER" || actor.role === "EMPLOYEE") {
-      return fail(res, "Forbidden.", 403);
+    const canSeeFinance = actor.role !== "CUSTOMER" && actor.role !== "EMPLOYEE" && (securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW"));
+    if (!canSeeFinance) {
+      return fail(res, "Forbidden: Missing transactions.VIEW or receipts.VIEW permission.", 403);
     }
-    const canSeeFinance = securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW");
-    if (!canSeeFinance) return fail(res, "Forbidden.", 403);
     return ok(res, {
       payments: erp.payments,
       refunds: erp.refunds,
@@ -57684,8 +58693,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     return ok(res, target, `Feedback ${target.feedbackNo} marked ${nextReviewed ? "Reviewed" : "Pending Review"}.`);
   });
   app.get("/api/erp/notifications", requireAuth, (req, res) => {
-    const actor = checkPerm(req, res, "notifications", "VIEW");
-    if (!actor) return;
+    const actor = req.authUser;
+    const hasView = securityStore.hasPermission(actor, "notifications", "VIEW");
+    if (!hasView && actor.role !== "CUSTOMER" && actor.role !== "EMPLOYEE") {
+      return fail(res, "Forbidden: Missing notifications.VIEW permission.", 403);
+    }
     if (actor.role === "CUSTOMER" || actor.role === "EMPLOYEE") {
       const ownedCustomerIds = new Set(
         erp.customers.filter(
@@ -58027,6 +59039,8 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
       if (!linked || customerId && linked.customerId !== customerId) {
         return fail2(res, "Forbidden: customers can only preview discounts for their own wallet.", 403);
       }
+    } else if (!securityStore.hasPermission(actor, "customers", "VIEW") && !securityStore.hasPermission(actor, "applications", "VIEW") && !securityStore.hasPermission(actor, "receipts", "VIEW") && !securityStore.hasPermission(actor, "invoices", "VIEW")) {
+      return fail2(res, "Forbidden: missing customers.VIEW or applications.VIEW permission.", 403);
     }
     const breakdown = previewInvoiceRewards(erp, {
       customerId,
@@ -74810,8 +75824,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       return apiFail2(res, "Role name is required.", 422);
     }
     const base = String(baseRole || "STAFF").toUpperCase();
-    if (!["MANAGER", "STAFF", "AUDITOR"].includes(base)) {
-      return apiFail2(res, "Custom roles must inherit from MANAGER, STAFF, or AUDITOR.", 422);
+    if (!["MANAGER", "STAFF"].includes(base)) {
+      return apiFail2(res, "Custom roles must inherit from MANAGER or STAFF.", 422);
     }
     const cleanPerms = {};
     if (permissions && typeof permissions === "object") {
@@ -80953,14 +81967,14 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   const hasOperatorPerm = (actor, perm) => {
     if (actor.status !== "ACTIVE") return false;
     if (securityStore.isMasterAdminUser(actor)) return true;
-    if (actor.role === "CUSTOMER") return false;
+    if (!["ADMIN", "MANAGER", "STAFF"].includes(actor.role)) return false;
     const effective = securityStore.getEffectivePermissions(actor);
     return Boolean(effective[perm]);
   };
   const canEditRates = (actor) => {
     if (actor.status !== "ACTIVE") return false;
     if (securityStore.isMasterAdminUser(actor)) return true;
-    if (actor.role === "CUSTOMER") return false;
+    if (!["ADMIN", "MANAGER", "STAFF"].includes(actor.role)) return false;
     const effective = securityStore.getEffectivePermissions(actor);
     return Boolean(effective["csc.rateEdit"]);
   };
@@ -81006,7 +82020,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.get("/api/csc/dashboard-kpis", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (actor.role === "CUSTOMER" || !hasOperatorPerm(actor, "csc.reportView") && !hasOperatorPerm(actor, "csc.orderCreate") && !securityStore.hasPermission(actor, "reports", "VIEW")) {
+    if (!["ADMIN", "MANAGER", "STAFF"].includes(actor.role) || !hasOperatorPerm(actor, "csc.reportView") && !securityStore.hasPermission(actor, "reports", "VIEW")) {
       return fail7(res, "Forbidden: Admin/Operator dashboard KPIs are not available for this account.", 403);
     }
     const fromDate = typeof req.query.fromDate === "string" ? req.query.fromDate : void 0;
@@ -81575,76 +82589,19 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/customers/:customerId/portal-account", requireAuth, async (req, res) => {
     const actor = req.authUser;
-    if (!hasOperatorPerm(actor, "csc.customerReg") && !securityStore.hasPermission(actor, "customers", "ADD")) {
-      return fail7(res, "Forbidden: missing csc.customerReg permission.", 403);
-    }
-    const cust = cscStore.customers.find((c) => c.customerId === req.params.customerId);
-    if (!cust) return fail7(res, "Customer not found.", 404);
-    const password = typeof req.body?.password === "string" ? req.body.password.trim() : "";
-    const pwdErr = validateStrongPassword(password);
-    if (pwdErr) {
-      return fail7(res, pwdErr, 422);
-    }
-    const existing = securityStore.users.find((u) => u.mobile === cust.mobile || u.userId === cust.portalUid);
-    if (existing) {
-      return ok7(res, { userId: existing.userId, alreadyLinked: true }, "Customer portal login already linked.");
-    }
-    const uid = await securityStore.sequenceService.allocateNext("CUSTOMER");
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const prevPortalUid = cust.portalUid;
-    const prevUpdatedAt = cust.updatedAt;
-    const portalUser = {
-      id: securityStore.users.length + 1,
-      userId: uid,
-      fullName: cust.fullName,
-      role: "CUSTOMER",
-      mobile: cust.mobile,
-      email: cust.email || void 0,
-      address: cust.address,
-      passwordHash: hashPassword(password),
-      passwordAlgo: "bcrypt-12",
-      branch: "Citizen Portal",
-      status: "ACTIVE",
-      mobileVerified: true,
-      emailVerified: Boolean(cust.email),
-      failedLoginAttempts: 0,
-      lockedUntil: null,
-      createdBy: actor.userId,
-      createdAt: now,
-      updatedAt: now,
-      passwordChangedAt: now,
-      customPermissions: {}
-    };
-    securityStore.users.unshift(portalUser);
-    cust.portalUid = uid;
-    cust.updatedAt = now;
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `auth_users/${portalUser.userId}`,
-        () => syncUserRecordToFirebase(portalUser)
-      );
-    } catch (err) {
-      const idx = securityStore.users.findIndex((u) => u.userId === portalUser.userId);
-      if (idx !== -1) securityStore.users.splice(idx, 1);
-      cust.portalUid = prevPortalUid;
-      cust.updatedAt = prevUpdatedAt;
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return fail7(res, err instanceof Error ? err.message : "Unable to persist customer portal user to Cloud Firestore.", status);
-    }
-    persistSecurityState?.();
-    onPersistRuntime?.();
-    if (phase03Store && portalUser.mobile) {
-      void sendFast2SmsTemplateMessage({
-        mobile: portalUser.mobile,
-        purpose: "ACCOUNT_REGISTRATION",
-        variables: [uid, portalUser.fullName],
-        fallbackText: `MUN COMPUTER: Customer Portal account created. User ID: ${uid}.`,
-        runtimeConfig: phase03Store.getSmsGatewayConfig()
-      }).catch((err) => {
-        console.warn("[Fast2SMS Warning] portal account SMS:", err instanceof Error ? err.message : "SMS send failed");
-      });
-    }
-    return ok7(res, { userId: uid, customerId: cust.customerId }, "Customer portal account provisioned.", 201);
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      eventType: "UNAUTHORIZED_ACCESS",
+      result: "BLOCKED",
+      ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
+      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+      summary: `Blocked attempt by ${actor.userId} to provision disabled CUSTOMER portal login for ${req.params.customerId}.`
+    });
+    return fail7(
+      res,
+      "Customer portal login provisioning is disabled under the three-role security architecture (ADMIN, MANAGER, STAFF). Manage customers strictly as CRM business records via /api/csc/customers.",
+      403
+    );
   });
   app.get("/api/csc/orders", requireAuth, (req, res) => {
     const actor = req.authUser;
@@ -83445,7 +84402,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     }
     return next();
   };
-  const VALID_ROLES2 = ["ADMIN", "MANAGER", "STAFF", "AUDITOR", "CUSTOMER", "EMPLOYEE"];
+  const VALID_ROLES2 = ["ADMIN", "MANAGER", "STAFF"];
   const evaluateSessionToken = (req, rawToken) => {
     const tokenHash = sha256(rawToken);
     if (store.revokedTokenHashes.has(tokenHash)) {
@@ -83463,7 +84420,8 @@ function createApp(store = new SecurityStore(), options = {}) {
         if (!session) {
           const storeUser = parsed.u ? store.findUserByUserId(parsed.u) : void 0;
           const resolvedRole = storeUser ? storeUser.role : parsed.role && VALID_ROLES2.includes(parsed.role) ? parsed.role : parsed.r && VALID_ROLES2.includes(parsed.r) ? parsed.r : void 0;
-          if (parsed.sid && parsed.u && resolvedRole && parsed.ca && typeof parsed.ea === "number" && typeof parsed.mea === "number" && parsed.ea > Date.now() && parsed.mea > Date.now()) {
+          const isAllowedColdStartRole = resolvedRole && (resolvedRole !== "ADMIN" || parsed.u === "MC2627110001");
+          if (parsed.sid && parsed.u && isAllowedColdStartRole && parsed.ca && typeof parsed.ea === "number" && typeof parsed.mea === "number" && parsed.ea > Date.now() && parsed.mea > Date.now()) {
             session = {
               id: parsed.sid,
               tokenHash,
@@ -83527,6 +84485,9 @@ function createApp(store = new SecurityStore(), options = {}) {
     if (!user || user.status !== "ACTIVE") {
       session.status = "REVOKED";
       return { ok: false, status: 401, message: "User account is not active." };
+    }
+    if (user.role === "ADMIN" && !store.isMasterAdminUser(user)) {
+      return { ok: false, status: 403, message: "Forbidden: Only the single designated Root ADMIN may hold ADMIN sessions." };
     }
     if ((user.mustChangePassword || user.passwordMigrationRequired) && sealedMcp === false && sealedPca) {
       const sealedPwdMs = Date.parse(sealedPca);
@@ -84043,8 +85004,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   );
   app.get("/api/users/id-prefix-preview", requireAuth, (req, res) => {
     const roleParam = String(req.query.role ?? "STAFF").toUpperCase();
-    if (!["ADMIN", "MANAGER", "STAFF", "AUDITOR", "CUSTOMER"].includes(roleParam)) {
-      return apiError(res, "Invalid role parameter.", 400);
+    if (!["ADMIN", "MANAGER", "STAFF"].includes(roleParam)) {
+      return apiError(res, "Invalid role parameter. Only ADMIN, MANAGER, and STAFF roles are supported.", 400);
     }
     const prefix = store.sequenceService.getPrefixPreview(roleParam);
     return apiSuccess(res, {
@@ -84086,30 +85047,42 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         profilePhotoUrl
       } = req.body ?? {};
       const targetRole = String(role ?? "STAFF").toUpperCase();
-      if (!["ADMIN", "MANAGER", "STAFF", "EMPLOYEE", "AUDITOR", "CUSTOMER"].includes(targetRole)) {
-        return apiError(res, "Invalid target role.", 422);
+      if (targetRole === "ADMIN" || targetRole === "MASTER_ADMIN") {
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "UNAUTHORIZED_ACCESS",
+          result: "BLOCKED",
+          ipAddress: getClientIp6(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Blocked ${actor.role} ${actor.userId} from creating secondary ${targetRole} login account.`
+        });
+        return apiError(
+          res,
+          "Creating secondary ADMIN or MASTER_ADMIN accounts is disabled. Only the single designated Root ADMIN exists.",
+          403
+        );
+      }
+      if (["AUDITOR", "CUSTOMER", "EMPLOYEE"].includes(targetRole)) {
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "UNAUTHORIZED_ACCESS",
+          result: "BLOCKED",
+          ipAddress: getClientIp6(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Blocked ${actor.role} ${actor.userId} from provisioning disabled legacy login role ${targetRole}.`
+        });
+        return apiError(
+          res,
+          `Legacy login role ${targetRole} is disabled. Only MANAGER and STAFF login accounts may be created; manage CRM customers and HR employees as business records.`,
+          403
+        );
+      }
+      if (!["MANAGER", "STAFF"].includes(targetRole)) {
+        return apiError(res, "Invalid target role. Only MANAGER and STAFF login accounts are supported.", 422);
       }
       if (store.isMasterAdminUser(actor)) {
-      } else if (actor.role === "ADMIN") {
-        if (!store.hasPermission(actor, "users", "ADD")) {
-          return apiError(res, "Forbidden: users.ADD permission required to create accounts.", 403);
-        }
-        if (targetRole === "ADMIN") {
-          store.addSecurityLog({
-            actorUserId: actor.userId,
-            eventType: "UNAUTHORIZED_ACCESS",
-            result: "BLOCKED",
-            ipAddress: getClientIp6(req),
-            deviceInfo: getDeviceInfo(req),
-            summary: `Secondary Admin ${actor.userId} blocked from creating ADMIN account.`
-          });
-          return apiError(res, "Only Master Admin can create ADMIN accounts.", 403);
-        }
-        if (["MANAGER", "AUDITOR"].includes(targetRole) && !store.hasPermission(actor, "users", "MANAGE")) {
-          return apiError(res, `Explicit users.MANAGE permission required to create ${targetRole} accounts.`, 403);
-        }
       } else if (actor.role === "MANAGER") {
-        if (!["STAFF", "EMPLOYEE"].includes(targetRole)) {
+        if (targetRole !== "STAFF") {
           store.addSecurityLog({
             actorUserId: actor.userId,
             eventType: "UNAUTHORIZED_ACCESS",
@@ -84118,22 +85091,18 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
             deviceInfo: getDeviceInfo(req),
             summary: `Manager ${actor.userId} blocked from creating ${targetRole} account.`
           });
-          return apiError(res, "Managers can only create STAFF and EMPLOYEE accounts.", 403);
-        }
-      } else if (actor.role === "STAFF") {
-        if (targetRole !== "EMPLOYEE") {
-          store.addSecurityLog({
-            actorUserId: actor.userId,
-            eventType: "UNAUTHORIZED_ACCESS",
-            result: "BLOCKED",
-            ipAddress: getClientIp6(req),
-            deviceInfo: getDeviceInfo(req),
-            summary: `Staff ${actor.userId} blocked from creating ${targetRole} account.`
-          });
-          return apiError(res, "Staff can only create EMPLOYEE accounts.", 403);
+          return apiError(res, "Managers can only submit STAFF registration requests.", 403);
         }
       } else {
-        return apiError(res, "You do not have permission to create user accounts.", 403);
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "UNAUTHORIZED_ACCESS",
+          result: "BLOCKED",
+          ipAddress: getClientIp6(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Blocked ${actor.role} ${actor.userId} from creating ${targetRole} login account.`
+        });
+        return apiError(res, "Only Root ADMIN or authorized MANAGER can initiate user account creation.", 403);
       }
       const errors = {};
       if (!fullName || String(fullName).trim().length < 2) {
@@ -85117,7 +86086,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   );
   app.post("/api/registration-requests", authRateLimiter, requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (!store.hasPermission(actor, "users", "ADD")) {
+    if (!store.hasPermission(actor, "users", "ADD") || !store.isMasterAdminUser(actor) && actor.role !== "MANAGER") {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
@@ -85131,6 +86100,18 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         "Forbidden: users.ADD permission required to initiate staff onboarding requests.",
         403
       );
+    }
+    const requestedRoleInput = String(req.body?.requestedRole ?? req.body?.role ?? "STAFF").trim().toUpperCase();
+    if (requestedRoleInput !== "STAFF") {
+      store.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: "UNAUTHORIZED_ACCESS",
+        result: "BLOCKED",
+        ipAddress: getClientIp6(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: `Blocked ${actor.userId} from submitting non-STAFF registration request (${requestedRoleInput}).`
+      });
+      return apiError(res, "Only STAFF onboarding registration requests are permitted.", 403);
     }
     const {
       applicantName,
@@ -85264,8 +86245,11 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       if (reqRecord.status !== "PENDING" && reqRecord.status !== "CORRECTION_REQUIRED") {
         return apiError(res, `Request is already ${reqRecord.status}.`, 400);
       }
-      if (reqRecord.requestedRole !== "STAFF" && !store.isMasterAdminUser(actor)) {
-        return apiError(res, "Only Master Admin can approve non-Staff requests.", 403);
+      if (reqRecord.requestedRole !== "STAFF") {
+        return apiError(res, "Legacy or privileged roles cannot be provisioned via registration approval.", 403);
+      }
+      if (!store.isMasterAdminUser(actor)) {
+        return apiError(res, "Only Root Master Admin can approve onboarding registration requests.", 403);
       }
       const issuedUserId = await store.sequenceService.allocateNext(
         reqRecord.requestedRole,
@@ -85422,7 +86406,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     }
   );
   app.get("/api/roles", requireAuth, requirePermission("roles", "VIEW"), (_req, res) => {
-    const roles = ["ADMIN", "MANAGER", "STAFF", "AUDITOR"].map((role) => ({
+    const roles = ["ADMIN", "MANAGER", "STAFF"].map((role) => ({
       role,
       userCount: store.users.filter((u) => u.role === role).length,
       defaultMatrix: ROLE_PERMISSION_MATRIX[role]
@@ -85705,7 +86689,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       return apiError(res, "Forbidden: permissions.VIEW or services.EXECUTE permission required.", 403);
     }
     store.expireStaleServicePermissions();
-    const canViewAllScopes = store.isMasterAdminUser(actor) || store.hasPermission(actor, "permissions", "MANAGE") || actor.role === "AUDITOR" && store.hasPermission(actor, "permissions", "VIEW");
+    const canViewAllScopes = store.isMasterAdminUser(actor) || store.hasPermission(actor, "permissions", "MANAGE");
     const managerAssignments = canViewAllScopes ? store.managerServiceAssignments : actor.role === "MANAGER" ? store.managerServiceAssignments.filter((a) => a.managerUserId === actor.userId) : [];
     const staffRequests = canViewAllScopes ? store.staffServiceRequests : actor.role === "MANAGER" ? store.staffServiceRequests.filter((r) => r.managerUserId === actor.userId) : store.staffServiceRequests.filter((r) => r.staffUserId === actor.userId);
     const staffPermissions = canViewAllScopes ? store.staffServicePermissions : actor.role === "MANAGER" ? store.staffServicePermissions.filter((p) => p.managerUserId === actor.userId) : store.staffServicePermissions.filter((p) => p.staffUserId === actor.userId);
@@ -86258,6 +87242,8 @@ content-type/index.js:
    *)
 
 statuses/index.js:
+statuses/index.js:
+statuses/index.js:
   (*!
    * statuses
    * Copyright(c) 2014 Jonathan Ong
@@ -86272,6 +87258,8 @@ toidentifier/index.js:
    * MIT Licensed
    *)
 
+http-errors/index.js:
+http-errors/index.js:
 http-errors/index.js:
   (*!
    * http-errors

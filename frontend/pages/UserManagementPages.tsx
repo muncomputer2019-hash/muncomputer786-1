@@ -234,7 +234,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1">
-            {(['ALL', 'ADMIN', 'MANAGER', 'STAFF', 'AUDITOR'] as const).map((r) => (
+            {(['ALL', 'ADMIN', 'MANAGER', 'STAFF'] as const).map((r) => (
               <button
                 key={r}
                 type="button"
@@ -292,7 +292,7 @@ export const AddUserPage: React.FC<AddUserPageProps> = ({
   onNavigate,
   onShowToast,
 }) => {
-  const [role, setRole] = useState<'MANAGER' | 'STAFF' | 'AUDITOR'>('STAFF');
+  const [role, setRole] = useState<'MANAGER' | 'STAFF'>('STAFF');
   const [prefixPreview, setPrefixPreview] = useState(() => getCurrentUserIdPrefix());
   const [fullName, setFullName] = useState('');
   const [mobile, setMobile] = useState('');
@@ -399,13 +399,12 @@ export const AddUserPage: React.FC<AddUserPageProps> = ({
             </label>
             <select
               value={role}
-              onChange={(e) => setRole(e.target.value as 'MANAGER' | 'STAFF' | 'AUDITOR')}
+              onChange={(e) => setRole(e.target.value as 'MANAGER' | 'STAFF')}
               disabled={currentUser.role !== 'ADMIN'}
               className="w-full h-10 px-3 text-sm bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md disabled:bg-neutral-50 dark:disabled:bg-neutral-800"
             >
               <option value="STAFF">STAFF</option>
               {currentUser.role === 'ADMIN' && <option value="MANAGER">MANAGER</option>}
-              {currentUser.role === 'ADMIN' && <option value="AUDITOR">AUDITOR (Read-Only)</option>}
             </select>
           </div>
 

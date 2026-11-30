@@ -9,7 +9,7 @@ import { StoreBundle, buildChunkedBlobOps, pushShardedBundleOps, reconstructChun
 import { assertValidPdfBuffer, generatePdfBuffer } from '../server/reports/pdfExportService';
 import { MAX_REPORT_ARCHIVE_BLOB_BYTES } from '../server/reports/reportStore';
 import { FirestorePersistenceError } from '../server/firebaseAdminDb';
-import { createTestUser, grantStaffServiceAccess, performFourLayerLogin } from './testAuthHelper';
+import { createTestUser, grantStaffServiceAccess, performFourLayerLogin, seedLegacyTestUser } from './testAuthHelper';
 
 function cookieHeader(cookies: Record<string, string>): string {
   return Object.entries(cookies)
@@ -222,8 +222,8 @@ test('1. Customer Data Report (CUST_COMPLETE_LIST) totals, PDF binary validity, 
     assert.notEqual(staffRow.mobile, '+919800445566');
     assert.ok(staffRow.mobile === 'Restricted' || /\*+/.test(String(staffRow.mobile)));
 
-    // CUSTOMER blocked from customer data report
-    const custInfo = await createTestUser(baseUrl, admin.cookies, {
+    // Pre-existing legacy CUSTOMER blocked from customer data report
+    const custInfo = seedLegacyTestUser(store, {
       role: 'CUSTOMER',
       fullName: 'Customer Blocked',
     });
@@ -550,9 +550,9 @@ test('5. Financial report archive RBAC across all 6 roles & appointment slip PDF
     const manager = await performFourLayerLogin(baseUrl, store, 'MC2627110002', 'Manager@2026!');
 
     const staffUser = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF', fullName: 'RBAC Staff' });
-    const empUser = await createTestUser(baseUrl, admin.cookies, { role: 'EMPLOYEE' as any, fullName: 'RBAC Employee' });
-    const auditorUser = await createTestUser(baseUrl, admin.cookies, { role: 'AUDITOR', fullName: 'RBAC Auditor' });
-    const custUser = await createTestUser(baseUrl, admin.cookies, { role: 'CUSTOMER', fullName: 'RBAC Customer' });
+    const empUser = seedLegacyTestUser(store, { role: 'EMPLOYEE', fullName: 'RBAC Employee' });
+    const auditorUser = seedLegacyTestUser(store, { role: 'AUDITOR', fullName: 'RBAC Auditor' });
+    const custUser = seedLegacyTestUser(store, { role: 'CUSTOMER', fullName: 'RBAC Customer' });
 
     const staff = await performFourLayerLogin(baseUrl, store, staffUser.userId, staffUser.password);
     const employee = await performFourLayerLogin(baseUrl, store, empUser.userId, empUser.password);

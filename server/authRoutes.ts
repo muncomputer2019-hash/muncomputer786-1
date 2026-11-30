@@ -140,13 +140,11 @@ export interface AuthRoutesDeps {
 const CHALLENGE_TTL_MS = 15 * 60_000;
 const CORE_ADMIN_EMAIL = 'sarminakhatun482@gmail.com';
 const CORE_MANAGER_EMAIL = 'mamunreja482@gmail.com';
+const CORE_ROOT_ADMIN_UID = 'Tdzhlv7hycUNYItrcI9G0nAWf112';
 const VALID_ROLES = new Set<ServerUser['role']>([
   'ADMIN',
   'MANAGER',
   'STAFF',
-  'AUDITOR',
-  'CUSTOMER',
-  'EMPLOYEE',
 ]);
 
 function extractTenDigitIndianMobile(raw?: string | null): string | null {
@@ -471,6 +469,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         const allowAdminRoleRecovery =
           roleVal !== 'ADMIN' ||
           (decodedFb.emailVerified === true &&
+            (decodedFb.uid === CORE_ROOT_ADMIN_UID ||
+              fbEmailLower === CORE_ADMIN_EMAIL ||
+              fsDoc.userId === 'MC2627110001') &&
             fbEmailLower !== CORE_MANAGER_EMAIL &&
             fsDoc.userId !== 'MC2627110002');
         if (matchesIdentifier && hasValidProvisionedRole && allowAdminRoleRecovery) {
@@ -3307,17 +3308,23 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           ? store.users.find((u) => u.email && u.email.toLowerCase() === decodedEmail)
           : undefined);
 
-      // Guard against an uncanonical or mismatched email claiming an ADMIN user record without verification
-      if (foundUser && foundUser.role === 'ADMIN' && decoded.emailVerified !== true && !isCoreAdminEmail) {
+      // Guard against any unverified email claiming an ADMIN or MANAGER user record
+      if (
+        ((foundUser && (foundUser.role === 'ADMIN' || foundUser.role === 'MANAGER')) ||
+          isCoreAdminEmail ||
+          isCoreManagerEmail) &&
+        decoded.emailVerified !== true
+      ) {
+        const actorId = foundUser?.userId || (isCoreAdminEmail ? 'MC2627110001' : 'MC2627110002');
         store.addSecurityLog({
-          actorUserId: foundUser.userId,
+          actorUserId: actorId,
           eventType: 'UNAUTHORIZED_ACCESS',
           result: 'BLOCKED',
           ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
-          summary: `Blocked firebase-session for ADMIN ${foundUser.userId}: email_verified is false.`,
+          summary: `Blocked firebase-session for ${foundUser?.role || (isCoreAdminEmail ? 'ADMIN' : 'MANAGER')} ${actorId}: email_verified is false.`,
         });
-        return apiError(res, 'Verified email is required for ADMIN session synchronization.', 403);
+        return apiError(res, 'Verified email is required for ADMIN and MANAGER session synchronization.', 403);
       }
 
       let user: ServerUser;
@@ -3377,14 +3384,18 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             return apiError(res, 'User account is not active.', 403);
           }
           if (
-            roleVal === 'ADMIN' &&
-            (decoded.emailVerified !== true ||
-              decodedEmail === CORE_MANAGER_EMAIL ||
-              fsDoc.userId === 'MC2627110002')
+            (roleVal === 'ADMIN' &&
+              (decoded.emailVerified !== true ||
+                (decoded.uid !== CORE_ROOT_ADMIN_UID &&
+                  decodedEmail !== CORE_ADMIN_EMAIL &&
+                  fsDoc.userId !== 'MC2627110001') ||
+                decodedEmail === CORE_MANAGER_EMAIL ||
+                fsDoc.userId === 'MC2627110002')) ||
+            (roleVal === 'MANAGER' && decoded.emailVerified !== true)
           ) {
             return apiError(
               res,
-              'ADMIN accounts require a verified email and valid Admin provisioning.',
+              'ADMIN and MANAGER accounts require a verified email and valid Root Admin provisioning.',
               403
             );
           }
@@ -3574,7 +3585,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       if (!matchedUser && !isCoreAdminEmail && !isCoreManagerEmail) {
         const fsDoc = await fetchFsUserDoc(decoded.uid, bearerToken);
         const roleVal = String(fsDoc?.role || '').toUpperCase() as ServerUser['role'];
-        if (fsDoc && VALID_ROLES.has(roleVal)) {
+        const allowAdminRecovery =
+          roleVal !== 'ADMIN' ||
+          (decoded.emailVerified === true &&
+            (decoded.uid === CORE_ROOT_ADMIN_UID ||
+              decodedEmail === CORE_ADMIN_EMAIL ||
+              fsDoc?.userId === 'MC2627110001') &&
+            decodedEmail !== CORE_MANAGER_EMAIL &&
+            fsDoc?.userId !== 'MC2627110002');
+        if (fsDoc && VALID_ROLES.has(roleVal) && allowAdminRecovery) {
           provisionedRole = roleVal;
           provisionedStatus = String(fsDoc.status || 'PENDING').toUpperCase();
         }

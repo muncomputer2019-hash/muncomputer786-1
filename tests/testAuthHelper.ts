@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import * as OTPAuth from 'otpauth';
 import { SecurityStore } from '../server/securityStore';
-import { decryptTotpSecret, hmacOtp } from '../server/crypto';
+import { decryptTotpSecret, hashPassword, hmacOtp } from '../server/crypto';
+import type { RoleName, ServerUser } from '../server/types';
 
 const secretCache = new WeakMap<SecurityStore, Map<string, string>>();
 const passwordCache = new WeakMap<SecurityStore, Map<string, string>>();
@@ -284,7 +285,7 @@ export async function createTestUser(
   adminCookies: Record<string, string>,
   params: {
     fullName?: string;
-    role: 'STAFF' | 'AUDITOR' | 'CUSTOMER' | 'MANAGER';
+    role: 'STAFF' | 'MANAGER';
     mobile?: string;
     email?: string;
     password?: string;
@@ -322,6 +323,56 @@ export async function createTestUser(
     password: pwd,
     user: res.body.data.user,
   };
+}
+
+export function seedLegacyTestUser(
+  store: SecurityStore,
+  params: {
+    role: RoleName;
+    fullName?: string;
+    mobile?: string;
+    email?: string;
+    password?: string;
+    departmentCode?: string;
+    customPermissions?: Record<string, boolean>;
+  }
+): { userId: string; password: string; user: ServerUser } {
+  const pwd = params.password || 'LegacyStrong@2026!';
+  const randSuffix = Math.floor(1000000 + Math.random() * 8999999);
+  const nextSeq = store.users.reduce((m, u) => Math.max(m, u.id), 0) + 1;
+  const userId = `MCLEG${String(nextSeq).padStart(7, '0')}`;
+  const now = new Date().toISOString();
+  const rec: ServerUser = {
+    id: nextSeq,
+    userId,
+    isMasterAdmin: false,
+    fullName: params.fullName || `Legacy ${params.role} ${randSuffix}`,
+    role: params.role,
+    mobile: params.mobile || `+91986${randSuffix}`,
+    email: params.email || `legacy.${params.role.toLowerCase()}.${randSuffix}@muncomputer.local`,
+    address: 'Domkal Legacy Archive, Murshidabad',
+    designation: `Legacy ${params.role}`,
+    departmentCode: params.departmentCode || 'DEPT-CSC',
+    joiningDate: now.slice(0, 10),
+    passwordHash: hashPassword(pwd),
+    passwordAlgo: 'bcrypt-12',
+    mustChangePassword: false,
+    isFirstLogin: false,
+    passwordChanged: true,
+    branch: 'Main Service Center',
+    status: 'ACTIVE',
+    mobileVerified: true,
+    emailVerified: true,
+    failedLoginAttempts: 0,
+    lockedUntil: null,
+    createdBy: 'LEGACY_SEED',
+    createdAt: now,
+    updatedAt: now,
+    passwordChangedAt: now,
+    customPermissions: params.customPermissions ? { ...params.customPermissions } : {},
+  };
+  store.users.push(rec);
+  return { userId, password: pwd, user: rec };
 }
 
 export async function grantStaffServiceAccess(

@@ -662,14 +662,19 @@ test('Appointments: Complete Section 4 (Edit, Customer REF NO linking, Daily Tok
     const adminSession = await performFourLayerLogin(baseUrl, securityStore, 'MC2627110001', '8101352105');
     const adminCookies = adminSession.cookies;
 
-    const auditorUser = await createTestUser(baseUrl, adminCookies, { role: 'AUDITOR' });
-    const auditorSession = await performFourLayerLogin(
+    const readOnlyStaff = await createTestUser(baseUrl, adminCookies, { role: 'STAFF' });
+    const readOnlyRec = securityStore.findUserByUserId(readOnlyStaff.userId)!;
+    readOnlyRec.customPermissions['appointments.VIEW'] = true;
+    readOnlyRec.customPermissions['appointments.ADD'] = false;
+    readOnlyRec.customPermissions['appointments.EDIT'] = false;
+    readOnlyRec.customPermissions['appointments.EXECUTE'] = false;
+    const readOnlySession = await performFourLayerLogin(
       baseUrl,
       securityStore,
-      auditorUser.userId,
-      auditorUser.password
+      readOnlyStaff.userId,
+      readOnlyStaff.password
     );
-    const auditorCookies = auditorSession.cookies;
+    const auditorCookies = readOnlySession.cookies;
 
     const cfgRes = await apiReq(baseUrl, 'GET', '/api/public/appointments/config');
     const services = cfgRes.body.data.services as Array<{ serviceId: string; serviceCode: string }>;
@@ -811,7 +816,7 @@ test('Appointments: Complete Section 4 (Edit, Customer REF NO linking, Daily Tok
     assert.equal(histByRef.body.data.customer.referenceNo, expectedRefNo);
     assert.equal(histByRef.body.data.appointments.length, 1);
 
-    // 6. RBAC enforcement: AUDITOR can VIEW, but receives 403 on ADD / EDIT / RESCHEDULE / STATUS / ASSIGN
+    // 6. RBAC enforcement: Read-only STAFF can VIEW, but receives 403 on ADD / EDIT / RESCHEDULE / STATUS / ASSIGN
     const audList = await apiReq(baseUrl, 'GET', '/api/appointments', undefined, auditorCookies);
     assert.equal(audList.status, 200);
 

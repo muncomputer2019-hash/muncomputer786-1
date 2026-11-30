@@ -15,7 +15,7 @@ import { ReportStore } from '../server/reports/reportStore';
 import { Phase08Store } from '../server/phase08/phase08Store';
 import { exportRuntimeStoresSnapshot, sanitizeRuntimeStateForBrowser } from '../server/persistence';
 import { decryptTotpSecret } from '../server/crypto';
-import { createTestUser, performFourLayerLogin } from './testAuthHelper';
+import { createTestUser, performFourLayerLogin, seedLegacyTestUser } from './testAuthHelper';
 
 interface HttpResult {
   status: number;
@@ -164,7 +164,7 @@ test('Task 2: Privileged permission mutations enforce Admin-only authorization, 
     const manager = await performFourLayerLogin(baseUrl, h.store, 'MC2627110002', 'Manager@2026!');
     const staff = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
     const staffLogin = await performFourLayerLogin(baseUrl, h.store, staff.userId, staff.password);
-    const customer = await createTestUser(baseUrl, admin.cookies, { role: 'CUSTOMER' });
+    const customer = seedLegacyTestUser(h.store, { role: 'CUSTOMER' });
     const customerLogin = await performFourLayerLogin(baseUrl, h.store, customer.userId, customer.password);
 
     // 1. Client-supplied role/isMasterAdmin cannot escalate Firebase session bridge
@@ -403,12 +403,12 @@ test('Task 4: Notification routes enforce role-based creation, customer ownershi
     const admin = await performFourLayerLogin(baseUrl, h.store, 'MC2627110001', '8101352105');
     const staff = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
     const staffLogin = await performFourLayerLogin(baseUrl, h.store, staff.userId, staff.password);
-    const auditor = await createTestUser(baseUrl, admin.cookies, { role: 'AUDITOR' });
+    const auditor = seedLegacyTestUser(h.store, { role: 'AUDITOR' });
     const auditorLogin = await performFourLayerLogin(baseUrl, h.store, auditor.userId, auditor.password);
 
     const cust1Mobile = '+919831110001';
     const cust2Mobile = '+919831110002';
-    const cust1User = await createTestUser(baseUrl, admin.cookies, {
+    const cust1User = seedLegacyTestUser(h.store, {
       role: 'CUSTOMER',
       mobile: cust1Mobile,
       email: 'cust1.notif@muncomputer.local',

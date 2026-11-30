@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { KeyRound, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
+import { KeyRound, RefreshCw } from 'lucide-react';
 import { OPERATOR_PERMISSION_DEFS } from '../../../shared/cscTypes';
 import { Button } from '../../components/Button';
 import { UserProfile } from '../../modules/types';
@@ -17,10 +17,6 @@ export const OperatorControlPage: React.FC<OperatorControlPageProps> = ({
   const [operators, setOperators] = useState<CscOperatorSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [savingId, setSavingId] = useState<string | null>(null);
-
-  // Quick Customer Portal Account Provisioning
-  const [portalCustomerId, setPortalCustomerId] = useState('');
-  const [portalPassword, setPortalPassword] = useState('');
 
   const isAdmin = currentUser.role === 'ADMIN';
 
@@ -138,54 +134,6 @@ export const OperatorControlPage: React.FC<OperatorControlPageProps> = ({
             </tbody>
           </table>
         </div>
-      </div>
-
-      {/* Provision Customer Portal Login */}
-      <div className="bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-lg p-4 space-y-3 text-xs">
-        <div className="font-semibold flex items-center gap-1.5 text-neutral-950 dark:text-white">
-          <UserPlus className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-          Provision Customer Portal Credentials (Self-Service Tracking)
-        </div>
-        <p className="text-neutral-500">
-          Generate a citizen Customer Portal login (<code className="font-mono">MCYYFFMMSSSS</code>) for any registered CSC customer ID.
-        </p>
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            try {
-              const res = await cscApi.provisionCustomerPortal(portalCustomerId.trim(), portalPassword);
-              onShowToast(
-                'success',
-                'Customer Portal Active',
-                `User ID: ${res.data.userId} (strictly isolated to own records)`
-              );
-              setPortalCustomerId('');
-            } catch (err) {
-              onShowToast('error', 'Provisioning Failed', err instanceof Error ? err.message : undefined);
-            }
-          }}
-          className="flex flex-col sm:flex-row gap-2.5"
-        >
-          <input
-            type="text"
-            required
-            value={portalCustomerId}
-            onChange={(e) => setPortalCustomerId(e.target.value)}
-            placeholder="CSC Customer ID (e.g. CSCC-0001)"
-            className="flex-1 h-9 px-3 font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-          />
-          <input
-            type="text"
-            required
-            value={portalPassword}
-            onChange={(e) => setPortalPassword(e.target.value)}
-            placeholder="Initial Portal Password"
-            className="sm:w-56 h-9 px-3 bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded"
-          />
-          <Button type="submit" variant="primary" size="sm" icon={<ShieldCheck className="h-3.5 w-3.5" />}>
-            Provision Portal Access
-          </Button>
-        </form>
       </div>
     </div>
   );

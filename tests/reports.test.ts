@@ -145,9 +145,18 @@ test('Phase 07 Reporting, Financial Accuracy, Custom Builder, PDF/Excel/CSV Expo
   const adminCookies = await loginAs(ctx.baseUrl, ctx.securityStore, 'MC2627110001', '8101352105');
   const managerCookies = await loginAs(ctx.baseUrl, ctx.securityStore, 'MC2627110002', 'Manager@2026!');
   const createdStaff = await createTestUser(ctx.baseUrl, adminCookies, { role: 'STAFF' });
-  const createdAuditor = await createTestUser(ctx.baseUrl, adminCookies, { role: 'AUDITOR' });
+  const createdReadOnlyReviewer = await createTestUser(ctx.baseUrl, adminCookies, { role: 'STAFF' });
+  const reviewerRec = ctx.securityStore.findUserByUserId(createdReadOnlyReviewer.userId)!;
+  reviewerRec.customPermissions['report.view'] = true;
+  reviewerRec.customPermissions['report.export.pdf'] = true;
+  reviewerRec.customPermissions['report.print'] = true;
   const staffCookies = await loginAs(ctx.baseUrl, ctx.securityStore, createdStaff.userId, createdStaff.password);
-  const auditorCookies = await loginAs(ctx.baseUrl, ctx.securityStore, createdAuditor.userId, createdAuditor.password);
+  const readOnlyStaffCookies = await loginAs(
+    ctx.baseUrl,
+    ctx.securityStore,
+    createdReadOnlyReviewer.userId,
+    createdReadOnlyReviewer.password
+  );
 
   // --------------------------------------------------------------------------
   // 1. RBAC Enforcement: STAFF blocked by default + Audit log records UNAUTHORIZED_ACCESS
@@ -538,24 +547,40 @@ test('Phase 07 Reporting, Financial Accuracy, Custom Builder, PDF/Excel/CSV Expo
   assert.equal(retryRes.json.data.attemptNo, 2);
 
   // --------------------------------------------------------------------------
-  // 10. Role Checks: AUDITOR Read-Only & ADMIN Granting STAFF Partial Access
+  // 10. Role Checks: MANAGER Financial Export, Read-Only STAFF & Partial Access
   // --------------------------------------------------------------------------
-  const auditorPdf = await reqApi(
+  const managerFinPdf = await reqApi(
     ctx.baseUrl,
     'POST',
     '/api/v1/reports/export/pdf',
     { reportKey: 'FIN_CLOSING_BALANCE' },
-    auditorCookies
+    managerCookies
   );
-  assert.equal(auditorPdf.status, 200);
-  const auditorCreateTplBlocked = await reqApi(
+  assert.equal(managerFinPdf.status, 200);
+  const staffReadOnlyPdf = await reqApi(
+    ctx.baseUrl,
+    'POST',
+    '/api/v1/reports/export/pdf',
+    { reportKey: 'CUST_COMPLETE_LIST' },
+    readOnlyStaffCookies
+  );
+  assert.equal(staffReadOnlyPdf.status, 200);
+  const staffFinBlocked = await reqApi(
+    ctx.baseUrl,
+    'POST',
+    '/api/v1/reports/export/pdf',
+    { reportKey: 'FIN_CLOSING_BALANCE' },
+    readOnlyStaffCookies
+  );
+  assert.equal(staffFinBlocked.status, 403);
+  const readOnlyCreateTplBlocked = await reqApi(
     ctx.baseUrl,
     'POST',
     '/api/v1/reports/templates',
     { name: 'Aud', dataSource: 'CUSTOMERS', selectedFields: ['customerId'] },
-    auditorCookies
+    readOnlyStaffCookies
   );
-  assert.equal(auditorCreateTplBlocked.status, 403);
+  assert.equal(readOnlyCreateTplBlocked.status, 403);
 
   // Admin grants report.view + report.print to STAFF, STAFF still blocked from Financial reports & Analytics
   const grantStaff = await reqApi(

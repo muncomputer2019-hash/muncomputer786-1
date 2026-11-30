@@ -16,7 +16,7 @@ import { QaStore } from '../server/phase09/qaStore.js';
 import { ReportStore } from '../server/reports/reportStore.js';
 import { SecurityStore } from '../server/securityStore.js';
 import { resolveFirestoreListenerScope } from '../frontend/services/firestoreAccess.js';
-import { createTestUser, performFourLayerLogin } from './testAuthHelper.js';
+import { createTestUser, performFourLayerLogin, seedLegacyTestUser } from './testAuthHelper.js';
 
 async function apiJson(
   baseUrl: string,
@@ -116,7 +116,7 @@ test('Module 9 Annapurna Yojana: full workflow, RBAC self-approval block, duplic
       'StaffAnnapurna#2026'
     );
 
-    const custAcc = await createTestUser(baseUrl, admin.cookies, {
+    const custAcc = seedLegacyTestUser(env.securityStore, {
       role: 'CUSTOMER',
       fullName: 'Portal Citizen Only',
       password: 'CustomerPortal#2026',
@@ -384,7 +384,7 @@ test('Module 10 Notifications & Module 16 Disabled Storage: send/list/mark-read 
       staffAcc.userId,
       'StaffNotif#2026'
     );
-    const custAcc = await createTestUser(baseUrl, admin.cookies, {
+    const custAcc = seedLegacyTestUser(env.securityStore, {
       role: 'CUSTOMER',
       fullName: 'Notif Customer',
       password: 'CustNotif#2026',

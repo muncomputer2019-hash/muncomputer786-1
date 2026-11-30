@@ -589,8 +589,7 @@ test('CSC Parts 7, 13, 14, 15: Operator RBAC, Customer Portal isolation, 24 KPIs
       { password: portalPwd },
       adminCookies
     );
-    assert.equal(portalAcc.status, 201);
-    const customerCookies = await loginAs(baseUrl, securityStore, portalAcc.body.data.userId, portalPwd);
+    assert.equal(portalAcc.status, 403, 'Customer portal login provisioning must be disabled under 3-role architecture');
 
     const svcs = (await requestApi(baseUrl, 'GET', '/api/csc/services', undefined, adminCookies)).body.data;
     const svcId = svcs[0].id;
@@ -652,27 +651,31 @@ test('CSC Parts 7, 13, 14, 15: Operator RBAC, Customer Portal isolation, 24 KPIs
     );
     assert.equal(otherOrder.status, 201);
 
-    // Customer Portal: sees ONLY own orders; CANNOT view admin KPIs, operators, reports, or other citizen receipts
-    const portalRes = await requestApi(baseUrl, 'GET', '/api/csc/portal/me', undefined, customerCookies);
-    assert.equal(portalRes.status, 200);
-    assert.equal(portalRes.body.data.orders.length, 1);
-    assert.equal(portalRes.body.data.orders[0].customerId, testCustomerId);
+    // Restricted STAFF (without dashboard/reports/reprint permissions) cannot view admin KPIs, reports, or reprint receipts
+    const staffKpiDenied = await requestApi(baseUrl, 'GET', '/api/csc/dashboard-kpis', undefined, staffCookies);
+    assert.equal(staffKpiDenied.status, 403);
 
-    const custKpiDenied = await requestApi(baseUrl, 'GET', '/api/csc/dashboard-kpis', undefined, customerCookies);
-    assert.equal(custKpiDenied.status, 403);
+    const staffRptDenied = await requestApi(baseUrl, 'GET', '/api/csc/reports/catalog', undefined, staffCookies);
+    assert.equal(staffRptDenied.status, 403);
 
-    const custRptDenied = await requestApi(baseUrl, 'GET', '/api/csc/reports/catalog', undefined, customerCookies);
-    assert.equal(custRptDenied.status, 403);
+    const revokePrintRes = await requestApi(
+      baseUrl,
+      'PUT',
+      `/api/users/${staffUser.userId}/permissions`,
+      { permissions: { 'csc.receiptPrint': false } },
+      adminCookies
+    );
+    assert.equal(revokePrintRes.status, 200);
 
     const otherReceipt = otherOrder.body.data.payments[0].receiptNumber;
-    const custReprintDenied = await requestApi(
+    const staffReprintDenied = await requestApi(
       baseUrl,
       'POST',
       `/api/csc/receipts/${otherReceipt}/reprint`,
       {},
-      customerCookies
+      staffCookies
     );
-    assert.equal(custReprintDenied.status, 403);
+    assert.equal(staffReprintDenied.status, 403);
 
     // Admin 24-KPI Dashboard & 25 CSC Reports
     const kpiRes = await requestApi(baseUrl, 'GET', '/api/csc/dashboard-kpis', undefined, adminCookies);

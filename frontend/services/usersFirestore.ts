@@ -246,7 +246,7 @@ export function subscribeCurrentUserFromFirestore(
 
 export interface CreateUserFirestoreInput {
   fullName: string;
-  role: 'MANAGER' | 'STAFF' | 'AUDITOR';
+  role: 'MANAGER' | 'STAFF';
   mobile: string;
   email?: string;
   address: string;

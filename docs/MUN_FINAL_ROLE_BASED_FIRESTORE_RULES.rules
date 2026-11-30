@@ -1,26 +1,56 @@
 // ============================================================================
-// MUN COMPUTER ERP — FINAL THREE-ROLE STRICT FIRESTORE SECURITY RULES (PROPOSAL)
-// Project ID: appmuncomputerorg | Database: (default)
+// MUN COMPUTER ERP — HARDENED THREE-ROLE FIRESTORE SECURITY RULES
+// Project ID: appmuncomputerorg | Database: (default) | Region: asia-south1
 // Roles: ADMIN (Single Root UID), MANAGER, STAFF (Strict Non-Inheritance)
+// NOTE: Audit/review ruleset. Do NOT deploy without explicit owner sign-off.
 // ============================================================================
 
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Default deny-all
+    // ------------------------------------------------------------------------
+    // GLOBAL DEFAULT DENY
+    // ------------------------------------------------------------------------
     match /{document=**} {
       allow read, write: if false;
     }
 
     // ------------------------------------------------------------------------
-    // AUTHENTICATION & ROLE HELPER FUNCTIONS (STRICT NON-INHERITANCE)
+    // COMMON VALIDATION & AUTHENTICATION HELPERS
     // ------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[A-Za-z0-9_.:-]+$');
+    }
+
+    function isNonEmptyString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidTimestampOrIso(val) {
+      return val is timestamp || (val is string && val.size() >= 10 && val.size() <= 64);
+    }
+
     function isSignedIn() {
       return request.auth != null &&
+        request.auth.uid is string &&
+        request.auth.uid.size() >= 1 &&
         (!('firebase' in request.auth.token) ||
          !('sign_in_provider' in request.auth.token.firebase) ||
          request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function hasVerifiedEmail() {
+      return request.auth != null &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
     }
 
     function hasUserDoc(uid) {
@@ -35,406 +65,885 @@ service cloud.firestore {
       return getUserData(request.auth.uid);
     }
 
-    function isActiveUser() {
-      return isSignedIn() && hasUserDoc(request.auth.uid) && myUserData().status == 'ACTIVE';
+    function isRootAdminIdentity() {
+      return request.auth.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'sarminakhatun482@gmail.com';
     }
 
-    // Exactly one ADMIN: Only UID Tdzhlv7hycUNYItrcI9G0nAWf112 can have ADMIN privileges.
-    // Must have ACTIVE status and role == 'ADMIN'.
+    function isNotRootAdminIdentity() {
+      return request.auth.uid != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        (!('email' in request.auth.token) ||
+         !(request.auth.token.email is string) ||
+         request.auth.token.email.lower() != 'sarminakhatun482@gmail.com');
+    }
+
+    // Strict 3-Role Helpers (No Inheritance; Email Verification Required; ACTIVE Only)
     function isAdmin() {
       return isSignedIn() &&
-        request.auth.uid == 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        hasVerifiedEmail() &&
+        isRootAdminIdentity() &&
         hasUserDoc(request.auth.uid) &&
         myUserData().status == 'ACTIVE' &&
         myUserData().role == 'ADMIN';
     }
 
-    // Manager check: Requires ACTIVE status and role == 'MANAGER' (excluding root admin UID).
     function isManager() {
       return isSignedIn() &&
-        request.auth.uid != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        hasVerifiedEmail() &&
+        isNotRootAdminIdentity() &&
         hasUserDoc(request.auth.uid) &&
         myUserData().status == 'ACTIVE' &&
         myUserData().role == 'MANAGER';
     }
 
-    // Staff check: Strict non-inheritance (STAFF only)
     function isStaff() {
       return isSignedIn() &&
-        request.auth.uid != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        hasVerifiedEmail() &&
+        isNotRootAdminIdentity() &&
         hasUserDoc(request.auth.uid) &&
         myUserData().status == 'ACTIVE' &&
         myUserData().role == 'STAFF';
     }
 
-    // ------------------------------------------------------------------------
-    // CONNECTION TEST
-    // ------------------------------------------------------------------------
-    match /test/connection {
-      allow get: if isSignedIn();
+    function isAnyErpRole() {
+      return isSignedIn() &&
+        hasVerifiedEmail() &&
+        hasUserDoc(request.auth.uid) &&
+        myUserData().status == 'ACTIVE' && (
+          (isRootAdminIdentity() && myUserData().role == 'ADMIN') ||
+          (isNotRootAdminIdentity() && myUserData().role in ['MANAGER', 'STAFF'])
+        );
     }
 
     // ------------------------------------------------------------------------
-    // 1. USERS COLLECTION (ROOT ADMIN PROTECTION, MANAGER SCOPE, AFFECTED KEYS)
+    // USER DOCUMENT VALIDATION HELPERS
+    // ------------------------------------------------------------------------
+    function hasNoForbiddenUserSecretFields(data) {
+      return !data.keys().hasAny([
+        'password',
+        'passwordHash',
+        'passwordAlgo',
+        'currentPassword',
+        'newPassword',
+        'confirmPassword',
+        'cachedPassword',
+        'plaintextPassword',
+        'totpSecret',
+        'pendingTotpSecret',
+        'recoveryCodeHashes',
+        'lastTotpStepUsed',
+        'aadhaarEncrypted',
+        'sessionToken',
+        'tokenHash',
+        'salt',
+        'otpHash',
+        'customPermissions',
+        'permissions',
+        'customRoleCode'
+      ]);
+    }
+
+    function hasOnlyAllowedUserFields(data) {
+      return data.keys().hasOnly([
+        'uid',
+        'userId',
+        'fullName',
+        'role',
+        'status',
+        'email',
+        'mobile',
+        'address',
+        'branch',
+        'designation',
+        'departmentCode',
+        'joiningDate',
+        'emergencyContact',
+        'profilePhotoUrl',
+        'avatarInitials',
+        'isMasterAdmin',
+        'mobileVerified',
+        'emailVerified',
+        'isFirstLogin',
+        'passwordChanged',
+        'mustChangePassword',
+        'totpEnabled',
+        'createdByUid',
+        'createdAt',
+        'updatedAt'
+      ]);
+    }
+
+    function isValidUserCreatePayload(data, userId) {
+      return hasOnlyAllowedUserFields(data) &&
+        hasNoForbiddenUserSecretFields(data) &&
+        data.uid == userId &&
+        isNonEmptyString(data.userId, 2, 64) &&
+        isNonEmptyString(data.fullName, 2, 120) &&
+        data.role in ['MANAGER', 'STAFF'] &&
+        data.status in ['PENDING', 'ACTIVE'] &&
+        (!('isMasterAdmin' in data) || data.isMasterAdmin == false) &&
+        isOptionalString(data, 'email', 160) &&
+        isOptionalString(data, 'mobile', 32) &&
+        isOptionalString(data, 'address', 300) &&
+        isOptionalString(data, 'branch', 100) &&
+        isOptionalString(data, 'designation', 100) &&
+        isOptionalString(data, 'departmentCode', 64) &&
+        isOptionalString(data, 'joiningDate', 32) &&
+        isOptionalString(data, 'emergencyContact', 64) &&
+        isOptionalString(data, 'profilePhotoUrl', 512) &&
+        isOptionalString(data, 'avatarInitials', 8) &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidUserUpdateFields(data, prev) {
+      return hasOnlyAllowedUserFields(data) &&
+        hasNoForbiddenUserSecretFields(data) &&
+        data.uid == prev.uid &&
+        data.userId == prev.userId &&
+        data.createdAt == prev.createdAt &&
+        isNonEmptyString(data.fullName, 2, 120) &&
+        data.updatedAt == request.time;
+    }
+
+    // ------------------------------------------------------------------------
+    // CONNECTION PROBE
+    // ------------------------------------------------------------------------
+    match /test/connection {
+      allow get: if isSignedIn() && hasVerifiedEmail() && isAnyErpRole();
+      allow list, write: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. USERS COLLECTION & LOCKED AUTH SUBCOLLECTIONS
     // ------------------------------------------------------------------------
     match /users/{userId} {
-      allow get, list: if isSignedIn() && (
-        request.auth.uid == userId ||
+      // No get()/exists() inside allow list (only ADMIN can list users)
+      allow get: if isValidId(userId) && isSignedIn() && hasVerifiedEmail() && (
         isAdmin() ||
-        (isManager() && exists(/databases/$(database)/documents/users/$(userId)) && get(/databases/$(database)/documents/users/$(userId)).data.role == 'STAFF')
+        (request.auth.uid == userId &&
+          hasUserDoc(request.auth.uid) &&
+          myUserData().status == 'ACTIVE' &&
+          myUserData().role in ['MANAGER', 'STAFF']) ||
+        (isManager() &&
+          userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+          resource.data.role == 'STAFF')
       );
+      allow list: if isAdmin();
 
-      // User creation:
-      // - Root Admin document (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112') cannot be created via client-side bootstrap (must be provisioned via Admin SDK / console).
-      // - ADMIN can create MANAGER and STAFF only.
-      // - MANAGER can create STAFF only (cannot create ADMIN or MANAGER, cannot modify staff permissions/roles).
-      allow create: if isSignedIn() && (
-        (isAdmin() && request.resource.data.role in ['MANAGER', 'STAFF'] && request.auth.uid != userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112') ||
-        (isManager() && request.resource.data.role == 'STAFF' && request.auth.uid != userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' && request.resource.data.customPermissions == null)
-      );
+      // Root Admin doc cannot be created via client. ADMIN -> MANAGER/STAFF. MANAGER -> STAFF only.
+      allow create: if isValidId(userId) &&
+        userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+        request.auth != null &&
+        request.auth.uid != userId &&
+        isValidUserCreatePayload(request.resource.data, userId) && (
+          (isAdmin() && request.resource.data.role in ['MANAGER', 'STAFF']) ||
+          (isManager() && request.resource.data.role == 'STAFF')
+        );
 
-      // User updates:
-      // - Root Admin document cannot be modified to change role/status/permissions by anyone.
-      // - Admin updating other user profiles (MANAGER or STAFF): can manage status, role (except ADMIN), and profile fields.
-      // - Manager updating STAFF profiles: profile fields only (cannot change role, status, customPermissions).
-      // - User updating own profile: profile fields only.
-      allow update: if isSignedIn() && (
-        // Protect Root Admin document from any role/status tampering
-        (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112' && isAdmin() &&
-         request.resource.data.role == 'ADMIN' &&
-         request.resource.data.status == 'ACTIVE' &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'address', 'branch', 'emergencyContact', 'mobile', 'profilePhotoUrl', 'updatedAt'])) ||
-        // Admin updating other user profiles (MANAGER or STAFF)
-        (isAdmin() && request.auth.uid != userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
-         request.resource.data.role != 'ADMIN' &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'address', 'branch', 'emergencyContact', 'mobile', 'profilePhotoUrl', 'status', 'role', 'customPermissions', 'designation', 'departmentCode', 'updatedAt'])) ||
-        // Manager updating STAFF profiles only (cannot change role, status, customPermissions)
-        (isManager() && resource.data.role == 'STAFF' && request.resource.data.role == 'STAFF' &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'address', 'branch', 'emergencyContact', 'mobile', 'profilePhotoUrl', 'updatedAt']) &&
-         request.resource.data.status == resource.data.status &&
-         request.resource.data.customPermissions == resource.data.customPermissions) ||
-        // User updating own profile (separate profile editing from role/status/customPermissions)
-        (request.auth.uid == userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fullName', 'address', 'branch', 'emergencyContact', 'mobile', 'profilePhotoUrl', 'updatedAt']) &&
-         request.resource.data.role == resource.data.role &&
-         request.resource.data.status == resource.data.status &&
-         request.resource.data.customPermissions == resource.data.customPermissions)
-      );
+      allow update: if isValidId(userId) &&
+        isSignedIn() &&
+        hasVerifiedEmail() &&
+        hasUserDoc(request.auth.uid) &&
+        myUserData().status == 'ACTIVE' &&
+        isValidUserUpdateFields(request.resource.data, resource.data) && (
+          // Root ADMIN: self non-privileged profile fields only (role/status/isMasterAdmin immutable)
+          (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+            isRootAdminIdentity() &&
+            myUserData().role == 'ADMIN' &&
+            request.resource.data.role == 'ADMIN' &&
+            request.resource.data.status == 'ACTIVE' &&
+            (!('isMasterAdmin' in resource.data) || request.resource.data.isMasterAdmin == resource.data.isMasterAdmin) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'fullName', 'mobile', 'address', 'branch', 'designation',
+              'departmentCode', 'joiningDate', 'emergencyContact',
+              'profilePhotoUrl', 'avatarInitials', 'updatedAt'
+            ])) ||
+          // Root ADMIN updating non-root MANAGER/STAFF (cannot promote to ADMIN or grant isMasterAdmin)
+          (userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+            request.auth.uid != userId &&
+            isRootAdminIdentity() &&
+            myUserData().role == 'ADMIN' &&
+            resource.data.role in ['MANAGER', 'STAFF'] &&
+            request.resource.data.role in ['MANAGER', 'STAFF'] &&
+            request.resource.data.status in ['PENDING', 'ACTIVE', 'SUSPENDED', 'DEACTIVATED', 'REJECTED'] &&
+            (!('isMasterAdmin' in request.resource.data) || request.resource.data.isMasterAdmin == false) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'fullName', 'mobile', 'address', 'branch', 'designation',
+              'departmentCode', 'joiningDate', 'emergencyContact',
+              'profilePhotoUrl', 'avatarInitials', 'status', 'role', 'updatedAt'
+            ])) ||
+          // MANAGER updating STAFF profile fields only (role/status immutable)
+          (userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+            isNotRootAdminIdentity() &&
+            myUserData().role == 'MANAGER' &&
+            resource.data.role == 'STAFF' &&
+            request.resource.data.role == 'STAFF' &&
+            request.resource.data.status == resource.data.status &&
+            (!('isMasterAdmin' in request.resource.data) || request.resource.data.isMasterAdmin == false) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'fullName', 'mobile', 'address', 'branch', 'designation',
+              'departmentCode', 'emergencyContact', 'profilePhotoUrl', 'avatarInitials', 'updatedAt'
+            ])) ||
+          // Active MANAGER or STAFF updating own profile fields only (role/status immutable)
+          (request.auth.uid == userId &&
+            userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112' &&
+            isNotRootAdminIdentity() &&
+            myUserData().role in ['MANAGER', 'STAFF'] &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.status == resource.data.status &&
+            (!('isMasterAdmin' in request.resource.data) || request.resource.data.isMasterAdmin == resource.data.isMasterAdmin) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'fullName', 'mobile', 'address', 'emergencyContact', 'profilePhotoUrl', 'avatarInitials', 'updatedAt'
+            ]))
+        );
 
-      allow delete: if isAdmin() && request.auth.uid != userId && userId != 'Tdzhlv7hycUNYItrcI9G0nAWf112';
+      // Firestore deletion does not delete Firebase Auth accounts; deactivation uses Admin SDK / status updates
+      allow delete: if false;
 
+      // Secrets, TOTP seeds, recovery hashes, and OTP challenges must NEVER be exposed to clients
       match /private/{docId} {
-        allow read, write: if isSignedIn() && request.auth.uid == userId;
+        allow read, write: if false;
       }
       match /otpChallenges/{challengeId} {
-        // Blocker Fix: Deny direct client read/write access to OTP secrets and challenges (backend-only via Admin SDK).
         allow read, write: if false;
       }
     }
 
     match /admins/{userId} {
-      allow read: if isSignedIn() && (isAdmin() || (isManager() && request.auth.uid == userId));
+      allow get: if isAdmin() && userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112';
+      allow list, write: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. AUTH, OTP & SESSION LOCKDOWN (BACKEND ADMIN SDK ONLY FOR MUTATIONS)
+    // ------------------------------------------------------------------------
+    match /otpChallenges/{docId} { allow read, write: if false; }
+    match /otp_challenges/{docId} { allow read, write: if false; }
+    match /auth_challenges/{docId} { allow read, write: if false; }
+    match /auth_users/{docId} { allow read, write: if false; }
+    match /auth_sessions/{docId} { allow read, write: if false; }
+
+    match /sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (
+        isAdmin() ||
+        (isAnyErpRole() && resource.data.userId == request.auth.uid)
+      );
+      allow list: if isAdmin() ||
+        (isAnyErpRole() && resource.data.userId == request.auth.uid);
+      // Session lifecycle (create/status/expiry/revocation/delete) is strictly backend-only
+      allow create, update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. NOTIFICATIONS (BACKEND DISPATCH; RECIPIENT MARK-READ ONLY)
+    // ------------------------------------------------------------------------
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (
+        isAdmin() ||
+        (isAnyErpRole() && resource.data.recipientUid == request.auth.uid)
+      );
+      allow list: if isAdmin() ||
+        (isAnyErpRole() && resource.data.recipientUid == request.auth.uid);
+      allow create, delete: if false;
+      allow update: if isValidId(notificationId) &&
+        isAnyErpRole() &&
+        resource.data.recipientUid == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt', 'updatedAt']) &&
+        request.resource.data.recipientUid == resource.data.recipientUid &&
+        request.resource.data.isRead == true &&
+        isOptionalString(request.resource.data, 'readAt', 64) &&
+        request.resource.data.updatedAt == request.time;
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. AUDIT, SECURITY, BACKUP & RATE-HISTORY LOGS (CLIENT WRITE DENIED)
+    // ------------------------------------------------------------------------
+    match /audit_logs/{logId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update, delete: if false;
+    }
+    match /auditLogs/{logId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update, delete: if false;
+    }
+    match /serviceApprovalLogs/{logId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update, delete: if false;
+    }
+    match /rewardAuditLogs/{auditId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update, delete: if false;
+    }
+    match /cscRateHistory/{entryId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update, delete: if false;
+    }
+    match /pvcRateHistory/{entryId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update, delete: if false;
+    }
+
+    // High-sensitivity security & backup logs: Root ADMIN read-only, never client-writable
+    match /security_logs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /securityLogs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /auth_audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /reportAuditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /system_backup_audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. CORE ERP CUSTOMERS, APPLICATIONS & SUBCOLLECTIONS (VALIDATED RBAC)
+    // ------------------------------------------------------------------------
+    function isValidCustomerPayload(data, docId) {
+      return data.keys().hasAll(['customerId', 'fullName', 'mobile', 'status', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.customerId == docId &&
+        isNonEmptyString(data.fullName, 2, 120) &&
+        isNonEmptyString(data.mobile, 8, 20) &&
+        data.status in ['Active', 'Inactive', 'Blocked'] &&
+        data.createdByUid is string &&
+        isValidTimestampOrIso(data.createdAt) &&
+        isValidTimestampOrIso(data.updatedAt) &&
+        !data.keys().hasAny(['aadhaarEncrypted', 'aadhaarFull', 'passwordHash']);
+    }
+
+    match /customers/{customerId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(customerId) &&
+        isAnyErpRole() &&
+        isValidCustomerPayload(request.resource.data, customerId) &&
+        request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(customerId) &&
+        (isAdmin() || isManager()) &&
+        isValidCustomerPayload(request.resource.data, customerId) &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isAdmin();
+    }
+
+    match /erp_customers/{customerId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(customerId) &&
+        isAnyErpRole() &&
+        isValidCustomerPayload(request.resource.data, customerId) &&
+        request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(customerId) &&
+        (isAdmin() || isManager()) &&
+        isValidCustomerPayload(request.resource.data, customerId) &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isAdmin();
+    }
+
+    match /erp_customer_tombstones/{customerId} {
+      allow read: if isAdmin() || isManager();
+      allow write: if false;
+    }
+
+    function isValidApplicationPayload(data, docId) {
+      return data.keys().hasAll(['applicationNo', 'customerId', 'serviceId', 'status', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        data.applicationNo == docId &&
+        isNonEmptyString(data.customerId, 2, 64) &&
+        isNonEmptyString(data.serviceId, 2, 64) &&
+        data.status in ['Draft', 'Submitted', 'Under Review', 'Pending Customer', 'Pending Office', 'On Hold', 'Completed', 'Rejected', 'Cancelled'] &&
+        data.createdByUid is string &&
+        isValidTimestampOrIso(data.createdAt) &&
+        isValidTimestampOrIso(data.updatedAt);
+    }
+
+    match /applications/{applicationNo} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(applicationNo) &&
+        isAnyErpRole() &&
+        isValidApplicationPayload(request.resource.data, applicationNo) &&
+        request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(applicationNo) &&
+        isValidApplicationPayload(request.resource.data, applicationNo) &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        request.resource.data.createdAt == resource.data.createdAt && (
+          isAdmin() ||
+          isManager() ||
+          (isStaff() && (
+            resource.data.createdByUid == request.auth.uid ||
+            ('assignedStaffUid' in resource.data && resource.data.assignedStaffUid == request.auth.uid)
+          ))
+        );
+      allow delete: if false;
+
+      match /documents/{docId} {
+        allow read: if isAnyErpRole();
+        allow create: if isValidId(docId) &&
+          isAnyErpRole() &&
+          request.resource.data.createdByUid == request.auth.uid &&
+          isNonEmptyString(request.resource.data.originalName, 1, 200);
+        allow update: if isValidId(docId) &&
+          (isAdmin() || isManager()) &&
+          request.resource.data.createdByUid == resource.data.createdByUid;
+        allow delete: if isAdmin();
+      }
+
+      match /follow_ups/{followUpId} {
+        allow read: if isAnyErpRole();
+        allow create: if isValidId(followUpId) &&
+          isAnyErpRole() &&
+          request.resource.data.createdByUid == request.auth.uid &&
+          isNonEmptyString(request.resource.data.status, 2, 40);
+        allow update: if isValidId(followUpId) &&
+          request.resource.data.createdByUid == resource.data.createdByUid && (
+            isAdmin() ||
+            isManager() ||
+            (isStaff() && resource.data.createdByUid == request.auth.uid)
+          );
+        allow delete: if isAdmin();
+      }
+
+      match /notes/{noteId} {
+        allow read: if isAnyErpRole();
+        allow create: if isValidId(noteId) &&
+          isAnyErpRole() &&
+          request.resource.data.createdByUid == request.auth.uid &&
+          isNonEmptyString(request.resource.data.content, 1, 2000);
+        allow update: if isValidId(noteId) &&
+          request.resource.data.createdByUid == resource.data.createdByUid &&
+          (isAdmin() || (resource.data.createdByUid == request.auth.uid && isAnyErpRole()));
+        allow delete: if isAdmin();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. SERVICES, CATALOG, INVENTORY, CSC/PVC, APPOINTMENTS, DELIVERY
+    // ------------------------------------------------------------------------
+    match /serviceCategories/{categoryId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(categoryId) && isAdmin() && isNonEmptyString(request.resource.data.name, 2, 120);
+      allow delete: if isAdmin();
+    }
+
+    match /serviceSubcategories/{subId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(subId) && isAdmin() && isNonEmptyString(request.resource.data.name, 2, 120);
+      allow delete: if isAdmin();
+    }
+
+    match /services/{serviceId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(serviceId) && isAdmin() && isNonEmptyString(request.resource.data.name, 2, 160);
+      allow delete: if false;
+    }
+
+    match /deleted_services/{docId} {
+      allow read: if isAdmin() || isManager();
+      allow write: if false;
+    }
+
+    match /serviceRates/{rateId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(rateId) &&
+        isAdmin() &&
+        request.resource.data.customerCharge is number &&
+        request.resource.data.customerCharge >= 0 &&
+        request.resource.data.serviceCost is number &&
+        request.resource.data.serviceCost >= 0;
+      allow delete: if false;
+    }
+
+    match /products/{productId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(productId) &&
+        (isAdmin() || isManager()) &&
+        isNonEmptyString(request.resource.data.name, 2, 160);
+      allow delete: if isAdmin();
+    }
+
+    match /appointments/{appointmentId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(appointmentId) &&
+        isAnyErpRole() &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        isNonEmptyString(request.resource.data.customerName, 2, 120);
+      allow update: if isValidId(appointmentId) &&
+        isAnyErpRole() &&
+        request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if isAdmin();
+    }
+
+    match /uploadedDocuments/{docId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(docId) && isAnyErpRole() && request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(docId) && (isAdmin() || isManager());
+      allow delete: if isAdmin();
+    }
+
+    match /deliveryRecords/{deliveryId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(deliveryId) && isAnyErpRole() && request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(deliveryId) && (isAdmin() || isManager());
+      allow delete: if false;
+    }
+
+    match /deliveries/{deliveryId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(deliveryId) && isAnyErpRole() && request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(deliveryId) && (isAdmin() || isManager());
+      allow delete: if false;
+    }
+
+    match /feedbacks/{feedbackId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(feedbackId) && isAnyErpRole();
+      allow update: if isValidId(feedbackId) && (isAdmin() || isManager());
+      allow delete: if isAdmin();
+    }
+
+    match /cscCustomCategories/{catId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(catId) && (isAdmin() || isManager());
+      allow delete: if isAdmin();
+    }
+    match /cscServiceOverrides/{serviceId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(serviceId) && isAdmin();
+      allow delete: if false;
+    }
+    match /pvcSlabs/{slabId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(slabId) && isAdmin();
+      allow delete: if isAdmin();
+    }
+    match /wholesaleShops/{shopId} {
+      allow read: if isAnyErpRole();
+      allow create, update: if isValidId(shopId) && (isAdmin() || isManager());
+      allow delete: if isAdmin();
+    }
+    match /cscOrders/{orderId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(orderId) &&
+        isAnyErpRole() &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.totalAmount is number &&
+        request.resource.data.totalAmount >= 0;
+      allow update: if isValidId(orderId) &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        (isAdmin() || isManager() || (isStaff() && resource.data.createdByUid == request.auth.uid));
+      allow delete: if false;
+    }
+    match /pvcOrders/{orderId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(orderId) &&
+        isAnyErpRole() &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.totalAmount is number &&
+        request.resource.data.totalAmount >= 0;
+      allow update: if isValidId(orderId) &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        (isAdmin() || isManager() || (isStaff() && resource.data.createdByUid == request.auth.uid));
+      allow delete: if false;
+    }
+    match /cscGrievances/{trackingId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(trackingId) && isAnyErpRole();
+      allow update: if isValidId(trackingId) && (isAdmin() || isManager());
+      allow delete: if false;
+    }
+    match /cscDocuments/{docId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(docId) && isAnyErpRole();
+      allow update: if isValidId(docId) && (isAdmin() || isManager());
+      allow delete: if isAdmin();
+    }
+    match /annapurnaCases/{caseId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(caseId) && isAnyErpRole() && request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(caseId) &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        (isAdmin() || isManager() || (isStaff() && resource.data.createdByUid == request.auth.uid));
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. FINANCIAL, ACCOUNTING, CASH, PAYROLL & REWARDS (STAFF RESTRICTED)
+    // ------------------------------------------------------------------------
+    match /payments/{transactionId} {
+      allow read: if isAdmin() || isManager();
+      allow create: if isValidId(transactionId) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount > 0;
+      allow update: if isValidId(transactionId) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if false;
+    }
+
+    match /receipts/{receiptNo} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(receiptNo) &&
+        isAnyErpRole() &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount >= 0;
+      allow update: if isValidId(receiptNo) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if false;
+    }
+
+    match /invoices/{invoiceNo} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(invoiceNo) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(invoiceNo) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if false;
+    }
+
+    match /expenses/{voucherNo} {
+      allow read: if isAdmin() || isManager();
+      allow create: if isValidId(voucherNo) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount > 0;
+      allow update: if isValidId(voucherNo) &&
+        isAdmin() &&
+        request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if false;
+    }
+
+    match /refunds/{refundId} {
+      allow read: if isAdmin() || isManager();
+      allow create: if isValidId(refundId) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.amount is number &&
+        request.resource.data.amount > 0;
+      allow update: if isValidId(refundId) &&
+        isAdmin() &&
+        request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if false;
+    }
+
+    match /income/{incomeNo} {
+      allow read: if isAdmin() || isManager();
+      allow create: if isValidId(incomeNo) && (isAdmin() || isManager()) && request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(incomeNo) && isAdmin() && request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if false;
+    }
+    match /incomeVouchers/{incomeNo} {
+      allow read: if isAdmin() || isManager();
+      allow create: if isValidId(incomeNo) && (isAdmin() || isManager()) && request.resource.data.createdByUid == request.auth.uid;
+      allow update: if isValidId(incomeNo) && isAdmin() && request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if false;
+    }
+
+    match /daily_cash/{recordId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(recordId) &&
+        isAnyErpRole() &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.actualCashCount is number &&
+        request.resource.data.actualCashCount >= 0;
+      allow update: if isValidId(recordId) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == resource.data.createdByUid;
+      allow delete: if false;
+    }
+
+    match /dailyCashClosings/{closingCode} {
+      allow read: if isAdmin() || isManager();
+      allow create: if isValidId(closingCode) &&
+        (isAdmin() || isManager()) &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.actualCashCount is number &&
+        request.resource.data.actualCashCount >= 0;
+      allow update: if isValidId(closingCode) && isAdmin();
+      allow delete: if false;
+    }
+
+    // Core accounting ledger & double-entry finance engine: STAFF denied, Admin-SDK or ADMIN governed
+    match /finance_engine/{docId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+    match /financeAccounts/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financeVouchers/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financePeriods/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /pnbCspLedger/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financeSuppliers/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financeSupplierBills/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financeBankStatements/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financeAssetsLoans/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financeVaultDocs/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financeTasks/{docId} { allow read: if isAdmin() || isManager(); allow write: if false; }
+    match /financeFraudAlerts/{docId} { allow read: if isAdmin(); allow write: if false; }
+
+    match /employees/{empId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update: if isValidId(empId) && isAdmin();
+      allow delete: if false;
+    }
+    match /attendance/{attendanceId} {
+      allow read: if isAdmin() || isManager();
+      allow create, update: if isValidId(attendanceId) && (isAdmin() || isManager());
+      allow delete: if false;
+    }
+    match /payrollRuns/{runId} {
+      allow read: if isAdmin();
+      allow create, update: if isValidId(runId) && isAdmin();
+      allow delete: if false;
+    }
+
+    match /rewardSettings/{settingId} {
+      allow read: if isAnyErpRole();
+      allow write: if isAdmin();
+    }
+    match /rewardScratchCards/{cardId} {
+      allow read: if isAnyErpRole();
+      allow create: if isValidId(cardId) && isAnyErpRole();
+      allow update: if isValidId(cardId) && (isAdmin() || isManager());
+      allow delete: if false;
+    }
+    match /rewardReferralEarnings/{earningId} {
+      allow read: if isAdmin() || isManager();
+      allow write: if false;
+    }
+    match /rewardLedger/{ledgerId} {
+      allow read: if isAdmin() || isManager();
       allow write: if false;
     }
 
     // ------------------------------------------------------------------------
-    // 2. NOTIFICATIONS COLLECTION (SENDER & RECIPIENT VALIDATION)
+    // 8. SETTINGS, GOVERNANCE, REPORTS, BACKUPS & QA (PROTECTED)
     // ------------------------------------------------------------------------
-    match /notifications/{notificationId} {
-      allow get, list: if isSignedIn() && (resource.data.recipientUid == request.auth.uid || isAdmin() || isManager());
-      
-      // Validate recipient existence, senderUid against authenticated UID, and required fields/types
-      allow create: if isSignedIn() && (isAdmin() || isManager()) &&
-        request.resource.data.senderUid == request.auth.uid &&
-        request.resource.data.recipientUid is string &&
-        exists(/databases/$(database)/documents/users/$(request.resource.data.recipientUid)) &&
-        request.resource.data.message is string;
-
-      // Lock sender, recipient and message after creation. Validate read/readAt field types.
-      allow update: if isSignedIn() && (
-        (resource.data.recipientUid == request.auth.uid &&
-         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'updatedAt']) &&
-         request.resource.data.recipientUid == resource.data.recipientUid &&
-         request.resource.data.senderUid == resource.data.senderUid &&
-         request.resource.data.message == resource.data.message &&
-         request.resource.data.read is bool)
-      );
-      
-      allow delete: if isAdmin();
+    match /settings/{settingId} {
+      allow read: if isValidId(settingId) && settingId != 'integrationsConfig' && isAnyErpRole();
+      allow create, update: if isValidId(settingId) && settingId != 'integrationsConfig' && isAdmin();
+      allow delete: if false;
     }
-
-    // ------------------------------------------------------------------------
-    // 3. SESSIONS COLLECTION (IMMUTABLE OWNERSHIP & BACKEND ADMINISTRATION)
-    // ------------------------------------------------------------------------
-    match /sessions/{sessionId} {
-      allow get, list: if isSignedIn() && (isAdmin() || (hasUserDoc(request.auth.uid) && resource.data.userId == request.auth.uid));
-      
-      // Enforce immutable ownership, prevent arbitrary session creation and privilege escalation
-      allow create: if isSignedIn() && (
-        request.resource.data.userId == request.auth.uid && 
-        request.resource.data.status is string && 
-        request.resource.data.expiresAt is string
-      );
-
-      // Prevent users from changing protected session status or ownership
-      allow update: if isSignedIn() && (
-        resource.data.userId == request.auth.uid && 
-        request.resource.data.userId == resource.data.userId &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'expiresAt', 'updatedAt']) &&
-        request.resource.data.status is string
-      );
-
-      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    match /masterSettings/{docId} { allow read, write: if false; }
+    match /settingsProposals/{proposalId} {
+      allow read: if isAdmin() || isManager();
+      allow create: if isValidId(proposalId) && (isAdmin() || isManager()) && request.resource.data.proposedByUid == request.auth.uid;
+      allow update: if isValidId(proposalId) && isAdmin();
+      allow delete: if false;
     }
-
-    // ------------------------------------------------------------------------
-    // 4. CORE ERP MODULES & BACKEND-ONLY LOGS
-    // ------------------------------------------------------------------------
-    match /customers/{customerId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    match /branches/{branchCode} {
+      allow read: if isAnyErpRole();
+      allow write: if isAdmin();
     }
-
-    match /serviceCategories/{categoryId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
+    match /counters/{counterCode} {
+      allow read: if isAnyErpRole();
+      allow write: if isAdmin();
     }
-
-    match /serviceSubcategories/{subId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
+    match /departments/{departmentCode} {
+      allow read: if isAnyErpRole();
+      allow write: if isAdmin();
     }
-
-    match /services/{serviceId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
+    match /managerServiceAssignments/{assignmentId} {
+      allow read: if isAdmin() || isManager();
+      allow write: if isAdmin();
     }
-
-    match /products/{productId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
+    match /staffServiceRequests/{requestId} {
+      allow read: if isAdmin() || isManager();
+      allow create: if isValidId(requestId) && (isAdmin() || isManager());
+      allow update: if isValidId(requestId) && isAdmin();
+      allow delete: if false;
     }
-
-    match /applications/{applicationNo} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      
-      match /documents/{docId} {
-        allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      }
-      match /follow_ups/{followUpId} {
-        allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      }
-      match /notes/{noteId} {
-        allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      }
-    }
-
-    match /payments/{transactionId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    match /receipts/{receiptNo} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
-
-    match /invoices/{invoiceNo} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
-
-    match /expenses/{voucherNo} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    match /refunds/{refundId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    match /daily_cash/{recordId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
-
-    match /dailyCashClosings/{closingCode} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    match /finance_engine/{docId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    match /employees/{empId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    match /payrollRuns/{runId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+    match /staffServicePermissions/{permissionId} {
+      allow read: if isAnyErpRole();
+      allow write: if isAdmin();
     }
 
     match /reports/{reportId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
+      allow read: if isAdmin() || isManager();
+      allow create, update: if isValidId(reportId) && (isAdmin() || isManager());
+      allow delete: if false;
+    }
+    match /reportTemplates/{templateCode} {
+      allow read: if isAdmin() || isManager();
+      allow create, update: if isValidId(templateCode) && (isAdmin() || isManager());
+      allow delete: if isAdmin();
+    }
+    match /reportArchives/{archiveCode} {
+      allow read: if isAdmin() || isManager();
+      allow write: if false;
+    }
+    match /reportSchedules/{scheduleCode} {
+      allow read: if isAdmin() || isManager();
+      allow write: if isAdmin();
+    }
+    match /reportScheduleRuns/{runCode} {
+      allow read: if isAdmin() || isManager();
+      allow write: if false;
     }
 
-    match /settings/{settingId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && isAdmin();
-    }
-
-    match /sequences/{seqId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    // ------------------------------------------------------------------------
-    // 5. BACKEND-ONLY AUDIT & SECURITY LOGS (ALLOW READ, DENY ALL CLIENT WRITES)
-    // ------------------------------------------------------------------------
-    match /audit_logs/{logId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager());
-      allow create, update, delete: if false;
-    }
-
-    match /auditLogs/{auditUuid} {
-      allow read: if isSignedIn() && (isAdmin() || isManager());
-      allow create, update, delete: if false;
-    }
-
-    match /security_logs/{logId} {
-      allow read: if isSignedIn() && isAdmin();
-      allow create, update, delete: if false;
-    }
-
-    match /securityLogs/{logId} {
-      allow read: if isSignedIn() && isAdmin();
-      allow create, update, delete: if false;
-    }
-
-    match /serviceApprovalLogs/{logId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager());
-      allow create, update, delete: if false;
-    }
-
-    match /system_backup_audit_logs/{logId} {
-      allow read: if isSignedIn() && isAdmin();
-      allow create, update, delete: if false;
-    }
-
-    match /departments/{departmentCode} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && isAdmin();
-    }
-
-    match /managerServiceAssignments/{assignmentId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager());
-      allow write: if isSignedIn() && isAdmin();
-    }
-
-    match /staffServiceRequests/{requestId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    match /staffServicePermissions/{permissionId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
+    // Backups, security config, sharded binary state & Admin-SDK system internals
     match /systemBackups/{backupCode} {
-      allow read, write: if isSignedIn() && isAdmin();
+      allow read: if isAdmin();
+      allow create: if isValidId(backupCode) && isAdmin();
+      allow update, delete: if false;
     }
+    match /systemRestoreHistory/{restoreCode} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /system_backup_config/{docId} { allow read: if isAdmin(); allow write: if false; }
+    match /system_backup_jobs/{jobId} { allow read: if isAdmin(); allow write: if false; }
+    match /system_backup_history/{backupId} { allow read: if isAdmin(); allow write: if false; }
+    match /system_backup_manifests/{manifestId} { allow read: if isAdmin(); allow write: if false; }
+    match /system_restore_history/{restoreId} { allow read: if isAdmin(); allow write: if false; }
+    match /system_backup_alerts/{alertId} { allow read: if isAdmin(); allow write: if false; }
+    match /system_backup_locks/{lockId} { allow read, write: if false; }
+    match /system_restore_previews/{docId} { allow read, write: if false; }
+    match /phase08_backup_bundles/{docId} { allow read, write: if false; }
+    match /phase08_backup_bundle_chunks/{docId} { allow read, write: if false; }
 
-    match /system_backup_config/{docId} {
-      allow read, write: if isSignedIn() && isAdmin();
-    }
+    match /securityAlerts/{alertCode} { allow read: if isAdmin(); allow write: if false; }
+    match /securityIncidents/{incidentCode} { allow read: if isAdmin(); allow write: if false; }
+    match /registeredDevices/{deviceDocId} { allow read: if isAdmin(); allow write: if false; }
+    match /deletedRecords/{deletionCode} { allow read: if isAdmin(); allow write: if false; }
 
-    match /system_backup_jobs/{jobId} {
-      allow read, write: if isSignedIn() && isAdmin();
-    }
+    match /systemSecurity/{docId} { allow read, write: if false; }
+    match /systemSecurityConfig/{docId} { allow read, write: if false; }
+    match /systemSecurityChunks/{docId} { allow read, write: if false; }
+    match /financeConfig/{docId} { allow read, write: if false; }
+    match /financeConfigChunks/{docId} { allow read, write: if false; }
+    match /reportArchiveBlobs/{docId} { allow read, write: if false; }
+    match /reportArchiveBlobChunks/{docId} { allow read, write: if false; }
+    match /qaRegistry/{docId} { allow read, write: if false; }
+    match /qaRegistryShards/{docId} { allow read, write: if false; }
 
-    match /system_backup_history/{backupId} {
-      allow read, write: if isSignedIn() && isAdmin();
-    }
+    match /qaTestCases/{caseCode} { allow read: if isAdmin() || isManager(); allow write: if isAdmin(); }
+    match /qaExecutions/{executionCode} { allow read: if isAdmin() || isManager(); allow write: if isAdmin(); }
+    match /qaBugs/{bugCode} { allow read: if isAdmin() || isManager(); allow write: if isAdmin(); }
+    match /qaReconciliations/{reconciliationCode} { allow read: if isAdmin() || isManager(); allow write: if isAdmin(); }
+    match /qaBackupDrills/{drillCode} { allow read: if isAdmin(); allow write: if false; }
+    match /qaUatSessions/{uatCode} { allow read: if isAdmin() || isManager(); allow write: if isAdmin(); }
+    match /qaReleases/{releaseCode} { allow read: if isAdmin(); allow write: if isAdmin(); }
 
-    match /system_backup_manifests/{manifestId} {
-      allow read, write: if isSignedIn() && isAdmin();
-    }
-
-    match /system_restore_history/{restoreId} {
-      allow read, write: if isSignedIn() && isAdmin();
-    }
-
-    match /system_backup_alerts/{alertId} {
-      allow read, write: if isSignedIn() && isAdmin();
-    }
-
-    match /system_backup_audit_logs/{logId} {
-      allow read, write: if isSignedIn() && isAdmin();
-    }
-
-    match /system_backup_locks/{lockId} {
-      allow read, write: if isSignedIn() && isAdmin();
-    }
-
-    // CSC, PVC, Grievance, and additional modules with backend-only history/audit writes
-    match /cscCustomCategories/{catId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
-    }
-    match /cscServiceOverrides/{serviceId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
-    }
-    match /cscRateHistory/{entryId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager());
-      allow create, update, delete: if false;
-    }
-    match /pvcSlabs/{slabId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
-    }
-    match /pvcRateHistory/{entryId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager());
-      allow create, update, delete: if false;
-    }
-    match /wholesaleShops/{shopId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
-    }
-    match /cscOrders/{orderId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
-    match /pvcOrders/{orderId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
-    match /cscGrievances/{trackingId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
-    match /cscDocuments/{docId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-    
-    // Service Rates: STAFF may read only, ADMIN & MANAGER may write
-    match /serviceRates/{rateId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && (isAdmin() || isManager());
-    }
-
-    match /appointments/{appointmentId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
-    match /rewardSettings/{settingId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-      allow write: if isSignedIn() && isAdmin();
-    }
-    match /rewardScratchCards/{cardId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
-    match /rewardReferralEarnings/{earningId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-    match /rewardLedger/{ledgerId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager());
-    }
-    // Reward Audit Logs: Backend-only writes
-    match /rewardAuditLogs/{auditId} {
-      allow read: if isSignedIn() && (isAdmin() || isManager());
-      allow create, update, delete: if false;
-    }
-    match /annapurnaCases/{caseId} {
-      allow read, write: if isSignedIn() && (isAdmin() || isManager() || isStaff());
-    }
+    match /sequences/{seqId} { allow read, write: if false; }
+    match /idempotencyKeys/{docId} { allow read, write: if false; }
+    match /storedMediaFiles/{docId} { allow read, write: if false; }
+    match /system_runtime_state/{docId} { allow read, write: if false; }
   }
 }
