@@ -698,7 +698,7 @@ function collectAll18ModuleFingerprints(bundle: StoreBundle): ModuleFingerprint[
       [
         ...csc.customers.map((c) => `CCUST:${c.customerId}`),
         ...csc.orders.map((o) => `CORD:${o.orderId}`),
-        ...csc.grievances.map((g) => `CGRV:${g.grievanceId}`),
+        ...csc.grievances.map((g) => `CGRV:${g.id}`),
         ...csc.documents.map((d) => `CDOC:${d.docId}`),
       ],
       {
@@ -706,7 +706,7 @@ function collectAll18ModuleFingerprints(bundle: StoreBundle): ModuleFingerprint[
         services: [...csc.services].sort((a, b) => a.id.localeCompare(b.id)),
         customers: [...csc.customers].sort((a, b) => a.customerId.localeCompare(b.customerId)),
         orders: [...csc.orders].sort((a, b) => a.orderId.localeCompare(b.orderId)),
-        grievances: [...csc.grievances].sort((a, b) => a.grievanceId.localeCompare(b.grievanceId)),
+        grievances: [...csc.grievances].sort((a, b) => a.id.localeCompare(b.id)),
         documents: [...csc.documents].sort((a, b) => a.docId.localeCompare(b.docId)),
       },
       {
@@ -721,14 +721,14 @@ function collectAll18ModuleFingerprints(bundle: StoreBundle): ModuleFingerprint[
       'PVC Card Printing & Wholesale Shops',
       [
         ...csc.pvcSlabs.map((x) => `SLAB:${x.id}`),
-        ...csc.wholesaleShops.map((x) => `SHOP:${x.shopId}`),
-        ...csc.pvcOrders.map((x) => `PVC:${x.pvcOrderId}`),
+        ...csc.wholesaleShops.map((x) => `SHOP:${x.id}`),
+        ...csc.pvcOrders.map((x) => `PVC:${x.orderId}`),
       ],
       {
         pvcCardTypes: [...csc.pvcCardTypes].sort((a, b) => a.id.localeCompare(b.id)),
         pvcSlabs: [...csc.pvcSlabs].sort((a, b) => a.id.localeCompare(b.id)),
-        wholesaleShops: [...csc.wholesaleShops].sort((a, b) => a.shopId.localeCompare(b.shopId)),
-        pvcOrders: [...csc.pvcOrders].sort((a, b) => a.pvcOrderId.localeCompare(b.pvcOrderId)),
+        wholesaleShops: [...csc.wholesaleShops].sort((a, b) => a.id.localeCompare(b.id)),
+        pvcOrders: [...csc.pvcOrders].sort((a, b) => a.orderId.localeCompare(b.orderId)),
       },
       {
         pvcOrderSeq: cscSnap.sequences.pvcOrderSeq,
@@ -1143,13 +1143,13 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
       );
       inst1.annapurnaStore.cases.splice(0, inst1.annapurnaStore.cases.length);
       inst1.financeStore.vouchers.splice(0, inst1.financeStore.vouchers.length);
-      inst1.financeStore.voucherCounter += 99;
+      (inst1.financeStore as any).voucherCounter += 99;
       inst1.reportStore.archives.splice(0, inst1.reportStore.archives.length);
-      inst1.reportStore.encryptedArchiveBlobs.clear();
-      inst1.reportStore.nextArchiveId += 50;
+      (inst1.reportStore as any).encryptedArchiveBlobs.clear();
+      (inst1.reportStore as any).nextArchiveId += 50;
       inst1.phase08Store.registeredDevices.clear();
       inst1.qaStore.bugs.splice(0, inst1.qaStore.bugs.length);
-      inst1.phase03Store.nextRateId += 40;
+      (inst1.phase03Store as any).nextRateId += 40;
 
       // Preview & Execute FULL restore on Instance 1
       const prevRes = await reqJson(

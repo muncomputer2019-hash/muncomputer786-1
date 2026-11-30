@@ -36867,8 +36867,9 @@ var ErpStore = class {
       campaignAuditLogs: this.campaignAuditLogs
     };
   }
-  hydrateSnapshot(snapshot) {
+  hydrateSnapshot(snapshot, opts) {
     if (!snapshot || typeof snapshot !== "object") return;
+    const exact = Boolean(opts?.exactRestore);
     this.deletedServiceIds = new Set(
       Array.isArray(snapshot.deletedServiceIds) ? snapshot.deletedServiceIds.filter(Boolean) : []
     );
@@ -36944,18 +36945,26 @@ var ErpStore = class {
       for (const [k, v] of Object.entries(snapshot.nextIds)) {
         if (k in this.nextIds && typeof v === "number" && Number.isFinite(v)) {
           const typedKey = k;
-          this.nextIds[typedKey] = Math.max(this.nextIds[typedKey], v);
+          this.nextIds[typedKey] = exact ? v : Math.max(this.nextIds[typedKey], v);
         }
       }
     }
     if (snapshot.serviceCodeSequences && typeof snapshot.serviceCodeSequences === "object") {
+      if (exact) {
+        for (const k of Object.keys(this.serviceCodeSequences)) {
+          delete this.serviceCodeSequences[k];
+        }
+      }
       for (const [k, v] of Object.entries(snapshot.serviceCodeSequences)) {
         if (typeof v === "number" && Number.isFinite(v)) {
-          this.serviceCodeSequences[k] = Math.max(this.serviceCodeSequences[k] ?? 0, v);
+          this.serviceCodeSequences[k] = exact ? v : Math.max(this.serviceCodeSequences[k] ?? 0, v);
         }
       }
     }
     if (Array.isArray(snapshot.issuedServiceCodes)) {
+      if (exact) {
+        this.issuedServiceCodes.clear();
+      }
       for (const code of snapshot.issuedServiceCodes) {
         if (typeof code === "string" && code) this.issuedServiceCodes.add(code);
       }
@@ -37001,9 +37010,14 @@ var ErpStore = class {
       this.campaignAuditLogs = snapshot.campaignAuditLogs.filter((a) => a && typeof a.auditId === "string");
     }
     if (snapshot.appointmentTokenSequences && typeof snapshot.appointmentTokenSequences === "object") {
+      if (exact) {
+        for (const k of Object.keys(this.appointmentTokenSequences)) {
+          delete this.appointmentTokenSequences[k];
+        }
+      }
       for (const [dt, seq] of Object.entries(snapshot.appointmentTokenSequences)) {
         if (typeof seq === "number" && Number.isFinite(seq)) {
-          this.appointmentTokenSequences[dt] = Math.max(this.appointmentTokenSequences[dt] ?? 0, seq);
+          this.appointmentTokenSequences[dt] = exact ? seq : Math.max(this.appointmentTokenSequences[dt] ?? 0, seq);
         }
       }
     }
@@ -46687,7 +46701,7 @@ function buildDomainOps(domain, stores) {
       ops,
       "registeredDevices",
       Array.from(p8.registeredDevices.values()),
-      (d) => `${String(d.userId)}_${String(d.deviceHash)}`
+      (d) => `${String(d.userId)}_${String(d.deviceId)}`
     );
     collectArrayDocs(ops, "deletedRecords", p8.deletedRecords, (r) => String(r.deletionCode));
     collectArrayDocs(ops, "securityAlerts", p8.securityAlerts, (a) => String(a.alertCode));
@@ -46785,6 +46799,8 @@ var DOMAIN_SYNCED_COLLECTIONS = {
   security: ["departments", "managerServiceAssignments", "staffServiceRequests", "staffServicePermissions"],
   phase03: ["serviceRates", "branches", "counters", "settingsProposals", "dailyCashClosings"],
   erp: [
+    "erp_customer_tombstones",
+    "deleted_services",
     "serviceCategories",
     "serviceSubcategories",
     "services",
@@ -46817,8 +46833,8 @@ var DOMAIN_SYNCED_COLLECTIONS = {
     "payrollRuns",
     "products"
   ],
-  reports: ["reportTemplates", "reportArchives", "reportSchedules"],
-  phase08: ["deletedRecords", "securityAlerts", "securityIncidents", "systemBackups"],
+  reports: ["reportTemplates", "reportArchives", "reportArchiveBlobs", "reportArchiveBlobChunks", "reportSchedules"],
+  phase08: ["registeredDevices", "deletedRecords", "securityAlerts", "securityIncidents", "systemBackups"],
   qa: ["qaTestCases", "qaBugs", "qaReconciliations", "qaBackupDrills", "qaUatSessions", "qaReleases"]
 };
 async function commitDomainToFirestore(domain, stores, opts) {
@@ -46862,14 +46878,27 @@ async function commitDomainToFirestore(domain, stores, opts) {
       }
     }
   }
-  if (isHydrated && (domain === "all" || domain === "erp")) {
+  if (isHydrated && (domain === "all" || domain === "erp" || domain === "csc")) {
     const prevCusts = colIdMap.get("erp_customers");
     const curCusts = currentIdsByCol.get("erp_customers") ?? /* @__PURE__ */ new Set();
     if (prevCusts) {
       for (const prevId of prevCusts) {
-        if (!prevId.startsWith("CSC-") && !curCusts.has(prevId)) {
+        const matchesScope = domain === "all" || domain === "erp" && !prevId.startsWith("CSC-") || domain === "csc" && prevId.startsWith("CSC-");
+        if (matchesScope && !curCusts.has(prevId)) {
           changedOps.push({ collection: "erp_customers", id: prevId, delete: true });
           deletedKeys.push({ col: "erp_customers", id: prevId, key: makeDocKey("erp_customers", prevId) });
+        }
+      }
+    }
+  }
+  if (isHydrated && domain === "all") {
+    const prevDocs = colIdMap.get("uploadedDocuments");
+    const curDocs = currentIdsByCol.get("uploadedDocuments") ?? /* @__PURE__ */ new Set();
+    if (prevDocs) {
+      for (const prevId of prevDocs) {
+        if (!curDocs.has(prevId)) {
+          changedOps.push({ collection: "uploadedDocuments", id: prevId, delete: true });
+          deletedKeys.push({ col: "uploadedDocuments", id: prevId, key: makeDocKey("uploadedDocuments", prevId) });
         }
       }
     }
@@ -47226,6 +47255,9 @@ async function hydrateAllStoresFromFirestore(stores) {
     ...dailyCashClosings.length > 0 ? { dailyCashClosings: dailyCashClosings.map((d) => d.data) } : {},
     ...uploadedDocs.some((d) => d.data.docId) ? {
       uploadedDocuments: uploadedDocs.filter((d) => Boolean(d.data.docId)).map((d) => d.data)
+    } : {},
+    ...sysBackupsDocs.some((d) => typeof d.data.storageTarget === "string" && typeof d.data.versionNo !== "number") ? {
+      backupLogs: sysBackupsDocs.filter((d) => typeof d.data.storageTarget === "string" && typeof d.data.versionNo !== "number").map((d) => d.data)
     } : {}
   });
   if (masterMap.get("integrationsConfig")) {
@@ -47413,24 +47445,28 @@ async function hydrateAllStoresFromFirestore(stores) {
       p8Payloads.push([code, reconstructed]);
     }
   }
+  const isPhase08BackupDoc = (d) => String(d.id).startsWith("BAK-") || typeof d.data.versionNo === "number" && typeof d.data.financialYear === "string";
+  const hydratedPhase08Backups = sysBackupsDocs.filter(isPhase08BackupDoc);
   stores.phase08Store.hydrateSnapshot({
     ...p8Core,
     ...auditLogsDocs.length > 0 ? { tamperAuditLogs: auditLogsDocs.map((d) => d.data) } : {},
     ...regDevicesDocs.length > 0 ? {
       registeredDevices: regDevicesDocs.map((d) => [
-        `${String(d.data.userId)}_${String(d.data.deviceHash)}`,
+        `${String(d.data.userId)}:${String(d.data.deviceId)}`,
         d.data
       ])
     } : {},
     ...deletedRecordsDocs.length > 0 ? { deletedRecords: deletedRecordsDocs.map((d) => d.data) } : {},
     ...secAlertsDocs.length > 0 ? { securityAlerts: secAlertsDocs.map((d) => d.data) } : {},
     ...secIncidentsDocs.length > 0 ? { securityIncidents: secIncidentsDocs.map((d) => d.data) } : {},
-    ...sysBackupsDocs.some((d) => String(d.id).startsWith("BAK-")) ? {
-      backupHistory: sysBackupsDocs.filter((d) => String(d.id).startsWith("BAK-")).map((d) => d.data)
-    } : {},
+    ...hydratedPhase08Backups.length > 0 ? { backupHistory: hydratedPhase08Backups.map((d) => d.data) } : {},
     ...sysRestoreDocs.length > 0 ? { restoreHistory: sysRestoreDocs.map((d) => d.data) } : {},
     ...p8Payloads.length > 0 ? { encryptedBackupPayloads: p8Payloads } : {}
   });
+  const latestP8Success = stores.phase08Store.backupHistory.find((b) => b.status === "SUCCESS");
+  if (!stores.phase03Store.lastSuccessfulBackupAt && latestP8Success?.completedAt) {
+    stores.phase03Store.lastSuccessfulBackupAt = latestP8Success.completedAt;
+  }
   const legacyQaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data;
   const qaRegManifest = qaRegShardDocs.find((d) => d.id === "qaRegistryState")?.data;
   const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
@@ -47483,20 +47519,20 @@ function captureDomainSnapshots(domains, stores) {
 function restoreDomainSnapshots(stores, snap) {
   if (!snap) return;
   if (snap.security) stores.securityStore.restoreExactAuthSnapshot(snap.security);
-  if (snap.phase03) stores.phase03Store.hydrateSnapshot(snap.phase03);
+  if (snap.phase03) stores.phase03Store.hydrateSnapshot(snap.phase03, { exactRestore: true });
   if (snap.phase03Integrations) {
     stores.phase03Store.hydrateIntegrationsSnapshot(snap.phase03Integrations);
   }
   if (snap.phase03DocSequence) {
     stores.phase03Store.docSequence.restoreState(snap.phase03DocSequence);
   }
-  if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp);
-  if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc);
-  if (snap.annapurna) stores.annapurnaStore.hydrateSnapshot(snap.annapurna);
-  if (snap.finance) stores.financeStore.hydrateSnapshot(snap.finance);
-  if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports);
-  if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08);
-  if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa);
+  if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp, { exactRestore: true });
+  if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc, { exactRestore: true });
+  if (snap.annapurna) stores.annapurnaStore.hydrateSnapshot(snap.annapurna, { exactRestore: true });
+  if (snap.finance) stores.financeStore.hydrateSnapshot(snap.finance, { exactRestore: true });
+  if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports, { exactRestore: true });
+  if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08, { exactRestore: true });
+  if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa, { exactRestore: true });
 }
 var READ_ONLY_POST_PATHS = /* @__PURE__ */ new Set([
   "/api/auth/login",
@@ -48548,8 +48584,9 @@ var Phase03Store = class {
       nextClosingId: this.nextClosingId
     };
   }
-  hydrateSnapshot(snapshot) {
+  hydrateSnapshot(snapshot, opts) {
     if (!snapshot || typeof snapshot !== "object") return;
+    const exact = Boolean(opts?.exactRestore);
     if (snapshot.companyProfile) this.companyProfile = snapshot.companyProfile;
     if (Array.isArray(snapshot.serviceRates)) this.serviceRates = snapshot.serviceRates;
     if (Array.isArray(snapshot.completedRateSnapshots)) {
@@ -48598,19 +48635,19 @@ var Phase03Store = class {
       this.lastSuccessfulBackupAt = snapshot.lastSuccessfulBackupAt;
     }
     if (typeof snapshot.nextHistoryId === "number") {
-      this.nextHistoryId = Math.max(this.nextHistoryId, snapshot.nextHistoryId);
+      this.nextHistoryId = exact ? snapshot.nextHistoryId : Math.max(this.nextHistoryId, snapshot.nextHistoryId);
     }
     if (typeof snapshot.nextProposalNum === "number") {
-      this.nextProposalNum = Math.max(this.nextProposalNum, snapshot.nextProposalNum);
+      this.nextProposalNum = exact ? snapshot.nextProposalNum : Math.max(this.nextProposalNum, snapshot.nextProposalNum);
     }
     if (typeof snapshot.nextRateId === "number") {
-      this.nextRateId = Math.max(this.nextRateId, snapshot.nextRateId);
+      this.nextRateId = exact ? snapshot.nextRateId : Math.max(this.nextRateId, snapshot.nextRateId);
     }
     if (typeof snapshot.nextBackupId === "number") {
-      this.nextBackupId = Math.max(this.nextBackupId, snapshot.nextBackupId);
+      this.nextBackupId = exact ? snapshot.nextBackupId : Math.max(this.nextBackupId, snapshot.nextBackupId);
     }
     if (typeof snapshot.nextClosingId === "number") {
-      this.nextClosingId = Math.max(this.nextClosingId, snapshot.nextClosingId);
+      this.nextClosingId = exact ? snapshot.nextClosingId : Math.max(this.nextClosingId, snapshot.nextClosingId);
     }
   }
 };
@@ -60655,8 +60692,9 @@ var CscStore = class _CscStore {
       }
     };
   }
-  hydrateSnapshot(snapshot) {
+  hydrateSnapshot(snapshot, opts) {
     if (!snapshot || typeof snapshot !== "object") return;
+    const exact = Boolean(opts?.exactRestore);
     this.deletedSlabIds = new Set(
       Array.isArray(snapshot.deletedSlabIds) ? snapshot.deletedSlabIds.filter(Boolean) : []
     );
@@ -60701,14 +60739,14 @@ var CscStore = class _CscStore {
     if (Array.isArray(snapshot.paymentMethods)) this.paymentMethods = snapshot.paymentMethods;
     if (snapshot.sequences && typeof snapshot.sequences === "object") {
       const s2 = snapshot.sequences;
-      if (typeof s2.orderSeq === "number") this.orderSeq = Math.max(this.orderSeq, s2.orderSeq);
-      if (typeof s2.pvcOrderSeq === "number") this.pvcOrderSeq = Math.max(this.pvcOrderSeq, s2.pvcOrderSeq);
-      if (typeof s2.grievanceSeq === "number") this.grievanceSeq = Math.max(this.grievanceSeq, s2.grievanceSeq);
-      if (typeof s2.receiptSeq === "number") this.receiptSeq = Math.max(this.receiptSeq, s2.receiptSeq);
-      if (typeof s2.docSeq === "number") this.docSeq = Math.max(this.docSeq, s2.docSeq);
-      if (typeof s2.customSvcSeq === "number") this.customSvcSeq = Math.max(this.customSvcSeq, s2.customSvcSeq);
-      if (typeof s2.shopSeq === "number") this.shopSeq = Math.max(this.shopSeq, s2.shopSeq);
-      if (typeof s2.custSeq === "number") this.custSeq = Math.max(this.custSeq, s2.custSeq);
+      if (typeof s2.orderSeq === "number") this.orderSeq = exact ? s2.orderSeq : Math.max(this.orderSeq, s2.orderSeq);
+      if (typeof s2.pvcOrderSeq === "number") this.pvcOrderSeq = exact ? s2.pvcOrderSeq : Math.max(this.pvcOrderSeq, s2.pvcOrderSeq);
+      if (typeof s2.grievanceSeq === "number") this.grievanceSeq = exact ? s2.grievanceSeq : Math.max(this.grievanceSeq, s2.grievanceSeq);
+      if (typeof s2.receiptSeq === "number") this.receiptSeq = exact ? s2.receiptSeq : Math.max(this.receiptSeq, s2.receiptSeq);
+      if (typeof s2.docSeq === "number") this.docSeq = exact ? s2.docSeq : Math.max(this.docSeq, s2.docSeq);
+      if (typeof s2.customSvcSeq === "number") this.customSvcSeq = exact ? s2.customSvcSeq : Math.max(this.customSvcSeq, s2.customSvcSeq);
+      if (typeof s2.shopSeq === "number") this.shopSeq = exact ? s2.shopSeq : Math.max(this.shopSeq, s2.shopSeq);
+      if (typeof s2.custSeq === "number") this.custSeq = exact ? s2.custSeq : Math.max(this.custSeq, s2.custSeq);
     }
     this.deduplicateServicesByName();
   }
@@ -68213,8 +68251,9 @@ var FinanceStore = class {
       seqCounters: { ...this.seqCounters }
     };
   }
-  hydrateSnapshot(snapshot) {
+  hydrateSnapshot(snapshot, opts) {
     if (!snapshot || typeof snapshot !== "object") return;
+    const exact = Boolean(opts?.exactRestore);
     if (Array.isArray(snapshot.entities)) this.entities = snapshot.entities;
     if (Array.isArray(snapshot.fiscalYears)) this.fiscalYears = snapshot.fiscalYears;
     if (Array.isArray(snapshot.fiscalPeriods)) this.fiscalPeriods = snapshot.fiscalPeriods;
@@ -68262,12 +68301,15 @@ var FinanceStore = class {
     }
     if (Array.isArray(snapshot.aiQueryHistory)) this.aiQueryHistory = snapshot.aiQueryHistory;
     if (typeof snapshot.voucherCounter === "number") {
-      this.voucherCounter = Math.max(this.voucherCounter, snapshot.voucherCounter);
+      this.voucherCounter = exact ? snapshot.voucherCounter : Math.max(this.voucherCounter, snapshot.voucherCounter);
     }
     if (snapshot.seqCounters && typeof snapshot.seqCounters === "object") {
+      if (exact) {
+        this.seqCounters = {};
+      }
       for (const [k, v] of Object.entries(snapshot.seqCounters)) {
         if (typeof v === "number" && Number.isFinite(v)) {
-          this.seqCounters[k] = Math.max(this.seqCounters[k] ?? 0, v);
+          this.seqCounters[k] = exact ? v : Math.max(this.seqCounters[k] ?? 0, v);
         }
       }
     }
@@ -70478,8 +70520,9 @@ var ReportStore = class {
       nextAuditId: this.nextAuditId
     };
   }
-  hydrateSnapshot(snapshot) {
+  hydrateSnapshot(snapshot, opts) {
     if (!snapshot || typeof snapshot !== "object") return;
+    const exact = Boolean(opts?.exactRestore);
     if (Array.isArray(snapshot.templates)) this.templates = snapshot.templates;
     if (Array.isArray(snapshot.schedules)) this.schedules = snapshot.schedules;
     if (Array.isArray(snapshot.scheduleRuns)) this.scheduleRuns = snapshot.scheduleRuns;
@@ -70492,19 +70535,19 @@ var ReportStore = class {
       }
     }
     if (typeof snapshot.nextTemplateId === "number") {
-      this.nextTemplateId = Math.max(this.nextTemplateId, snapshot.nextTemplateId);
+      this.nextTemplateId = exact ? snapshot.nextTemplateId : Math.max(this.nextTemplateId, snapshot.nextTemplateId);
     }
     if (typeof snapshot.nextScheduleId === "number") {
-      this.nextScheduleId = Math.max(this.nextScheduleId, snapshot.nextScheduleId);
+      this.nextScheduleId = exact ? snapshot.nextScheduleId : Math.max(this.nextScheduleId, snapshot.nextScheduleId);
     }
     if (typeof snapshot.nextRunId === "number") {
-      this.nextRunId = Math.max(this.nextRunId, snapshot.nextRunId);
+      this.nextRunId = exact ? snapshot.nextRunId : Math.max(this.nextRunId, snapshot.nextRunId);
     }
     if (typeof snapshot.nextArchiveId === "number") {
-      this.nextArchiveId = Math.max(this.nextArchiveId, snapshot.nextArchiveId);
+      this.nextArchiveId = exact ? snapshot.nextArchiveId : Math.max(this.nextArchiveId, snapshot.nextArchiveId);
     }
     if (typeof snapshot.nextAuditId === "number") {
-      this.nextAuditId = Math.max(this.nextAuditId, snapshot.nextAuditId);
+      this.nextAuditId = exact ? snapshot.nextAuditId : Math.max(this.nextAuditId, snapshot.nextAuditId);
     }
   }
 };
@@ -70784,11 +70827,12 @@ async function generateExcelBuffer(dataset, company, options = {}) {
 
 // server/reports/reportScheduler.ts
 var ReportSchedulerService = class {
-  constructor(securityStore, phase03Store, reportStore, dataEngine) {
+  constructor(securityStore, phase03Store, reportStore, dataEngine, hooks) {
     this.securityStore = securityStore;
     this.phase03Store = phase03Store;
     this.reportStore = reportStore;
     this.dataEngine = dataEngine;
+    this.hooks = hooks;
     this.timer = null;
     this.isTicking = false;
   }
@@ -70811,12 +70855,20 @@ var ReportSchedulerService = class {
     if (this.isTicking) return;
     this.isTicking = true;
     try {
+      if (this.hooks?.onBeforeTick) {
+        await this.hooks.onBeforeTick();
+      }
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const due = this.reportStore.schedules.filter(
         (s2) => s2.enabled && s2.nextRunAt <= nowIso
       );
-      for (const sched of due) {
-        await this.executeSchedule(sched.scheduleCode, "SCHEDULER_DAEMON", 1);
+      if (due.length > 0) {
+        for (const sched of due) {
+          await this.executeSchedule(sched.scheduleCode, "SCHEDULER_DAEMON", 1);
+        }
+        if (this.hooks?.onAfterCommit) {
+          await this.hooks.onAfterCommit();
+        }
       }
     } finally {
       this.isTicking = false;
@@ -72078,6 +72130,82 @@ var import_node_fs5 = __toESM(require("node:fs"), 1);
 var import_node_path5 = __toESM(require("node:path"), 1);
 var import_node_crypto12 = __toESM(require("node:crypto"), 1);
 var APP_BOOT_TIME = Date.now();
+function createFirestoreDistributedLockAdapter() {
+  const localLocks = /* @__PURE__ */ new Map();
+  return {
+    async tryAcquireLock(lockId, ownerId, ttlMs) {
+      const now = Date.now();
+      if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+        const db = getFirebaseAdminFirestore();
+        if (!db) {
+          throw new FirestorePersistenceError(
+            `Firestore unavailable while acquiring distributed lock (${lockId}).`,
+            503,
+            "FIRESTORE_LOCK_FAILED"
+          );
+        }
+        try {
+          const ref = db.collection("system_backup_locks").doc(lockId);
+          return await db.runTransaction(async (tx) => {
+            const snap = await tx.get(ref);
+            if (snap.exists) {
+              const data = snap.data();
+              const expMs = data?.expiresAt ? Date.parse(data.expiresAt) : 0;
+              if (expMs > now && data?.ownerJobId !== ownerId) {
+                return false;
+              }
+            }
+            tx.set(ref, {
+              lockId,
+              ownerJobId: ownerId,
+              acquiredAt: new Date(now).toISOString(),
+              expiresAt: new Date(now + ttlMs).toISOString()
+            });
+            return true;
+          });
+        } catch (err) {
+          logSafeFirestoreSyncError(`Phase08DistributedLock.tryAcquireLock(${lockId})`, err);
+          if (err instanceof FirestorePersistenceError) throw err;
+          throw new FirestorePersistenceError(
+            `Unable to acquire Firestore distributed backup lock (${lockId}).`,
+            503,
+            "FIRESTORE_LOCK_FAILED"
+          );
+        }
+      }
+      const existing = localLocks.get(lockId);
+      if (existing && existing.expiresAtMs > now && existing.ownerId !== ownerId) {
+        return false;
+      }
+      localLocks.set(lockId, { ownerId, expiresAtMs: now + ttlMs });
+      return true;
+    },
+    async releaseLock(lockId, ownerId) {
+      if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+        const db = getFirebaseAdminFirestore();
+        if (db) {
+          try {
+            const ref = db.collection("system_backup_locks").doc(lockId);
+            await db.runTransaction(async (tx) => {
+              const snap = await tx.get(ref);
+              const data = snap.data();
+              if (snap.exists && data?.ownerJobId === ownerId) {
+                tx.delete(ref);
+              }
+            });
+          } catch (err) {
+            logSafeFirestoreSyncError(`Phase08DistributedLock.releaseLock(${lockId})`, err);
+          }
+          return;
+        }
+      }
+      const existing = localLocks.get(lockId);
+      if (existing && existing.ownerId === ownerId) {
+        localLocks.delete(lockId);
+      }
+    }
+  };
+}
 function getCurrentFinancialYear(date = /* @__PURE__ */ new Date()) {
   const ist = new Date(date.getTime() + 330 * 6e4);
   const year = ist.getUTCFullYear();
@@ -72157,6 +72285,9 @@ var Phase08Store = class {
     this.secondaryBackupDir = options?.secondaryBackupDir ?? null;
     this.cscStore = options?.cscStore;
     this.annapurnaStore = options?.annapurnaStore;
+    this.qaStore = options?.qaStore;
+    this.distributedLock = options?.distributedLock ?? createFirestoreDistributedLockAdapter();
+    this.testBeforeBackupCommitHook = process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT) ? options?.testBeforeBackupCommitHook : void 0;
     this.seedDefaults();
   }
   ensureDir(dirPath) {
@@ -72582,11 +72713,21 @@ var Phase08Store = class {
     if (this.backupOperationActive) {
       throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running.");
     }
+    const lockOwner = `bkp_${process.pid}_${import_node_crypto12.default.randomUUID()}`;
+    const lockAcquired = await this.distributedLock.tryAcquireLock("phase08_full_backup", lockOwner, 12e4);
+    if (!lockAcquired) {
+      throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running on an active instance.");
+    }
     this.backupOperationActive = true;
     try {
+      if (this.testBeforeBackupCommitHook) {
+        await this.testBeforeBackupCommitHook();
+      }
       return await this._createFullBackupSnapshotUnlocked(params);
     } finally {
       this.backupOperationActive = false;
+      await this.distributedLock.releaseLock("phase08_full_backup", lockOwner).catch(() => {
+      });
     }
   }
   async _createFullBackupSnapshotUnlocked(params) {
@@ -72609,7 +72750,20 @@ var Phase08Store = class {
         users: this.securityStore.users,
         customRoles: this.customRoles,
         permissionGroups: this.permissionGroups,
-        tamperAuditLogs: this.tamperAuditLogs.slice(0, 500),
+        temporaryPermissions: structuredClone(this.temporaryPermissions),
+        permissionChangeRequests: structuredClone(this.permissionChangeRequests),
+        registeredDevices: Array.from(this.registeredDevices.entries()),
+        tamperAuditLogs: structuredClone(this.tamperAuditLogs),
+        lastAuditHash: this.lastAuditHash,
+        otpLogs: structuredClone(this.otpLogs),
+        backupSchedules: structuredClone(this.backupSchedules),
+        deletedRecords: structuredClone(this.deletedRecords),
+        dataRecoveryLogs: structuredClone(this.dataRecoveryLogs),
+        securityAlerts: structuredClone(this.securityAlerts),
+        securityIncidents: structuredClone(this.securityIncidents),
+        adminSecurityNotifications: structuredClone(this.adminSecurityNotifications),
+        nextSeq: this.nextSeq,
+        passwordHistory: Array.from(this.passwordHistory.entries()),
         authSnapshot: structuredClone(this.securityStore.exportAuthSnapshot())
       },
       phase03: {
@@ -72621,7 +72775,8 @@ var Phase08Store = class {
       ...this.cscStore ? { csc: structuredClone(this.cscStore.exportSnapshot()) } : {},
       ...this.annapurnaStore ? { annapurna: structuredClone(this.annapurnaStore.exportSnapshot()) } : {},
       finance: structuredClone(this.financeStore.exportSnapshot()),
-      reports: structuredClone(this.reportStore.exportSnapshot())
+      reports: structuredClone(this.reportStore.exportSnapshot()),
+      ...this.qaStore ? { qa: structuredClone(this.qaStore.exportSnapshot()) } : {}
     };
     const snapshotJson = JSON.stringify(snapshotObject);
     const { serializedBundle, envelope, fileSizeBytes } = encryptBackupSnapshot(snapshotJson, keyVersion);
@@ -72966,6 +73121,11 @@ var Phase08Store = class {
     if (this.restoreOperationActive) {
       throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already in progress.");
     }
+    const lockOwner = `rst_${process.pid}_${import_node_crypto12.default.randomUUID()}`;
+    const lockAcquired = await this.distributedLock.tryAcquireLock("phase08_restore", lockOwner, 18e4);
+    if (!lockAcquired) {
+      throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already active on another instance.");
+    }
     this.restoreOperationActive = true;
     try {
       const preview = this.restorePreviews.get(params.previewId);
@@ -72994,6 +73154,9 @@ var Phase08Store = class {
         companyName: this.phase03Store.companyProfile.companyName
       };
       const rollbackSecurity = structuredClone(this.securityStore.exportAuthSnapshot());
+      const rollbackPasswordHistory = Array.from(this.passwordHistory.entries()).map(
+        ([k, v]) => [k, [...v]]
+      );
       const rollbackPhase03 = structuredClone(this.phase03Store.exportSnapshot());
       const rollbackPhase03Int = structuredClone(this.phase03Store.exportIntegrationsSnapshot());
       const rollbackPhase03Seq = structuredClone(this.phase03Store.docSequence.exportState());
@@ -73002,12 +73165,39 @@ var Phase08Store = class {
       const rollbackAnnapurna = this.annapurnaStore ? structuredClone(this.annapurnaStore.exportSnapshot()) : null;
       const rollbackFinance = structuredClone(this.financeStore.exportSnapshot());
       const rollbackReports = structuredClone(this.reportStore.exportSnapshot());
+      const rollbackQa = this.qaStore ? structuredClone(this.qaStore.exportSnapshot()) : null;
       const rollbackCustomRoles = structuredClone(this.customRoles);
       const rollbackPermGroups = structuredClone(this.permissionGroups);
+      const rollbackTempPermissions = structuredClone(this.temporaryPermissions);
+      const rollbackPermRequests = structuredClone(this.permissionChangeRequests);
+      const rollbackRegisteredDevices = Array.from(this.registeredDevices.entries()).map(
+        ([k, v]) => [k, structuredClone(v)]
+      );
+      const rollbackTamperLogs = structuredClone(this.tamperAuditLogs);
+      const rollbackLastAuditHash = this.lastAuditHash;
+      const rollbackOtpLogs = structuredClone(this.otpLogs);
+      const rollbackBackupSchedules = structuredClone(this.backupSchedules);
+      const rollbackDeletedRecords = structuredClone(this.deletedRecords);
+      const rollbackDataRecoveryLogs = structuredClone(this.dataRecoveryLogs);
+      const rollbackSecurityAlerts = structuredClone(this.securityAlerts);
+      const rollbackSecurityIncidents = structuredClone(this.securityIncidents);
+      const rollbackAdminNotifications = structuredClone(this.adminSecurityNotifications);
+      const rollbackNextSeq = this.nextSeq;
       try {
         if (params.scope === "FULL") {
           if (parsed.security?.authSnapshot) {
             this.securityStore.restoreExactAuthSnapshot(structuredClone(parsed.security.authSnapshot));
+          }
+          if (parsed.security?.settings) {
+            this.settings = structuredClone(parsed.security.settings);
+          }
+          if (Array.isArray(parsed.security?.passwordHistory)) {
+            this.passwordHistory.clear();
+            for (const [k, v] of parsed.security.passwordHistory) {
+              if (typeof k === "string" && Array.isArray(v)) {
+                this.passwordHistory.set(k, v);
+              }
+            }
           }
           if (Array.isArray(parsed.security?.customRoles)) {
             this.customRoles.splice(0, this.customRoles.length, ...structuredClone(parsed.security.customRoles));
@@ -73015,8 +73205,54 @@ var Phase08Store = class {
           if (Array.isArray(parsed.security?.permissionGroups)) {
             this.permissionGroups.splice(0, this.permissionGroups.length, ...structuredClone(parsed.security.permissionGroups));
           }
+          if (Array.isArray(parsed.security?.temporaryPermissions)) {
+            this.temporaryPermissions.splice(0, this.temporaryPermissions.length, ...structuredClone(parsed.security.temporaryPermissions));
+          }
+          if (Array.isArray(parsed.security?.permissionChangeRequests)) {
+            this.permissionChangeRequests.splice(0, this.permissionChangeRequests.length, ...structuredClone(parsed.security.permissionChangeRequests));
+          }
+          if (Array.isArray(parsed.security?.registeredDevices)) {
+            this.registeredDevices.clear();
+            for (const [k, v] of parsed.security.registeredDevices) {
+              if (k && v) this.registeredDevices.set(k, structuredClone(v));
+            }
+          }
+          if (Array.isArray(parsed.security?.tamperAuditLogs)) {
+            this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...structuredClone(parsed.security.tamperAuditLogs));
+          }
+          if (typeof parsed.security?.lastAuditHash === "string" && parsed.security.lastAuditHash) {
+            this.lastAuditHash = parsed.security.lastAuditHash;
+          }
+          if (Array.isArray(parsed.security?.otpLogs)) {
+            this.otpLogs.splice(0, this.otpLogs.length, ...structuredClone(parsed.security.otpLogs));
+          }
+          if (Array.isArray(parsed.security?.backupSchedules)) {
+            this.backupSchedules.splice(0, this.backupSchedules.length, ...structuredClone(parsed.security.backupSchedules));
+          }
+          if (Array.isArray(parsed.security?.deletedRecords)) {
+            this.deletedRecords.splice(0, this.deletedRecords.length, ...structuredClone(parsed.security.deletedRecords));
+          }
+          if (Array.isArray(parsed.security?.dataRecoveryLogs)) {
+            this.dataRecoveryLogs.splice(0, this.dataRecoveryLogs.length, ...structuredClone(parsed.security.dataRecoveryLogs));
+          }
+          if (Array.isArray(parsed.security?.securityAlerts)) {
+            this.securityAlerts.splice(0, this.securityAlerts.length, ...structuredClone(parsed.security.securityAlerts));
+          }
+          if (Array.isArray(parsed.security?.securityIncidents)) {
+            this.securityIncidents.splice(0, this.securityIncidents.length, ...structuredClone(parsed.security.securityIncidents));
+          }
+          if (Array.isArray(parsed.security?.adminSecurityNotifications)) {
+            this.adminSecurityNotifications.splice(
+              0,
+              this.adminSecurityNotifications.length,
+              ...structuredClone(parsed.security.adminSecurityNotifications)
+            );
+          }
+          if (typeof parsed.security?.nextSeq === "number") {
+            this.nextSeq = parsed.security.nextSeq;
+          }
           if (parsed.phase03) {
-            this.phase03Store.hydrateSnapshot(structuredClone(parsed.phase03));
+            this.phase03Store.hydrateSnapshot(structuredClone(parsed.phase03), { exactRestore: true });
             if (parsed.phase03.integrations) {
               this.phase03Store.hydrateIntegrationsSnapshot(structuredClone(parsed.phase03.integrations));
             }
@@ -73025,19 +73261,22 @@ var Phase08Store = class {
             }
           }
           if (parsed.erp) {
-            this.erpStore.hydrateSnapshot(structuredClone(parsed.erp));
+            this.erpStore.hydrateSnapshot(structuredClone(parsed.erp), { exactRestore: true });
           }
           if (parsed.csc && this.cscStore) {
-            this.cscStore.hydrateSnapshot(structuredClone(parsed.csc));
+            this.cscStore.hydrateSnapshot(structuredClone(parsed.csc), { exactRestore: true });
           }
           if (parsed.annapurna && this.annapurnaStore) {
-            this.annapurnaStore.hydrateSnapshot(structuredClone(parsed.annapurna));
+            this.annapurnaStore.hydrateSnapshot(structuredClone(parsed.annapurna), { exactRestore: true });
           }
           if (parsed.finance) {
-            this.financeStore.hydrateSnapshot(structuredClone(parsed.finance));
+            this.financeStore.hydrateSnapshot(structuredClone(parsed.finance), { exactRestore: true });
           }
           if (parsed.reports) {
-            this.reportStore.hydrateSnapshot(structuredClone(parsed.reports));
+            this.reportStore.hydrateSnapshot(structuredClone(parsed.reports), { exactRestore: true });
+          }
+          if (parsed.qa && this.qaStore) {
+            this.qaStore.hydrateSnapshot(structuredClone(parsed.qa), { exactRestore: true });
           }
         } else {
           if (params.scope === "CUSTOMERS" && Array.isArray(parsed.erp?.customers)) {
@@ -73146,22 +73385,69 @@ var Phase08Store = class {
         });
         return historyRec;
       } catch (err) {
-        this.securityStore.restoreExactAuthSnapshot(rollbackSecurity);
-        this.phase03Store.hydrateSnapshot(rollbackPhase03);
-        this.phase03Store.hydrateIntegrationsSnapshot(rollbackPhase03Int);
-        this.phase03Store.docSequence.restoreState(rollbackPhase03Seq);
-        this.erpStore.hydrateSnapshot(rollbackErp);
+        const isTestRuntime = process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT);
+        const failStep = isTestRuntime ? params.simulateRollbackStepFailure : void 0;
+        const rollbackErrors = [];
+        const runRollbackStep = (stepName, fn) => {
+          try {
+            if (failStep === stepName) {
+              throw new Error(`Simulated rollback fault on '${stepName}' store.`);
+            }
+            fn();
+          } catch (rbErr) {
+            rollbackErrors.push(
+              `${stepName}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`
+            );
+          }
+        };
+        runRollbackStep("security", () => {
+          this.securityStore.restoreExactAuthSnapshot(rollbackSecurity);
+          this.passwordHistory.clear();
+          for (const [k, v] of rollbackPasswordHistory) {
+            this.passwordHistory.set(k, v);
+          }
+          this.customRoles.splice(0, this.customRoles.length, ...rollbackCustomRoles);
+          this.permissionGroups.splice(0, this.permissionGroups.length, ...rollbackPermGroups);
+          this.temporaryPermissions.splice(0, this.temporaryPermissions.length, ...rollbackTempPermissions);
+          this.permissionChangeRequests.splice(0, this.permissionChangeRequests.length, ...rollbackPermRequests);
+          this.registeredDevices.clear();
+          for (const [k, v] of rollbackRegisteredDevices) {
+            this.registeredDevices.set(k, v);
+          }
+          this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...rollbackTamperLogs);
+          this.lastAuditHash = rollbackLastAuditHash;
+          this.otpLogs.splice(0, this.otpLogs.length, ...rollbackOtpLogs);
+          this.backupSchedules.splice(0, this.backupSchedules.length, ...rollbackBackupSchedules);
+          this.deletedRecords.splice(0, this.deletedRecords.length, ...rollbackDeletedRecords);
+          this.dataRecoveryLogs.splice(0, this.dataRecoveryLogs.length, ...rollbackDataRecoveryLogs);
+          this.securityAlerts.splice(0, this.securityAlerts.length, ...rollbackSecurityAlerts);
+          this.securityIncidents.splice(0, this.securityIncidents.length, ...rollbackSecurityIncidents);
+          this.adminSecurityNotifications.splice(
+            0,
+            this.adminSecurityNotifications.length,
+            ...rollbackAdminNotifications
+          );
+          this.nextSeq = rollbackNextSeq;
+        });
+        runRollbackStep("phase03", () => {
+          this.phase03Store.hydrateSnapshot(rollbackPhase03, { exactRestore: true });
+          this.phase03Store.hydrateIntegrationsSnapshot(rollbackPhase03Int);
+          this.phase03Store.docSequence.restoreState(rollbackPhase03Seq);
+        });
+        runRollbackStep("erp", () => this.erpStore.hydrateSnapshot(rollbackErp, { exactRestore: true }));
         if (rollbackCsc && this.cscStore) {
-          this.cscStore.hydrateSnapshot(rollbackCsc);
+          runRollbackStep("csc", () => this.cscStore.hydrateSnapshot(rollbackCsc, { exactRestore: true }));
         }
         if (rollbackAnnapurna && this.annapurnaStore) {
-          this.annapurnaStore.hydrateSnapshot(rollbackAnnapurna);
+          runRollbackStep("annapurna", () => this.annapurnaStore.hydrateSnapshot(rollbackAnnapurna, { exactRestore: true }));
         }
-        this.financeStore.hydrateSnapshot(rollbackFinance);
-        this.reportStore.hydrateSnapshot(rollbackReports);
-        this.customRoles.splice(0, this.customRoles.length, ...rollbackCustomRoles);
-        this.permissionGroups.splice(0, this.permissionGroups.length, ...rollbackPermGroups);
+        runRollbackStep("finance", () => this.financeStore.hydrateSnapshot(rollbackFinance, { exactRestore: true }));
+        runRollbackStep("reports", () => this.reportStore.hydrateSnapshot(rollbackReports, { exactRestore: true }));
+        if (rollbackQa && this.qaStore) {
+          runRollbackStep("qa", () => this.qaStore.hydrateSnapshot(rollbackQa, { exactRestore: true }));
+        }
         const msg = err instanceof Error ? err.message : "Restore failed.";
+        const fullFailureMsg = rollbackErrors.length > 0 ? `RESTORE_ROLLBACK_PARTIAL: ${msg} | Rollback errors: ${rollbackErrors.join("; ")}` : msg;
         const failedRec = {
           restoreCode,
           backupCode: params.backupCode,
@@ -73169,7 +73455,7 @@ var Phase08Store = class {
           safetyBackupCode: safetyBackup.backupCode,
           affectedSummary: preview.affectedRecords,
           status: "FAILED",
-          failureReason: `${msg} (All stores rolled back cleanly)`,
+          failureReason: rollbackErrors.length > 0 ? `${fullFailureMsg} (Remaining unaffected stores rolled back)` : `${msg} (All stores rolled back cleanly)`,
           executedBy: params.actor.userId,
           executedAt: (/* @__PURE__ */ new Date()).toISOString()
         };
@@ -73177,14 +73463,16 @@ var Phase08Store = class {
         this.raiseSecurityAlert({
           category: "RESTORE_OPERATION",
           severity: "CRITICAL",
-          title: `Restore Failed & Rolled Back: ${restoreCode}`,
-          description: `${msg} Pre-restore state restored cleanly; safety backup at ${safetyBackup.backupCode}.`,
+          title: rollbackErrors.length > 0 ? `Restore Rollback Partial Failure: ${restoreCode}` : `Restore Failed & Rolled Back: ${restoreCode}`,
+          description: rollbackErrors.length > 0 ? `${fullFailureMsg}. Safety backup preserved at ${safetyBackup.backupCode}.` : `${msg} Pre-restore state restored cleanly; safety backup at ${safetyBackup.backupCode}.`,
           relatedUserId: params.actor.userId
         });
-        throw new Error(msg);
+        throw new Error(fullFailureMsg);
       }
     } finally {
       this.restoreOperationActive = false;
+      await this.distributedLock.releaseLock("phase08_restore", lockOwner).catch(() => {
+      });
     }
   }
   listUnifiedSoftDeleted() {
@@ -73646,10 +73934,15 @@ var Phase08Store = class {
     };
   }
   exportSnapshot() {
+    const now = Date.now();
     return {
       settings: this.settings,
       keyRing: this.keyRing,
       otpLogs: this.otpLogs,
+      passwordHistory: Array.from(this.passwordHistory.entries()),
+      restorePreviews: Array.from(this.restorePreviews.entries()).filter(
+        ([, p]) => p && p.expiresAt > now
+      ),
       registeredDevices: Array.from(this.registeredDevices.entries()),
       customRoles: this.customRoles,
       permissionGroups: this.permissionGroups,
@@ -73673,15 +73966,36 @@ var Phase08Store = class {
       backupVersionCounter: this.backupVersionCounter
     };
   }
-  hydrateSnapshot(snapshot) {
+  hydrateSnapshot(snapshot, opts) {
     if (!snapshot || typeof snapshot !== "object") return;
+    const exact = Boolean(opts?.exactRestore);
     if (snapshot.settings) this.settings = snapshot.settings;
     if (Array.isArray(snapshot.keyRing)) this.keyRing.splice(0, this.keyRing.length, ...snapshot.keyRing);
     if (Array.isArray(snapshot.otpLogs)) this.otpLogs.splice(0, this.otpLogs.length, ...snapshot.otpLogs);
+    if (Array.isArray(snapshot.passwordHistory)) {
+      this.passwordHistory.clear();
+      for (const [k, v] of snapshot.passwordHistory) {
+        if (typeof k === "string" && Array.isArray(v)) {
+          this.passwordHistory.set(k, v.slice(0, this.settings.passwordHistoryCount));
+        }
+      }
+    }
+    if (Array.isArray(snapshot.restorePreviews)) {
+      const now = Date.now();
+      this.restorePreviews.clear();
+      for (const [k, v] of snapshot.restorePreviews) {
+        if (typeof k === "string" && v && v.expiresAt > now) {
+          this.restorePreviews.set(k, v);
+        }
+      }
+    }
     if (Array.isArray(snapshot.registeredDevices)) {
       this.registeredDevices.clear();
       for (const [k, v] of snapshot.registeredDevices) {
-        if (k && v) this.registeredDevices.set(k, v);
+        if (k && v) {
+          const normalizedKey = v.userId && v.deviceId ? `${v.userId}:${v.deviceId}` : k;
+          this.registeredDevices.set(normalizedKey, v);
+        }
       }
     }
     if (Array.isArray(snapshot.customRoles)) {
@@ -73758,17 +74072,27 @@ var Phase08Store = class {
       } catch {
       }
     }
-    if (typeof snapshot.nextSeq === "number") this.nextSeq = Math.max(this.nextSeq, snapshot.nextSeq);
-    if (typeof snapshot.backupVersionCounter === "number") {
-      this.backupVersionCounter = Math.max(this.backupVersionCounter, snapshot.backupVersionCounter);
+    if (typeof snapshot.nextSeq === "number") {
+      this.nextSeq = exact ? snapshot.nextSeq : Math.max(this.nextSeq, snapshot.nextSeq);
+    }
+    const maxHydratedVersionNo = this.backupHistory.reduce(
+      (max, b) => typeof b?.versionNo === "number" && Number.isFinite(b.versionNo) ? Math.max(max, b.versionNo) : max,
+      0
+    );
+    if (exact && typeof snapshot.backupVersionCounter === "number") {
+      this.backupVersionCounter = Math.max(snapshot.backupVersionCounter, maxHydratedVersionNo + 1);
+    } else {
+      const snapCounter = typeof snapshot.backupVersionCounter === "number" ? snapshot.backupVersionCounter : 1;
+      this.backupVersionCounter = Math.max(this.backupVersionCounter, snapCounter, maxHydratedVersionNo + 1);
     }
   }
 };
 
 // server/phase08/backupScheduler.ts
 var BackupSchedulerService = class {
-  constructor(p8) {
+  constructor(p8, hooks) {
     this.p8 = p8;
+    this.hooks = hooks;
     this.timer = null;
   }
   start(intervalMs = 12e4) {
@@ -73787,12 +74111,20 @@ var BackupSchedulerService = class {
     }
   }
   async tick() {
+    if (this.hooks?.onBeforeTick) {
+      await this.hooks.onBeforeTick();
+    }
     const now = Date.now();
+    let executed = false;
     for (const sched of this.p8.backupSchedules) {
       if (!sched.enabled) continue;
       if (Date.parse(sched.nextRunAt) <= now) {
         await this.executeSchedule(sched.scheduleCode, "SYSTEM_BACKUP_SCHEDULER");
+        executed = true;
       }
+    }
+    if (executed && this.hooks?.onAfterCommit) {
+      await this.hooks.onAfterCommit();
     }
   }
   async executeSchedule(scheduleCode, actorUserId, options) {
@@ -74887,41 +75219,51 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         simulateCloudFailure: Boolean(req.body?.simulateCloudFailure),
         simulatePrimaryFailure: Boolean(req.body?.simulatePrimaryFailure)
       });
-      const rec = rawIdemKey ? (await executeIdempotentMutation({
-        req,
-        res,
-        scope: "phase08_backup_create",
-        actorUserId: actor.userId,
-        fallbackIdempotencyKey: rawIdemKey,
-        run: produceBackup
-      })).result : await produceBackup();
-      p8.recordBeforeAfterAudit({
-        userId: actor.userId,
-        userRole: actor.role,
-        actionType: "CREATE_ENCRYPTED_BACKUP",
-        module: "backups",
-        recordId: rec.backupCode,
-        beforeValues: null,
-        afterValues: {
-          backupCode: rec.backupCode,
-          versionNo: rec.versionNo,
-          keyVersion: rec.keyVersion,
-          checksumSha256: rec.checksumSha256,
-          status: rec.status
-        },
-        ipAddress: getClientIp2(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        actionResult: rec.status === "FAILED" ? "FAILURE" : "SUCCESS"
-      });
+      let duplicateReplay = false;
+      let rec;
+      if (rawIdemKey) {
+        const out = await executeIdempotentMutation({
+          req,
+          res,
+          scope: "phase08_backup_create",
+          actorUserId: actor.userId,
+          fallbackIdempotencyKey: rawIdemKey,
+          run: produceBackup
+        });
+        duplicateReplay = out.duplicate;
+        rec = out.result;
+      } else {
+        rec = await produceBackup();
+      }
+      if (!duplicateReplay) {
+        p8.recordBeforeAfterAudit({
+          userId: actor.userId,
+          userRole: actor.role,
+          actionType: "CREATE_ENCRYPTED_BACKUP",
+          module: "backups",
+          recordId: rec.backupCode,
+          beforeValues: null,
+          afterValues: {
+            backupCode: rec.backupCode,
+            versionNo: rec.versionNo,
+            keyVersion: rec.keyVersion,
+            checksumSha256: rec.checksumSha256,
+            status: rec.status
+          },
+          ipAddress: getClientIp2(req),
+          deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+          actionResult: rec.status === "FAILED" ? "FAILURE" : "SUCCESS"
+        });
+      }
       return apiOk2(
         res,
         rec,
-        `Encrypted backup ${rec.backupCode} created (${rec.status}).`,
-        rec.status === "FAILED" ? 500 : 201
+        duplicateReplay ? `Idempotent replay: encrypted backup ${rec.backupCode} already created (${rec.status}).` : `Encrypted backup ${rec.backupCode} created (${rec.status}).`,
+        rec.status === "FAILED" ? 500 : duplicateReplay ? 200 : 201
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Backup creation failed.";
-      const status = msg.includes("CONCURRENT_BACKUP_IN_PROGRESS") ? 409 : 500;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : msg.includes("CONCURRENT_BACKUP_IN_PROGRESS") ? 409 : 500;
       return apiFail2(res, msg, status);
     }
   });
@@ -75026,6 +75368,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       return apiFail2(res, "backupCode and previewId are required.", 422);
     }
     try {
+      const isTestRuntime = process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT);
       const historyRec = await p8.executeRestore({
         backupCode: String(backupCode),
         previewId: String(previewId),
@@ -75034,12 +75377,13 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         actor,
         ipAddress: getClientIp2(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        simulateMidRestoreFailure: Boolean(req.body?.simulateMidRestoreFailure)
+        simulateMidRestoreFailure: Boolean(req.body?.simulateMidRestoreFailure),
+        simulateRollbackStepFailure: isTestRuntime ? req.body?.simulateRollbackStepFailure : void 0
       });
       return apiOk2(res, historyRec, `Restore ${historyRec.restoreCode} completed.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Restore execution failed.";
-      const status = msg.includes("CONCURRENT_RESTORE_IN_PROGRESS") ? 409 : 422;
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : msg.includes("CONCURRENT_RESTORE_IN_PROGRESS") ? 409 : 422;
       return apiFail2(res, msg, status);
     }
   });
@@ -79287,8 +79631,9 @@ var QaStore = class {
       nextSeq: this.nextSeq
     };
   }
-  hydrateSnapshot(snapshot) {
+  hydrateSnapshot(snapshot, opts) {
     if (!snapshot || typeof snapshot !== "object") return;
+    const exact = Boolean(opts?.exactRestore);
     if (Array.isArray(snapshot.environments) && snapshot.environments.length > 0) {
       this.environments.splice(0, this.environments.length, ...snapshot.environments);
     }
@@ -79345,7 +79690,7 @@ var QaStore = class {
       this.bugNotifications.splice(0, this.bugNotifications.length, ...snapshot.bugNotifications);
     }
     if (typeof snapshot.nextSeq === "number" && Number.isFinite(snapshot.nextSeq)) {
-      this.nextSeq = Math.max(this.nextSeq, snapshot.nextSeq);
+      this.nextSeq = exact ? snapshot.nextSeq : Math.max(this.nextSeq, snapshot.nextSeq);
     }
   }
 };
@@ -81862,13 +82207,13 @@ var AnnapurnaStore = class {
       caseCounter: this.caseCounter
     };
   }
-  hydrateSnapshot(snap) {
+  hydrateSnapshot(snap, opts) {
     if (!snap || typeof snap !== "object") return;
     if (Array.isArray(snap.cases)) {
       this.cases = JSON.parse(JSON.stringify(snap.cases));
     }
     if (typeof snap.caseCounter === "number" && Number.isFinite(snap.caseCounter)) {
-      this.caseCounter = Math.max(this.caseCounter, snap.caseCounter);
+      this.caseCounter = opts?.exactRestore ? snap.caseCounter : Math.max(this.caseCounter, snap.caseCounter);
     }
   }
   purgeOperationalRecords() {
@@ -82702,7 +83047,16 @@ function createApp(store = new SecurityStore(), options = {}) {
     reportStore,
     cscStore
   );
-  const reportScheduler = new ReportSchedulerService(store, phase03Store, reportStore, reportDataEngine);
+  let coldHydrationPromise = null;
+  let coldHydrationStatus = "idle";
+  let ensureColdHydratedFn = async () => {
+  };
+  let persistAndCommitDomainFn = async () => {
+  };
+  const reportScheduler = new ReportSchedulerService(store, phase03Store, reportStore, reportDataEngine, {
+    onBeforeTick: () => ensureColdHydratedFn(),
+    onAfterCommit: () => persistAndCommitDomainFn("reports")
+  });
   const phase08Store = options.phase08Store ?? new Phase08Store(store, phase03Store, erpStore, financeStore, reportStore, {
     cscStore,
     annapurnaStore
@@ -82774,7 +83128,50 @@ function createApp(store = new SecurityStore(), options = {}) {
     };
     saveRuntimeStoresToDisk(erpStore, phase03Store, extraOpts);
   };
-  const backupScheduler = new BackupSchedulerService(phase08Store);
+  ensureColdHydratedFn = async () => {
+    await preloadFirebaseAdminModules();
+    if (!isFirebaseAdminActive() || isTestRuntimeWithoutEmulator()) return;
+    if (coldHydrationStatus !== "ready" || !firebaseRuntimeHydrationAttempted) {
+      if (!coldHydrationPromise) {
+        coldHydrationStatus = "hydrating";
+        coldHydrationPromise = (async () => {
+          try {
+            await hydrateAuthStateFromFirebase(store);
+            const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
+            firebaseRuntimeHydrationAttempted = true;
+            coldHydrationStatus = "ready";
+            if (hydrated) {
+              wasHydratedOnBoot = true;
+              runtimeWarm = true;
+              runtimeRevision = Math.max(1, runtimeRevision);
+              runtimeSavedAt = runtimeSavedAt || (/* @__PURE__ */ new Date()).toISOString();
+            }
+          } catch (err) {
+            coldHydrationStatus = "failed";
+            coldHydrationPromise = null;
+            firebaseRuntimeHydrationAttempted = false;
+            throw err;
+          }
+        })();
+      }
+      await coldHydrationPromise;
+    } else {
+      await hydrateAuthStateFromFirebase(store);
+    }
+  };
+  persistAndCommitDomainFn = async (domain) => {
+    persistRuntimeState();
+    if (domain === "phase08") {
+      persistSecurityState();
+    }
+    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator() && coldHydrationStatus === "ready") {
+      await commitDomainToFirestore(domain, storeBundle);
+    }
+  };
+  const backupScheduler = new BackupSchedulerService(phase08Store, {
+    onBeforeTick: () => ensureColdHydratedFn(),
+    onAfterCommit: () => persistAndCommitDomainFn("phase08")
+  });
   app.locals.cscStore = cscStore;
   app.locals.annapurnaStore = annapurnaStore;
   store.setExternalPermissionResolver((userId, customRoleCode) => {
@@ -83003,8 +83400,6 @@ function createApp(store = new SecurityStore(), options = {}) {
     }
     next();
   });
-  let coldHydrationPromise = null;
-  let coldHydrationStatus = "idle";
   app.use("/api/", async (req, res, next) => {
     const cleanPath = (req.path || "").split("?")[0];
     if (cleanPath === "/auth/captcha" || cleanPath === "/auth/config" || cleanPath === "/version" || cleanPath === "/health" || cleanPath === "/system/health") {
@@ -83016,32 +83411,8 @@ function createApp(store = new SecurityStore(), options = {}) {
         const isAuthEndpoint = cleanPath.startsWith("/auth/");
         if (isAuthEndpoint) {
           await hydrateAuthStateFromFirebase(store);
-        } else if (coldHydrationStatus !== "ready" || !firebaseRuntimeHydrationAttempted) {
-          if (!coldHydrationPromise) {
-            coldHydrationStatus = "hydrating";
-            coldHydrationPromise = (async () => {
-              try {
-                await hydrateAuthStateFromFirebase(store);
-                const hydrated = await hydrateAllStoresFromFirestore(storeBundle);
-                firebaseRuntimeHydrationAttempted = true;
-                coldHydrationStatus = "ready";
-                if (hydrated) {
-                  wasHydratedOnBoot = true;
-                  runtimeWarm = true;
-                  runtimeRevision = Math.max(1, runtimeRevision);
-                  runtimeSavedAt = runtimeSavedAt || (/* @__PURE__ */ new Date()).toISOString();
-                }
-              } catch (err) {
-                coldHydrationStatus = "failed";
-                coldHydrationPromise = null;
-                firebaseRuntimeHydrationAttempted = false;
-                throw err;
-              }
-            })();
-          }
-          await coldHydrationPromise;
         } else {
-          await hydrateAuthStateFromFirebase(store);
+          await ensureColdHydratedFn();
         }
       }
       return next();
