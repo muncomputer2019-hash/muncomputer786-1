@@ -39594,6 +39594,7 @@ var RATE_LIMIT_COLLECTION = "auth_rate_limits";
 var FIRESTORE_OP_TIMEOUT_MS = 3e3;
 var RETENTION_GRACE_MS = 10 * 6e4;
 var CLEANUP_INTERVAL_MS = 5 * 6e4;
+var CLEANUP_BATCH_LIMIT = 25;
 var MAX_IN_MEMORY_BUCKETS = 5e3;
 function buildRateLimitBucketKey(scope, identity) {
   const digest2 = import_node_crypto3.default.createHash("sha256").update(`${scope}:${identity}`, "utf8").digest("hex");
@@ -39660,6 +39661,13 @@ function resolveRateLimitPolicies(baseAuthMaxPerMin = 40, captchaMaxPerMin) {
       windowMs: 6e4,
       message: "Too many password reset requests. Please wait a minute and retry."
     },
+    auth_change_password: {
+      scope: "auth_change_password",
+      maxRequests: scaled(10),
+      unverifiedFallbackMax: scaled(5),
+      windowMs: 6e4,
+      message: "Too many password change attempts. Please wait a minute and retry."
+    },
     auth_firebase_session: {
       scope: "auth_firebase_session",
       maxRequests: scaled(20),
@@ -39681,12 +39689,40 @@ function resolveRateLimitPolicies(baseAuthMaxPerMin = 40, captchaMaxPerMin) {
       windowMs: 6e4,
       message: "Too many security verification requests. Please wait a minute and retry."
     },
+    auth_admin_mutation: {
+      scope: "auth_admin_mutation",
+      maxRequests: scaled(15),
+      unverifiedFallbackMax: scaled(8),
+      windowMs: 6e4,
+      message: "Too many administrative security mutation requests. Please wait a minute and retry."
+    },
+    auth_session_revoke: {
+      scope: "auth_session_revoke",
+      maxRequests: scaled(20),
+      unverifiedFallbackMax: scaled(10),
+      windowMs: 6e4,
+      message: "Too many session revocation requests. Please wait a minute and retry."
+    },
+    phase08_sensitive_otp_send: {
+      scope: "phase08_sensitive_otp_send",
+      maxRequests: scaled(10),
+      unverifiedFallbackMax: scaled(5),
+      windowMs: 6e4,
+      message: "Too many step-up OTP requests. Please wait a minute and retry."
+    },
     public_appointment_otp: {
       scope: "public_appointment_otp",
       maxRequests: 15,
       unverifiedFallbackMax: 8,
       windowMs: 10 * 6e4,
       message: "Too many OTP requests from this network. Please wait a few minutes."
+    },
+    public_appointment_otp_verify: {
+      scope: "public_appointment_otp_verify",
+      maxRequests: 20,
+      unverifiedFallbackMax: 8,
+      windowMs: 10 * 6e4,
+      message: "Too many OTP verification attempts from this network. Please wait a few minutes."
     }
   };
 }
@@ -39733,88 +39769,136 @@ var BoundedMemoryRateLimitBackend = class {
     };
   }
 };
-var FirestoreRateLimitBackend = class {
-  constructor(getFirestoreFn) {
-    this.getFirestoreFn = getFirestoreFn;
-    this.name = "firestore-transactional";
-    this.lastCleanupAtMs = 0;
-    this.cleanupInFlight = false;
+var FirestoreCleanupCoordinator = class {
+  constructor(cleanupIntervalMs = CLEANUP_INTERVAL_MS, batchLimit = CLEANUP_BATCH_LIMIT) {
+    this.cleanupIntervalMs = cleanupIntervalMs;
+    this.batchLimit = batchLimit;
+    // Keyed by Firestore instance via WeakMap so a runtime's Firestore client shares
+    // one interval/concurrency throttle without retaining stale test instances in memory.
+    this.stateByDb = /* @__PURE__ */ new WeakMap();
   }
   maybeCleanupExpired(db, nowMs) {
-    if (this.cleanupInFlight || nowMs - this.lastCleanupAtMs < CLEANUP_INTERVAL_MS) {
+    const dbKey = db;
+    let state = this.stateByDb.get(dbKey);
+    if (!state) {
+      state = { lastCleanupAtMs: null, cleanupInFlight: false };
+      this.stateByDb.set(dbKey, state);
+    }
+    if (state.cleanupInFlight || state.lastCleanupAtMs !== null && nowMs - state.lastCleanupAtMs < this.cleanupIntervalMs) {
       return;
     }
-    this.lastCleanupAtMs = nowMs;
-    this.cleanupInFlight = true;
-    void (async () => {
+    state.lastCleanupAtMs = nowMs;
+    state.cleanupInFlight = true;
+    const activeState = state;
+    const safeLimit = Math.max(1, Math.min(CLEANUP_BATCH_LIMIT, Math.floor(this.batchLimit)));
+    const cleanupPromise = (async () => {
       try {
         const colRef = db.collection(RATE_LIMIT_COLLECTION);
         if (typeof colRef.where !== "function") return;
         const query = colRef.where("expiresAtMs", "<=", nowMs);
         if (!query || typeof query.limit !== "function") return;
-        const limited = query.limit(25);
+        const limited = query.limit(safeLimit);
         if (!limited || typeof limited.get !== "function") return;
         const snap = await limited.get();
         if (!snap?.docs?.length) return;
         await Promise.allSettled(
-          snap.docs.map((d) => d.ref && typeof d.ref.delete === "function" ? d.ref.delete() : Promise.resolve())
+          snap.docs.slice(0, safeLimit).map((d) => d.ref && typeof d.ref.delete === "function" ? d.ref.delete() : Promise.resolve())
         );
       } catch {
       } finally {
-        this.cleanupInFlight = false;
+        activeState.cleanupInFlight = false;
       }
     })();
+    cleanupPromise.catch(() => {
+    });
+  }
+};
+var FirestoreRateLimitBackend = class {
+  constructor(getFirestoreFn, options = {}) {
+    this.getFirestoreFn = getFirestoreFn;
+    this.name = "firestore-transactional";
+    this.opTimeoutMs = typeof options.opTimeoutMs === "number" && Number.isFinite(options.opTimeoutMs) && options.opTimeoutMs > 0 ? Math.floor(options.opTimeoutMs) : FIRESTORE_OP_TIMEOUT_MS;
+    this.cleanupCoordinator = options.cleanupCoordinator ?? getSharedFirestoreCleanupCoordinator();
   }
   async consume(params) {
-    const db = await this.getFirestoreFn();
-    if (!db) {
-      throw new Error("Shared Firestore rate-limit database is unavailable.");
-    }
     const nowMs = params.nowMs ?? Date.now();
     const docId = buildRateLimitBucketKey(params.scope, params.identity);
-    const docRef = db.collection(RATE_LIMIT_COLLECTION).doc(docId);
+    let timedOut = false;
     let timeoutId;
+    const opPromise = (async () => {
+      const db = await this.getFirestoreFn();
+      if (!db) {
+        throw new Error("Shared Firestore rate-limit database is unavailable.");
+      }
+      if (timedOut) {
+        throw new Error(`Firestore rate-limit operation timed out after ${this.opTimeoutMs}ms.`);
+      }
+      const docRef = db.collection(RATE_LIMIT_COLLECTION).doc(docId);
+      const txResult = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        const data = snap.exists ? snap.data() : void 0;
+        const existingResetAt = typeof data?.resetAtMs === "number" && Number.isFinite(data.resetAtMs) ? data.resetAtMs : 0;
+        const isExpired = !snap.exists || existingResetAt <= nowMs;
+        const existingCount = typeof data?.count === "number" && Number.isFinite(data.count) && data.count >= 0 ? data.count : 0;
+        const nextCount = isExpired ? 1 : existingCount + 1;
+        const nextResetAtMs = isExpired ? nowMs + params.windowMs : existingResetAt;
+        const nextExpiresAtMs = nextResetAtMs + RETENTION_GRACE_MS;
+        tx.set(docRef, {
+          scope: params.scope,
+          keyHash: docId,
+          count: nextCount,
+          limit: params.limit,
+          windowMs: params.windowMs,
+          resetAtMs: nextResetAtMs,
+          expiresAtMs: nextExpiresAtMs,
+          expiresAt: new Date(nextExpiresAtMs),
+          updatedAt: new Date(nowMs).toISOString()
+        });
+        return {
+          allowed: nextCount <= params.limit,
+          count: nextCount,
+          resetAtMs: nextResetAtMs
+        };
+      });
+      return { db, txResult };
+    })();
+    opPromise.catch(() => {
+    });
     try {
-      const txResult = await Promise.race([
-        db.runTransaction(async (tx) => {
-          const snap = await tx.get(docRef);
-          const data = snap.exists ? snap.data() : void 0;
-          const existingResetAt = typeof data?.resetAtMs === "number" && Number.isFinite(data.resetAtMs) ? data.resetAtMs : 0;
-          const isExpired = !snap.exists || existingResetAt <= nowMs;
-          const existingCount = typeof data?.count === "number" && Number.isFinite(data.count) && data.count >= 0 ? data.count : 0;
-          const nextCount = isExpired ? 1 : existingCount + 1;
-          const nextResetAtMs = isExpired ? nowMs + params.windowMs : existingResetAt;
-          const nextExpiresAtMs = nextResetAtMs + RETENTION_GRACE_MS;
-          tx.set(docRef, {
-            scope: params.scope,
-            keyHash: docId,
-            count: nextCount,
-            limit: params.limit,
-            windowMs: params.windowMs,
-            resetAtMs: nextResetAtMs,
-            expiresAtMs: nextExpiresAtMs,
-            expiresAt: new Date(nextExpiresAtMs),
-            updatedAt: new Date(nowMs).toISOString()
-          });
-          return {
-            allowed: nextCount <= params.limit,
-            count: nextCount,
-            resetAtMs: nextResetAtMs
-          };
-        }),
+      const { db, txResult } = await Promise.race([
+        opPromise,
         new Promise((_, reject) => {
           timeoutId = setTimeout(() => {
-            reject(new Error(`Firestore rate-limit transaction timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms.`));
-          }, FIRESTORE_OP_TIMEOUT_MS);
+            timedOut = true;
+            reject(new Error(`Firestore rate-limit operation timed out after ${this.opTimeoutMs}ms.`));
+          }, this.opTimeoutMs);
         })
       ]);
-      this.maybeCleanupExpired(db, nowMs);
+      this.cleanupCoordinator.maybeCleanupExpired(db, nowMs);
       return txResult;
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
   }
 };
+function getSharedFirestoreCleanupCoordinator() {
+  if (!globalThis.__munFirestoreCleanupCoordinator) {
+    globalThis.__munFirestoreCleanupCoordinator = new FirestoreCleanupCoordinator();
+  }
+  return globalThis.__munFirestoreCleanupCoordinator;
+}
+function getSharedFirestoreRateLimitBackend() {
+  if (!globalThis.__munSharedFirestoreRateLimitBackend) {
+    globalThis.__munSharedFirestoreRateLimitBackend = new FirestoreRateLimitBackend(
+      async () => {
+        await preloadFirebaseAdminModules();
+        return getFirebaseAdminFirestore();
+      },
+      { cleanupCoordinator: getSharedFirestoreCleanupCoordinator() }
+    );
+  }
+  return globalThis.__munSharedFirestoreRateLimitBackend;
+}
 function getGlobalFallbackMemoryBackend() {
   if (!globalThis.__munGlobalMemoryRateLimitBackend) {
     globalThis.__munGlobalMemoryRateLimitBackend = new BoundedMemoryRateLimitBackend();
@@ -39825,10 +39909,7 @@ function resolveActiveRateLimitBackend(explicitBackend, localBucketsMap) {
   if (explicitBackend) return explicitBackend;
   if (globalThis.__munRateLimitBackendOverride) return globalThis.__munRateLimitBackendOverride;
   if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
-    return new FirestoreRateLimitBackend(async () => {
-      await preloadFirebaseAdminModules();
-      return getFirebaseAdminFirestore();
-    });
+    return getSharedFirestoreRateLimitBackend();
   }
   if (process.env.NODE_ENV === "production" && !isTestRuntimeWithoutEmulator()) {
     return null;
@@ -45768,6 +45849,7 @@ function registerAuthRoutes(deps) {
   });
   app.post(
     "/api/auth/admin/reset-authenticator/:userId",
+    rateLimit("auth_admin_mutation"),
     requireAuth,
     async (req, res) => {
       const actor = req.authUser;
@@ -46448,51 +46530,56 @@ function registerAuthRoutes(deps) {
     })).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return apiSuccess2(res, list);
   });
-  app.post("/api/auth/sessions/:id/revoke", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const targetSession = Array.from(store.sessions.values()).find(
-      (s2) => s2.id === req.params.id
-    );
-    if (!targetSession) return apiError2(res, "Session not found.", 404);
-    const canRevokeAnySession = store.isMasterAdminUser(actor) || store.hasPermission(actor, "security_logs", "MANAGE");
-    if (!canRevokeAnySession && targetSession.userId !== actor.userId) {
-      return apiError2(res, "Forbidden: cannot revoke another user session.", 403);
-    }
-    const prevStatus = targetSession.status;
-    const prevRevoked = new Set(store.revokedTokenHashes);
-    targetSession.status = "REVOKED";
-    store.revokedTokenHashes.add(targetSession.tokenHash);
-    try {
-      await assertRequiredAdminFirestoreWrite(
-        `auth_sessions/${targetSession.id} revoke`,
-        () => syncSessionRecordToFirebase(targetSession)
+  app.post(
+    "/api/auth/sessions/:id/revoke",
+    rateLimit("auth_session_revoke"),
+    requireAuth,
+    async (req, res) => {
+      const actor = req.authUser;
+      const targetSession = Array.from(store.sessions.values()).find(
+        (s2) => s2.id === req.params.id
       );
-    } catch (err) {
-      targetSession.status = prevStatus;
-      store.revokedTokenHashes.clear();
-      prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-      return apiError2(
-        res,
-        err instanceof Error ? err.message : "Unable to persist session revocation to Cloud Firestore.",
-        status
-      );
+      if (!targetSession) return apiError2(res, "Session not found.", 404);
+      const canRevokeAnySession = store.isMasterAdminUser(actor) || store.hasPermission(actor, "security_logs", "MANAGE");
+      if (!canRevokeAnySession && targetSession.userId !== actor.userId) {
+        return apiError2(res, "Forbidden: cannot revoke another user session.", 403);
+      }
+      const prevStatus = targetSession.status;
+      const prevRevoked = new Set(store.revokedTokenHashes);
+      targetSession.status = "REVOKED";
+      store.revokedTokenHashes.add(targetSession.tokenHash);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_sessions/${targetSession.id} revoke`,
+          () => syncSessionRecordToFirebase(targetSession)
+        );
+      } catch (err) {
+        targetSession.status = prevStatus;
+        store.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist session revocation to Cloud Firestore.",
+          status
+        );
+      }
+      persistSecurityState?.();
+      if (targetSession.id === req.authSession.id) {
+        clearSessionCookies(res);
+      }
+      store.addSecurityLog({
+        actorUserId: actor.userId,
+        targetUserId: targetSession.userId,
+        eventType: "SESSION_REVOKED",
+        result: "SUCCESS",
+        ipAddress: getClientIp2(req),
+        deviceInfo: getDeviceInfo2(req),
+        summary: `Revoked session ${targetSession.id} for ${targetSession.userId}.`
+      });
+      return apiSuccess2(res, { revoked: true, id: targetSession.id }, "Session revoked.");
     }
-    persistSecurityState?.();
-    if (targetSession.id === req.authSession.id) {
-      clearSessionCookies(res);
-    }
-    store.addSecurityLog({
-      actorUserId: actor.userId,
-      targetUserId: targetSession.userId,
-      eventType: "SESSION_REVOKED",
-      result: "SUCCESS",
-      ipAddress: getClientIp2(req),
-      deviceInfo: getDeviceInfo2(req),
-      summary: `Revoked session ${targetSession.id} for ${targetSession.userId}.`
-    });
-    return apiSuccess2(res, { revoked: true, id: targetSession.id }, "Session revoked.");
-  });
+  );
   app.get(
     "/api/auth/audit-logs",
     requireAuth,
@@ -66072,10 +66159,31 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       `6-digit OTP sent to ${maskMobile(mobile)}.`
     );
   });
-  app.post("/api/public/appointments/otp/verify", (req, res) => {
+  app.post("/api/public/appointments/otp/verify", async (req, res) => {
     pruneEphemMaps();
     if (!erp.appointmentSettings.publicBookingEnabled) {
       return fail3(res, "Public online appointment booking is currently disabled.", 403);
+    }
+    if (rateLimitOptions?.enableRateLimit !== false) {
+      const otpVerifyPolicy = resolveRateLimitPolicies().public_appointment_otp_verify;
+      const ipDecision = await evaluateRequestRateLimit({
+        req,
+        policy: otpVerifyPolicy,
+        backend: rateLimitOptions?.rateLimitBackend,
+        localBucketsMap: securityStore.rateLimitBuckets,
+        dedupeKey: "public_appointment_otp_verify"
+      });
+      applyRateLimitHeaders(res, ipDecision);
+      if (!ipDecision.allowed) {
+        if (ipDecision.unavailable) {
+          return fail3(
+            res,
+            "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+            503
+          );
+        }
+        return fail3(res, otpVerifyPolicy.message, 429);
+      }
     }
     const challengeId = sanitizeText(String(req.body?.challengeId || ""));
     const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
@@ -75151,8 +75259,34 @@ function apiFail2(res, message2, status = 400, errors) {
     ...errors ? { errors } : {}
   });
 }
-function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireAuth, persistSecurityState) {
+function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireAuth, persistSecurityState, rateLimitSensitiveOtp) {
   const router = (0, import_express.Router)();
+  const enforceSensitiveOtpRateLimit = rateLimitSensitiveOtp ?? (async (req, res, next) => {
+    const policy = resolveRateLimitPolicies().phase08_sensitive_otp_send;
+    try {
+      const decision = await evaluateRequestRateLimit({
+        req,
+        policy,
+        localBucketsMap: securityStore.rateLimitBuckets,
+        dedupeKey: "phase08_sensitive_otp_send"
+      });
+      applyRateLimitHeaders(res, decision);
+      if (!decision.allowed) {
+        return apiFail2(
+          res,
+          decision.unavailable ? "Security rate limiting service is temporarily unavailable. Please retry shortly." : policy.message,
+          decision.unavailable ? 503 : 429
+        );
+      }
+      return next();
+    } catch {
+      return apiFail2(
+        res,
+        "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+        503
+      );
+    }
+  });
   const markSessionRevokedLocal = (tokenHashKey, session) => {
     session.status = "REVOKED";
     if (tokenHashKey) securityStore.revokedTokenHashes.add(tokenHashKey);
@@ -75311,116 +75445,121 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
     return apiOk2(res, p8.settings, "Security settings updated (approved baselines enforced).");
   });
-  router.post("/otp/sensitive-challenge", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const channel = String(req.body?.channel || "SMS").toUpperCase();
-    if (!["EMAIL", "SMS", "WHATSAPP"].includes(channel)) {
-      return apiFail2(res, "Invalid OTP channel. Choose EMAIL, SMS, or WHATSAPP.", 422);
-    }
-    const chStatus = p8.isOtpChannelConfigured(channel);
-    const challengeId = generateToken(16);
-    const otp = generateNumericOtp(6);
-    const now = Date.now();
-    const targetRaw = channel === "EMAIL" ? actor.email || actor.mobile : actor.mobile;
-    const devMeta = parsePrivacyDeviceMetadata(
-      req.headers["user-agent"],
-      req.headers["x-device-name"]
-    );
-    const sandboxAllowed = isSandboxOtpAllowed();
-    let providerConfigured = chStatus.configured;
-    let deliveryStatus = chStatus.configured ? "DELIVERED" : "NOT_CONFIGURED";
-    let deliveryDetail = chStatus.detail;
-    let sandboxOtpPreview = !chStatus.configured && sandboxAllowed ? otp : void 0;
-    if (channel !== "SMS" && !chStatus.configured && !sandboxAllowed) {
-      p8.recordOtpLog({
-        challengeId,
-        userId: actor.userId,
-        purpose: "SENSITIVE_ACTION",
-        channel,
-        maskedTarget: targetRaw.replace(/.(?=.{4})/g, "*"),
-        providerConfigured: false,
-        deliveryStatus: "NOT_CONFIGURED",
-        deliveryDetail: chStatus.detail,
-        attemptsUsed: 0,
-        outcome: "PENDING",
-        ipAddress: getClientIp(req),
-        deviceId: devMeta.deviceId,
-        verifiedAt: null
-      });
-      return apiFail2(
-        res,
-        chStatus.detail || `${channel} OTP provider is not configured in production.`,
-        503
+  router.post(
+    "/otp/sensitive-challenge",
+    enforceSensitiveOtpRateLimit,
+    requireAuth,
+    async (req, res) => {
+      const actor = req.authUser;
+      const channel = String(req.body?.channel || "SMS").toUpperCase();
+      if (!["EMAIL", "SMS", "WHATSAPP"].includes(channel)) {
+        return apiFail2(res, "Invalid OTP channel. Choose EMAIL, SMS, or WHATSAPP.", 422);
+      }
+      const chStatus = p8.isOtpChannelConfigured(channel);
+      const challengeId = generateToken(16);
+      const otp = generateNumericOtp(6);
+      const now = Date.now();
+      const targetRaw = channel === "EMAIL" ? actor.email || actor.mobile : actor.mobile;
+      const devMeta = parsePrivacyDeviceMetadata(
+        req.headers["user-agent"],
+        req.headers["x-device-name"]
       );
-    }
-    if (channel === "SMS") {
-      const smsRes = await sendFast2SmsOtp({
-        mobile: actor.mobile,
-        otp,
-        userId: actor.userId,
-        purpose: actor.role === "CUSTOMER" ? "PORTAL_LOGIN_OTP" : "LOGIN_OTP",
-        runtimeConfig: p8.phase03Store.getSmsGatewayConfig()
-      });
-      providerConfigured = smsRes.providerConfigured;
-      deliveryDetail = smsRes.detail;
-      if (!smsRes.sent) {
+      const sandboxAllowed = isSandboxOtpAllowed();
+      let providerConfigured = chStatus.configured;
+      let deliveryStatus = chStatus.configured ? "DELIVERED" : "NOT_CONFIGURED";
+      let deliveryDetail = chStatus.detail;
+      let sandboxOtpPreview = !chStatus.configured && sandboxAllowed ? otp : void 0;
+      if (channel !== "SMS" && !chStatus.configured && !sandboxAllowed) {
         p8.recordOtpLog({
           challengeId,
           userId: actor.userId,
           purpose: "SENSITIVE_ACTION",
           channel,
           maskedTarget: targetRaw.replace(/.(?=.{4})/g, "*"),
-          providerConfigured: smsRes.providerConfigured,
-          deliveryStatus: "FAILED",
-          deliveryDetail: smsRes.detail,
+          providerConfigured: false,
+          deliveryStatus: "NOT_CONFIGURED",
+          deliveryDetail: chStatus.detail,
           attemptsUsed: 0,
           outcome: "PENDING",
           ipAddress: getClientIp(req),
           deviceId: devMeta.deviceId,
           verifiedAt: null
         });
-        return apiFail2(res, smsRes.detail || "Failed to dispatch Fast2SMS OTP.", 502);
+        return apiFail2(
+          res,
+          chStatus.detail || `${channel} OTP provider is not configured in production.`,
+          503
+        );
       }
-      deliveryStatus = !smsRes.sandboxMode && smsRes.providerConfigured ? "DELIVERED" : "NOT_CONFIGURED";
-      sandboxOtpPreview = smsRes.sandboxMode && sandboxAllowed ? smsRes.sandboxOtpPreview : void 0;
+      if (channel === "SMS") {
+        const smsRes = await sendFast2SmsOtp({
+          mobile: actor.mobile,
+          otp,
+          userId: actor.userId,
+          purpose: actor.role === "CUSTOMER" ? "PORTAL_LOGIN_OTP" : "LOGIN_OTP",
+          runtimeConfig: p8.phase03Store.getSmsGatewayConfig()
+        });
+        providerConfigured = smsRes.providerConfigured;
+        deliveryDetail = smsRes.detail;
+        if (!smsRes.sent) {
+          p8.recordOtpLog({
+            challengeId,
+            userId: actor.userId,
+            purpose: "SENSITIVE_ACTION",
+            channel,
+            maskedTarget: targetRaw.replace(/.(?=.{4})/g, "*"),
+            providerConfigured: smsRes.providerConfigured,
+            deliveryStatus: "FAILED",
+            deliveryDetail: smsRes.detail,
+            attemptsUsed: 0,
+            outcome: "PENDING",
+            ipAddress: getClientIp(req),
+            deviceId: devMeta.deviceId,
+            verifiedAt: null
+          });
+          return apiFail2(res, smsRes.detail || "Failed to dispatch Fast2SMS OTP.", 502);
+        }
+        deliveryStatus = !smsRes.sandboxMode && smsRes.providerConfigured ? "DELIVERED" : "NOT_CONFIGURED";
+        sandboxOtpPreview = smsRes.sandboxMode && sandboxAllowed ? smsRes.sandboxOtpPreview : void 0;
+      }
+      securityStore.otpChallenges.set(challengeId, {
+        id: challengeId,
+        target: targetRaw,
+        purpose: "SENSITIVE_ACTION",
+        channel,
+        otpHash: hmacOtp(otp, challengeId),
+        attempts: 0,
+        maxAttempts: 5,
+        resendAvailableAt: now + securityStore.otpResendCooldownMs,
+        expiresAt: now + securityStore.otpTtlMs,
+        verified: false,
+        userId: actor.userId
+      });
+      p8.recordOtpLog({
+        challengeId,
+        userId: actor.userId,
+        purpose: "SENSITIVE_ACTION",
+        channel,
+        maskedTarget: targetRaw.replace(/.(?=.{4})/g, "*"),
+        providerConfigured,
+        deliveryStatus,
+        deliveryDetail,
+        attemptsUsed: 0,
+        outcome: "PENDING",
+        ipAddress: getClientIp(req),
+        deviceId: devMeta.deviceId,
+        verifiedAt: null
+      });
+      return apiOk2(res, {
+        challengeId,
+        channel,
+        providerConfigured,
+        deliveryDetail,
+        expiresInSeconds: Math.floor(securityStore.otpTtlMs / 1e3),
+        ...sandboxOtpPreview && sandboxAllowed ? { sandboxOtpPreview } : {}
+      });
     }
-    securityStore.otpChallenges.set(challengeId, {
-      id: challengeId,
-      target: targetRaw,
-      purpose: "SENSITIVE_ACTION",
-      channel,
-      otpHash: hmacOtp(otp, challengeId),
-      attempts: 0,
-      maxAttempts: 5,
-      resendAvailableAt: now + securityStore.otpResendCooldownMs,
-      expiresAt: now + securityStore.otpTtlMs,
-      verified: false,
-      userId: actor.userId
-    });
-    p8.recordOtpLog({
-      challengeId,
-      userId: actor.userId,
-      purpose: "SENSITIVE_ACTION",
-      channel,
-      maskedTarget: targetRaw.replace(/.(?=.{4})/g, "*"),
-      providerConfigured,
-      deliveryStatus,
-      deliveryDetail,
-      attemptsUsed: 0,
-      outcome: "PENDING",
-      ipAddress: getClientIp(req),
-      deviceId: devMeta.deviceId,
-      verifiedAt: null
-    });
-    return apiOk2(res, {
-      challengeId,
-      channel,
-      providerConfigured,
-      deliveryDetail,
-      expiresInSeconds: Math.floor(securityStore.otpTtlMs / 1e3),
-      ...sandboxOtpPreview && sandboxAllowed ? { sandboxOtpPreview } : {}
-    });
-  });
+  );
   router.get("/otp-logs", requireAuth, requireSecurityViewer, (_req, res) => {
     return apiOk2(res, p8.otpLogs);
   });
@@ -84312,6 +84451,20 @@ function createApp(store = new SecurityStore(), options = {}) {
     if (p === "/api/auth/totp/setup" || p === "/api/auth/totp/disable" || p === "/api/auth/recovery-codes/regenerate" || p === "/api/auth/reauthenticate") {
       return "auth_sensitive";
     }
+    if (p.startsWith("/api/auth/admin/reset-authenticator/")) {
+      return "auth_admin_mutation";
+    }
+    if (/^\/api\/auth\/sessions\/[^/]+\/revoke$/.test(p)) {
+      return "auth_session_revoke";
+    }
+    if (/^\/api\/users\/[^/]+\/change-password$/.test(p)) {
+      return "auth_change_password";
+    }
+    if (p === "/api/v1/security/otp/sensitive-challenge" || p === "/api/security/otp/sensitive-challenge") {
+      return "phase08_sensitive_otp_send";
+    }
+    if (p === "/api/public/appointments/otp/send") return "public_appointment_otp";
+    if (p === "/api/public/appointments/otp/verify") return "public_appointment_otp_verify";
     return "auth_login";
   };
   const createRateLimiter = (explicitScope) => async (req, res, next) => {
@@ -85376,242 +85529,247 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       "Profile updated."
     );
   });
-  app.post("/api/users/:id/change-password", requireAuth, async (req, res) => {
-    try {
-      const actor = req.authUser;
-      const target = store.findUserByUserId(req.params.id);
-      if (!target || target.userId !== actor.userId) {
-        return apiError(res, "You may only change your own password here.", 403);
-      }
-      const {
-        currentPassword,
-        newPassword,
-        confirmPassword,
-        firebaseIdToken,
-        firebaseAuthSyncStatus
-      } = req.body ?? {};
-      const cleanCurrent = typeof currentPassword === "string" ? currentPassword.trim() : "";
-      const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
-      const cleanConfirm = typeof confirmPassword === "string" ? confirmPassword.trim() : "";
-      const allowedFbSyncStatuses = /* @__PURE__ */ new Set(["SYNCED", "EMAIL_PASSWORD_DISABLED", "UNLINKED", "SKIPPED"]);
-      const normalizedFbSyncStatus = allowedFbSyncStatuses.has(String(firebaseAuthSyncStatus || "").toUpperCase()) ? String(firebaseAuthSyncStatus).toUpperCase() : "UNSPECIFIED";
-      let firebasePasswordVerified = false;
-      if (typeof firebaseIdToken === "string" && firebaseIdToken.trim().length > 0) {
-        try {
-          const decoded = await verifyFirebaseIdToken(firebaseIdToken.trim());
-          const matchesMasterAdmin = store.isMasterAdminUser(target) && decoded?.emailVerified === true && (decoded?.email || "").trim().toLowerCase() === "sarminakhatun482@gmail.com";
-          if (decoded && (target.firebaseUid && decoded.uid === target.firebaseUid || matchesMasterAdmin || decoded.email && target.email && decoded.email.toLowerCase() === target.email.toLowerCase())) {
-            target.firebaseUid = decoded.uid;
-            if (decoded.email && (!target.email || target.email.endsWith(".local"))) {
-              target.email = decoded.email;
-              target.emailVerified = decoded.emailVerified;
-            }
-            firebasePasswordVerified = true;
-          }
-        } catch (fbTokenErr) {
-          console.warn("[change-password] Non-fatal Firebase ID token verification error:", fbTokenErr);
-        }
-      }
-      if (!cleanCurrent || !verifyPassword(cleanCurrent, target.passwordHash) && !firebasePasswordVerified) {
-        return apiError(res, "Current password is incorrect.", 401, {
-          currentPassword: ["Current password did not match active credentials."]
-        });
-      }
-      const pwdErr = validateStrongPassword(cleanNew);
-      if (pwdErr) {
-        return apiError(res, pwdErr, 422, {
-          newPassword: [pwdErr]
-        });
-      }
-      if (isPredictableDefaultPasswordFormat(cleanNew, target.userId, target.mobile)) {
-        return apiError(
-          res,
-          "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
-          422,
-          {
-            newPassword: ["Choose a unique permanent password instead of the predictable temporary format."]
-          }
-        );
-      }
-      if (cleanNew !== cleanConfirm) {
-        return apiError(res, "New password and confirmation do not match.", 422, {
-          confirmPassword: ["New password and confirmation do not match."]
-        });
-      }
-      if (cleanNew === cleanCurrent || !firebasePasswordVerified && verifyPassword(cleanNew, target.passwordHash)) {
-        return apiError(
-          res,
-          "New password must be different from your current or default password.",
-          422,
-          {
-            newPassword: ["New password must be different from your current or default password."]
-          }
-        );
-      }
-      const existingHistory = phase08Store.passwordHistory.get(target.userId) ?? [];
-      if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
-        phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
-      }
-      if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
-        return apiError(
-          res,
-          `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
-          422
-        );
-      }
-      const revokeCurrentSession = Boolean(req.body?.revokeCurrentSession);
-      const prevTarget = structuredClone(target);
-      const prevHistory = [...phase08Store.passwordHistory.get(target.userId) ?? []];
-      const prevRevoked = new Set(store.revokedTokenHashes);
-      const prevSessionsSnapshot = new Map(
-        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
-      );
-      const nextHash = hashPassword(cleanNew);
-      target.passwordHash = nextHash;
-      target.passwordAlgo = "bcrypt-12";
-      target.mustChangePassword = false;
-      target.passwordMigrationRequired = false;
-      target.isFirstLogin = false;
-      target.passwordChanged = true;
-      target.failedLoginAttempts = 0;
-      target.lockedUntil = null;
-      phase08Store.pushPasswordHistory(target.userId, nextHash);
-      target.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
-      target.updatedAt = target.passwordChangedAt;
-      const currentSess = req.authSession;
-      const sessionsToSync = [];
-      for (const [tokenHashKey, session] of store.sessions.entries()) {
-        if (session.userId === target.userId && session.status === "ACTIVE" && (revokeCurrentSession || session.id !== currentSess.id)) {
-          session.status = "REVOKED";
-          store.revokedTokenHashes.add(tokenHashKey);
-          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          sessionsToSync.push(session);
-        }
-      }
-      let refreshedCsrf = "";
-      let refreshedRawToken = "";
-      if (revokeCurrentSession) {
-        currentSess.status = "REVOKED";
-        if (currentSess.tokenHash) {
-          store.revokedTokenHashes.add(currentSess.tokenHash);
-        }
-        if (!sessionsToSync.includes(currentSess)) {
-          sessionsToSync.push(currentSess);
-        }
-      } else {
-        refreshedCsrf = generateToken(24);
-        const refreshedSealed = Buffer.from(
-          encryptSensitiveField(
-            JSON.stringify({
-              r: generateToken(6),
-              sid: currentSess.id,
-              u: target.userId,
-              role: target.role,
-              rm: Boolean(currentSess.rememberMe),
-              di: currentSess.deviceId,
-              ca: currentSess.createdAt,
-              ea: currentSess.expiresAt,
-              mea: currentSess.maxAllowedExpiresAt,
-              ra: currentSess.reauthenticatedUntil,
-              mcp: false,
-              pca: target.passwordChangedAt
-            })
-          )
-        ).toString("base64url");
-        refreshedRawToken = `sess1.${refreshedSealed}`;
-        const nextTokenHash = sha256(refreshedRawToken);
-        currentSess.tokenHash = nextTokenHash;
-        store.sessions.set(nextTokenHash, currentSess);
-        if (!sessionsToSync.includes(currentSess)) {
-          sessionsToSync.push(currentSess);
-        }
-      }
+  app.post(
+    "/api/users/:id/change-password",
+    authRateLimitFor("auth_change_password"),
+    requireAuth,
+    async (req, res) => {
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `auth_users/${target.userId} change-password`,
-          () => Promise.all([
-            syncUserRecordToFirebase(target),
-            ...sessionsToSync.map((sess) => syncSessionRecordToFirebase(sess))
-          ])
+        const actor = req.authUser;
+        const target = store.findUserByUserId(req.params.id);
+        if (!target || target.userId !== actor.userId) {
+          return apiError(res, "You may only change your own password here.", 403);
+        }
+        const {
+          currentPassword,
+          newPassword,
+          confirmPassword,
+          firebaseIdToken,
+          firebaseAuthSyncStatus
+        } = req.body ?? {};
+        const cleanCurrent = typeof currentPassword === "string" ? currentPassword.trim() : "";
+        const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
+        const cleanConfirm = typeof confirmPassword === "string" ? confirmPassword.trim() : "";
+        const allowedFbSyncStatuses = /* @__PURE__ */ new Set(["SYNCED", "EMAIL_PASSWORD_DISABLED", "UNLINKED", "SKIPPED"]);
+        const normalizedFbSyncStatus = allowedFbSyncStatuses.has(String(firebaseAuthSyncStatus || "").toUpperCase()) ? String(firebaseAuthSyncStatus).toUpperCase() : "UNSPECIFIED";
+        let firebasePasswordVerified = false;
+        if (typeof firebaseIdToken === "string" && firebaseIdToken.trim().length > 0) {
+          try {
+            const decoded = await verifyFirebaseIdToken(firebaseIdToken.trim());
+            const matchesMasterAdmin = store.isMasterAdminUser(target) && decoded?.emailVerified === true && (decoded?.email || "").trim().toLowerCase() === "sarminakhatun482@gmail.com";
+            if (decoded && (target.firebaseUid && decoded.uid === target.firebaseUid || matchesMasterAdmin || decoded.email && target.email && decoded.email.toLowerCase() === target.email.toLowerCase())) {
+              target.firebaseUid = decoded.uid;
+              if (decoded.email && (!target.email || target.email.endsWith(".local"))) {
+                target.email = decoded.email;
+                target.emailVerified = decoded.emailVerified;
+              }
+              firebasePasswordVerified = true;
+            }
+          } catch (fbTokenErr) {
+            console.warn("[change-password] Non-fatal Firebase ID token verification error:", fbTokenErr);
+          }
+        }
+        if (!cleanCurrent || !verifyPassword(cleanCurrent, target.passwordHash) && !firebasePasswordVerified) {
+          return apiError(res, "Current password is incorrect.", 401, {
+            currentPassword: ["Current password did not match active credentials."]
+          });
+        }
+        const pwdErr = validateStrongPassword(cleanNew);
+        if (pwdErr) {
+          return apiError(res, pwdErr, 422, {
+            newPassword: [pwdErr]
+          });
+        }
+        if (isPredictableDefaultPasswordFormat(cleanNew, target.userId, target.mobile)) {
+          return apiError(
+            res,
+            "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
+            422,
+            {
+              newPassword: ["Choose a unique permanent password instead of the predictable temporary format."]
+            }
+          );
+        }
+        if (cleanNew !== cleanConfirm) {
+          return apiError(res, "New password and confirmation do not match.", 422, {
+            confirmPassword: ["New password and confirmation do not match."]
+          });
+        }
+        if (cleanNew === cleanCurrent || !firebasePasswordVerified && verifyPassword(cleanNew, target.passwordHash)) {
+          return apiError(
+            res,
+            "New password must be different from your current or default password.",
+            422,
+            {
+              newPassword: ["New password must be different from your current or default password."]
+            }
+          );
+        }
+        const existingHistory = phase08Store.passwordHistory.get(target.userId) ?? [];
+        if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
+          phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
+        }
+        if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+          return apiError(
+            res,
+            `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
+            422
+          );
+        }
+        const revokeCurrentSession = Boolean(req.body?.revokeCurrentSession);
+        const prevTarget = structuredClone(target);
+        const prevHistory = [...phase08Store.passwordHistory.get(target.userId) ?? []];
+        const prevRevoked = new Set(store.revokedTokenHashes);
+        const prevSessionsSnapshot = new Map(
+          Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+        );
+        const nextHash = hashPassword(cleanNew);
+        target.passwordHash = nextHash;
+        target.passwordAlgo = "bcrypt-12";
+        target.mustChangePassword = false;
+        target.passwordMigrationRequired = false;
+        target.isFirstLogin = false;
+        target.passwordChanged = true;
+        target.failedLoginAttempts = 0;
+        target.lockedUntil = null;
+        phase08Store.pushPasswordHistory(target.userId, nextHash);
+        target.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
+        target.updatedAt = target.passwordChangedAt;
+        const currentSess = req.authSession;
+        const sessionsToSync = [];
+        for (const [tokenHashKey, session] of store.sessions.entries()) {
+          if (session.userId === target.userId && session.status === "ACTIVE" && (revokeCurrentSession || session.id !== currentSess.id)) {
+            session.status = "REVOKED";
+            store.revokedTokenHashes.add(tokenHashKey);
+            if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
+            sessionsToSync.push(session);
+          }
+        }
+        let refreshedCsrf = "";
+        let refreshedRawToken = "";
+        if (revokeCurrentSession) {
+          currentSess.status = "REVOKED";
+          if (currentSess.tokenHash) {
+            store.revokedTokenHashes.add(currentSess.tokenHash);
+          }
+          if (!sessionsToSync.includes(currentSess)) {
+            sessionsToSync.push(currentSess);
+          }
+        } else {
+          refreshedCsrf = generateToken(24);
+          const refreshedSealed = Buffer.from(
+            encryptSensitiveField(
+              JSON.stringify({
+                r: generateToken(6),
+                sid: currentSess.id,
+                u: target.userId,
+                role: target.role,
+                rm: Boolean(currentSess.rememberMe),
+                di: currentSess.deviceId,
+                ca: currentSess.createdAt,
+                ea: currentSess.expiresAt,
+                mea: currentSess.maxAllowedExpiresAt,
+                ra: currentSess.reauthenticatedUntil,
+                mcp: false,
+                pca: target.passwordChangedAt
+              })
+            )
+          ).toString("base64url");
+          refreshedRawToken = `sess1.${refreshedSealed}`;
+          const nextTokenHash = sha256(refreshedRawToken);
+          currentSess.tokenHash = nextTokenHash;
+          store.sessions.set(nextTokenHash, currentSess);
+          if (!sessionsToSync.includes(currentSess)) {
+            sessionsToSync.push(currentSess);
+          }
+        }
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `auth_users/${target.userId} change-password`,
+            () => Promise.all([
+              syncUserRecordToFirebase(target),
+              ...sessionsToSync.map((sess) => syncSessionRecordToFirebase(sess))
+            ])
+          );
+        } catch (err) {
+          Object.assign(target, prevTarget);
+          phase08Store.passwordHistory.set(target.userId, prevHistory);
+          store.revokedTokenHashes.clear();
+          prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
+          store.sessions.clear();
+          prevSessionsSnapshot.forEach((s2, k) => store.sessions.set(k, s2));
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError(
+            res,
+            err instanceof Error ? err.message : "Unable to persist password change to Cloud Firestore.",
+            status
+          );
+        }
+        store.saveSnapshot();
+        store.addSecurityLog({
+          actorUserId: actor.userId,
+          targetUserId: target.userId,
+          eventType: "PASSWORD_CHANGED",
+          result: "SUCCESS",
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `${revokeCurrentSession ? "Mandatory first-login password updated; all active sessions signed out for fresh login." : "User updated account password; other active sessions revoked."}${normalizedFbSyncStatus !== "UNSPECIFIED" ? ` (FirebaseAuth: ${normalizedFbSyncStatus})` : ""}`
+        });
+        store.addPhase02Notification({
+          triggerType: "PASSWORD_CHANGED",
+          recipientUserId: target.userId,
+          title: "Password Changed",
+          message: revokeCurrentSession ? "Your first-login password was updated permanently. Sign in again using your new password." : "Your account password was changed and other active sessions were signed out.",
+          severity: "INFO"
+        });
+        phase08Store.recordBeforeAfterAudit({
+          userId: actor.userId,
+          userRole: actor.role,
+          actionType: "CHANGE_PASSWORD",
+          module: "users",
+          recordId: target.userId,
+          beforeValues: null,
+          afterValues: { passwordChangedAt: target.passwordChangedAt, revokeCurrentSession },
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          actionResult: "SUCCESS"
+        });
+        store.otpStep1Cooldowns.delete(target.userId);
+        persistSecurityState();
+        persistRuntimeState(void 0, false);
+        if (revokeCurrentSession) {
+          clearSessionCookies(res);
+        } else {
+          const remainingTtlMs = Math.max(1e3, currentSess.maxAllowedExpiresAt - Date.now());
+          setSessionCookies(res, refreshedRawToken, refreshedCsrf, remainingTtlMs);
+        }
+        void sendFast2SmsTemplateMessage({
+          mobile: target.mobile,
+          purpose: "PASSWORD_CHANGED",
+          variables: [target.userId],
+          fallbackText: `MUN COMPUTER: Your account password (${target.userId}) was changed successfully.`,
+          runtimeConfig: phase03Store.getSmsGatewayConfig()
+        }).catch((err) => {
+          console.warn("[Fast2SMS Warning] password change SMS:", err instanceof Error ? err.message : "SMS dispatch failed");
+        });
+        return apiSuccess(
+          res,
+          {
+            changed: true,
+            requiresRelogin: revokeCurrentSession,
+            ...revokeCurrentSession ? {} : { csrfToken: refreshedCsrf, accessToken: refreshedRawToken },
+            user: store.sanitizePublicUser(target, true)
+          },
+          revokeCurrentSession ? "Password successfully changed. Please log in again with your new password." : "Password changed successfully."
         );
       } catch (err) {
-        Object.assign(target, prevTarget);
-        phase08Store.passwordHistory.set(target.userId, prevHistory);
-        store.revokedTokenHashes.clear();
-        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
-        store.sessions.clear();
-        prevSessionsSnapshot.forEach((s2, k) => store.sessions.set(k, s2));
-        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-        return apiError(
-          res,
-          err instanceof Error ? err.message : "Unable to persist password change to Cloud Firestore.",
-          status
-        );
-      }
-      store.saveSnapshot();
-      store.addSecurityLog({
-        actorUserId: actor.userId,
-        targetUserId: target.userId,
-        eventType: "PASSWORD_CHANGED",
-        result: "SUCCESS",
-        ipAddress: getClientIp(req),
-        deviceInfo: getDeviceInfo(req),
-        summary: `${revokeCurrentSession ? "Mandatory first-login password updated; all active sessions signed out for fresh login." : "User updated account password; other active sessions revoked."}${normalizedFbSyncStatus !== "UNSPECIFIED" ? ` (FirebaseAuth: ${normalizedFbSyncStatus})` : ""}`
-      });
-      store.addPhase02Notification({
-        triggerType: "PASSWORD_CHANGED",
-        recipientUserId: target.userId,
-        title: "Password Changed",
-        message: revokeCurrentSession ? "Your first-login password was updated permanently. Sign in again using your new password." : "Your account password was changed and other active sessions were signed out.",
-        severity: "INFO"
-      });
-      phase08Store.recordBeforeAfterAudit({
-        userId: actor.userId,
-        userRole: actor.role,
-        actionType: "CHANGE_PASSWORD",
-        module: "users",
-        recordId: target.userId,
-        beforeValues: null,
-        afterValues: { passwordChangedAt: target.passwordChangedAt, revokeCurrentSession },
-        ipAddress: getClientIp(req),
-        deviceInfo: getDeviceInfo(req),
-        actionResult: "SUCCESS"
-      });
-      store.otpStep1Cooldowns.delete(target.userId);
-      persistSecurityState();
-      persistRuntimeState(void 0, false);
-      if (revokeCurrentSession) {
-        clearSessionCookies(res);
-      } else {
-        const remainingTtlMs = Math.max(1e3, currentSess.maxAllowedExpiresAt - Date.now());
-        setSessionCookies(res, refreshedRawToken, refreshedCsrf, remainingTtlMs);
-      }
-      void sendFast2SmsTemplateMessage({
-        mobile: target.mobile,
-        purpose: "PASSWORD_CHANGED",
-        variables: [target.userId],
-        fallbackText: `MUN COMPUTER: Your account password (${target.userId}) was changed successfully.`,
-        runtimeConfig: phase03Store.getSmsGatewayConfig()
-      }).catch((err) => {
-        console.warn("[Fast2SMS Warning] password change SMS:", err instanceof Error ? err.message : "SMS dispatch failed");
-      });
-      return apiSuccess(
-        res,
-        {
-          changed: true,
-          requiresRelogin: revokeCurrentSession,
-          ...revokeCurrentSession ? {} : { csrfToken: refreshedCsrf, accessToken: refreshedRawToken },
-          user: store.sanitizePublicUser(target, true)
-        },
-        revokeCurrentSession ? "Password successfully changed. Please log in again with your new password." : "Password changed successfully."
-      );
-    } catch (err) {
-      console.error("[Users Change Password Error]", err);
-      if (!res.headersSent) {
-        return apiError(res, "Server error while changing password. Please retry.", 500);
+        console.error("[Users Change Password Error]", err);
+        if (!res.headersSent) {
+          return apiError(res, "Server error while changing password. Please retry.", 500);
+        }
       }
     }
-  });
+  );
   app.post(
     "/api/users/:id/set-password",
     requireAuth,
@@ -86940,7 +87098,15 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     phase08Store,
     onPersistRuntime: () => persistRuntimeState()
   });
-  registerPhase08Routes(app, store, phase08Store, backupScheduler, requireAuth, persistSecurityState);
+  registerPhase08Routes(
+    app,
+    store,
+    phase08Store,
+    backupScheduler,
+    requireAuth,
+    persistSecurityState,
+    authRateLimitFor("phase08_sensitive_otp_send")
+  );
   const firebaseBackupOrchestrator = options.firebaseBackupOrchestrator ?? new BackupOrchestrator();
   if (process.env.NODE_ENV !== "test" && options.enableBackupScheduler !== false) {
     void firebaseBackupOrchestrator.store.ensureHydrated().catch((err) => {
