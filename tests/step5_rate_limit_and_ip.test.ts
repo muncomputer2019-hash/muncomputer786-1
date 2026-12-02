@@ -11,18 +11,23 @@ import {
   normalizeIpAddress,
 } from '../server/clientIp.js';
 import { decryptTotpSecret } from '../server/crypto.js';
+import { ErpStore } from '../server/erpStore.js';
+import { setFirestoreTestAdapter } from '../server/firebaseAdminDb.js';
 import { Phase03Store } from '../server/phase03Store.js';
 import {
   BoundedMemoryRateLimitBackend,
+  FirestoreCleanupCoordinator,
   FirestoreRateLimitBackend,
   buildRateLimitBucketKey,
   evaluateRequestRateLimit,
   resetGlobalMemoryRateLimiterForTests,
+  resolveActiveRateLimitBackend,
   resolveRateLimitPolicies,
   setGlobalRateLimitBackendForTests,
   type RateLimitBackend,
 } from '../server/rateLimiter.js';
 import { SecurityStore } from '../server/securityStore.js';
+import { performFourLayerLogin, seedLegacyTestUser } from './testAuthHelper.js';
 
 function makeMockReq(
   headers: Record<string, string | string[] | undefined>,
@@ -658,5 +663,556 @@ test('15. Storage outage fails closed with 503 AND legitimate 4-layer auth succe
     globalThis.fetch = originalFetch;
     process.env = originalEnv;
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('16 (Fix 1). Cleanup coordinator throttles per interval, blocks concurrent duplicate queries, caps at 25 docs, and survives cleanup errors', async () => {
+  let queryCount = 0;
+  let deleteCount = 0;
+  let shouldThrowOnCleanup = false;
+  let releaseQuery!: () => void;
+  let queryStarted = false;
+
+  const docsMap = new Map<string, Record<string, unknown>>();
+  const start = 1_700_000_000_000;
+  for (let i = 0; i < 40; i += 1) {
+    docsMap.set(`expired_${i}`, { expiresAtMs: start - 1000 });
+  }
+
+  const fakeDb = {
+    collection: (name: string) => {
+      assert.equal(name, 'auth_rate_limits');
+      return {
+        doc: (id: string) => ({ id, path: `${name}/${id}` }),
+        where: (_field: string, _op: string, val: unknown) => ({
+          limit: (n: number) => ({
+            get: async () => {
+              queryCount += 1;
+              if (shouldThrowOnCleanup) {
+                throw new Error('Simulated cleanup query failure');
+              }
+              if (!queryStarted) {
+                queryStarted = true;
+                await new Promise<void>((r) => {
+                  releaseQuery = r;
+                });
+              }
+              const matched: Array<{ ref: { delete: () => Promise<void> } }> = [];
+              for (const [docId, docVal] of docsMap.entries()) {
+                if (typeof docVal.expiresAtMs === 'number' && typeof val === 'number' && docVal.expiresAtMs <= val) {
+                  matched.push({
+                    ref: {
+                      delete: async () => {
+                        deleteCount += 1;
+                        docsMap.delete(docId);
+                      },
+                    },
+                  });
+                  if (matched.length >= n) break;
+                }
+              }
+              return { docs: matched };
+            },
+          }),
+        }),
+      };
+    },
+    runTransaction: async <T>(
+      fn: (tx: {
+        get: (ref: { id: string }) => Promise<{ exists: boolean; data: () => Record<string, unknown> | undefined }>;
+        set: (ref: { id: string }, data: Record<string, unknown>) => void;
+      }) => Promise<T>
+    ): Promise<T> => {
+      const staged = new Map<string, Record<string, unknown>>();
+      const out = await fn({
+        get: async (ref) => {
+          const val = docsMap.get(ref.id);
+          return { exists: val !== undefined, data: () => (val ? { ...val } : undefined) };
+        },
+        set: (ref, data) => {
+          staged.set(ref.id, { ...data });
+        },
+      });
+      for (const [k, v] of staged.entries()) {
+        docsMap.set(k, v);
+      }
+      return out;
+    },
+  };
+
+  // Use two separate FirestoreRateLimitBackend instances sharing one runtime FirestoreCleanupCoordinator
+  const coordinator = new FirestoreCleanupCoordinator(60_000, 25);
+  const backend1 = new FirestoreRateLimitBackend(async () => fakeDb as unknown as Firestore, {
+    cleanupCoordinator: coordinator,
+  });
+  const backend2 = new FirestoreRateLimitBackend(async () => fakeDb as unknown as Firestore, {
+    cleanupCoordinator: coordinator,
+  });
+
+  // First request triggers exactly one in-flight cleanup query; concurrent/subsequent requests within interval do NOT
+  await backend1.consume({ scope: 'auth_login', identity: 'ip:1.1.1.1', limit: 100, windowMs: 60_000, nowMs: start });
+  for (let i = 0; i < 8; i += 1) {
+    await (i % 2 === 0 ? backend1 : backend2).consume({
+      scope: 'auth_login',
+      identity: `ip:1.1.1.${i + 2}`,
+      limit: 100,
+      windowMs: 60_000,
+      nowMs: start + i * 100,
+    });
+  }
+  // Even if time jumped past interval while first cleanup was still in flight, duplicate concurrent cleanup must be blocked
+  await backend2.consume({
+    scope: 'auth_login',
+    identity: 'ip:1.1.1.99',
+    limit: 100,
+    windowMs: 60_000,
+    nowMs: start + 120_000,
+  });
+  assert.equal(queryCount, 1);
+
+  releaseQuery();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(deleteCount, 25, 'Cleanup batch must be strictly capped at 25 expired docs');
+
+  // After interval elapses from lastCleanupAtMs (start), next consume triggers a second cleanup cleanly
+  await backend1.consume({
+    scope: 'auth_login',
+    identity: 'ip:1.1.1.200',
+    limit: 100,
+    windowMs: 60_000,
+    nowMs: start + 65_000,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(queryCount, 2);
+  assert.equal(deleteCount, 40);
+
+  // Cleanup errors must never disable or fail the rate limiter
+  shouldThrowOnCleanup = true;
+  const okAfterErr = await backend1.consume({
+    scope: 'auth_login',
+    identity: 'ip:1.1.1.201',
+    limit: 100,
+    windowMs: 60_000,
+    nowMs: start + 130_000,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(okAfterErr.allowed, true);
+  assert.equal(queryCount, 3);
+
+  // Verify resolveActiveRateLimitBackend reuses a singleton backend across calls in production
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    resetGlobalMemoryRateLimiterForTests();
+    setFirestoreTestAdapter(fakeDb as unknown as Firestore);
+    process.env.NODE_ENV = 'production';
+    const r1 = resolveActiveRateLimitBackend();
+    const r2 = resolveActiveRateLimitBackend();
+    assert.ok(r1);
+    assert.equal(r1, r2, 'resolveActiveRateLimitBackend must reuse singleton Firestore backend per runtime');
+  } finally {
+    setFirestoreTestAdapter(null);
+    process.env.NODE_ENV = prevNodeEnv;
+    resetGlobalMemoryRateLimiterForTests();
+  }
+});
+
+test('17 (Fix 2). Public appointment OTP verify enforces distributed 429, stricter unverified fallback, 503 outage, and preserves validation', async () => {
+  const originalEnv = { ...process.env };
+  const mockFs = new TransactionalMockFirestore();
+  const backendA = new FirestoreRateLimitBackend(async () => mockFs as unknown as Firestore);
+  const backendB = new FirestoreRateLimitBackend(async () => mockFs as unknown as Firestore);
+
+  const appA = createApp(new SecurityStore(), {
+    enableRateLimit: true,
+    phase03Store: new Phase03Store(),
+    erpStore: new ErpStore(new SecurityStore(), new Phase03Store()),
+    rateLimitBackend: backendA,
+  });
+  const appB = createApp(new SecurityStore(), {
+    enableRateLimit: true,
+    phase03Store: new Phase03Store(),
+    erpStore: new ErpStore(new SecurityStore(), new Phase03Store()),
+    rateLimitBackend: backendB,
+  });
+  const srvA = http.createServer(appA);
+  const srvB = http.createServer(appB);
+  await new Promise<void>((r) => srvA.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r) => srvB.listen(0, '127.0.0.1', r));
+  const urlA = `http://127.0.0.1:${(srvA.address() as AddressInfo).port}`;
+  const urlB = `http://127.0.0.1:${(srvB.address() as AddressInfo).port}`;
+
+  try {
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    const verifyPolicy = resolveRateLimitPolicies().public_appointment_otp_verify;
+
+    // Cross-instance enforcement ignoring spoofed X-Forwarded-For headers
+    for (let i = 0; i < verifyPolicy.maxRequests; i += 1) {
+      const target = i % 2 === 0 ? urlA : urlB;
+      const res = await reqJson(
+        target,
+        'POST',
+        '/api/public/appointments/otp/verify',
+        {
+          challengeId: `aptotp_guess_${i}`,
+          bookingSessionId: 'pub_session_guess',
+          mobile: '9832112233',
+          otp: '123456',
+        },
+        { 'X-Forwarded-For': `198.51.100.${i + 1}` }
+      );
+      assert.equal(res.status, 400);
+    }
+
+    const blockedAcross = await reqJson(
+      urlB,
+      'POST',
+      '/api/public/appointments/otp/verify',
+      {
+        challengeId: 'aptotp_guess_final',
+        bookingSessionId: 'pub_session_guess',
+        mobile: '9832112233',
+        otp: '123456',
+      },
+      { 'X-Forwarded-For': '203.0.113.249' }
+    );
+    assert.equal(blockedAcross.status, 429);
+    assert.equal(blockedAcross.body.success, false);
+    assert.ok(blockedAcross.headers.get('retry-after'));
+
+    // Unverified fallback IP applies tighter cap (unverifiedFallbackMax = 8) under Vercel missing-header mode
+    process.env.VERCEL = '1';
+    for (let i = 0; i < verifyPolicy.unverifiedFallbackMax!; i += 1) {
+      const r = await reqJson(urlA, 'POST', '/api/public/appointments/otp/verify', {
+        challengeId: `aptotp_unv_${i}`,
+        bookingSessionId: 'pub_session_unv',
+        mobile: '9832112233',
+        otp: '123456',
+      });
+      assert.equal(r.status, 400);
+    }
+    const unverifiedBlocked = await reqJson(urlB, 'POST', '/api/public/appointments/otp/verify', {
+      challengeId: 'aptotp_unv_over',
+      bookingSessionId: 'pub_session_unv',
+      mobile: '9832112233',
+      otp: '123456',
+    });
+    assert.equal(unverifiedBlocked.status, 429);
+    assert.equal(unverifiedBlocked.headers.get('x-ratelimit-limit'), String(verifyPolicy.unverifiedFallbackMax));
+  } finally {
+    process.env = originalEnv;
+    await new Promise<void>((r) => srvA.close(() => r()));
+    await new Promise<void>((r) => srvB.close(() => r()));
+  }
+
+  // Storage outage on public appointment otp verify fails closed with 503 + Retry-After
+  const outageApp = createApp(new SecurityStore(), {
+    enableRateLimit: true,
+    rateLimitBackend: {
+      name: 'outage',
+      async consume() {
+        throw new Error('Firestore unreachable');
+      },
+    },
+  });
+  const outageSrv = http.createServer(outageApp);
+  await new Promise<void>((r) => outageSrv.listen(0, '127.0.0.1', r));
+  const outageUrl = `http://127.0.0.1:${(outageSrv.address() as AddressInfo).port}`;
+  try {
+    const res = await reqJson(outageUrl, 'POST', '/api/public/appointments/otp/verify', {
+      challengeId: 'aptotp_x',
+      bookingSessionId: 'pub_session_x',
+      mobile: '9832112233',
+      otp: '123456',
+    });
+    assert.equal(res.status, 503);
+    assert.ok(res.headers.get('retry-after'));
+  } finally {
+    await new Promise<void>((r) => outageSrv.close(() => r()));
+  }
+});
+
+test('18 (Fixes 3-5). Sensitive OTP dispatch, change-password, reset-authenticator & session revoke enforce isolated 429 limits and preserve authorization', async () => {
+  const originalEnv = { ...process.env };
+  const mockFs = new TransactionalMockFirestore();
+  const sharedBackend = new FirestoreRateLimitBackend(async () => mockFs as unknown as Firestore);
+  const store = new SecurityStore();
+  const app = createApp(store, {
+    enableRateLimit: true,
+    maxAuthRequestsPerMinute: 3,
+    rateLimitBackend: sharedBackend,
+  });
+  const srv = http.createServer(app);
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+  try {
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    process.env.ALLOW_SANDBOX_OTP = 'true';
+
+    const adminLogin = await performFourLayerLogin(baseUrl, store, 'MC2627110001', '8101352105');
+    const staff = seedLegacyTestUser(store, {
+      role: 'STAFF',
+      fullName: 'Step5 Staff',
+      mobile: '+919800009595',
+      password: 'StaffStrong@2026!',
+    });
+    const staffLogin = await performFourLayerLogin(baseUrl, store, staff.userId, staff.password);
+
+    const cookieStr = (jar: Record<string, string>) =>
+      Object.entries(jar)
+        .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+        .join('; ');
+    const authHeaders = (jar: Record<string, string>) => ({
+      Cookie: cookieStr(jar),
+      ...(jar.mun_csrf ? { 'X-CSRF-Token': jar.mun_csrf } : {}),
+    });
+
+    // Unauthenticated sensitive-challenge stays 401 before rate limit hits (slot 1/3)
+    const unauthOtp = await reqJson(baseUrl, 'POST', '/api/v1/security/otp/sensitive-challenge', {
+      channel: 'EMAIL',
+    });
+    assert.equal(unauthOtp.status, 401);
+
+    // Slots 2/3 and 3/3 pass auth, slot 4 returns 429
+    for (let i = 0; i < 2; i += 1) {
+      const otpOk = await reqJson(
+        baseUrl,
+        'POST',
+        '/api/v1/security/otp/sensitive-challenge',
+        { channel: 'EMAIL' },
+        authHeaders(adminLogin.cookies)
+      );
+      assert.notEqual(otpOk.status, 429);
+    }
+    const otpBlocked = await reqJson(
+      baseUrl,
+      'POST',
+      '/api/v1/security/otp/sensitive-challenge',
+      { channel: 'EMAIL' },
+      authHeaders(adminLogin.cookies)
+    );
+    assert.equal(otpBlocked.status, 429);
+    assert.ok(otpBlocked.headers.get('retry-after'));
+
+    // Fix 4: /api/users/:id/change-password preserves ownership 403 (slot 2/3 since adminLogin first-login used 1/3),
+    // checks wrong password 401 (slot 3/3), and blocks 4th request with 429
+    const wrongOwnerPwd = await reqJson(
+      baseUrl,
+      'POST',
+      '/api/users/MC2627110001/change-password',
+      {
+        currentPassword: 'WrongOrAnyPassword#1',
+        newPassword: 'BrandNewStrong@2027',
+        confirmPassword: 'BrandNewStrong@2027',
+      },
+      authHeaders(staffLogin.cookies)
+    );
+    assert.equal(wrongOwnerPwd.status, 403);
+
+    const badSelfPwd = await reqJson(
+      baseUrl,
+      'POST',
+      `/api/users/${staff.userId}/change-password`,
+      {
+        currentPassword: 'WrongPassword#123',
+        newPassword: 'BrandNewStrong@2027',
+        confirmPassword: 'BrandNewStrong@2027',
+      },
+      authHeaders(staffLogin.cookies)
+    );
+    assert.equal(badSelfPwd.status, 401);
+
+    const pwdBlocked = await reqJson(
+      baseUrl,
+      'POST',
+      `/api/users/${staff.userId}/change-password`,
+      {
+        currentPassword: staff.password,
+        newPassword: 'BrandNewStrong@2027',
+        confirmPassword: 'BrandNewStrong@2027',
+      },
+      authHeaders(staffLogin.cookies)
+    );
+    assert.equal(pwdBlocked.status, 429);
+
+    // Fix 4 (unverified fallback): default policy applies tighter unverifiedFallbackMax (5 vs 10)
+    const defaultPwdPolicy = resolveRateLimitPolicies().auth_change_password;
+    assert.equal(defaultPwdPolicy.maxRequests, 10);
+    assert.equal(defaultPwdPolicy.unverifiedFallbackMax, 5);
+    const unverifiedMem = new BoundedMemoryRateLimitBackend();
+    for (let i = 0; i < 5; i += 1) {
+      const dec = await evaluateRequestRateLimit({
+        req: makeMockReq({}),
+        policy: defaultPwdPolicy,
+        backend: unverifiedMem,
+      });
+      assert.equal(dec.allowed, true);
+      assert.equal(dec.limit, 5);
+    }
+    const unverifiedPwdOver = await evaluateRequestRateLimit({
+      req: makeMockReq({}),
+      policy: defaultPwdPolicy,
+      backend: unverifiedMem,
+    });
+    assert.equal(unverifiedPwdOver.allowed, false);
+
+    // Fix 5a (auth check before admin reset revokes staff session): reset-authenticator preserves non-admin 403
+    const staffResetAttempt = await reqJson(
+      baseUrl,
+      'POST',
+      `/api/auth/admin/reset-authenticator/${staff.userId}`,
+      {},
+      authHeaders(staffLogin.cookies)
+    );
+    assert.equal(staffResetAttempt.status, 403);
+
+    // Fix 5b: sessions/:id/revoke preserves ownership 403 and has an independent scope from reset-authenticator
+    const staffRevokeAdminSess = await reqJson(
+      baseUrl,
+      'POST',
+      `/api/auth/sessions/${encodeURIComponent(adminLogin.session.id)}/revoke`,
+      {},
+      authHeaders(staffLogin.cookies)
+    );
+    assert.equal(staffRevokeAdminSess.status, 403);
+
+    for (let i = 0; i < 2; i += 1) {
+      const staffRevokeMissing = await reqJson(
+        baseUrl,
+        'POST',
+        '/api/auth/sessions/nonexistent_sess_id/revoke',
+        {},
+        authHeaders(staffLogin.cookies)
+      );
+      assert.equal(staffRevokeMissing.status, 404);
+    }
+
+    const revokeBlocked = await reqJson(
+      baseUrl,
+      'POST',
+      '/api/auth/sessions/nonexistent_sess_id/revoke',
+      {},
+      authHeaders(staffLogin.cookies)
+    );
+    assert.equal(revokeBlocked.status, 429);
+
+    // Finish Fix 5a: Admin resets staff authenticator (slots 2/3 & 3/3) then slot 4 returns 429
+    for (let i = 0; i < 2; i += 1) {
+      const adminResetOk = await reqJson(
+        baseUrl,
+        'POST',
+        `/api/auth/admin/reset-authenticator/${staff.userId}`,
+        {},
+        authHeaders(adminLogin.cookies)
+      );
+      assert.equal(adminResetOk.status, 200);
+    }
+
+    const adminResetBlocked = await reqJson(
+      baseUrl,
+      'POST',
+      `/api/auth/admin/reset-authenticator/${staff.userId}`,
+      {},
+      authHeaders(adminLogin.cookies)
+    );
+    assert.equal(adminResetBlocked.status, 429);
+  } finally {
+    process.env = originalEnv;
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test('19 (Fix 6 & missing edge cases). Firestore init/transaction timeouts fail closed with 503 + Retry-After, emit no unhandled rejections, vercelHandler outage returns 503, and multi-hop proxies work', async () => {
+  const originalEnv = { ...process.env };
+  const prevOverride = (globalThis as Record<string, unknown>).__munRateLimitBackendOverride;
+  let unhandledCount = 0;
+  const onUnhandled = () => {
+    unhandledCount += 1;
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    // 1. Hanging getFirestoreFn() (that later rejects after timeout) triggers timeout -> 503 with ZERO unhandled rejections
+    const hangingInitBackend = new FirestoreRateLimitBackend(
+      () =>
+        new Promise<Firestore | null>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('Late init rejection after timeout')), 80);
+        }),
+      { opTimeoutMs: 25 }
+    );
+    const initDecision = await evaluateRequestRateLimit({
+      req: makeMockReq({}, '198.51.100.40'),
+      policy: resolveRateLimitPolicies().auth_login_credentials,
+      backend: hangingInitBackend,
+    });
+    assert.equal(initDecision.allowed, false);
+    assert.equal(initDecision.unavailable, true);
+
+    // 2. Hanging db.runTransaction() (that later rejects after timeout) triggers timeout -> 503 with ZERO unhandled rejections
+    const hangingTxBackend = new FirestoreRateLimitBackend(
+      async () =>
+        ({
+          collection: () => ({ doc: () => ({ id: 'rl_test' }) }),
+          runTransaction: () =>
+            new Promise((_resolve, reject) => {
+              setTimeout(() => reject(new Error('Late tx rejection after timeout')), 80);
+            }),
+        }) as unknown as Firestore,
+      { opTimeoutMs: 25 }
+    );
+    const txDecision = await evaluateRequestRateLimit({
+      req: makeMockReq({}, '198.51.100.41'),
+      policy: resolveRateLimitPolicies().auth_login_credentials,
+      backend: hangingTxBackend,
+    });
+    assert.equal(txDecision.allowed, false);
+    assert.equal(txDecision.unavailable, true);
+
+    // Wait past late rejection timers and assert zero unhandledRejection events
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(unhandledCount, 0, 'Timed-out Firestore promises must never trigger unhandledRejection');
+
+    // 3. Vercel CAPTCHA fast-path returns 503 + Retry-After when backend times out / fails without booting Express
+    (globalThis as Record<string, unknown>).__munApp = undefined;
+    process.env.NODE_ENV = 'production';
+    process.env.VERCEL = '1';
+    setGlobalRateLimitBackendForTests(hangingInitBackend);
+
+    const { default: serverlessHandler } = await import('../api/index.js');
+    const vSrv = http.createServer((req, res) => {
+      void serverlessHandler(req, res);
+    });
+    await new Promise<void>((r) => vSrv.listen(0, '127.0.0.1', r));
+    const vUrl = `http://127.0.0.1:${(vSrv.address() as AddressInfo).port}`;
+    try {
+      const cap503 = await reqJson(vUrl, 'GET', '/api/index?__path=/api/auth/captcha', undefined, {
+        'x-vercel-forwarded-for': '203.0.113.77',
+      });
+      assert.equal(cap503.status, 503);
+      assert.equal(cap503.body.success, false);
+      assert.ok(cap503.headers.get('retry-after'));
+      assert.equal((globalThis as Record<string, unknown>).__munApp, undefined);
+    } finally {
+      await new Promise<void>((r) => vSrv.close(() => r()));
+    }
+
+    // 4. Multi-hop TRUSTED_PROXY_IPS strips multiple rightmost trusted proxies safely
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    process.env.TRUSTED_PROXY_IPS = '10.0.0.5, 10.0.0.6';
+    const multiHopReq = makeMockReq(
+      { 'x-forwarded-for': '1.2.3.4, 198.51.100.91, 10.0.0.5, 10.0.0.6' },
+      '10.0.0.6'
+    );
+    const multiHopInfo = extractClientIp(multiHopReq);
+    assert.equal(multiHopInfo.ip, '198.51.100.91');
+    assert.equal(multiHopInfo.verified, true);
+    assert.equal(multiHopInfo.source, 'trusted-proxy-forwarded-for');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    setGlobalRateLimitBackendForTests(prevOverride as RateLimitBackend | undefined);
+    process.env = originalEnv;
   }
 });

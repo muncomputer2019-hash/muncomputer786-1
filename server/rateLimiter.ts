@@ -19,10 +19,15 @@ export type RateLimitPolicyScope =
   | 'auth_otp_verify'
   | 'auth_totp_verify'
   | 'auth_password_reset'
+  | 'auth_change_password'
   | 'auth_firebase_session'
   | 'auth_registration'
   | 'auth_sensitive'
-  | 'public_appointment_otp';
+  | 'auth_admin_mutation'
+  | 'auth_session_revoke'
+  | 'phase08_sensitive_otp_send'
+  | 'public_appointment_otp'
+  | 'public_appointment_otp_verify';
 
 export interface RateLimitPolicyConfig {
   scope: RateLimitPolicyScope;
@@ -67,6 +72,7 @@ const RATE_LIMIT_COLLECTION = 'auth_rate_limits';
 const FIRESTORE_OP_TIMEOUT_MS = 3000;
 const RETENTION_GRACE_MS = 10 * 60_000;
 const CLEANUP_INTERVAL_MS = 5 * 60_000;
+const CLEANUP_BATCH_LIMIT = 25;
 const MAX_IN_MEMORY_BUCKETS = 5000;
 
 export function buildRateLimitBucketKey(scope: RateLimitPolicyScope, identity: string): string {
@@ -148,6 +154,13 @@ export function resolveRateLimitPolicies(
       windowMs: 60_000,
       message: 'Too many password reset requests. Please wait a minute and retry.',
     },
+    auth_change_password: {
+      scope: 'auth_change_password',
+      maxRequests: scaled(10),
+      unverifiedFallbackMax: scaled(5),
+      windowMs: 60_000,
+      message: 'Too many password change attempts. Please wait a minute and retry.',
+    },
     auth_firebase_session: {
       scope: 'auth_firebase_session',
       maxRequests: scaled(20),
@@ -169,12 +182,40 @@ export function resolveRateLimitPolicies(
       windowMs: 60_000,
       message: 'Too many security verification requests. Please wait a minute and retry.',
     },
+    auth_admin_mutation: {
+      scope: 'auth_admin_mutation',
+      maxRequests: scaled(15),
+      unverifiedFallbackMax: scaled(8),
+      windowMs: 60_000,
+      message: 'Too many administrative security mutation requests. Please wait a minute and retry.',
+    },
+    auth_session_revoke: {
+      scope: 'auth_session_revoke',
+      maxRequests: scaled(20),
+      unverifiedFallbackMax: scaled(10),
+      windowMs: 60_000,
+      message: 'Too many session revocation requests. Please wait a minute and retry.',
+    },
+    phase08_sensitive_otp_send: {
+      scope: 'phase08_sensitive_otp_send',
+      maxRequests: scaled(10),
+      unverifiedFallbackMax: scaled(5),
+      windowMs: 60_000,
+      message: 'Too many step-up OTP requests. Please wait a minute and retry.',
+    },
     public_appointment_otp: {
       scope: 'public_appointment_otp',
       maxRequests: 15,
       unverifiedFallbackMax: 8,
       windowMs: 10 * 60_000,
       message: 'Too many OTP requests from this network. Please wait a few minutes.',
+    },
+    public_appointment_otp_verify: {
+      scope: 'public_appointment_otp_verify',
+      maxRequests: 20,
+      unverifiedFallbackMax: 8,
+      windowMs: 10 * 60_000,
+      message: 'Too many OTP verification attempts from this network. Please wait a few minutes.',
     },
   };
 }
@@ -231,20 +272,41 @@ export class BoundedMemoryRateLimitBackend implements RateLimitBackend {
   }
 }
 
-export class FirestoreRateLimitBackend implements RateLimitBackend {
-  public readonly name = 'firestore-transactional';
-  private lastCleanupAtMs = 0;
-  private cleanupInFlight = false;
+interface FirestoreCleanupState {
+  lastCleanupAtMs: number | null;
+  cleanupInFlight: boolean;
+}
 
-  constructor(private readonly getFirestoreFn: () => Promise<Firestore | null>) {}
+export class FirestoreCleanupCoordinator {
+  // Keyed by Firestore instance via WeakMap so a runtime's Firestore client shares
+  // one interval/concurrency throttle without retaining stale test instances in memory.
+  private readonly stateByDb = new WeakMap<object, FirestoreCleanupState>();
 
-  private maybeCleanupExpired(db: Firestore, nowMs: number): void {
-    if (this.cleanupInFlight || nowMs - this.lastCleanupAtMs < CLEANUP_INTERVAL_MS) {
+  constructor(
+    private readonly cleanupIntervalMs: number = CLEANUP_INTERVAL_MS,
+    private readonly batchLimit: number = CLEANUP_BATCH_LIMIT
+  ) {}
+
+  public maybeCleanupExpired(db: Firestore, nowMs: number): void {
+    const dbKey = db as unknown as object;
+    let state = this.stateByDb.get(dbKey);
+    if (!state) {
+      state = { lastCleanupAtMs: null, cleanupInFlight: false };
+      this.stateByDb.set(dbKey, state);
+    }
+    if (
+      state.cleanupInFlight ||
+      (state.lastCleanupAtMs !== null && nowMs - state.lastCleanupAtMs < this.cleanupIntervalMs)
+    ) {
       return;
     }
-    this.lastCleanupAtMs = nowMs;
-    this.cleanupInFlight = true;
-    void (async () => {
+
+    state.lastCleanupAtMs = nowMs;
+    state.cleanupInFlight = true;
+    const activeState = state;
+    const safeLimit = Math.max(1, Math.min(CLEANUP_BATCH_LIMIT, Math.floor(this.batchLimit)));
+
+    const cleanupPromise = (async () => {
       try {
         const colRef = db.collection(RATE_LIMIT_COLLECTION) as unknown as {
           where?: (field: string, op: string, val: unknown) => {
@@ -256,80 +318,121 @@ export class FirestoreRateLimitBackend implements RateLimitBackend {
         if (typeof colRef.where !== 'function') return;
         const query = colRef.where('expiresAtMs', '<=', nowMs);
         if (!query || typeof query.limit !== 'function') return;
-        const limited = query.limit(25);
+        const limited = query.limit(safeLimit);
         if (!limited || typeof limited.get !== 'function') return;
         const snap = await limited.get();
         if (!snap?.docs?.length) return;
         await Promise.allSettled(
           snap.docs
+            .slice(0, safeLimit)
             .map((d) => (d.ref && typeof d.ref.delete === 'function' ? d.ref.delete() : Promise.resolve()))
         );
       } catch {
-        // Opportunistic cleanup errors never fail requests; Firestore TTL also reclaims docs
+        // Opportunistic cleanup errors never fail or disable the rate limiter
       } finally {
-        this.cleanupInFlight = false;
+        activeState.cleanupInFlight = false;
       }
     })();
+    cleanupPromise.catch(() => {});
+  }
+}
+
+export interface FirestoreRateLimitBackendOptions {
+  opTimeoutMs?: number;
+  cleanupCoordinator?: FirestoreCleanupCoordinator;
+}
+
+export class FirestoreRateLimitBackend implements RateLimitBackend {
+  public readonly name = 'firestore-transactional';
+  private readonly opTimeoutMs: number;
+  private readonly cleanupCoordinator: FirestoreCleanupCoordinator;
+
+  constructor(
+    private readonly getFirestoreFn: () => Promise<Firestore | null>,
+    options: FirestoreRateLimitBackendOptions = {}
+  ) {
+    this.opTimeoutMs =
+      typeof options.opTimeoutMs === 'number' && Number.isFinite(options.opTimeoutMs) && options.opTimeoutMs > 0
+        ? Math.floor(options.opTimeoutMs)
+        : FIRESTORE_OP_TIMEOUT_MS;
+    this.cleanupCoordinator = options.cleanupCoordinator ?? getSharedFirestoreCleanupCoordinator();
   }
 
   public async consume(params: RateLimitConsumeParams): Promise<RateLimitBackendDecision> {
-    const db = await this.getFirestoreFn();
-    if (!db) {
-      throw new Error('Shared Firestore rate-limit database is unavailable.');
-    }
-
     const nowMs = params.nowMs ?? Date.now();
     const docId = buildRateLimitBucketKey(params.scope, params.identity);
-    const docRef = db.collection(RATE_LIMIT_COLLECTION).doc(docId);
-
+    let timedOut = false;
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+    // Bound both Firestore client initialization/lookup and transaction execution under one deadline.
+    // Note: firebase-admin does not expose an AbortSignal for in-flight RPCs; if the deadline fires
+    // first, the late promise is suppressed from causing an unhandledRejection while we fail closed (503).
+    const opPromise = (async () => {
+      const db = await this.getFirestoreFn();
+      if (!db) {
+        throw new Error('Shared Firestore rate-limit database is unavailable.');
+      }
+      if (timedOut) {
+        throw new Error(`Firestore rate-limit operation timed out after ${this.opTimeoutMs}ms.`);
+      }
+
+      const docRef = db.collection(RATE_LIMIT_COLLECTION).doc(docId);
+      const txResult = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        const data = snap.exists
+          ? (snap.data() as { count?: unknown; resetAtMs?: unknown } | undefined)
+          : undefined;
+        const existingResetAt =
+          typeof data?.resetAtMs === 'number' && Number.isFinite(data.resetAtMs)
+            ? data.resetAtMs
+            : 0;
+        const isExpired = !snap.exists || existingResetAt <= nowMs;
+        const existingCount =
+          typeof data?.count === 'number' && Number.isFinite(data.count) && data.count >= 0
+            ? data.count
+            : 0;
+
+        const nextCount = isExpired ? 1 : existingCount + 1;
+        const nextResetAtMs = isExpired ? nowMs + params.windowMs : existingResetAt;
+        const nextExpiresAtMs = nextResetAtMs + RETENTION_GRACE_MS;
+
+        tx.set(docRef, {
+          scope: params.scope,
+          keyHash: docId,
+          count: nextCount,
+          limit: params.limit,
+          windowMs: params.windowMs,
+          resetAtMs: nextResetAtMs,
+          expiresAtMs: nextExpiresAtMs,
+          expiresAt: new Date(nextExpiresAtMs),
+          updatedAt: new Date(nowMs).toISOString(),
+        });
+
+        return {
+          allowed: nextCount <= params.limit,
+          count: nextCount,
+          resetAtMs: nextResetAtMs,
+        };
+      });
+
+      return { db, txResult };
+    })();
+
+    // Prevent Node UnhandledPromiseRejection if opPromise rejects after timeout wins Promise.race
+    opPromise.catch(() => {});
+
     try {
-      const txResult = await Promise.race([
-        db.runTransaction(async (tx) => {
-          const snap = await tx.get(docRef);
-          const data = snap.exists
-            ? (snap.data() as { count?: unknown; resetAtMs?: unknown } | undefined)
-            : undefined;
-          const existingResetAt =
-            typeof data?.resetAtMs === 'number' && Number.isFinite(data.resetAtMs)
-              ? data.resetAtMs
-              : 0;
-          const isExpired = !snap.exists || existingResetAt <= nowMs;
-          const existingCount =
-            typeof data?.count === 'number' && Number.isFinite(data.count) && data.count >= 0
-              ? data.count
-              : 0;
-
-          const nextCount = isExpired ? 1 : existingCount + 1;
-          const nextResetAtMs = isExpired ? nowMs + params.windowMs : existingResetAt;
-          const nextExpiresAtMs = nextResetAtMs + RETENTION_GRACE_MS;
-
-          tx.set(docRef, {
-            scope: params.scope,
-            keyHash: docId,
-            count: nextCount,
-            limit: params.limit,
-            windowMs: params.windowMs,
-            resetAtMs: nextResetAtMs,
-            expiresAtMs: nextExpiresAtMs,
-            expiresAt: new Date(nextExpiresAtMs),
-            updatedAt: new Date(nowMs).toISOString(),
-          });
-
-          return {
-            allowed: nextCount <= params.limit,
-            count: nextCount,
-            resetAtMs: nextResetAtMs,
-          };
-        }),
+      const { db, txResult } = await Promise.race([
+        opPromise,
         new Promise<never>((_, reject) => {
           timeoutId = setTimeout(() => {
-            reject(new Error(`Firestore rate-limit transaction timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms.`));
-          }, FIRESTORE_OP_TIMEOUT_MS);
+            timedOut = true;
+            reject(new Error(`Firestore rate-limit operation timed out after ${this.opTimeoutMs}ms.`));
+          }, this.opTimeoutMs);
         }),
       ]);
 
-      this.maybeCleanupExpired(db, nowMs);
+      this.cleanupCoordinator.maybeCleanupExpired(db, nowMs);
       return txResult;
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
@@ -340,6 +443,28 @@ export class FirestoreRateLimitBackend implements RateLimitBackend {
 declare global {
   var __munGlobalMemoryRateLimitBackend: BoundedMemoryRateLimitBackend | undefined;
   var __munRateLimitBackendOverride: RateLimitBackend | undefined;
+  var __munFirestoreCleanupCoordinator: FirestoreCleanupCoordinator | undefined;
+  var __munSharedFirestoreRateLimitBackend: FirestoreRateLimitBackend | undefined;
+}
+
+function getSharedFirestoreCleanupCoordinator(): FirestoreCleanupCoordinator {
+  if (!globalThis.__munFirestoreCleanupCoordinator) {
+    globalThis.__munFirestoreCleanupCoordinator = new FirestoreCleanupCoordinator();
+  }
+  return globalThis.__munFirestoreCleanupCoordinator;
+}
+
+function getSharedFirestoreRateLimitBackend(): FirestoreRateLimitBackend {
+  if (!globalThis.__munSharedFirestoreRateLimitBackend) {
+    globalThis.__munSharedFirestoreRateLimitBackend = new FirestoreRateLimitBackend(
+      async () => {
+        await preloadFirebaseAdminModules();
+        return getFirebaseAdminFirestore();
+      },
+      { cleanupCoordinator: getSharedFirestoreCleanupCoordinator() }
+    );
+  }
+  return globalThis.__munSharedFirestoreRateLimitBackend;
 }
 
 function getGlobalFallbackMemoryBackend(): BoundedMemoryRateLimitBackend {
@@ -355,6 +480,8 @@ export function setGlobalRateLimitBackendForTests(backend: RateLimitBackend | un
 
 export function resetGlobalMemoryRateLimiterForTests(): void {
   globalThis.__munGlobalMemoryRateLimitBackend = new BoundedMemoryRateLimitBackend();
+  globalThis.__munFirestoreCleanupCoordinator = undefined;
+  globalThis.__munSharedFirestoreRateLimitBackend = undefined;
 }
 
 export function resolveActiveRateLimitBackend(
@@ -365,10 +492,7 @@ export function resolveActiveRateLimitBackend(
   if (globalThis.__munRateLimitBackendOverride) return globalThis.__munRateLimitBackendOverride;
 
   if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
-    return new FirestoreRateLimitBackend(async () => {
-      await preloadFirebaseAdminModules();
-      return getFirebaseAdminFirestore();
-    });
+    return getSharedFirestoreRateLimitBackend();
   }
 
   // In non-test production without Firestore Admin SDK, fail closed (return null -> 503)

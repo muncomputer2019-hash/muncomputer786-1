@@ -1193,10 +1193,32 @@ export function registerAppointmentRoutes(
     );
   });
 
-  app.post('/api/public/appointments/otp/verify', (req, res) => {
+  app.post('/api/public/appointments/otp/verify', async (req, res) => {
     pruneEphemMaps();
     if (!erp.appointmentSettings.publicBookingEnabled) {
       return fail(res, 'Public online appointment booking is currently disabled.', 403);
+    }
+
+    if (rateLimitOptions?.enableRateLimit !== false) {
+      const otpVerifyPolicy = resolveRateLimitPolicies().public_appointment_otp_verify;
+      const ipDecision = await evaluateRequestRateLimit({
+        req,
+        policy: otpVerifyPolicy,
+        backend: rateLimitOptions?.rateLimitBackend,
+        localBucketsMap: securityStore.rateLimitBuckets,
+        dedupeKey: 'public_appointment_otp_verify',
+      });
+      applyRateLimitHeaders(res, ipDecision);
+      if (!ipDecision.allowed) {
+        if (ipDecision.unavailable) {
+          return fail(
+            res,
+            'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+            503
+          );
+        }
+        return fail(res, otpVerifyPolicy.message, 429);
+      }
     }
 
     const challengeId = sanitizeText(String(req.body?.challengeId || ''));

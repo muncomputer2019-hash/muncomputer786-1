@@ -2945,6 +2945,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
   app.post(
     '/api/auth/admin/reset-authenticator/:userId',
+    rateLimit('auth_admin_mutation'),
     requireAuth,
     async (req: AuthedRequest, res) => {
       const actor = req.authUser!;
@@ -3740,7 +3741,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     return apiSuccess(res, list);
   });
 
-  app.post('/api/auth/sessions/:id/revoke', requireAuth, async (req: AuthedRequest, res) => {
+  app.post(
+    '/api/auth/sessions/:id/revoke',
+    rateLimit('auth_session_revoke'),
+    requireAuth,
+    async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const targetSession = Array.from(store.sessions.values()).find(
       (s) => s.id === req.params.id

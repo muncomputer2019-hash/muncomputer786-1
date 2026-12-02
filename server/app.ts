@@ -710,6 +710,23 @@ export function createApp(
     ) {
       return 'auth_sensitive';
     }
+    if (p.startsWith('/api/auth/admin/reset-authenticator/')) {
+      return 'auth_admin_mutation';
+    }
+    if (/^\/api\/auth\/sessions\/[^/]+\/revoke$/.test(p)) {
+      return 'auth_session_revoke';
+    }
+    if (/^\/api\/users\/[^/]+\/change-password$/.test(p)) {
+      return 'auth_change_password';
+    }
+    if (
+      p === '/api/v1/security/otp/sensitive-challenge' ||
+      p === '/api/security/otp/sensitive-challenge'
+    ) {
+      return 'phase08_sensitive_otp_send';
+    }
+    if (p === '/api/public/appointments/otp/send') return 'public_appointment_otp';
+    if (p === '/api/public/appointments/otp/verify') return 'public_appointment_otp_verify';
     return 'auth_login';
   };
 
@@ -1998,7 +2015,11 @@ export function createApp(
     );
   });
 
-  app.post('/api/users/:id/change-password', requireAuth, async (req: AuthedRequest, res) => {
+  app.post(
+    '/api/users/:id/change-password',
+    authRateLimitFor('auth_change_password'),
+    requireAuth,
+    async (req: AuthedRequest, res) => {
     try {
       const actor = req.authUser!;
       const target = store.findUserByUserId(req.params.id);
@@ -3782,7 +3803,15 @@ export function createApp(
   // ==========================================================================
   // PHASE 08: ENTERPRISE SECURITY, BACKUP, DISASTER RECOVERY & DATA PROTECTION
   // ==========================================================================
-  registerPhase08Routes(app, store, phase08Store, backupScheduler, requireAuth, persistSecurityState);
+  registerPhase08Routes(
+    app,
+    store,
+    phase08Store,
+    backupScheduler,
+    requireAuth,
+    persistSecurityState,
+    authRateLimitFor('phase08_sensitive_otp_send')
+  );
 
   const firebaseBackupOrchestrator =
     options.firebaseBackupOrchestrator ?? new BackupOrchestrator();

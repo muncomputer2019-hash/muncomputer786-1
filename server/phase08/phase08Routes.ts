@@ -26,6 +26,11 @@ import {
 } from '../firebaseAdminDb.js';
 import { executeIdempotentMutation } from '../firestoreRepo.js';
 import { getClientIp } from '../clientIp.js';
+import {
+  applyRateLimitHeaders,
+  evaluateRequestRateLimit,
+  resolveRateLimitPolicies,
+} from '../rateLimiter.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -71,9 +76,40 @@ export function registerPhase08Routes(
   p8: Phase08Store,
   backupScheduler: BackupSchedulerService,
   requireAuth: (req: AuthedRequest, res: Response, next: NextFunction) => void,
-  persistSecurityState?: () => void
+  persistSecurityState?: () => void,
+  rateLimitSensitiveOtp?: (req: Request, res: Response, next: NextFunction) => void
 ) {
   const router = Router();
+  const enforceSensitiveOtpRateLimit: (req: Request, res: Response, next: NextFunction) => void =
+    rateLimitSensitiveOtp ??
+    (async (req, res, next) => {
+      const policy = resolveRateLimitPolicies().phase08_sensitive_otp_send;
+      try {
+        const decision = await evaluateRequestRateLimit({
+          req,
+          policy,
+          localBucketsMap: securityStore.rateLimitBuckets,
+          dedupeKey: 'phase08_sensitive_otp_send',
+        });
+        applyRateLimitHeaders(res, decision);
+        if (!decision.allowed) {
+          return apiFail(
+            res,
+            decision.unavailable
+              ? 'Security rate limiting service is temporarily unavailable. Please retry shortly.'
+              : policy.message,
+            decision.unavailable ? 503 : 429
+          );
+        }
+        return next();
+      } catch {
+        return apiFail(
+          res,
+          'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+          503
+        );
+      }
+    });
   const markSessionRevokedLocal = (tokenHashKey: string, session: ServerSession) => {
     session.status = 'REVOKED';
     if (tokenHashKey) securityStore.revokedTokenHashes.add(tokenHashKey);
@@ -250,7 +286,11 @@ export function registerPhase08Routes(
   // ============================================================================
   // 2. SENSITIVE ACTION STEP-UP OTP & MULTI-CHANNEL OTP LOGS
   // ============================================================================
-  router.post('/otp/sensitive-challenge', requireAuth, async (req: AuthedRequest, res) => {
+  router.post(
+    '/otp/sensitive-challenge',
+    enforceSensitiveOtpRateLimit,
+    requireAuth,
+    async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const channel = (String(req.body?.channel || 'SMS').toUpperCase() as OtpChannel);
     if (!['EMAIL', 'SMS', 'WHATSAPP'].includes(channel)) {
