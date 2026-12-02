@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import { AddressInfo } from 'node:net';
 
 import { CORE_USER_PROFILES, resolveCanonicalCoreProfile } from '../frontend/services/cloudSync';
@@ -508,10 +509,40 @@ test('Task 4 & Task 5: Silent Firestore write fallbacks are removed and critical
     })
   );
 
-  // Phase 3: firebase-applet-config.json, client resolvedFirebaseConfig, and server Admin config target appmuncomputerorg / (default)
+  // Phase 3: .env.example documents optional blank override keys without hardcoded secrets,
+  // while firebase-applet-config.json, client resolvedFirebaseConfig, and server Admin config target appmuncomputerorg / (default)
   const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
-  assert.match(envExample, /appmuncomputerorg/);
-  assert.match(envExample, /\(default\)/);
+  for (const key of [
+    'FIREBASE_PROJECT_ID',
+    'FIREBASE_DATABASE_ID',
+    'FIREBASE_STORAGE_BUCKET',
+    'VITE_FIREBASE_PROJECT_ID',
+    'VITE_FIREBASE_DATABASE_ID',
+    'VITE_FIREBASE_STORAGE_BUCKET',
+  ]) {
+    assert.match(
+      envExample,
+      new RegExp(`^${key}=\\s*$`, 'm'),
+      `.env.example must declare ${key}= as an optional blank override`
+    );
+  }
+  const nonCommentLines = envExample
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  assert.ok(nonCommentLines.length > 0, '.env.example must declare template entries');
+  for (const line of nonCommentLines) {
+    assert.match(
+      line,
+      /^[A-Z][A-Z0-9_]*=$/,
+      `.env.example entry "${line}" must keep an empty override value without secrets or hardcoded IDs`
+    );
+  }
+  assert.equal(
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[0-9A-Za-z_-]{20,}/i.test(envExample),
+    false,
+    '.env.example must never contain private keys or API key values'
+  );
 
   const rawAppletConfig = fs.readFileSync(path.join(root, 'firebase-applet-config.json'), 'utf8');
   const appletConfig = JSON.parse(rawAppletConfig) as Record<string, string>;
@@ -573,4 +604,83 @@ test('Task 4 & Task 5: Silent Firestore write fallbacks are removed and critical
   assert.equal(adminDiag.projectId, 'appmuncomputerorg');
   assert.equal(adminDiag.firestoreDatabaseId, '(default)');
   assert.equal(adminDiag.storageBucket, 'appmuncomputerorg.firebasestorage.app');
+  assert.equal(clientDiag.projectId, adminDiag.projectId);
+  assert.equal(clientDiag.firestoreDatabaseId, adminDiag.firestoreDatabaseId);
+});
+
+test('Task 6: Applet config fallback works when env vars are empty, explicit env overrides work, and client/admin align on (default)', () => {
+  const root = process.cwd();
+  const runProbe = (envOverrides: Record<string, string>) => {
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of [
+      'FIREBASE_PROJECT_ID',
+      'FIREBASE_DATABASE_ID',
+      'FIREBASE_STORAGE_BUCKET',
+      'FIREBASE_SERVICE_ACCOUNT_JSON',
+      'FIREBASE_CLIENT_EMAIL',
+      'FIREBASE_PRIVATE_KEY',
+      'GOOGLE_CLOUD_PROJECT',
+      'GCP_PROJECT',
+      'VITE_FIREBASE_PROJECT_ID',
+      'VITE_FIREBASE_DATABASE_ID',
+      'VITE_FIREBASE_STORAGE_BUCKET',
+    ]) {
+      cleanEnv[k] = '';
+    }
+    Object.assign(cleanEnv, envOverrides);
+    const script = [
+      "import { getResolvedFirebaseAdminConfig } from './server/firebaseAdminDb';",
+      "import { getFirebaseRuntimeDiagnostics, resolvedFirebaseConfig } from './frontend/services/firebase';",
+      'const admin = getResolvedFirebaseAdminConfig();',
+      'const client = getFirebaseRuntimeDiagnostics();',
+      'console.log(JSON.stringify({ admin, client, resolvedFirebaseConfig }));',
+    ].join(' ');
+    const out = execFileSync(process.execPath, ['--import', 'tsx', '-e', script], {
+      cwd: root,
+      env: cleanEnv,
+      encoding: 'utf8',
+    });
+    return JSON.parse(out.trim()) as {
+      admin: { projectId: string; firestoreDatabaseId: string; storageBucket: string };
+      client: { projectId: string; firestoreDatabaseId: string; storageBucket: string };
+      resolvedFirebaseConfig: { projectId: string; firestoreDatabaseId: string; storageBucket: string };
+    };
+  };
+
+  // 1. Empty env vars fall back to firebase-applet-config.json with (default) database and aligned client/admin config
+  const fallback = runProbe({});
+  assert.equal(fallback.admin.projectId, 'appmuncomputerorg');
+  assert.equal(fallback.admin.firestoreDatabaseId, '(default)');
+  assert.equal(fallback.admin.storageBucket, 'appmuncomputerorg.firebasestorage.app');
+  assert.equal(fallback.resolvedFirebaseConfig.projectId, 'appmuncomputerorg');
+  assert.equal(fallback.resolvedFirebaseConfig.firestoreDatabaseId, '(default)');
+  assert.equal(fallback.client.projectId, fallback.admin.projectId);
+  assert.equal(fallback.client.firestoreDatabaseId, fallback.admin.firestoreDatabaseId);
+  assert.equal(fallback.client.storageBucket, fallback.admin.storageBucket);
+
+  // 2. Explicit "(default)" env value resolves cleanly to "(default)"
+  const explicitDefaultDb = runProbe({
+    FIREBASE_DATABASE_ID: '(default)',
+  });
+  assert.equal(explicitDefaultDb.admin.projectId, 'appmuncomputerorg');
+  assert.equal(explicitDefaultDb.admin.firestoreDatabaseId, '(default)');
+
+  // 3. Explicit FIREBASE_* environment overrides still take precedence over firebase-applet-config.json
+  const adminOverride = runProbe({
+    FIREBASE_PROJECT_ID: 'custom-erp-override',
+    FIREBASE_DATABASE_ID: 'custom-erp-db',
+    FIREBASE_STORAGE_BUCKET: 'custom-erp-override.firebasestorage.app',
+  });
+  assert.equal(adminOverride.admin.projectId, 'custom-erp-override');
+  assert.equal(adminOverride.admin.firestoreDatabaseId, 'custom-erp-db');
+  assert.equal(adminOverride.admin.storageBucket, 'custom-erp-override.firebasestorage.app');
+
+  // 4. Secondary VITE_FIREBASE_* fallback env overrides work in Admin config when FIREBASE_* is blank
+  const viteEnvOverride = runProbe({
+    VITE_FIREBASE_PROJECT_ID: 'vite-override-proj',
+    VITE_FIREBASE_DATABASE_ID: 'vite-override-db',
+  });
+  assert.equal(viteEnvOverride.admin.projectId, 'vite-override-proj');
+  assert.equal(viteEnvOverride.admin.firestoreDatabaseId, 'vite-override-db');
+  assert.equal(viteEnvOverride.admin.storageBucket, 'vite-override-proj.firebasestorage.app');
 });

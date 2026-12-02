@@ -174,38 +174,158 @@ export function normalizeIpAddress(raw: unknown): string | null {
   return null;
 }
 
-function readHeaderString(
+function isNonZeroPublicOrDocIpv4(canonicalIp: string): boolean {
+  const octets = canonicalIp.split('.').map((o) => Number(o));
+  if (octets.length !== 4) return false;
+  const [a, b] = octets;
+  if (a === 0) return false; // 0.0.0.0/8 unspecified
+  if (a === 10) return false; // 10.0.0.0/8 RFC1918 private
+  if (a === 100 && b >= 64 && b <= 127) return false; // 100.64.0.0/10 CGNAT
+  if (a === 127) return false; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return false; // 169.254.0.0/16 link-local / metadata
+  if (a === 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12 RFC1918 private
+  if (a === 192 && b === 168) return false; // 192.168.0.0/16 RFC1918 private
+  if (a >= 224) return false; // multicast / reserved / broadcast
+  return true;
+}
+
+export function isPublicRoutableIp(canonicalIp: string): boolean {
+  const family = net.isIP(canonicalIp);
+  if (family === 4) {
+    return isNonZeroPublicOrDocIpv4(canonicalIp);
+  }
+  if (family === 6) {
+    const hextets = expandIpv6Hextets(canonicalIp);
+    if (!hextets) return false;
+    const isAllZero = hextets.every((h) => h === 0);
+    if (isAllZero) return false; // :: unspecified
+    const isLoopback =
+      hextets[0] === 0 &&
+      hextets[1] === 0 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0 &&
+      hextets[6] === 0 &&
+      hextets[7] === 1;
+    if (isLoopback) return false; // ::1
+    if ((hextets[0] & 0xffc0) === 0xfe80) return false; // fe80::/10 link-local
+    if ((hextets[0] & 0xfe00) === 0xfc00) return false; // fc00::/7 unique local
+    if ((hextets[0] & 0xff00) === 0xff00) return false; // ff00::/8 multicast
+    return true;
+  }
+  return false;
+}
+
+type ParsedIpHeader =
+  | { status: 'absent' }
+  | { status: 'invalid' }
+  | { status: 'valid'; ip: string };
+
+type ParsedHeaderList =
+  | { status: 'absent' }
+  | { status: 'invalid' }
+  | { status: 'valid'; tokens: string[] };
+
+function readRawHeaderTokens(
   headers: IncomingMessage['headers'] | undefined,
   name: string
-): string | undefined {
-  if (!headers) return undefined;
+): ParsedHeaderList {
+  if (!headers) return { status: 'absent' };
   const val = headers[name];
-  if (typeof val === 'string') return val;
-  if (Array.isArray(val) && val.length > 0) {
-    return val.filter((v): v is string => typeof v === 'string').join(', ');
+  if (val === undefined) return { status: 'absent' };
+
+  let rawItems: string[];
+  if (typeof val === 'string') {
+    rawItems = [val];
+  } else if (Array.isArray(val)) {
+    if (val.length === 0) return { status: 'absent' };
+    if (val.some((item) => typeof item !== 'string')) {
+      return { status: 'invalid' };
+    }
+    rawItems = val as string[];
+  } else {
+    return { status: 'invalid' };
   }
-  return undefined;
+
+  let totalLength = 0;
+  const tokens: string[] = [];
+  for (const item of rawItems) {
+    totalLength += item.length;
+    if (totalLength > 2048 || /[\r\n\0]/.test(item)) {
+      return { status: 'invalid' };
+    }
+    if (item.trim().length === 0) {
+      if (rawItems.length === 1) return { status: 'absent' };
+      return { status: 'invalid' };
+    }
+    const segments = item.split(',');
+    for (const seg of segments) {
+      const trimmed = seg.trim();
+      if (!trimmed) {
+        return { status: 'invalid' };
+      }
+      tokens.push(trimmed);
+    }
+  }
+
+  if (tokens.length === 0) return { status: 'absent' };
+  return { status: 'valid', tokens };
 }
 
 /**
- * Extracts the rightmost valid IP from a comma-separated forwarded header.
- * Taking the rightmost hop prevents clients from spoofing the leftmost entries.
+ * Parses a single-IP edge header (`x-vercel-forwarded-for`, `x-real-ip`, or Vercel `x-forwarded-for`).
+ * Rejects malformed tokens, empty segments, and conflicting duplicate/comma-separated values.
  */
-function extractRightmostValidIp(headerVal: string | undefined): string | null {
-  if (!headerVal || headerVal.length > 2048) return null;
-  const parts = headerVal.split(',');
-  for (let i = parts.length - 1; i >= 0; i -= 1) {
-    const candidate = normalizeIpAddress(parts[i]);
-    if (candidate) {
-      return candidate;
+function parseStrictSingleIpHeader(
+  headers: IncomingMessage['headers'] | undefined,
+  name: string,
+  options: { requirePublicIp?: boolean } = {}
+): ParsedIpHeader {
+  const list = readRawHeaderTokens(headers, name);
+  if (list.status !== 'valid') return list;
+
+  let agreedIp: string | null = null;
+  for (const token of list.tokens) {
+    const normalized = normalizeIpAddress(token);
+    if (!normalized) {
+      return { status: 'invalid' };
+    }
+    if (options.requirePublicIp && !isPublicRoutableIp(normalized)) {
+      return { status: 'invalid' };
+    }
+    if (agreedIp === null) {
+      agreedIp = normalized;
+    } else if (agreedIp !== normalized) {
+      return { status: 'invalid' };
     }
   }
-  return null;
+
+  return agreedIp ? { status: 'valid', ip: agreedIp } : { status: 'invalid' };
+}
+
+function validateOptionalVercelEdgeId(headers: IncomingMessage['headers'] | undefined): boolean {
+  if (!headers) return true;
+  const raw = headers['x-vercel-id'];
+  if (raw === undefined) return true;
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || CONTROL_OR_SPACE_RE.test(trimmed)) {
+    return false;
+  }
+  return true;
 }
 
 export function isVercelRuntimeEnv(): boolean {
   const v = String(process.env.VERCEL || '').trim().toLowerCase();
-  return v === '1' || v === 'true' || Boolean((process.env.VERCEL_ENV || '').trim());
+  const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
+  return (
+    v === '1' ||
+    v === 'true' ||
+    vercelEnv === 'production' ||
+    vercelEnv === 'preview' ||
+    vercelEnv === 'development'
+  );
 }
 
 function getTrustedProxyAllowlist(): Set<string> {
@@ -219,110 +339,135 @@ function getTrustedProxyAllowlist(): Set<string> {
   return set;
 }
 
+function unverifiedFallback(): ClientIpInfo {
+  return {
+    ip: 'unknown',
+    rateLimitIdentity: 'unverified:fallback',
+    verified: false,
+    source: 'fallback',
+  };
+}
+
 /**
  * Centralized, proxy-aware client IP extractor.
  *
- * Trust model:
- * - Express `trust proxy` remains disabled (`false`) so Express never blindly accepts
- *   arbitrary leftmost `X-Forwarded-For` values.
- * - On Vercel Serverless (`VERCEL=1` / `VERCEL_ENV`), Vercel's edge proxy sets
- *   `x-vercel-forwarded-for` (authoritative) and `x-real-ip` / `x-forwarded-for`
- *   (appending the edge peer at the right). Only those established Vercel proxy
- *   headers are consulted, in strict precedence:
- *     1) `x-vercel-forwarded-for` (rightmost valid IP)
- *     2) `x-real-ip` (single valid IP)
- *     3) `x-forwarded-for` (rightmost valid IP — never index 0)
- * - Outside Vercel, forwarded headers are ONLY consulted if `TRUSTED_PROXY_IPS`
- *   explicitly allowlists the direct `req.socket.remoteAddress` peer (and then only
- *   the rightmost valid non-trusted-proxy IP in `x-forwarded-for` / `x-real-ip`).
- * - Otherwise (direct Node/local server or untrusted peer), forwarded headers are
- *   completely ignored and the verified TCP peer `req.socket.remoteAddress` is used.
- * - If no reliable IP can be determined, `verified` is false, `ip` is `'unknown'`,
- *   and `rateLimitIdentity` uses `'unverified:fallback'` so attackers cannot forge
- *   identities or bypass rate limits with missing/malformed headers.
+ * Verified trust model:
+ * - Express `trust proxy` remains disabled (`false`) so Express never implicitly trusts
+ *   arbitrary `X-Forwarded-For` values.
+ * - On Vercel Serverless (`VERCEL=1` / `VERCEL_ENV`), official Vercel Edge documentation
+ *   confirms Vercel overwrites incoming `x-forwarded-for`, `x-real-ip`, and
+ *   `x-vercel-forwarded-for` to the same single connecting public client IP (unless Enterprise
+ *   Trusted Proxy is configured, which this deployment does not use). Accordingly:
+ *     1) `x-vercel-forwarded-for` MUST be present and parse to a single public canonical IP
+ *        (duplicate/array values must agree; no arbitrary chain or private/loopback IP).
+ *     2) At least one corroborating Vercel edge IP header (`x-real-ip` or `x-forwarded-for`)
+ *        MUST be present, parse as a single public canonical IP, and match
+ *        `x-vercel-forwarded-for` (if both are present, all three must agree).
+ *     3) Bare `x-forwarded-for` or `x-real-ip` without `x-vercel-forwarded-for`, or any
+ *        conflicting/malformed/duplicate header combination, fails closed to
+ *        `'unverified:fallback'` rather than trusting rightmost forged entries.
+ * - Outside Vercel, `x-vercel-*` headers are NEVER trusted. Forwarded headers are ONLY
+ *   consulted if `TRUSTED_PROXY_IPS` explicitly allowlists `req.socket.remoteAddress`, walking
+ *   `x-forwarded-for` right-to-left while rejecting malformed rightmost hops.
+ * - Otherwise (direct Node/local server or untrusted peer), forwarding headers are ignored
+ *   and `req.socket.remoteAddress` is used.
  */
 export function extractClientIp(req: IncomingMessage): ClientIpInfo {
   const socketIp = normalizeIpAddress(req.socket?.remoteAddress);
   const inVercel = isVercelRuntimeEnv();
 
   if (inVercel) {
-    const vercelFwd = extractRightmostValidIp(readHeaderString(req.headers, 'x-vercel-forwarded-for'));
-    if (vercelFwd) {
-      return {
-        ip: vercelFwd,
-        rateLimitIdentity: `ip:${vercelFwd}`,
-        verified: true,
-        source: 'vercel-forwarded-for',
-      };
+    if (!validateOptionalVercelEdgeId(req.headers)) {
+      return unverifiedFallback();
     }
 
-    const realIpRaw = readHeaderString(req.headers, 'x-real-ip');
-    const realIp = realIpRaw && !realIpRaw.includes(',') ? normalizeIpAddress(realIpRaw) : null;
-    if (realIp) {
-      return {
-        ip: realIp,
-        rateLimitIdentity: `ip:${realIp}`,
-        verified: true,
-        source: 'x-real-ip',
-      };
+    const vff = parseStrictSingleIpHeader(req.headers, 'x-vercel-forwarded-for', {
+      requirePublicIp: true,
+    });
+    if (vff.status !== 'valid') {
+      return unverifiedFallback();
     }
 
-    const xffRightmost = extractRightmostValidIp(readHeaderString(req.headers, 'x-forwarded-for'));
-    if (xffRightmost) {
-      return {
-        ip: xffRightmost,
-        rateLimitIdentity: `ip:${xffRightmost}`,
-        verified: true,
-        source: 'x-forwarded-for',
-      };
+    const realIp = parseStrictSingleIpHeader(req.headers, 'x-real-ip', {
+      requirePublicIp: true,
+    });
+    if (realIp.status === 'invalid') {
+      return unverifiedFallback();
     }
 
-    // In Vercel serverless, if edge headers are absent or all malformed, the internal
-    // socket address (if loopback/private) is NOT an end-user IP. Do not pretend it is verified.
+    const xff = parseStrictSingleIpHeader(req.headers, 'x-forwarded-for', {
+      requirePublicIp: true,
+    });
+    if (xff.status === 'invalid') {
+      return unverifiedFallback();
+    }
+
+    // Require at least one corroborating Vercel-overwritten IP header and strict agreement
+    if (realIp.status === 'absent' && xff.status === 'absent') {
+      return unverifiedFallback();
+    }
+    if (realIp.status === 'valid' && realIp.ip !== vff.ip) {
+      return unverifiedFallback();
+    }
+    if (xff.status === 'valid' && xff.ip !== vff.ip) {
+      return unverifiedFallback();
+    }
+
     return {
-      ip: 'unknown',
-      rateLimitIdentity: 'unverified:fallback',
-      verified: false,
-      source: 'fallback',
+      ip: vff.ip,
+      rateLimitIdentity: `ip:${vff.ip}`,
+      verified: true,
+      source: 'vercel-forwarded-for',
     };
   }
 
   const trustedProxies = getTrustedProxyAllowlist();
   if (socketIp && trustedProxies.has(socketIp)) {
-    const xffRaw = readHeaderString(req.headers, 'x-forwarded-for');
-    if (xffRaw && xffRaw.length <= 2048) {
-      const parts = xffRaw.split(',');
-      for (let i = parts.length - 1; i >= 0; i -= 1) {
-        const candidate = normalizeIpAddress(parts[i]);
-        if (candidate && !trustedProxies.has(candidate)) {
-          return {
-            ip: candidate,
-            rateLimitIdentity: `ip:${candidate}`,
-            verified: true,
-            source: 'trusted-proxy-forwarded-for',
-          };
+    const xffList = readRawHeaderTokens(req.headers, 'x-forwarded-for');
+    if (xffList.status === 'valid') {
+      for (let i = xffList.tokens.length - 1; i >= 0; i -= 1) {
+        const candidate = normalizeIpAddress(xffList.tokens[i]);
+        if (!candidate) {
+          // Stop on malformed rightmost hop instead of skipping to attacker-controlled leftmost values
+          return unverifiedFallback();
         }
+        if (trustedProxies.has(candidate)) {
+          continue;
+        }
+        if (candidate === '0.0.0.0' || candidate === '::') {
+          return unverifiedFallback();
+        }
+        return {
+          ip: candidate,
+          rateLimitIdentity: `ip:${candidate}`,
+          verified: true,
+          source: 'trusted-proxy-forwarded-for',
+        };
       }
+      return unverifiedFallback();
     }
-    const realIpRaw = readHeaderString(req.headers, 'x-real-ip');
-    const realIp = realIpRaw && !realIpRaw.includes(',') ? normalizeIpAddress(realIpRaw) : null;
-    if (realIp) {
+    if (xffList.status === 'invalid') {
+      return unverifiedFallback();
+    }
+
+    const realIp = parseStrictSingleIpHeader(req.headers, 'x-real-ip');
+    if (
+      realIp.status === 'valid' &&
+      !trustedProxies.has(realIp.ip) &&
+      realIp.ip !== '0.0.0.0' &&
+      realIp.ip !== '::'
+    ) {
       return {
-        ip: realIp,
-        rateLimitIdentity: `ip:${realIp}`,
+        ip: realIp.ip,
+        rateLimitIdentity: `ip:${realIp.ip}`,
         verified: true,
         source: 'x-real-ip',
       };
     }
-    return {
-      ip: 'unknown',
-      rateLimitIdentity: 'unverified:fallback',
-      verified: false,
-      source: 'fallback',
-    };
+    return unverifiedFallback();
   }
 
-  if (socketIp) {
+  if (socketIp && socketIp !== '0.0.0.0' && socketIp !== '::') {
     return {
       ip: socketIp,
       rateLimitIdentity: `ip:${socketIp}`,
@@ -331,12 +476,7 @@ export function extractClientIp(req: IncomingMessage): ClientIpInfo {
     };
   }
 
-  return {
-    ip: 'unknown',
-    rateLimitIdentity: 'unverified:fallback',
-    verified: false,
-    source: 'fallback',
-  };
+  return unverifiedFallback();
 }
 
 /**

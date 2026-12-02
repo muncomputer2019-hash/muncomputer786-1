@@ -8,6 +8,8 @@ import { createApp } from '../server/app.js';
 import {
   extractClientIp,
   getClientIp,
+  isPublicRoutableIp,
+  isVercelRuntimeEnv,
   normalizeIpAddress,
 } from '../server/clientIp.js';
 import { decryptTotpSecret } from '../server/crypto.js';
@@ -179,27 +181,45 @@ test('1-4. Client IP extraction rejects spoofed XFF, handles missing/malformed h
     assert.equal(trustedInfo.source, 'trusted-proxy-forwarded-for');
     delete process.env.TRUSTED_PROXY_IPS;
 
-    // 2. Vercel mode trusts authoritative x-vercel-forwarded-for or rightmost x-forwarded-for (NEVER index 0)
+    // 2. Vercel mode trusts ONLY consistent public Vercel edge headers (`x-vercel-forwarded-for` + agreeing `x-real-ip` / `x-forwarded-for`),
+    // NEVER standalone `x-forwarded-for` rightmost or conflicting headers
     process.env.VERCEL = '1';
-    const spoofedVercelXff = makeMockReq(
+    const bareVercelXff = makeMockReq(
       { 'x-forwarded-for': '1.2.3.4, 5.6.7.8, 198.51.100.10' },
       '::ffff:127.0.0.1'
     );
-    const vXffInfo = extractClientIp(spoofedVercelXff);
-    assert.equal(vXffInfo.ip, '198.51.100.10');
-    assert.equal(vXffInfo.source, 'x-forwarded-for');
-    assert.equal(vXffInfo.rateLimitIdentity, 'ip:198.51.100.10');
+    const bareXffInfo = extractClientIp(bareVercelXff);
+    assert.equal(bareXffInfo.ip, 'unknown');
+    assert.equal(bareXffInfo.verified, false);
+    assert.equal(bareXffInfo.source, 'fallback');
+    assert.equal(bareXffInfo.rateLimitIdentity, 'unverified:fallback');
 
-    const vercelHdrReq = makeMockReq(
+    const conflictingVercelReq = makeMockReq(
       {
         'x-forwarded-for': '9.9.9.9, 10.10.10.10',
         'x-vercel-forwarded-for': '203.0.113.25',
       },
       '127.0.0.1'
     );
-    const vAuthInfo = extractClientIp(vercelHdrReq);
+    const conflictInfo = extractClientIp(conflictingVercelReq);
+    assert.equal(conflictInfo.ip, 'unknown');
+    assert.equal(conflictInfo.verified, false);
+    assert.equal(conflictInfo.source, 'fallback');
+
+    const validVercelHdrReq = makeMockReq(
+      {
+        'x-vercel-forwarded-for': '203.0.113.25',
+        'x-real-ip': '203.0.113.25',
+        'x-forwarded-for': '203.0.113.25',
+        'x-vercel-id': 'bom1::iad1::test-req-1',
+      },
+      '127.0.0.1'
+    );
+    const vAuthInfo = extractClientIp(validVercelHdrReq);
     assert.equal(vAuthInfo.ip, '203.0.113.25');
+    assert.equal(vAuthInfo.verified, true);
     assert.equal(vAuthInfo.source, 'vercel-forwarded-for');
+    assert.equal(vAuthInfo.rateLimitIdentity, 'ip:203.0.113.25');
 
     // 3. Missing or malformed IP header on Vercel safely falls back without trusting garbage
     const missingVercelReq = makeMockReq({}, '127.0.0.1');
@@ -311,24 +331,44 @@ test('1 & 5-6. Spoofed XFF ignored by Express app & Vercel CAPTCHA fast-path enf
     const vUrl = `http://127.0.0.1:${(vServer.address() as AddressInfo).port}`;
 
     try {
-      // Simulate an attacker rotating leftmost XFF while Vercel edge appends real client IP 198.51.100.88
+      // Simulate genuine Vercel edge headers for public client 198.51.100.88
       const captchaLimit = resolveRateLimitPolicies().captcha_fetch.maxRequests;
       for (let i = 1; i <= captchaLimit; i += 1) {
         const res = await reqJson(vUrl, 'GET', '/api/index?__path=/api/auth/captcha', undefined, {
-          'x-forwarded-for': `10.9.8.${i}, 198.51.100.88`,
+          'x-vercel-forwarded-for': '198.51.100.88',
+          'x-real-ip': '198.51.100.88',
+          'x-forwarded-for': '198.51.100.88',
+          'x-vercel-id': `bom1::iad1::cap-${i}`,
         });
         assert.equal(res.status, 200);
         assert.ok(res.body.data.challengeId.startsWith('cap1.'));
         assert.equal((globalThis as Record<string, unknown>).__munApp, undefined);
       }
       const fastBlocked = await reqJson(vUrl, 'GET', '/api/index?__path=/api/auth/captcha', undefined, {
-        'x-forwarded-for': '203.0.113.200, 198.51.100.88',
+        'x-vercel-forwarded-for': '198.51.100.88',
+        'x-real-ip': '198.51.100.88',
+        'x-forwarded-for': '198.51.100.88',
+        'x-vercel-id': 'bom1::iad1::cap-over',
       });
       assert.equal(fastBlocked.status, 429);
       assert.equal(fastBlocked.body.success, false);
       assert.equal(fastBlocked.body.data, null);
       assert.equal((globalThis as Record<string, unknown>).__munApp, undefined);
       assert.ok(fastBlocked.headers.get('retry-after'));
+
+      // Now verify attackers sending forged/rotated bare x-forwarded-for headers collapse into unverified:fallback (limit=20)
+      const unverifiedLimit = resolveRateLimitPolicies().captcha_fetch.unverifiedFallbackMax!;
+      for (let i = 1; i <= unverifiedLimit; i += 1) {
+        const res = await reqJson(vUrl, 'GET', '/api/index?__path=/api/auth/captcha', undefined, {
+          'x-forwarded-for': `10.9.8.${i}, 198.51.100.${i}`,
+        });
+        assert.equal(res.status, 200);
+      }
+      const spoofRotatedBlocked = await reqJson(vUrl, 'GET', '/api/index?__path=/api/auth/captcha', undefined, {
+        'x-forwarded-for': '203.0.113.200, 198.51.100.250',
+      });
+      assert.equal(spoofRotatedBlocked.status, 429);
+      assert.equal(spoofRotatedBlocked.headers.get('x-ratelimit-limit'), String(unverifiedLimit));
     } finally {
       await new Promise<void>((resolve) => vServer.close(() => resolve()));
     }
@@ -1189,6 +1229,8 @@ test('19 (Fix 6 & missing edge cases). Firestore init/transaction timeouts fail 
     try {
       const cap503 = await reqJson(vUrl, 'GET', '/api/index?__path=/api/auth/captcha', undefined, {
         'x-vercel-forwarded-for': '203.0.113.77',
+        'x-real-ip': '203.0.113.77',
+        'x-forwarded-for': '203.0.113.77',
       });
       assert.equal(cap503.status, 503);
       assert.equal(cap503.body.success, false);
@@ -1213,6 +1255,312 @@ test('19 (Fix 6 & missing edge cases). Firestore init/transaction timeouts fail 
   } finally {
     process.off('unhandledRejection', onUnhandled);
     setGlobalRateLimitBackendForTests(prevOverride as RateLimitBackend | undefined);
+    process.env = originalEnv;
+  }
+});
+
+test('20 (Phase 1 Proxy Hardening). Adversarial forged/conflicting/array headers fail closed, non-Vercel ignores x-vercel-*, and rate-limit scopes resist IP rotation', async () => {
+  const originalEnv = { ...process.env };
+  try {
+    // 1. Vercel runtime detection rules
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    delete process.env.TRUSTED_PROXY_IPS;
+    assert.equal(isVercelRuntimeEnv(), false);
+
+    process.env.VERCEL = '0';
+    assert.equal(isVercelRuntimeEnv(), false);
+    process.env.VERCEL = 'false';
+    assert.equal(isVercelRuntimeEnv(), false);
+    process.env.VERCEL = '1';
+    assert.equal(isVercelRuntimeEnv(), true);
+    delete process.env.VERCEL;
+    process.env.VERCEL_ENV = 'production';
+    assert.equal(isVercelRuntimeEnv(), true);
+    process.env.VERCEL_ENV = 'preview';
+    assert.equal(isVercelRuntimeEnv(), true);
+    process.env.VERCEL_ENV = 'invalid_custom';
+    assert.equal(isVercelRuntimeEnv(), false);
+    delete process.env.VERCEL_ENV;
+
+    // 2. Non-Vercel direct socket mode MUST ignore forged x-vercel-forwarded-for, x-real-ip, and x-forwarded-for
+    const directForged = extractClientIp(
+      makeMockReq(
+        {
+          'x-vercel-forwarded-for': '198.51.100.1',
+          'x-real-ip': '198.51.100.1',
+          'x-forwarded-for': '198.51.100.1',
+        },
+        '192.0.2.88'
+      )
+    );
+    assert.equal(directForged.ip, '192.0.2.88');
+    assert.equal(directForged.source, 'socket');
+    assert.equal(directForged.verified, true);
+
+    // 3. Trusted proxy allowlist MUST ignore forged x-vercel-forwarded-for and reject malformed rightmost hops
+    process.env.TRUSTED_PROXY_IPS = '10.0.0.5';
+    const proxyIgnoresVercelHdr = extractClientIp(
+      makeMockReq(
+        {
+          'x-vercel-forwarded-for': '203.0.113.222',
+          'x-forwarded-for': '198.51.100.77, 10.0.0.5',
+        },
+        '10.0.0.5'
+      )
+    );
+    assert.equal(proxyIgnoresVercelHdr.ip, '198.51.100.77');
+    assert.equal(proxyIgnoresVercelHdr.source, 'trusted-proxy-forwarded-for');
+
+    const proxyMalformedRightHop = extractClientIp(
+      makeMockReq(
+        {
+          'x-forwarded-for': '198.51.100.77, not-an-ip, 10.0.0.5',
+        },
+        '10.0.0.5'
+      )
+    );
+    assert.equal(proxyMalformedRightHop.ip, 'unknown');
+    assert.equal(proxyMalformedRightHop.verified, false);
+    assert.equal(proxyMalformedRightHop.rateLimitIdentity, 'unverified:fallback');
+    delete process.env.TRUSTED_PROXY_IPS;
+
+    // 4. Vercel mode adversarial header checks
+    process.env.VERCEL = '1';
+
+    // 4a. Standalone forged x-vercel-forwarded-for (no corroborating x-real-ip / x-forwarded-for) fails closed
+    const standaloneVff = extractClientIp(
+      makeMockReq({ 'x-vercel-forwarded-for': '203.0.113.10' }, '127.0.0.1')
+    );
+    assert.equal(standaloneVff.verified, false);
+    assert.equal(standaloneVff.rateLimitIdentity, 'unverified:fallback');
+
+    // 4b. Standalone forged x-real-ip fails closed
+    const standaloneRealIp = extractClientIp(
+      makeMockReq({ 'x-real-ip': '203.0.113.11' }, '127.0.0.1')
+    );
+    assert.equal(standaloneRealIp.verified, false);
+    assert.equal(standaloneRealIp.rateLimitIdentity, 'unverified:fallback');
+
+    // 4c. Standalone forged/rotated x-forwarded-for fails closed
+    const standaloneXff = extractClientIp(
+      makeMockReq({ 'x-forwarded-for': '10.0.0.1, 203.0.113.12' }, '127.0.0.1')
+    );
+    assert.equal(standaloneXff.verified, false);
+    assert.equal(standaloneXff.rateLimitIdentity, 'unverified:fallback');
+
+    // 4d. Conflicting IP values across all three headers fail closed
+    const allThreeConflict = extractClientIp(
+      makeMockReq(
+        {
+          'x-vercel-forwarded-for': '198.51.100.1',
+          'x-real-ip': '203.0.113.2',
+          'x-forwarded-for': '192.0.2.3',
+        },
+        '127.0.0.1'
+      )
+    );
+    assert.equal(allThreeConflict.verified, false);
+    assert.equal(allThreeConflict.ip, 'unknown');
+    assert.equal(allThreeConflict.rateLimitIdentity, 'unverified:fallback');
+
+    // 4e. Conflicting comma chain in x-vercel-forwarded-for or x-forwarded-for fails closed
+    const commaChainVff = extractClientIp(
+      makeMockReq(
+        {
+          'x-vercel-forwarded-for': '198.51.100.1, 203.0.113.2',
+          'x-real-ip': '203.0.113.2',
+          'x-forwarded-for': '203.0.113.2',
+        },
+        '127.0.0.1'
+      )
+    );
+    assert.equal(commaChainVff.verified, false);
+    assert.equal(commaChainVff.rateLimitIdentity, 'unverified:fallback');
+
+    // 4f. Private/loopback/metadata IPs rejected on Vercel (and socket loopback never becomes verified identity)
+    assert.equal(isPublicRoutableIp('127.0.0.1'), false);
+    assert.equal(isPublicRoutableIp('10.0.0.5'), false);
+    assert.equal(isPublicRoutableIp('172.16.0.1'), false);
+    assert.equal(isPublicRoutableIp('192.168.1.10'), false);
+    assert.equal(isPublicRoutableIp('169.254.169.254'), false);
+    assert.equal(isPublicRoutableIp('::1'), false);
+    assert.equal(isPublicRoutableIp('fe80::1'), false);
+    assert.equal(isPublicRoutableIp('198.51.100.44'), true);
+    assert.equal(isPublicRoutableIp('2001:db8::1'), true);
+
+    for (const badIp of ['127.0.0.1', '10.0.0.1', '192.168.1.1', '169.254.169.254', '::1', '0.0.0.0']) {
+      const privRes = extractClientIp(
+        makeMockReq(
+          {
+            'x-vercel-forwarded-for': badIp,
+            'x-real-ip': badIp,
+            'x-forwarded-for': badIp,
+          },
+          '10.0.0.99'
+        )
+      );
+      assert.equal(privRes.verified, false, `Vercel mode must reject non-public IP ${badIp}`);
+      assert.equal(privRes.rateLimitIdentity, 'unverified:fallback');
+    }
+
+    // 4g. Header arrays and duplicate header handling
+    const conflictingArrays = extractClientIp(
+      makeMockReq(
+        {
+          'x-vercel-forwarded-for': ['198.51.100.1', '203.0.113.2'],
+          'x-real-ip': '203.0.113.2',
+          'x-forwarded-for': '203.0.113.2',
+        },
+        '127.0.0.1'
+      )
+    );
+    assert.equal(conflictingArrays.verified, false);
+    assert.equal(conflictingArrays.rateLimitIdentity, 'unverified:fallback');
+
+    const malformedArray = extractClientIp(
+      makeMockReq(
+        {
+          'x-vercel-forwarded-for': ['203.0.113.5', 'not-an-ip'],
+          'x-real-ip': '203.0.113.5',
+        },
+        '127.0.0.1'
+      )
+    );
+    assert.equal(malformedArray.verified, false);
+
+    const malformedVercelId = extractClientIp(
+      makeMockReq(
+        {
+          'x-vercel-forwarded-for': '203.0.113.5',
+          'x-real-ip': '203.0.113.5',
+          'x-vercel-id': 'bom1::evil\r\nheader',
+        },
+        '127.0.0.1'
+      )
+    );
+    assert.equal(malformedVercelId.verified, false);
+
+    // Agreeing canonical duplicates (IPv4 vs ::ffff:IPv4) resolve cleanly to identical canonical IP
+    const agreeingCanonical = extractClientIp(
+      makeMockReq(
+        {
+          'x-vercel-forwarded-for': ['203.0.113.5', '::ffff:203.0.113.5'],
+          'x-real-ip': '203.0.113.5',
+          'x-forwarded-for': '[::ffff:203.0.113.5]:443',
+          'x-vercel-id': 'bom1::iad1::ok-1',
+        },
+        '127.0.0.1'
+      )
+    );
+    assert.equal(agreeingCanonical.verified, true);
+    assert.equal(agreeingCanonical.ip, '203.0.113.5');
+    assert.equal(agreeingCanonical.rateLimitIdentity, 'ip:203.0.113.5');
+
+    // 5. End-to-end CAPTCHA, login, OTP, and public appointment 429 enforcement under forged/rotated headers
+    const mockFs = new TransactionalMockFirestore();
+    const sharedBackend = new FirestoreRateLimitBackend(async () => mockFs as unknown as Firestore);
+    const store = new SecurityStore();
+    const app = createApp(store, {
+      enableRateLimit: true,
+      phase03Store: new Phase03Store(),
+      erpStore: new ErpStore(store, new Phase03Store()),
+      rateLimitBackend: sharedBackend,
+    });
+    assert.equal(app.get('trust proxy'), false);
+
+    const srv = http.createServer(app);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+    try {
+      const policies = resolveRateLimitPolicies();
+
+      // Rotate forged/conflicting headers across requests — all collapse into unverified:fallback (tighter unverifiedFallbackMax)
+      const rotateSpoofHeaders = (i: number): Record<string, string> => {
+        if (i % 3 === 0) return { 'x-forwarded-for': `198.51.100.${i + 1}, 203.0.113.${i + 1}` };
+        if (i % 3 === 1) return { 'x-real-ip': `198.51.100.${i + 2}` };
+        return {
+          'x-vercel-forwarded-for': `198.51.100.${i + 3}`,
+          'x-real-ip': `203.0.113.${i + 4}`,
+          'x-forwarded-for': `192.0.2.${i + 5}`,
+        };
+      };
+
+      // Login credentials (unverifiedFallbackMax = 10)
+      for (let i = 0; i < policies.auth_login_credentials.unverifiedFallbackMax!; i += 1) {
+        const res = await reqJson(
+          baseUrl,
+          'POST',
+          '/api/auth/login-credentials',
+          { userId: 'UNKNOWN', password: 'WrongPassword#1' },
+          rotateSpoofHeaders(i)
+        );
+        assert.equal(res.status, 401);
+      }
+      const loginBlocked = await reqJson(
+        baseUrl,
+        'POST',
+        '/api/auth/login-credentials',
+        { userId: 'UNKNOWN', password: 'WrongPassword#1' },
+        { 'x-vercel-forwarded-for': '203.0.113.222' }
+      );
+      assert.equal(loginBlocked.status, 429);
+      assert.equal(loginBlocked.headers.get('x-ratelimit-limit'), String(policies.auth_login_credentials.unverifiedFallbackMax));
+
+      // OTP send (unverifiedFallbackMax = 5)
+      for (let i = 0; i < policies.auth_otp_send.unverifiedFallbackMax!; i += 1) {
+        const res = await reqJson(
+          baseUrl,
+          'POST',
+          '/api/auth/send-otp',
+          { challengeId: 'missing_ch' },
+          rotateSpoofHeaders(i)
+        );
+        assert.notEqual(res.status, 429);
+      }
+      const otpBlocked = await reqJson(
+        baseUrl,
+        'POST',
+        '/api/auth/send-otp',
+        { challengeId: 'missing_ch' },
+        { 'x-forwarded-for': '203.0.113.233' }
+      );
+      assert.equal(otpBlocked.status, 429);
+
+      // CAPTCHA (unverifiedFallbackMax = 20)
+      for (let i = 0; i < policies.captcha_fetch.unverifiedFallbackMax!; i += 1) {
+        const res = await reqJson(baseUrl, 'GET', '/api/auth/captcha', undefined, rotateSpoofHeaders(i));
+        assert.equal(res.status, 200);
+      }
+      const capBlocked = await reqJson(baseUrl, 'GET', '/api/auth/captcha', undefined, {
+        'x-real-ip': '203.0.113.244',
+      });
+      assert.equal(capBlocked.status, 429);
+
+      // Public appointment OTP send (unverifiedFallbackMax = 8)
+      for (let i = 0; i < policies.public_appointment_otp.unverifiedFallbackMax!; i += 1) {
+        const res = await reqJson(
+          baseUrl,
+          'POST',
+          '/api/public/appointments/otp/send',
+          { mobile: 'invalid', serviceId: '', bookingSessionId: '' },
+          rotateSpoofHeaders(i)
+        );
+        assert.equal(res.status, 400);
+      }
+      const aptBlocked = await reqJson(
+        baseUrl,
+        'POST',
+        '/api/public/appointments/otp/send',
+        { mobile: 'invalid', serviceId: '', bookingSessionId: '' },
+        { 'x-vercel-forwarded-for': '203.0.113.245', 'x-real-ip': '198.51.100.99' }
+      );
+      assert.equal(aptBlocked.status, 429);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  } finally {
     process.env = originalEnv;
   }
 });

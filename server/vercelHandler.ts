@@ -28,6 +28,13 @@ function getServerlessApp() {
   return globalThis.__munApp;
 }
 
+function readSingleSafePathHeader(val: string | string[] | undefined): string {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) return '';
+  return trimmed;
+}
+
 export function normalizeVercelApiUrl(req: IncomingMessage): void {
   const rawUrl = req.url || '/api';
   let parsedUrl: URL;
@@ -50,21 +57,24 @@ export function normalizeVercelApiUrl(req: IncomingMessage): void {
     resolvedPath === '/api/index.mjs'
   ) {
     const fwdHeader =
-      forwardedPathParam ||
-      (req.headers['x-vercel-forwarded-url'] as string | undefined) ||
-      (req.headers['x-vercel-original-uri'] as string | undefined) ||
-      (req.headers['x-forwarded-uri'] as string | undefined) ||
-      (req.headers['x-rewrite-url'] as string | undefined) ||
-      '';
+      (typeof forwardedPathParam === 'string' && !/[\r\n\0]/.test(forwardedPathParam)
+        ? forwardedPathParam.trim()
+        : '') ||
+      readSingleSafePathHeader(req.headers['x-vercel-forwarded-url']) ||
+      readSingleSafePathHeader(req.headers['x-vercel-original-uri']) ||
+      readSingleSafePathHeader(req.headers['x-forwarded-uri']) ||
+      readSingleSafePathHeader(req.headers['x-rewrite-url']);
     if (fwdHeader && !fwdHeader.startsWith('/api/index')) {
       try {
         const fwdParsed = new URL(fwdHeader, 'https://app.muncomputer.org');
-        resolvedPath = fwdParsed.pathname;
-        fwdParsed.searchParams.forEach((v, k) => {
-          if (k !== '__path' && !parsedUrl.searchParams.has(k)) {
-            parsedUrl.searchParams.set(k, v);
-          }
-        });
+        if (fwdParsed.origin === 'https://app.muncomputer.org') {
+          resolvedPath = fwdParsed.pathname;
+          fwdParsed.searchParams.forEach((v, k) => {
+            if (k !== '__path' && !parsedUrl.searchParams.has(k)) {
+              parsedUrl.searchParams.set(k, v);
+            }
+          });
+        }
       } catch {
         // Fall through
       }

@@ -34435,29 +34435,113 @@ function normalizeIpAddress(raw) {
   }
   return null;
 }
-function readHeaderString(headers, name) {
-  if (!headers) return void 0;
-  const val = headers[name];
-  if (typeof val === "string") return val;
-  if (Array.isArray(val) && val.length > 0) {
-    return val.filter((v) => typeof v === "string").join(", ");
-  }
-  return void 0;
+function isNonZeroPublicOrDocIpv4(canonicalIp) {
+  const octets = canonicalIp.split(".").map((o) => Number(o));
+  if (octets.length !== 4) return false;
+  const [a, b] = octets;
+  if (a === 0) return false;
+  if (a === 10) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a >= 224) return false;
+  return true;
 }
-function extractRightmostValidIp(headerVal) {
-  if (!headerVal || headerVal.length > 2048) return null;
-  const parts = headerVal.split(",");
-  for (let i = parts.length - 1; i >= 0; i -= 1) {
-    const candidate = normalizeIpAddress(parts[i]);
-    if (candidate) {
-      return candidate;
+function isPublicRoutableIp(canonicalIp) {
+  const family = import_node_net.default.isIP(canonicalIp);
+  if (family === 4) {
+    return isNonZeroPublicOrDocIpv4(canonicalIp);
+  }
+  if (family === 6) {
+    const hextets = expandIpv6Hextets(canonicalIp);
+    if (!hextets) return false;
+    const isAllZero = hextets.every((h) => h === 0);
+    if (isAllZero) return false;
+    const isLoopback = hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0 && hextets[6] === 0 && hextets[7] === 1;
+    if (isLoopback) return false;
+    if ((hextets[0] & 65472) === 65152) return false;
+    if ((hextets[0] & 65024) === 64512) return false;
+    if ((hextets[0] & 65280) === 65280) return false;
+    return true;
+  }
+  return false;
+}
+function readRawHeaderTokens(headers, name) {
+  if (!headers) return { status: "absent" };
+  const val = headers[name];
+  if (val === void 0) return { status: "absent" };
+  let rawItems;
+  if (typeof val === "string") {
+    rawItems = [val];
+  } else if (Array.isArray(val)) {
+    if (val.length === 0) return { status: "absent" };
+    if (val.some((item) => typeof item !== "string")) {
+      return { status: "invalid" };
+    }
+    rawItems = val;
+  } else {
+    return { status: "invalid" };
+  }
+  let totalLength = 0;
+  const tokens = [];
+  for (const item of rawItems) {
+    totalLength += item.length;
+    if (totalLength > 2048 || /[\r\n\0]/.test(item)) {
+      return { status: "invalid" };
+    }
+    if (item.trim().length === 0) {
+      if (rawItems.length === 1) return { status: "absent" };
+      return { status: "invalid" };
+    }
+    const segments = item.split(",");
+    for (const seg of segments) {
+      const trimmed = seg.trim();
+      if (!trimmed) {
+        return { status: "invalid" };
+      }
+      tokens.push(trimmed);
     }
   }
-  return null;
+  if (tokens.length === 0) return { status: "absent" };
+  return { status: "valid", tokens };
+}
+function parseStrictSingleIpHeader(headers, name, options = {}) {
+  const list = readRawHeaderTokens(headers, name);
+  if (list.status !== "valid") return list;
+  let agreedIp = null;
+  for (const token of list.tokens) {
+    const normalized = normalizeIpAddress(token);
+    if (!normalized) {
+      return { status: "invalid" };
+    }
+    if (options.requirePublicIp && !isPublicRoutableIp(normalized)) {
+      return { status: "invalid" };
+    }
+    if (agreedIp === null) {
+      agreedIp = normalized;
+    } else if (agreedIp !== normalized) {
+      return { status: "invalid" };
+    }
+  }
+  return agreedIp ? { status: "valid", ip: agreedIp } : { status: "invalid" };
+}
+function validateOptionalVercelEdgeId(headers) {
+  if (!headers) return true;
+  const raw = headers["x-vercel-id"];
+  if (raw === void 0) return true;
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || CONTROL_OR_SPACE_RE.test(trimmed)) {
+    return false;
+  }
+  return true;
 }
 function isVercelRuntimeEnv() {
   const v = String(process.env.VERCEL || "").trim().toLowerCase();
-  return v === "1" || v === "true" || Boolean((process.env.VERCEL_ENV || "").trim());
+  const vercelEnv = String(process.env.VERCEL_ENV || "").trim().toLowerCase();
+  return v === "1" || v === "true" || vercelEnv === "production" || vercelEnv === "preview" || vercelEnv === "development";
 }
 function getTrustedProxyAllowlist() {
   const raw = String(process.env.TRUSTED_PROXY_IPS || "").trim();
@@ -34469,80 +34553,94 @@ function getTrustedProxyAllowlist() {
   }
   return set;
 }
+function unverifiedFallback() {
+  return {
+    ip: "unknown",
+    rateLimitIdentity: "unverified:fallback",
+    verified: false,
+    source: "fallback"
+  };
+}
 function extractClientIp(req) {
   const socketIp = normalizeIpAddress(req.socket?.remoteAddress);
   const inVercel = isVercelRuntimeEnv();
   if (inVercel) {
-    const vercelFwd = extractRightmostValidIp(readHeaderString(req.headers, "x-vercel-forwarded-for"));
-    if (vercelFwd) {
-      return {
-        ip: vercelFwd,
-        rateLimitIdentity: `ip:${vercelFwd}`,
-        verified: true,
-        source: "vercel-forwarded-for"
-      };
+    if (!validateOptionalVercelEdgeId(req.headers)) {
+      return unverifiedFallback();
     }
-    const realIpRaw = readHeaderString(req.headers, "x-real-ip");
-    const realIp = realIpRaw && !realIpRaw.includes(",") ? normalizeIpAddress(realIpRaw) : null;
-    if (realIp) {
-      return {
-        ip: realIp,
-        rateLimitIdentity: `ip:${realIp}`,
-        verified: true,
-        source: "x-real-ip"
-      };
+    const vff = parseStrictSingleIpHeader(req.headers, "x-vercel-forwarded-for", {
+      requirePublicIp: true
+    });
+    if (vff.status !== "valid") {
+      return unverifiedFallback();
     }
-    const xffRightmost = extractRightmostValidIp(readHeaderString(req.headers, "x-forwarded-for"));
-    if (xffRightmost) {
-      return {
-        ip: xffRightmost,
-        rateLimitIdentity: `ip:${xffRightmost}`,
-        verified: true,
-        source: "x-forwarded-for"
-      };
+    const realIp = parseStrictSingleIpHeader(req.headers, "x-real-ip", {
+      requirePublicIp: true
+    });
+    if (realIp.status === "invalid") {
+      return unverifiedFallback();
+    }
+    const xff = parseStrictSingleIpHeader(req.headers, "x-forwarded-for", {
+      requirePublicIp: true
+    });
+    if (xff.status === "invalid") {
+      return unverifiedFallback();
+    }
+    if (realIp.status === "absent" && xff.status === "absent") {
+      return unverifiedFallback();
+    }
+    if (realIp.status === "valid" && realIp.ip !== vff.ip) {
+      return unverifiedFallback();
+    }
+    if (xff.status === "valid" && xff.ip !== vff.ip) {
+      return unverifiedFallback();
     }
     return {
-      ip: "unknown",
-      rateLimitIdentity: "unverified:fallback",
-      verified: false,
-      source: "fallback"
+      ip: vff.ip,
+      rateLimitIdentity: `ip:${vff.ip}`,
+      verified: true,
+      source: "vercel-forwarded-for"
     };
   }
   const trustedProxies = getTrustedProxyAllowlist();
   if (socketIp && trustedProxies.has(socketIp)) {
-    const xffRaw = readHeaderString(req.headers, "x-forwarded-for");
-    if (xffRaw && xffRaw.length <= 2048) {
-      const parts = xffRaw.split(",");
-      for (let i = parts.length - 1; i >= 0; i -= 1) {
-        const candidate = normalizeIpAddress(parts[i]);
-        if (candidate && !trustedProxies.has(candidate)) {
-          return {
-            ip: candidate,
-            rateLimitIdentity: `ip:${candidate}`,
-            verified: true,
-            source: "trusted-proxy-forwarded-for"
-          };
+    const xffList = readRawHeaderTokens(req.headers, "x-forwarded-for");
+    if (xffList.status === "valid") {
+      for (let i = xffList.tokens.length - 1; i >= 0; i -= 1) {
+        const candidate = normalizeIpAddress(xffList.tokens[i]);
+        if (!candidate) {
+          return unverifiedFallback();
         }
+        if (trustedProxies.has(candidate)) {
+          continue;
+        }
+        if (candidate === "0.0.0.0" || candidate === "::") {
+          return unverifiedFallback();
+        }
+        return {
+          ip: candidate,
+          rateLimitIdentity: `ip:${candidate}`,
+          verified: true,
+          source: "trusted-proxy-forwarded-for"
+        };
       }
+      return unverifiedFallback();
     }
-    const realIpRaw = readHeaderString(req.headers, "x-real-ip");
-    const realIp = realIpRaw && !realIpRaw.includes(",") ? normalizeIpAddress(realIpRaw) : null;
-    if (realIp) {
+    if (xffList.status === "invalid") {
+      return unverifiedFallback();
+    }
+    const realIp = parseStrictSingleIpHeader(req.headers, "x-real-ip");
+    if (realIp.status === "valid" && !trustedProxies.has(realIp.ip) && realIp.ip !== "0.0.0.0" && realIp.ip !== "::") {
       return {
-        ip: realIp,
-        rateLimitIdentity: `ip:${realIp}`,
+        ip: realIp.ip,
+        rateLimitIdentity: `ip:${realIp.ip}`,
         verified: true,
         source: "x-real-ip"
       };
     }
-    return {
-      ip: "unknown",
-      rateLimitIdentity: "unverified:fallback",
-      verified: false,
-      source: "fallback"
-    };
+    return unverifiedFallback();
   }
-  if (socketIp) {
+  if (socketIp && socketIp !== "0.0.0.0" && socketIp !== "::") {
     return {
       ip: socketIp,
       rateLimitIdentity: `ip:${socketIp}`,
@@ -34550,12 +34648,7 @@ function extractClientIp(req) {
       source: "socket"
     };
   }
-  return {
-    ip: "unknown",
-    rateLimitIdentity: "unverified:fallback",
-    verified: false,
-    source: "fallback"
-  };
+  return unverifiedFallback();
 }
 function getClientIp(req) {
   return extractClientIp(req).ip;
@@ -87198,6 +87291,12 @@ function getServerlessApp() {
   }
   return globalThis.__munApp;
 }
+function readSingleSafePathHeader(val) {
+  if (typeof val !== "string") return "";
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) return "";
+  return trimmed;
+}
 function normalizeVercelApiUrl(req) {
   const rawUrl = req.url || "/api";
   let parsedUrl;
@@ -87213,16 +87312,18 @@ function normalizeVercelApiUrl(req) {
   }
   let resolvedPath = parsedUrl.pathname;
   if (resolvedPath === "/api/index" || resolvedPath === "/api/index.ts" || resolvedPath === "/api/index.js" || resolvedPath === "/api/index.mjs") {
-    const fwdHeader = forwardedPathParam || req.headers["x-vercel-forwarded-url"] || req.headers["x-vercel-original-uri"] || req.headers["x-forwarded-uri"] || req.headers["x-rewrite-url"] || "";
+    const fwdHeader = (typeof forwardedPathParam === "string" && !/[\r\n\0]/.test(forwardedPathParam) ? forwardedPathParam.trim() : "") || readSingleSafePathHeader(req.headers["x-vercel-forwarded-url"]) || readSingleSafePathHeader(req.headers["x-vercel-original-uri"]) || readSingleSafePathHeader(req.headers["x-forwarded-uri"]) || readSingleSafePathHeader(req.headers["x-rewrite-url"]);
     if (fwdHeader && !fwdHeader.startsWith("/api/index")) {
       try {
         const fwdParsed = new URL(fwdHeader, "https://app.muncomputer.org");
-        resolvedPath = fwdParsed.pathname;
-        fwdParsed.searchParams.forEach((v, k) => {
-          if (k !== "__path" && !parsedUrl.searchParams.has(k)) {
-            parsedUrl.searchParams.set(k, v);
-          }
-        });
+        if (fwdParsed.origin === "https://app.muncomputer.org") {
+          resolvedPath = fwdParsed.pathname;
+          fwdParsed.searchParams.forEach((v, k) => {
+            if (k !== "__path" && !parsedUrl.searchParams.has(k)) {
+              parsedUrl.searchParams.set(k, v);
+            }
+          });
+        }
       } catch {
       }
     }
