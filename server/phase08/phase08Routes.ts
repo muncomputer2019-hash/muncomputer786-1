@@ -25,6 +25,7 @@ import {
   syncUserRecordToFirebase,
 } from '../firebaseAdminDb.js';
 import { executeIdempotentMutation } from '../firestoreRepo.js';
+import { getClientIp } from '../clientIp.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -38,14 +39,6 @@ function isValidPermissionKey(key: string): boolean {
   if (parts.length !== 2) return false;
   const [mod, perm] = parts as [ModuleKey, PermissionType];
   return ALL_MODULES.includes(mod) && ALL_PERMISSION_TYPES.includes(perm);
-}
-
-function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket?.remoteAddress || '127.0.0.1';
 }
 
 function apiOk(res: Response, data: unknown, message = 'OK', status = 200) {

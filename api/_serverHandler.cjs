@@ -115,7 +115,7 @@ var require_main = __commonJS({
     var fs9 = require("fs");
     var path9 = require("path");
     var os2 = require("os");
-    var crypto16 = require("crypto");
+    var crypto17 = require("crypto");
     var packageJson = require_package();
     var version = packageJson.version;
     var TIPS = [
@@ -369,7 +369,7 @@ var require_main = __commonJS({
       const authTag = ciphertext.subarray(-16);
       ciphertext = ciphertext.subarray(12, -16);
       try {
-        const aesgcm = crypto16.createDecipheriv("aes-256-gcm", key, nonce);
+        const aesgcm = crypto17.createDecipheriv("aes-256-gcm", key, nonce);
         aesgcm.setAuthTag(authTag);
         return `${aesgcm.update(ciphertext)}${aesgcm.final()}`;
       } catch (error) {
@@ -1003,9 +1003,9 @@ var require_setprototypeof = __commonJS({
   }
 });
 
-// node_modules/body-parser/node_modules/http-errors/node_modules/statuses/codes.json
+// node_modules/statuses/codes.json
 var require_codes = __commonJS({
-  "node_modules/body-parser/node_modules/http-errors/node_modules/statuses/codes.json"(exports2, module2) {
+  "node_modules/statuses/codes.json"(exports2, module2) {
     module2.exports = {
       "100": "Continue",
       "101": "Switching Protocols",
@@ -1074,9 +1074,9 @@ var require_codes = __commonJS({
   }
 });
 
-// node_modules/body-parser/node_modules/http-errors/node_modules/statuses/index.js
+// node_modules/statuses/index.js
 var require_statuses = __commonJS({
-  "node_modules/body-parser/node_modules/http-errors/node_modules/statuses/index.js"(exports2, module2) {
+  "node_modules/statuses/index.js"(exports2, module2) {
     "use strict";
     var codes = require_codes();
     module2.exports = status;
@@ -1204,9 +1204,9 @@ var require_toidentifier = __commonJS({
   }
 });
 
-// node_modules/body-parser/node_modules/http-errors/index.js
+// node_modules/http-errors/index.js
 var require_http_errors = __commonJS({
-  "node_modules/body-parser/node_modules/http-errors/index.js"(exports2, module2) {
+  "node_modules/http-errors/index.js"(exports2, module2) {
     "use strict";
     var deprecate = require_depd()("http-errors");
     var setPrototypeOf = require_setprototypeof();
@@ -1750,8 +1750,8 @@ var require_node = __commonJS({
           break;
         case "PIPE":
         case "TCP":
-          var net = require("net");
-          stream2 = new net.Socket({
+          var net2 = require("net");
+          stream2 = new net2.Socket({
             fd: fd2,
             readable: false,
             writable: true
@@ -1875,312 +1875,6 @@ var require_destroy = __commonJS({
       if (typeof this.fd === "number") {
         this.close();
       }
-    }
-  }
-});
-
-// node_modules/raw-body/node_modules/http-errors/node_modules/statuses/codes.json
-var require_codes2 = __commonJS({
-  "node_modules/raw-body/node_modules/http-errors/node_modules/statuses/codes.json"(exports2, module2) {
-    module2.exports = {
-      "100": "Continue",
-      "101": "Switching Protocols",
-      "102": "Processing",
-      "103": "Early Hints",
-      "200": "OK",
-      "201": "Created",
-      "202": "Accepted",
-      "203": "Non-Authoritative Information",
-      "204": "No Content",
-      "205": "Reset Content",
-      "206": "Partial Content",
-      "207": "Multi-Status",
-      "208": "Already Reported",
-      "226": "IM Used",
-      "300": "Multiple Choices",
-      "301": "Moved Permanently",
-      "302": "Found",
-      "303": "See Other",
-      "304": "Not Modified",
-      "305": "Use Proxy",
-      "307": "Temporary Redirect",
-      "308": "Permanent Redirect",
-      "400": "Bad Request",
-      "401": "Unauthorized",
-      "402": "Payment Required",
-      "403": "Forbidden",
-      "404": "Not Found",
-      "405": "Method Not Allowed",
-      "406": "Not Acceptable",
-      "407": "Proxy Authentication Required",
-      "408": "Request Timeout",
-      "409": "Conflict",
-      "410": "Gone",
-      "411": "Length Required",
-      "412": "Precondition Failed",
-      "413": "Payload Too Large",
-      "414": "URI Too Long",
-      "415": "Unsupported Media Type",
-      "416": "Range Not Satisfiable",
-      "417": "Expectation Failed",
-      "418": "I'm a Teapot",
-      "421": "Misdirected Request",
-      "422": "Unprocessable Entity",
-      "423": "Locked",
-      "424": "Failed Dependency",
-      "425": "Too Early",
-      "426": "Upgrade Required",
-      "428": "Precondition Required",
-      "429": "Too Many Requests",
-      "431": "Request Header Fields Too Large",
-      "451": "Unavailable For Legal Reasons",
-      "500": "Internal Server Error",
-      "501": "Not Implemented",
-      "502": "Bad Gateway",
-      "503": "Service Unavailable",
-      "504": "Gateway Timeout",
-      "505": "HTTP Version Not Supported",
-      "506": "Variant Also Negotiates",
-      "507": "Insufficient Storage",
-      "508": "Loop Detected",
-      "509": "Bandwidth Limit Exceeded",
-      "510": "Not Extended",
-      "511": "Network Authentication Required"
-    };
-  }
-});
-
-// node_modules/raw-body/node_modules/http-errors/node_modules/statuses/index.js
-var require_statuses2 = __commonJS({
-  "node_modules/raw-body/node_modules/http-errors/node_modules/statuses/index.js"(exports2, module2) {
-    "use strict";
-    var codes = require_codes2();
-    module2.exports = status;
-    status.message = codes;
-    status.code = createMessageToStatusCodeMap(codes);
-    status.codes = createStatusCodeList(codes);
-    status.redirect = {
-      300: true,
-      301: true,
-      302: true,
-      303: true,
-      305: true,
-      307: true,
-      308: true
-    };
-    status.empty = {
-      204: true,
-      205: true,
-      304: true
-    };
-    status.retry = {
-      502: true,
-      503: true,
-      504: true
-    };
-    function createMessageToStatusCodeMap(codes2) {
-      var map = {};
-      Object.keys(codes2).forEach(function forEachCode(code) {
-        var message2 = codes2[code];
-        var status2 = Number(code);
-        map[message2.toLowerCase()] = status2;
-      });
-      return map;
-    }
-    function createStatusCodeList(codes2) {
-      return Object.keys(codes2).map(function mapCode(code) {
-        return Number(code);
-      });
-    }
-    function getStatusCode(message2) {
-      var msg = message2.toLowerCase();
-      if (!Object.prototype.hasOwnProperty.call(status.code, msg)) {
-        throw new Error('invalid status message: "' + message2 + '"');
-      }
-      return status.code[msg];
-    }
-    function getStatusMessage(code) {
-      if (!Object.prototype.hasOwnProperty.call(status.message, code)) {
-        throw new Error("invalid status code: " + code);
-      }
-      return status.message[code];
-    }
-    function status(code) {
-      if (typeof code === "number") {
-        return getStatusMessage(code);
-      }
-      if (typeof code !== "string") {
-        throw new TypeError("code must be a number or string");
-      }
-      var n = parseInt(code, 10);
-      if (!isNaN(n)) {
-        return getStatusMessage(n);
-      }
-      return getStatusCode(code);
-    }
-  }
-});
-
-// node_modules/raw-body/node_modules/http-errors/index.js
-var require_http_errors2 = __commonJS({
-  "node_modules/raw-body/node_modules/http-errors/index.js"(exports2, module2) {
-    "use strict";
-    var deprecate = require_depd()("http-errors");
-    var setPrototypeOf = require_setprototypeof();
-    var statuses = require_statuses2();
-    var inherits = require_inherits();
-    var toIdentifier = require_toidentifier();
-    module2.exports = createError;
-    module2.exports.HttpError = createHttpErrorConstructor();
-    module2.exports.isHttpError = createIsHttpErrorFunction(module2.exports.HttpError);
-    populateConstructorExports(module2.exports, statuses.codes, module2.exports.HttpError);
-    function codeClass(status) {
-      return Number(String(status).charAt(0) + "00");
-    }
-    function createError() {
-      var err;
-      var msg;
-      var status = 500;
-      var props = {};
-      for (var i = 0; i < arguments.length; i++) {
-        var arg = arguments[i];
-        var type = typeof arg;
-        if (type === "object" && arg instanceof Error) {
-          err = arg;
-          status = err.status || err.statusCode || status;
-        } else if (type === "number" && i === 0) {
-          status = arg;
-        } else if (type === "string") {
-          msg = arg;
-        } else if (type === "object") {
-          props = arg;
-        } else {
-          throw new TypeError("argument #" + (i + 1) + " unsupported type " + type);
-        }
-      }
-      if (typeof status === "number" && (status < 400 || status >= 600)) {
-        deprecate("non-error status code; use only 4xx or 5xx status codes");
-      }
-      if (typeof status !== "number" || !statuses.message[status] && (status < 400 || status >= 600)) {
-        status = 500;
-      }
-      var HttpError = createError[status] || createError[codeClass(status)];
-      if (!err) {
-        err = HttpError ? new HttpError(msg) : new Error(msg || statuses.message[status]);
-        Error.captureStackTrace(err, createError);
-      }
-      if (!HttpError || !(err instanceof HttpError) || err.status !== status) {
-        err.expose = status < 500;
-        err.status = err.statusCode = status;
-      }
-      for (var key in props) {
-        if (key !== "status" && key !== "statusCode") {
-          err[key] = props[key];
-        }
-      }
-      return err;
-    }
-    function createHttpErrorConstructor() {
-      function HttpError() {
-        throw new TypeError("cannot construct abstract class");
-      }
-      inherits(HttpError, Error);
-      return HttpError;
-    }
-    function createClientErrorConstructor(HttpError, name, code) {
-      var className = toClassName(name);
-      function ClientError(message2) {
-        var msg = message2 != null ? message2 : statuses.message[code];
-        var err = new Error(msg);
-        Error.captureStackTrace(err, ClientError);
-        setPrototypeOf(err, ClientError.prototype);
-        Object.defineProperty(err, "message", {
-          enumerable: true,
-          configurable: true,
-          value: msg,
-          writable: true
-        });
-        Object.defineProperty(err, "name", {
-          enumerable: false,
-          configurable: true,
-          value: className,
-          writable: true
-        });
-        return err;
-      }
-      inherits(ClientError, HttpError);
-      nameFunc(ClientError, className);
-      ClientError.prototype.status = code;
-      ClientError.prototype.statusCode = code;
-      ClientError.prototype.expose = true;
-      return ClientError;
-    }
-    function createIsHttpErrorFunction(HttpError) {
-      return function isHttpError(val) {
-        if (!val || typeof val !== "object") {
-          return false;
-        }
-        if (val instanceof HttpError) {
-          return true;
-        }
-        return val instanceof Error && typeof val.expose === "boolean" && typeof val.statusCode === "number" && val.status === val.statusCode;
-      };
-    }
-    function createServerErrorConstructor(HttpError, name, code) {
-      var className = toClassName(name);
-      function ServerError(message2) {
-        var msg = message2 != null ? message2 : statuses.message[code];
-        var err = new Error(msg);
-        Error.captureStackTrace(err, ServerError);
-        setPrototypeOf(err, ServerError.prototype);
-        Object.defineProperty(err, "message", {
-          enumerable: true,
-          configurable: true,
-          value: msg,
-          writable: true
-        });
-        Object.defineProperty(err, "name", {
-          enumerable: false,
-          configurable: true,
-          value: className,
-          writable: true
-        });
-        return err;
-      }
-      inherits(ServerError, HttpError);
-      nameFunc(ServerError, className);
-      ServerError.prototype.status = code;
-      ServerError.prototype.statusCode = code;
-      ServerError.prototype.expose = false;
-      return ServerError;
-    }
-    function nameFunc(func, name) {
-      var desc = Object.getOwnPropertyDescriptor(func, "name");
-      if (desc && desc.configurable) {
-        desc.value = name;
-        Object.defineProperty(func, "name", desc);
-      }
-    }
-    function populateConstructorExports(exports3, codes, HttpError) {
-      codes.forEach(function forEachCode(code) {
-        var CodeError;
-        var name = toIdentifier(statuses.message[code]);
-        switch (codeClass(code)) {
-          case 400:
-            CodeError = createClientErrorConstructor(HttpError, name, code);
-            break;
-          case 500:
-            CodeError = createServerErrorConstructor(HttpError, name, code);
-            break;
-        }
-        if (CodeError) {
-          exports3[code] = CodeError;
-          exports3[name] = CodeError;
-        }
-      });
-    }
-    function toClassName(name) {
-      return name.slice(-5) === "Error" ? name : name + "Error";
     }
   }
 });
@@ -5657,7 +5351,7 @@ var require_raw_body = __commonJS({
     "use strict";
     var asyncHooks = tryRequireAsyncHooks();
     var bytes = require_bytes();
-    var createError = require_http_errors2();
+    var createError = require_http_errors();
     var iconv = require_lib();
     var unpipe = require_unpipe();
     module2.exports = getRawBody;
@@ -5917,8 +5611,9 @@ var require_on_finished = __commonJS({
     }
     function isFinished(msg) {
       var socket = msg.socket;
-      if (typeof msg.finished === "boolean") {
-        return Boolean(msg.finished || socket && !socket.writable);
+      var finished = writableEnded(msg);
+      if (typeof finished === "boolean") {
+        return Boolean(finished || socket && !socket.writable);
       }
       if (typeof msg.complete === "boolean") {
         return Boolean(msg.upgrade || !socket || !socket.readable || msg.complete && !msg.readable);
@@ -5996,6 +5691,9 @@ var require_on_finished = __commonJS({
         return fn;
       }
       return res.runInAsyncScope.bind(res, fn, null);
+    }
+    function writableEnded(res) {
+      return typeof res.writableEnded === "boolean" ? res.writableEnded : res.finished;
     }
   }
 });
@@ -19058,8 +18756,8 @@ var require_node2 = __commonJS({
           break;
         case "PIPE":
         case "TCP":
-          var net = require("net");
-          stream2 = new net.Socket({
+          var net2 = require("net");
+          stream2 = new net2.Socket({
             fd: fd2,
             readable: false,
             writable: true
@@ -19246,148 +18944,6 @@ var require_parseurl = __commonJS({
   }
 });
 
-// node_modules/statuses/codes.json
-var require_codes3 = __commonJS({
-  "node_modules/statuses/codes.json"(exports2, module2) {
-    module2.exports = {
-      "100": "Continue",
-      "101": "Switching Protocols",
-      "102": "Processing",
-      "103": "Early Hints",
-      "200": "OK",
-      "201": "Created",
-      "202": "Accepted",
-      "203": "Non-Authoritative Information",
-      "204": "No Content",
-      "205": "Reset Content",
-      "206": "Partial Content",
-      "207": "Multi-Status",
-      "208": "Already Reported",
-      "226": "IM Used",
-      "300": "Multiple Choices",
-      "301": "Moved Permanently",
-      "302": "Found",
-      "303": "See Other",
-      "304": "Not Modified",
-      "305": "Use Proxy",
-      "307": "Temporary Redirect",
-      "308": "Permanent Redirect",
-      "400": "Bad Request",
-      "401": "Unauthorized",
-      "402": "Payment Required",
-      "403": "Forbidden",
-      "404": "Not Found",
-      "405": "Method Not Allowed",
-      "406": "Not Acceptable",
-      "407": "Proxy Authentication Required",
-      "408": "Request Timeout",
-      "409": "Conflict",
-      "410": "Gone",
-      "411": "Length Required",
-      "412": "Precondition Failed",
-      "413": "Payload Too Large",
-      "414": "URI Too Long",
-      "415": "Unsupported Media Type",
-      "416": "Range Not Satisfiable",
-      "417": "Expectation Failed",
-      "418": "I'm a Teapot",
-      "421": "Misdirected Request",
-      "422": "Unprocessable Entity",
-      "423": "Locked",
-      "424": "Failed Dependency",
-      "425": "Too Early",
-      "426": "Upgrade Required",
-      "428": "Precondition Required",
-      "429": "Too Many Requests",
-      "431": "Request Header Fields Too Large",
-      "451": "Unavailable For Legal Reasons",
-      "500": "Internal Server Error",
-      "501": "Not Implemented",
-      "502": "Bad Gateway",
-      "503": "Service Unavailable",
-      "504": "Gateway Timeout",
-      "505": "HTTP Version Not Supported",
-      "506": "Variant Also Negotiates",
-      "507": "Insufficient Storage",
-      "508": "Loop Detected",
-      "509": "Bandwidth Limit Exceeded",
-      "510": "Not Extended",
-      "511": "Network Authentication Required"
-    };
-  }
-});
-
-// node_modules/statuses/index.js
-var require_statuses3 = __commonJS({
-  "node_modules/statuses/index.js"(exports2, module2) {
-    "use strict";
-    var codes = require_codes3();
-    module2.exports = status;
-    status.message = codes;
-    status.code = createMessageToStatusCodeMap(codes);
-    status.codes = createStatusCodeList(codes);
-    status.redirect = {
-      300: true,
-      301: true,
-      302: true,
-      303: true,
-      305: true,
-      307: true,
-      308: true
-    };
-    status.empty = {
-      204: true,
-      205: true,
-      304: true
-    };
-    status.retry = {
-      502: true,
-      503: true,
-      504: true
-    };
-    function createMessageToStatusCodeMap(codes2) {
-      var map = {};
-      Object.keys(codes2).forEach(function forEachCode(code) {
-        var message2 = codes2[code];
-        var status2 = Number(code);
-        map[message2.toLowerCase()] = status2;
-      });
-      return map;
-    }
-    function createStatusCodeList(codes2) {
-      return Object.keys(codes2).map(function mapCode(code) {
-        return Number(code);
-      });
-    }
-    function getStatusCode(message2) {
-      var msg = message2.toLowerCase();
-      if (!Object.prototype.hasOwnProperty.call(status.code, msg)) {
-        throw new Error('invalid status message: "' + message2 + '"');
-      }
-      return status.code[msg];
-    }
-    function getStatusMessage(code) {
-      if (!Object.prototype.hasOwnProperty.call(status.message, code)) {
-        throw new Error("invalid status code: " + code);
-      }
-      return status.message[code];
-    }
-    function status(code) {
-      if (typeof code === "number") {
-        return getStatusMessage(code);
-      }
-      if (typeof code !== "string") {
-        throw new TypeError("code must be a number or string");
-      }
-      var n = parseInt(code, 10);
-      if (!isNaN(n)) {
-        return getStatusMessage(n);
-      }
-      return getStatusCode(code);
-    }
-  }
-});
-
 // node_modules/finalhandler/index.js
 var require_finalhandler = __commonJS({
   "node_modules/finalhandler/index.js"(exports2, module2) {
@@ -19397,7 +18953,7 @@ var require_finalhandler = __commonJS({
     var escapeHtml = require_escape_html();
     var onFinished = require_on_finished();
     var parseUrl = require_parseurl();
-    var statuses = require_statuses3();
+    var statuses = require_statuses();
     var unpipe = require_unpipe();
     var DOUBLE_SPACE_REGEXP = /\x20{2}/g;
     var NEWLINE_REGEXP = /\n/g;
@@ -19920,8 +19476,8 @@ var require_node3 = __commonJS({
           break;
         case "PIPE":
         case "TCP":
-          var net = require("net");
-          stream2 = new net.Socket({
+          var net2 = require("net");
+          stream2 = new net2.Socket({
             fd: fd2,
             readable: false,
             writable: true
@@ -21104,170 +20660,6 @@ var require_content_disposition = __commonJS({
   }
 });
 
-// node_modules/http-errors/index.js
-var require_http_errors3 = __commonJS({
-  "node_modules/http-errors/index.js"(exports2, module2) {
-    "use strict";
-    var deprecate = require_depd()("http-errors");
-    var setPrototypeOf = require_setprototypeof();
-    var statuses = require_statuses3();
-    var inherits = require_inherits();
-    var toIdentifier = require_toidentifier();
-    module2.exports = createError;
-    module2.exports.HttpError = createHttpErrorConstructor();
-    module2.exports.isHttpError = createIsHttpErrorFunction(module2.exports.HttpError);
-    populateConstructorExports(module2.exports, statuses.codes, module2.exports.HttpError);
-    function codeClass(status) {
-      return Number(String(status).charAt(0) + "00");
-    }
-    function createError() {
-      var err;
-      var msg;
-      var status = 500;
-      var props = {};
-      for (var i = 0; i < arguments.length; i++) {
-        var arg = arguments[i];
-        var type = typeof arg;
-        if (type === "object" && arg instanceof Error) {
-          err = arg;
-          status = err.status || err.statusCode || status;
-        } else if (type === "number" && i === 0) {
-          status = arg;
-        } else if (type === "string") {
-          msg = arg;
-        } else if (type === "object") {
-          props = arg;
-        } else {
-          throw new TypeError("argument #" + (i + 1) + " unsupported type " + type);
-        }
-      }
-      if (typeof status === "number" && (status < 400 || status >= 600)) {
-        deprecate("non-error status code; use only 4xx or 5xx status codes");
-      }
-      if (typeof status !== "number" || !statuses.message[status] && (status < 400 || status >= 600)) {
-        status = 500;
-      }
-      var HttpError = createError[status] || createError[codeClass(status)];
-      if (!err) {
-        err = HttpError ? new HttpError(msg) : new Error(msg || statuses.message[status]);
-        Error.captureStackTrace(err, createError);
-      }
-      if (!HttpError || !(err instanceof HttpError) || err.status !== status) {
-        err.expose = status < 500;
-        err.status = err.statusCode = status;
-      }
-      for (var key in props) {
-        if (key !== "status" && key !== "statusCode") {
-          err[key] = props[key];
-        }
-      }
-      return err;
-    }
-    function createHttpErrorConstructor() {
-      function HttpError() {
-        throw new TypeError("cannot construct abstract class");
-      }
-      inherits(HttpError, Error);
-      return HttpError;
-    }
-    function createClientErrorConstructor(HttpError, name, code) {
-      var className = toClassName(name);
-      function ClientError(message2) {
-        var msg = message2 != null ? message2 : statuses.message[code];
-        var err = new Error(msg);
-        Error.captureStackTrace(err, ClientError);
-        setPrototypeOf(err, ClientError.prototype);
-        Object.defineProperty(err, "message", {
-          enumerable: true,
-          configurable: true,
-          value: msg,
-          writable: true
-        });
-        Object.defineProperty(err, "name", {
-          enumerable: false,
-          configurable: true,
-          value: className,
-          writable: true
-        });
-        return err;
-      }
-      inherits(ClientError, HttpError);
-      nameFunc(ClientError, className);
-      ClientError.prototype.status = code;
-      ClientError.prototype.statusCode = code;
-      ClientError.prototype.expose = true;
-      return ClientError;
-    }
-    function createIsHttpErrorFunction(HttpError) {
-      return function isHttpError(val) {
-        if (!val || typeof val !== "object") {
-          return false;
-        }
-        if (val instanceof HttpError) {
-          return true;
-        }
-        return val instanceof Error && typeof val.expose === "boolean" && typeof val.statusCode === "number" && val.status === val.statusCode;
-      };
-    }
-    function createServerErrorConstructor(HttpError, name, code) {
-      var className = toClassName(name);
-      function ServerError(message2) {
-        var msg = message2 != null ? message2 : statuses.message[code];
-        var err = new Error(msg);
-        Error.captureStackTrace(err, ServerError);
-        setPrototypeOf(err, ServerError.prototype);
-        Object.defineProperty(err, "message", {
-          enumerable: true,
-          configurable: true,
-          value: msg,
-          writable: true
-        });
-        Object.defineProperty(err, "name", {
-          enumerable: false,
-          configurable: true,
-          value: className,
-          writable: true
-        });
-        return err;
-      }
-      inherits(ServerError, HttpError);
-      nameFunc(ServerError, className);
-      ServerError.prototype.status = code;
-      ServerError.prototype.statusCode = code;
-      ServerError.prototype.expose = false;
-      return ServerError;
-    }
-    function nameFunc(func, name) {
-      var desc = Object.getOwnPropertyDescriptor(func, "name");
-      if (desc && desc.configurable) {
-        desc.value = name;
-        Object.defineProperty(func, "name", desc);
-      }
-    }
-    function populateConstructorExports(exports3, codes, HttpError) {
-      codes.forEach(function forEachCode(code) {
-        var CodeError;
-        var name = toIdentifier(statuses.message[code]);
-        switch (codeClass(code)) {
-          case 400:
-            CodeError = createClientErrorConstructor(HttpError, name, code);
-            break;
-          case 500:
-            CodeError = createServerErrorConstructor(HttpError, name, code);
-            break;
-        }
-        if (CodeError) {
-          exports3[code] = CodeError;
-          exports3[name] = CodeError;
-        }
-      });
-    }
-    function toClassName(name) {
-      return name.substr(-5) !== "Error" ? name + "Error" : name;
-    }
-  }
-});
-
 // node_modules/send/node_modules/debug/node_modules/ms/index.js
 var require_ms4 = __commonJS({
   "node_modules/send/node_modules/debug/node_modules/ms/index.js"(exports2, module2) {
@@ -21650,8 +21042,8 @@ var require_node4 = __commonJS({
           break;
         case "PIPE":
         case "TCP":
-          var net = require("net");
-          stream2 = new net.Socket({
+          var net2 = require("net");
+          stream2 = new net2.Socket({
             fd: fd2,
             readable: false,
             writable: true
@@ -21692,34 +21084,19 @@ var require_src4 = __commonJS({
   }
 });
 
-// node_modules/send/node_modules/encodeurl/index.js
-var require_encodeurl2 = __commonJS({
-  "node_modules/send/node_modules/encodeurl/index.js"(exports2, module2) {
-    "use strict";
-    module2.exports = encodeUrl;
-    var ENCODE_CHARS_REGEXP = /(?:[^\x21\x25\x26-\x3B\x3D\x3F-\x5B\x5D\x5F\x61-\x7A\x7E]+|%+(?![0-9A-Fa-f]{2})){1,1024}/g;
-    var SURROGATE_REGEXP = /([\uD800-\uDBFF][\uDC00-\uDFFF])|[\uD800-\uDFFF]/g;
-    function encodeUrl(url) {
-      return String(url).replace(SURROGATE_REGEXP, function(_, pair) {
-        return pair || "\uFFFD";
-      }).replace(ENCODE_CHARS_REGEXP, encodeURI);
-    }
-  }
-});
-
 // node_modules/etag/index.js
 var require_etag = __commonJS({
   "node_modules/etag/index.js"(exports2, module2) {
     "use strict";
     module2.exports = etag;
-    var crypto16 = require("crypto");
+    var crypto17 = require("crypto");
     var Stats = require("fs").Stats;
     var toString = Object.prototype.toString;
     function entitytag(entity) {
       if (entity.length === 0) {
         return '"0-2jmj7l5rSw0yVb/vlWAYkK/YBwk"';
       }
-      var hash2 = crypto16.createHash("sha1").update(entity, "utf8").digest("base64").substring(0, 27);
+      var hash2 = crypto17.createHash("sha1").update(entity, "utf8").digest("base64").substring(0, 27);
       var len = typeof entity === "string" ? Buffer.byteLength(entity, "utf8") : entity.length;
       return '"' + len.toString(16) + "-" + hash2 + '"';
     }
@@ -22084,11 +21461,11 @@ var require_range_parser = __commonJS({
 var require_send = __commonJS({
   "node_modules/send/index.js"(exports2, module2) {
     "use strict";
-    var createError = require_http_errors3();
+    var createError = require_http_errors();
     var debug = require_src4()("send");
     var deprecate = require_depd()("send");
     var destroy = require_destroy();
-    var encodeUrl = require_encodeurl2();
+    var encodeUrl = require_encodeurl();
     var escapeHtml = require_escape_html();
     var etag = require_etag();
     var fresh = require_fresh();
@@ -22098,7 +21475,7 @@ var require_send = __commonJS({
     var onFinished = require_on_finished();
     var parseRange = require_range_parser();
     var path9 = require("path");
-    var statuses = require_statuses3();
+    var statuses = require_statuses();
     var Stream = require("stream");
     var util = require("util");
     var extname = path9.extname;
@@ -24628,20 +24005,20 @@ var require_request = __commonJS({
 // node_modules/cookie-signature/index.js
 var require_cookie_signature = __commonJS({
   "node_modules/cookie-signature/index.js"(exports2) {
-    var crypto16 = require("crypto");
+    var crypto17 = require("crypto");
     exports2.sign = function(val, secret) {
-      if ("string" != typeof val) throw new TypeError("Cookie value must be provided as a string.");
-      if ("string" != typeof secret) throw new TypeError("Secret string must be provided.");
-      return val + "." + crypto16.createHmac("sha256", secret).update(val).digest("base64").replace(/\=+$/, "");
+      if ("string" !== typeof val) throw new TypeError("Cookie value must be provided as a string.");
+      if (null == secret) throw new TypeError("Secret key must be provided.");
+      return val + "." + crypto17.createHmac("sha256", secret).update(val).digest("base64").replace(/\=+$/, "");
     };
     exports2.unsign = function(val, secret) {
-      if ("string" != typeof val) throw new TypeError("Signed cookie string must be provided.");
-      if ("string" != typeof secret) throw new TypeError("Secret string must be provided.");
+      if ("string" !== typeof val) throw new TypeError("Signed cookie string must be provided.");
+      if (null == secret) throw new TypeError("Secret key must be provided.");
       var str = val.slice(0, val.lastIndexOf(".")), mac = exports2.sign(str, secret);
       return sha1(mac) == sha1(val) ? str : false;
     };
     function sha1(str) {
-      return crypto16.createHash("sha1").update(str).digest("hex");
+      return crypto17.createHash("sha1").update(str).digest("hex");
     }
   }
 });
@@ -24653,6 +24030,7 @@ var require_cookie = __commonJS({
     exports2.parse = parse;
     exports2.serialize = serialize;
     var __toString = Object.prototype.toString;
+    var __hasOwnProperty = Object.prototype.hasOwnProperty;
     var cookieNameRegExp = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
     var cookieValueRegExp = /^("?)[\u0021\u0023-\u002B\u002D-\u003A\u003C-\u005B\u005D-\u007E]*\1$/;
     var domainValueRegExp = /^([.]?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i;
@@ -24681,7 +24059,7 @@ var require_cookie = __commonJS({
         var keyStartIdx = startIndex(str, index, eqIdx);
         var keyEndIdx = endIndex(str, eqIdx, keyStartIdx);
         var key = str.slice(keyStartIdx, keyEndIdx);
-        if (!obj.hasOwnProperty(key)) {
+        if (!__hasOwnProperty.call(obj, key)) {
           var valStartIdx = startIndex(str, eqIdx + 1, endIdx);
           var valEndIdx = endIndex(str, endIdx, valStartIdx);
           if (str.charCodeAt(valStartIdx) === 34 && str.charCodeAt(valEndIdx - 1) === 34) {
@@ -24890,7 +24268,7 @@ var require_response = __commonJS({
     "use strict";
     var Buffer2 = require_safe_buffer().Buffer;
     var contentDisposition = require_content_disposition();
-    var createError = require_http_errors3();
+    var createError = require_http_errors();
     var deprecate = require_depd()("express");
     var encodeUrl = require_encodeurl();
     var escapeHtml = require_escape_html();
@@ -24898,7 +24276,7 @@ var require_response = __commonJS({
     var isAbsolute = require_utils2().isAbsolute;
     var onFinished = require_on_finished();
     var path9 = require("path");
-    var statuses = require_statuses3();
+    var statuses = require_statuses();
     var merge = require_utils_merge();
     var sign = require_cookie_signature().sign;
     var normalizeType = require_utils2().normalizeType;
@@ -27276,7 +26654,7 @@ function validateClaimsSet(protectedHeader, claimsSetBytes, options = {}) {
   for (const claim of new Set(presenceCheck.reverse()))
     if (!Object.hasOwn(claimsSet, claim))
       throw new JWTClaimValidationFailed(`missing required "${claim}" claim`, claimsSet, claim, "missing");
-  issuer !== void 0 && !(Array.isArray(issuer) ? issuer : [issuer]).includes(claimsSet.iss) && unexpectedClaim(claimsSet, "iss"), subject !== void 0 && claimsSet.sub !== subject && unexpectedClaim(claimsSet, "sub"), audience !== void 0 && !checkAudiencePresence(claimsSet.aud, typeof audience == "string" ? [audience] : audience) && unexpectedClaim(claimsSet, "aud");
+  issuer !== void 0 && !(Array.isArray(issuer) ? issuer : [issuer]).includes(claimsSet.iss) && unexpectedClaim(claimsSet, "iss"), subject !== void 0 && claimsSet.sub !== subject && unexpectedClaim(claimsSet, "sub"), audience !== void 0 && !checkAudiencePresence(claimsSet.aud, audience) && unexpectedClaim(claimsSet, "aud");
   const { clockTolerance } = options;
   let tolerance = 0;
   if (typeof clockTolerance == "string")
@@ -27341,7 +26719,13 @@ var init_jwt_claims_set = __esm({
       const normalized = value.toLowerCase();
       return value.includes("/") ? normalized : `application/${normalized}`;
     };
-    checkAudiencePresence = (audPayload, audOption) => typeof audPayload == "string" ? audOption.includes(audPayload) : Array.isArray(audPayload) ? audOption.some((aud) => audPayload.includes(aud)) : false;
+    checkAudiencePresence = (audPayload, audOption) => {
+      if (typeof audOption == "string")
+        audOption = [audOption];
+      else if (!Array.isArray(audOption))
+        return false;
+      return typeof audPayload == "string" ? audOption.includes(audPayload) : Array.isArray(audPayload) ? audOption.some((aud) => typeof aud == "string" && audPayload.includes(aud)) : false;
+    };
     JWTClaimsBuilder = class {
       constructor(claimsSet = {}) {
         if (!isObject(claimsSet))
@@ -28163,7 +27547,7 @@ var init_remote = __esm({
     init_errors();
     init_local();
     init_validate();
-    (typeof navigator > "u" || !navigator.userAgent?.startsWith?.("Mozilla/5.0 ")) && (USER_AGENT = "jose/v6.2.18");
+    (typeof navigator > "u" || !navigator.userAgent?.startsWith?.("Mozilla/5.0 ")) && (USER_AGENT = "jose/v6.2.19");
     customFetch = /* @__PURE__ */ Symbol();
     jwksCache = /* @__PURE__ */ Symbol();
   }
@@ -34943,150 +34327,242 @@ function sanitizeText(value) {
   return value.replace(/[<>]/g, "").trim();
 }
 
-// server/securityStore.ts
-var import_node_fs2 = __toESM(require("node:fs"), 1);
-var import_node_path2 = __toESM(require("node:path"), 1);
-
-// server/sequenceService.ts
-var DEFAULT_CONFIG = {
-  companyPrefix: "MC",
-  serialPadding: 4
-};
-function resolveFinancialYearCode(year, month) {
-  const startYear = month >= 4 ? year : year - 1;
-  const yy1 = String(startYear).slice(-2);
-  const yy2 = String(startYear + 1).slice(-2);
-  return `${yy1}${yy2}`;
+// server/clientIp.ts
+var import_node_net = __toESM(require("node:net"), 1);
+var CONTROL_OR_SPACE_RE = /[\s\r\n\0<>'"]/;
+function extractIpv4FromMappedHextets(high, low) {
+  return `${high >> 8 & 255}.${high & 255}.${low >> 8 & 255}.${low & 255}`;
 }
-function getIstYearMonth(date = /* @__PURE__ */ new Date()) {
-  const ist = new Date(date.getTime() + 330 * 6e4);
-  return {
-    year: ist.getUTCFullYear(),
-    month: ist.getUTCMonth() + 1
-  };
+function expandIpv6Hextets(addr) {
+  const clean = addr.toLowerCase();
+  const lastColon = clean.lastIndexOf(":");
+  let working = clean;
+  if (lastColon !== -1 && clean.slice(lastColon + 1).includes(".")) {
+    const ipv4Part = clean.slice(lastColon + 1);
+    if (import_node_net.default.isIP(ipv4Part) !== 4) return null;
+    const octets = ipv4Part.split(".").map((n) => Number(n));
+    if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+      return null;
+    }
+    const h1 = (octets[0] << 8 | octets[1]).toString(16);
+    const h2 = (octets[2] << 8 | octets[3]).toString(16);
+    working = `${clean.slice(0, lastColon)}:${h1}:${h2}`;
+  }
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && missing < 1) return null;
+  const allParts = halves.length === 2 ? [...left, ...Array(missing).fill("0"), ...right] : left;
+  if (allParts.length !== 8) return null;
+  const hextets = [];
+  for (const part of allParts) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    hextets.push(Number.parseInt(part, 16));
+  }
+  return hextets;
 }
-var UserIdSequenceService = class {
-  constructor(config = DEFAULT_CONFIG) {
-    this.config = config;
-    this.sequences = /* @__PURE__ */ new Map();
-    this.issuedIds = /* @__PURE__ */ new Set();
-    this.idGenerationHistory = [];
-    this.lockQueue = Promise.resolve();
-    this.nextHistId = 1;
+function canonicalizeIpv6(raw) {
+  const hextets = expandIpv6Hextets(raw);
+  if (!hextets) return null;
+  if (hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 65535) {
+    return extractIpv4FromMappedHextets(hextets[6], hextets[7]);
   }
-  getPrefixPreview(_role, year, month) {
-    const ist = getIstYearMonth();
-    const targetYear = year ?? ist.year;
-    const targetMonth = month ?? ist.month;
-    const fyCode = resolveFinancialYearCode(targetYear, targetMonth);
-    const mm = String(targetMonth).padStart(2, "0");
-    return `${this.config.companyPrefix}${fyCode}${mm}`;
-  }
-  seedExisting(userId, _role, _year, _serial, _month) {
-    const normalized = userId.trim().toUpperCase();
-    this.issuedIds.add(normalized);
-    const match = /^MC(\d{4})(\d{2})(\d{4})$/.exec(normalized);
-    if (match) {
-      const [, fyCode, mm, serialStr] = match;
-      const key = `${fyCode}:${mm}`;
-      const serial = Number(serialStr);
-      const current = this.sequences.get(key) ?? 0;
-      if (serial > current) {
-        this.sequences.set(key, serial);
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if (hextets[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen += 1;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
       }
+    } else {
+      curStart = -1;
+      curLen = 0;
     }
   }
-  hasIssued(userId) {
-    return this.issuedIds.has(userId.trim().toUpperCase());
+  if (bestLen < 2) {
+    return hextets.map((h) => h.toString(16)).join(":");
   }
-  getGenerationHistory() {
-    return this.idGenerationHistory;
+  const left = hextets.slice(0, bestStart).map((h) => h.toString(16)).join(":");
+  const right = hextets.slice(bestStart + bestLen).map((h) => h.toString(16)).join(":");
+  return `${left}::${right}`;
+}
+function normalizeIpAddress(raw) {
+  if (typeof raw !== "string") return null;
+  let s2 = raw.trim();
+  if (!s2 || s2.length > 128 || CONTROL_OR_SPACE_RE.test(s2)) {
+    return null;
   }
-  /**
-   * Serializes allocation inside an atomic mutex lock to prevent duplicate IDs under concurrency.
-   * Supports automatic Indian Financial Year (Apr-Mar) rollover.
-   */
-  async allocateNext(role, year, month, options) {
-    let release;
-    const prev = this.lockQueue;
-    this.lockQueue = new Promise((resolve) => {
-      release = resolve;
-    });
-    await prev;
-    try {
-      const ist = getIstYearMonth();
-      const targetYear = year ?? ist.year;
-      const targetMonth = month ?? ist.month;
-      const fyCode = resolveFinancialYearCode(targetYear, targetMonth);
-      const monthCode = String(targetMonth).padStart(2, "0");
-      const key = `${fyCode}:${monthCode}`;
-      let nextSerial = (this.sequences.get(key) ?? 0) + 1;
-      let candidate = this.formatId(fyCode, monthCode, nextSerial);
-      while (this.issuedIds.has(candidate)) {
-        nextSerial += 1;
-        candidate = this.formatId(fyCode, monthCode, nextSerial);
-      }
-      this.sequences.set(key, nextSerial);
-      this.issuedIds.add(candidate);
-      this.idGenerationHistory.unshift({
-        id: this.nextHistId++,
-        userId: candidate,
-        role,
-        fyCode,
-        monthCode,
-        serial: nextSerial,
-        generatedBy: options?.actorUserId ?? "SYSTEM",
-        departmentCode: options?.departmentCode,
-        immutable: true,
-        generatedAt: (/* @__PURE__ */ new Date()).toISOString()
-      });
+  if (s2.startsWith("[")) {
+    const closeIdx = s2.indexOf("]");
+    if (closeIdx <= 1) return null;
+    const afterBracket = s2.slice(closeIdx + 1);
+    if (afterBracket && !/^:\d{1,5}$/.test(afterBracket)) {
+      return null;
+    }
+    s2 = s2.slice(1, closeIdx);
+  } else if (s2.includes(".") && s2.includes(":") && !s2.includes("::") && s2.split(":").length === 2) {
+    const [hostPart, portPart] = s2.split(":");
+    if (/^\d{1,5}$/.test(portPart) && import_node_net.default.isIP(hostPart) === 4) {
+      s2 = hostPart;
+    }
+  }
+  const pctIdx = s2.indexOf("%");
+  if (pctIdx !== -1) {
+    const zone = s2.slice(pctIdx + 1);
+    if (!zone || !/^[a-zA-Z0-9._-]{1,32}$/.test(zone)) {
+      return null;
+    }
+    s2 = s2.slice(0, pctIdx);
+  }
+  const family = import_node_net.default.isIP(s2);
+  if (family === 4) {
+    const octets = s2.split(".").map((o) => Number(o));
+    if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+      return null;
+    }
+    return octets.join(".");
+  }
+  if (family === 6) {
+    return canonicalizeIpv6(s2);
+  }
+  return null;
+}
+function readHeaderString(headers, name) {
+  if (!headers) return void 0;
+  const val = headers[name];
+  if (typeof val === "string") return val;
+  if (Array.isArray(val) && val.length > 0) {
+    return val.filter((v) => typeof v === "string").join(", ");
+  }
+  return void 0;
+}
+function extractRightmostValidIp(headerVal) {
+  if (!headerVal || headerVal.length > 2048) return null;
+  const parts = headerVal.split(",");
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const candidate = normalizeIpAddress(parts[i]);
+    if (candidate) {
       return candidate;
-    } finally {
-      release();
     }
   }
-  exportState() {
+  return null;
+}
+function isVercelRuntimeEnv() {
+  const v = String(process.env.VERCEL || "").trim().toLowerCase();
+  return v === "1" || v === "true" || Boolean((process.env.VERCEL_ENV || "").trim());
+}
+function getTrustedProxyAllowlist() {
+  const raw = String(process.env.TRUSTED_PROXY_IPS || "").trim();
+  const set = /* @__PURE__ */ new Set();
+  if (!raw) return set;
+  for (const token of raw.split(",")) {
+    const norm = normalizeIpAddress(token);
+    if (norm) set.add(norm);
+  }
+  return set;
+}
+function extractClientIp(req) {
+  const socketIp = normalizeIpAddress(req.socket?.remoteAddress);
+  const inVercel = isVercelRuntimeEnv();
+  if (inVercel) {
+    const vercelFwd = extractRightmostValidIp(readHeaderString(req.headers, "x-vercel-forwarded-for"));
+    if (vercelFwd) {
+      return {
+        ip: vercelFwd,
+        rateLimitIdentity: `ip:${vercelFwd}`,
+        verified: true,
+        source: "vercel-forwarded-for"
+      };
+    }
+    const realIpRaw = readHeaderString(req.headers, "x-real-ip");
+    const realIp = realIpRaw && !realIpRaw.includes(",") ? normalizeIpAddress(realIpRaw) : null;
+    if (realIp) {
+      return {
+        ip: realIp,
+        rateLimitIdentity: `ip:${realIp}`,
+        verified: true,
+        source: "x-real-ip"
+      };
+    }
+    const xffRightmost = extractRightmostValidIp(readHeaderString(req.headers, "x-forwarded-for"));
+    if (xffRightmost) {
+      return {
+        ip: xffRightmost,
+        rateLimitIdentity: `ip:${xffRightmost}`,
+        verified: true,
+        source: "x-forwarded-for"
+      };
+    }
     return {
-      sequences: Object.fromEntries(this.sequences.entries()),
-      issuedIds: Array.from(this.issuedIds.values()),
-      idGenerationHistory: this.idGenerationHistory.map((item) => ({ ...item })),
-      nextHistId: this.nextHistId
+      ip: "unknown",
+      rateLimitIdentity: "unverified:fallback",
+      verified: false,
+      source: "fallback"
     };
   }
-  hydrateState(state) {
-    if (!state || typeof state !== "object") return;
-    if (state.sequences && typeof state.sequences === "object") {
-      this.sequences.clear();
-      for (const [k, v] of Object.entries(state.sequences)) {
-        if (typeof v === "number" && Number.isFinite(v)) {
-          this.sequences.set(k, v);
+  const trustedProxies = getTrustedProxyAllowlist();
+  if (socketIp && trustedProxies.has(socketIp)) {
+    const xffRaw = readHeaderString(req.headers, "x-forwarded-for");
+    if (xffRaw && xffRaw.length <= 2048) {
+      const parts = xffRaw.split(",");
+      for (let i = parts.length - 1; i >= 0; i -= 1) {
+        const candidate = normalizeIpAddress(parts[i]);
+        if (candidate && !trustedProxies.has(candidate)) {
+          return {
+            ip: candidate,
+            rateLimitIdentity: `ip:${candidate}`,
+            verified: true,
+            source: "trusted-proxy-forwarded-for"
+          };
         }
       }
     }
-    if (Array.isArray(state.issuedIds)) {
-      this.issuedIds.clear();
-      for (const id of state.issuedIds) {
-        if (typeof id === "string" && id.trim()) {
-          this.issuedIds.add(id.trim().toUpperCase());
-        }
-      }
+    const realIpRaw = readHeaderString(req.headers, "x-real-ip");
+    const realIp = realIpRaw && !realIpRaw.includes(",") ? normalizeIpAddress(realIpRaw) : null;
+    if (realIp) {
+      return {
+        ip: realIp,
+        rateLimitIdentity: `ip:${realIp}`,
+        verified: true,
+        source: "x-real-ip"
+      };
     }
-    if (Array.isArray(state.idGenerationHistory)) {
-      this.idGenerationHistory.splice(
-        0,
-        this.idGenerationHistory.length,
-        ...state.idGenerationHistory.map((item) => ({ ...item }))
-      );
-    }
-    if (typeof state.nextHistId === "number" && Number.isFinite(state.nextHistId)) {
-      this.nextHistId = Math.max(1, state.nextHistId);
-    }
+    return {
+      ip: "unknown",
+      rateLimitIdentity: "unverified:fallback",
+      verified: false,
+      source: "fallback"
+    };
   }
-  formatId(fyCode, monthCode, serial) {
-    const padded = String(serial).padStart(this.config.serialPadding, "0");
-    return `${this.config.companyPrefix}${fyCode}${monthCode}${padded}`;
+  if (socketIp) {
+    return {
+      ip: socketIp,
+      rateLimitIdentity: `ip:${socketIp}`,
+      verified: true,
+      source: "socket"
+    };
   }
-};
+  return {
+    ip: "unknown",
+    rateLimitIdentity: "unverified:fallback",
+    verified: false,
+    source: "fallback"
+  };
+}
+function getClientIp(req) {
+  return extractClientIp(req).ip;
+}
+
+// server/rateLimiter.ts
+var import_node_crypto3 = __toESM(require("node:crypto"), 1);
 
 // server/firebaseAdminDb.ts
 var import_node_fs = __toESM(require("node:fs"), 1);
@@ -40113,6 +39589,478 @@ async function syncAnnapurnaCaseToFirebase(record) {
   }
 }
 
+// server/rateLimiter.ts
+var RATE_LIMIT_COLLECTION = "auth_rate_limits";
+var FIRESTORE_OP_TIMEOUT_MS = 3e3;
+var RETENTION_GRACE_MS = 10 * 6e4;
+var CLEANUP_INTERVAL_MS = 5 * 6e4;
+var MAX_IN_MEMORY_BUCKETS = 5e3;
+function buildRateLimitBucketKey(scope, identity) {
+  const digest2 = import_node_crypto3.default.createHash("sha256").update(`${scope}:${identity}`, "utf8").digest("hex");
+  return `rl_${digest2.slice(0, 40)}`;
+}
+function resolveRateLimitPolicies(baseAuthMaxPerMin = 40, captchaMaxPerMin) {
+  const safeBase = Math.max(1, Math.floor(Number(baseAuthMaxPerMin) || 40));
+  const scaled = (defaultCap) => Math.max(1, Math.min(defaultCap, safeBase));
+  const resolvedCaptchaMax = typeof captchaMaxPerMin === "number" && Number.isFinite(captchaMaxPerMin) && captchaMaxPerMin > 0 ? Math.max(1, Math.floor(captchaMaxPerMin)) : safeBase !== 40 ? Math.max(1, safeBase * 2) : 60;
+  return {
+    captcha_fetch: {
+      scope: "captcha_fetch",
+      maxRequests: resolvedCaptchaMax,
+      unverifiedFallbackMax: typeof captchaMaxPerMin === "number" && Number.isFinite(captchaMaxPerMin) && captchaMaxPerMin > 0 ? Math.max(1, Math.floor(captchaMaxPerMin)) : safeBase !== 40 ? Math.max(1, safeBase) : 20,
+      windowMs: 6e4,
+      message: "Too many CAPTCHA requests. Please wait a minute and retry."
+    },
+    auth_login: {
+      scope: "auth_login",
+      maxRequests: scaled(20),
+      unverifiedFallbackMax: scaled(10),
+      windowMs: 6e4,
+      message: "Too many authentication requests. Please wait a minute and retry."
+    },
+    auth_login_credentials: {
+      scope: "auth_login_credentials",
+      maxRequests: scaled(20),
+      unverifiedFallbackMax: scaled(10),
+      windowMs: 6e4,
+      message: "Too many login attempts. Please wait a minute and retry."
+    },
+    auth_captcha_verify: {
+      scope: "auth_captcha_verify",
+      maxRequests: scaled(20),
+      unverifiedFallbackMax: scaled(10),
+      windowMs: 6e4,
+      message: "Too many CAPTCHA verification attempts. Please wait a minute and retry."
+    },
+    auth_otp_send: {
+      scope: "auth_otp_send",
+      maxRequests: scaled(10),
+      unverifiedFallbackMax: scaled(5),
+      windowMs: 6e4,
+      message: "Too many OTP dispatch requests. Please wait a minute and retry."
+    },
+    auth_otp_verify: {
+      scope: "auth_otp_verify",
+      maxRequests: scaled(15),
+      unverifiedFallbackMax: scaled(8),
+      windowMs: 6e4,
+      message: "Too many OTP verification attempts. Please wait a minute and retry."
+    },
+    auth_totp_verify: {
+      scope: "auth_totp_verify",
+      maxRequests: scaled(15),
+      unverifiedFallbackMax: scaled(8),
+      windowMs: 6e4,
+      message: "Too many authenticator verification attempts. Please wait a minute and retry."
+    },
+    auth_password_reset: {
+      scope: "auth_password_reset",
+      maxRequests: scaled(10),
+      unverifiedFallbackMax: scaled(5),
+      windowMs: 6e4,
+      message: "Too many password reset requests. Please wait a minute and retry."
+    },
+    auth_firebase_session: {
+      scope: "auth_firebase_session",
+      maxRequests: scaled(20),
+      unverifiedFallbackMax: scaled(10),
+      windowMs: 6e4,
+      message: "Too many authentication session requests. Please wait a minute and retry."
+    },
+    auth_registration: {
+      scope: "auth_registration",
+      maxRequests: scaled(20),
+      unverifiedFallbackMax: scaled(10),
+      windowMs: 6e4,
+      message: "Too many registration requests. Please wait a minute and retry."
+    },
+    auth_sensitive: {
+      scope: "auth_sensitive",
+      maxRequests: scaled(20),
+      unverifiedFallbackMax: scaled(10),
+      windowMs: 6e4,
+      message: "Too many security verification requests. Please wait a minute and retry."
+    },
+    public_appointment_otp: {
+      scope: "public_appointment_otp",
+      maxRequests: 15,
+      unverifiedFallbackMax: 8,
+      windowMs: 10 * 6e4,
+      message: "Too many OTP requests from this network. Please wait a few minutes."
+    }
+  };
+}
+var BoundedMemoryRateLimitBackend = class {
+  constructor(backingMap) {
+    this.name = "bounded-memory";
+    this.buckets = backingMap ?? /* @__PURE__ */ new Map();
+  }
+  pruneExpired(nowMs = Date.now()) {
+    for (const [k, v] of this.buckets.entries()) {
+      if (!v || v.resetAt <= nowMs) {
+        this.buckets.delete(k);
+      }
+    }
+    while (this.buckets.size >= MAX_IN_MEMORY_BUCKETS) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (!oldestKey) break;
+      this.buckets.delete(oldestKey);
+    }
+  }
+  async consume(params) {
+    const nowMs = params.nowMs ?? Date.now();
+    const bucketKey = buildRateLimitBucketKey(params.scope, params.identity);
+    const existing = this.buckets.get(bucketKey);
+    if (!existing || existing.resetAt <= nowMs) {
+      if (this.buckets.size >= MAX_IN_MEMORY_BUCKETS) {
+        this.pruneExpired(nowMs);
+      }
+      const resetAtMs = nowMs + params.windowMs;
+      this.buckets.set(bucketKey, { count: 1, resetAt: resetAtMs });
+      return {
+        allowed: 1 <= params.limit,
+        count: 1,
+        resetAtMs
+      };
+    }
+    existing.count += 1;
+    this.buckets.delete(bucketKey);
+    this.buckets.set(bucketKey, existing);
+    return {
+      allowed: existing.count <= params.limit,
+      count: existing.count,
+      resetAtMs: existing.resetAt
+    };
+  }
+};
+var FirestoreRateLimitBackend = class {
+  constructor(getFirestoreFn) {
+    this.getFirestoreFn = getFirestoreFn;
+    this.name = "firestore-transactional";
+    this.lastCleanupAtMs = 0;
+    this.cleanupInFlight = false;
+  }
+  maybeCleanupExpired(db, nowMs) {
+    if (this.cleanupInFlight || nowMs - this.lastCleanupAtMs < CLEANUP_INTERVAL_MS) {
+      return;
+    }
+    this.lastCleanupAtMs = nowMs;
+    this.cleanupInFlight = true;
+    void (async () => {
+      try {
+        const colRef = db.collection(RATE_LIMIT_COLLECTION);
+        if (typeof colRef.where !== "function") return;
+        const query = colRef.where("expiresAtMs", "<=", nowMs);
+        if (!query || typeof query.limit !== "function") return;
+        const limited = query.limit(25);
+        if (!limited || typeof limited.get !== "function") return;
+        const snap = await limited.get();
+        if (!snap?.docs?.length) return;
+        await Promise.allSettled(
+          snap.docs.map((d) => d.ref && typeof d.ref.delete === "function" ? d.ref.delete() : Promise.resolve())
+        );
+      } catch {
+      } finally {
+        this.cleanupInFlight = false;
+      }
+    })();
+  }
+  async consume(params) {
+    const db = await this.getFirestoreFn();
+    if (!db) {
+      throw new Error("Shared Firestore rate-limit database is unavailable.");
+    }
+    const nowMs = params.nowMs ?? Date.now();
+    const docId = buildRateLimitBucketKey(params.scope, params.identity);
+    const docRef = db.collection(RATE_LIMIT_COLLECTION).doc(docId);
+    let timeoutId;
+    try {
+      const txResult = await Promise.race([
+        db.runTransaction(async (tx) => {
+          const snap = await tx.get(docRef);
+          const data = snap.exists ? snap.data() : void 0;
+          const existingResetAt = typeof data?.resetAtMs === "number" && Number.isFinite(data.resetAtMs) ? data.resetAtMs : 0;
+          const isExpired = !snap.exists || existingResetAt <= nowMs;
+          const existingCount = typeof data?.count === "number" && Number.isFinite(data.count) && data.count >= 0 ? data.count : 0;
+          const nextCount = isExpired ? 1 : existingCount + 1;
+          const nextResetAtMs = isExpired ? nowMs + params.windowMs : existingResetAt;
+          const nextExpiresAtMs = nextResetAtMs + RETENTION_GRACE_MS;
+          tx.set(docRef, {
+            scope: params.scope,
+            keyHash: docId,
+            count: nextCount,
+            limit: params.limit,
+            windowMs: params.windowMs,
+            resetAtMs: nextResetAtMs,
+            expiresAtMs: nextExpiresAtMs,
+            expiresAt: new Date(nextExpiresAtMs),
+            updatedAt: new Date(nowMs).toISOString()
+          });
+          return {
+            allowed: nextCount <= params.limit,
+            count: nextCount,
+            resetAtMs: nextResetAtMs
+          };
+        }),
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reject(new Error(`Firestore rate-limit transaction timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms.`));
+          }, FIRESTORE_OP_TIMEOUT_MS);
+        })
+      ]);
+      this.maybeCleanupExpired(db, nowMs);
+      return txResult;
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  }
+};
+function getGlobalFallbackMemoryBackend() {
+  if (!globalThis.__munGlobalMemoryRateLimitBackend) {
+    globalThis.__munGlobalMemoryRateLimitBackend = new BoundedMemoryRateLimitBackend();
+  }
+  return globalThis.__munGlobalMemoryRateLimitBackend;
+}
+function resolveActiveRateLimitBackend(explicitBackend, localBucketsMap) {
+  if (explicitBackend) return explicitBackend;
+  if (globalThis.__munRateLimitBackendOverride) return globalThis.__munRateLimitBackendOverride;
+  if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+    return new FirestoreRateLimitBackend(async () => {
+      await preloadFirebaseAdminModules();
+      return getFirebaseAdminFirestore();
+    });
+  }
+  if (process.env.NODE_ENV === "production" && !isTestRuntimeWithoutEmulator()) {
+    return null;
+  }
+  if (localBucketsMap) {
+    return new BoundedMemoryRateLimitBackend(localBucketsMap);
+  }
+  return getGlobalFallbackMemoryBackend();
+}
+var requestAppliedScopes = /* @__PURE__ */ new WeakMap();
+async function evaluateRequestRateLimit(params) {
+  const { req, policy, backend, localBucketsMap, identitySuffix, nowMs, dedupeKey } = params;
+  const scopeKey = dedupeKey || policy.scope;
+  const existingForReq = requestAppliedScopes.get(req)?.get(scopeKey);
+  if (existingForReq) {
+    return existingForReq;
+  }
+  const ipInfo = extractClientIp(req);
+  const limit = !ipInfo.verified && typeof policy.unverifiedFallbackMax === "number" ? Math.max(1, Math.min(policy.maxRequests, policy.unverifiedFallbackMax)) : policy.maxRequests;
+  const identity = identitySuffix ? `${ipInfo.rateLimitIdentity}:${identitySuffix}` : ipInfo.rateLimitIdentity;
+  const activeBackend = resolveActiveRateLimitBackend(backend, localBucketsMap);
+  if (!activeBackend) {
+    const decision = {
+      allowed: false,
+      unavailable: true,
+      limit,
+      count: limit + 1,
+      remaining: 0,
+      resetAtMs: (nowMs ?? Date.now()) + 3e4,
+      retryAfterSeconds: 30,
+      scope: policy.scope,
+      ipInfo
+    };
+    return decision;
+  }
+  try {
+    const res = await activeBackend.consume({
+      scope: policy.scope,
+      identity,
+      limit,
+      windowMs: policy.windowMs,
+      nowMs
+    });
+    const currentMs = nowMs ?? Date.now();
+    const retryAfterSeconds = Math.max(1, Math.ceil((res.resetAtMs - currentMs) / 1e3));
+    const decision = {
+      allowed: res.allowed,
+      limit,
+      count: res.count,
+      remaining: Math.max(0, limit - res.count),
+      resetAtMs: res.resetAtMs,
+      retryAfterSeconds,
+      scope: policy.scope,
+      ipInfo
+    };
+    let map = requestAppliedScopes.get(req);
+    if (!map) {
+      map = /* @__PURE__ */ new Map();
+      requestAppliedScopes.set(req, map);
+    }
+    map.set(scopeKey, decision);
+    return decision;
+  } catch (err) {
+    logSafeFirestoreSyncError(`RateLimiter[${policy.scope}]`, err);
+    return {
+      allowed: false,
+      unavailable: true,
+      limit,
+      count: limit + 1,
+      remaining: 0,
+      resetAtMs: (nowMs ?? Date.now()) + 3e4,
+      retryAfterSeconds: 30,
+      scope: policy.scope,
+      ipInfo
+    };
+  }
+}
+function applyRateLimitHeaders(res, decision) {
+  if (res.headersSent) return;
+  res.setHeader("X-RateLimit-Limit", String(decision.limit));
+  res.setHeader("X-RateLimit-Remaining", String(decision.remaining));
+  res.setHeader("X-RateLimit-Reset", String(Math.ceil(decision.resetAtMs / 1e3)));
+  if (!decision.allowed) {
+    res.setHeader("Retry-After", String(decision.retryAfterSeconds));
+  }
+}
+
+// server/securityStore.ts
+var import_node_fs2 = __toESM(require("node:fs"), 1);
+var import_node_path2 = __toESM(require("node:path"), 1);
+
+// server/sequenceService.ts
+var DEFAULT_CONFIG = {
+  companyPrefix: "MC",
+  serialPadding: 4
+};
+function resolveFinancialYearCode(year, month) {
+  const startYear = month >= 4 ? year : year - 1;
+  const yy1 = String(startYear).slice(-2);
+  const yy2 = String(startYear + 1).slice(-2);
+  return `${yy1}${yy2}`;
+}
+function getIstYearMonth(date = /* @__PURE__ */ new Date()) {
+  const ist = new Date(date.getTime() + 330 * 6e4);
+  return {
+    year: ist.getUTCFullYear(),
+    month: ist.getUTCMonth() + 1
+  };
+}
+var UserIdSequenceService = class {
+  constructor(config = DEFAULT_CONFIG) {
+    this.config = config;
+    this.sequences = /* @__PURE__ */ new Map();
+    this.issuedIds = /* @__PURE__ */ new Set();
+    this.idGenerationHistory = [];
+    this.lockQueue = Promise.resolve();
+    this.nextHistId = 1;
+  }
+  getPrefixPreview(_role, year, month) {
+    const ist = getIstYearMonth();
+    const targetYear = year ?? ist.year;
+    const targetMonth = month ?? ist.month;
+    const fyCode = resolveFinancialYearCode(targetYear, targetMonth);
+    const mm = String(targetMonth).padStart(2, "0");
+    return `${this.config.companyPrefix}${fyCode}${mm}`;
+  }
+  seedExisting(userId, _role, _year, _serial, _month) {
+    const normalized = userId.trim().toUpperCase();
+    this.issuedIds.add(normalized);
+    const match = /^MC(\d{4})(\d{2})(\d{4})$/.exec(normalized);
+    if (match) {
+      const [, fyCode, mm, serialStr] = match;
+      const key = `${fyCode}:${mm}`;
+      const serial = Number(serialStr);
+      const current = this.sequences.get(key) ?? 0;
+      if (serial > current) {
+        this.sequences.set(key, serial);
+      }
+    }
+  }
+  hasIssued(userId) {
+    return this.issuedIds.has(userId.trim().toUpperCase());
+  }
+  getGenerationHistory() {
+    return this.idGenerationHistory;
+  }
+  /**
+   * Serializes allocation inside an atomic mutex lock to prevent duplicate IDs under concurrency.
+   * Supports automatic Indian Financial Year (Apr-Mar) rollover.
+   */
+  async allocateNext(role, year, month, options) {
+    let release;
+    const prev = this.lockQueue;
+    this.lockQueue = new Promise((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      const ist = getIstYearMonth();
+      const targetYear = year ?? ist.year;
+      const targetMonth = month ?? ist.month;
+      const fyCode = resolveFinancialYearCode(targetYear, targetMonth);
+      const monthCode = String(targetMonth).padStart(2, "0");
+      const key = `${fyCode}:${monthCode}`;
+      let nextSerial = (this.sequences.get(key) ?? 0) + 1;
+      let candidate = this.formatId(fyCode, monthCode, nextSerial);
+      while (this.issuedIds.has(candidate)) {
+        nextSerial += 1;
+        candidate = this.formatId(fyCode, monthCode, nextSerial);
+      }
+      this.sequences.set(key, nextSerial);
+      this.issuedIds.add(candidate);
+      this.idGenerationHistory.unshift({
+        id: this.nextHistId++,
+        userId: candidate,
+        role,
+        fyCode,
+        monthCode,
+        serial: nextSerial,
+        generatedBy: options?.actorUserId ?? "SYSTEM",
+        departmentCode: options?.departmentCode,
+        immutable: true,
+        generatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      return candidate;
+    } finally {
+      release();
+    }
+  }
+  exportState() {
+    return {
+      sequences: Object.fromEntries(this.sequences.entries()),
+      issuedIds: Array.from(this.issuedIds.values()),
+      idGenerationHistory: this.idGenerationHistory.map((item) => ({ ...item })),
+      nextHistId: this.nextHistId
+    };
+  }
+  hydrateState(state) {
+    if (!state || typeof state !== "object") return;
+    if (state.sequences && typeof state.sequences === "object") {
+      this.sequences.clear();
+      for (const [k, v] of Object.entries(state.sequences)) {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          this.sequences.set(k, v);
+        }
+      }
+    }
+    if (Array.isArray(state.issuedIds)) {
+      this.issuedIds.clear();
+      for (const id of state.issuedIds) {
+        if (typeof id === "string" && id.trim()) {
+          this.issuedIds.add(id.trim().toUpperCase());
+        }
+      }
+    }
+    if (Array.isArray(state.idGenerationHistory)) {
+      this.idGenerationHistory.splice(
+        0,
+        this.idGenerationHistory.length,
+        ...state.idGenerationHistory.map((item) => ({ ...item }))
+      );
+    }
+    if (typeof state.nextHistId === "number" && Number.isFinite(state.nextHistId)) {
+      this.nextHistId = Math.max(1, state.nextHistId);
+    }
+  }
+  formatId(fyCode, monthCode, serial) {
+    const padded = String(serial).padStart(this.config.serialPadding, "0");
+    return `${this.config.companyPrefix}${fyCode}${monthCode}${padded}`;
+  }
+};
+
 // server/securityStore.ts
 var SEEDED_HASHES = {
   admin: "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
@@ -41888,7 +41836,7 @@ function validateStrongPassword(password) {
 }
 
 // node_modules/otpauth/dist/otpauth.node.mjs
-var crypto4 = __toESM(require("node:crypto"), 1);
+var crypto5 = __toESM(require("node:crypto"), 1);
 var uintDecode = (num) => {
   const buf = new ArrayBuffer(8);
   const arr = new Uint8Array(buf);
@@ -41946,8 +41894,8 @@ var canonicalizeAlgorithm = (algorithm) => {
   }
 };
 var hmacDigest = (algorithm, key, message2) => {
-  if (crypto4?.createHmac) {
-    const hmac2 = crypto4.createHmac(algorithm, globalScope.Buffer.from(key));
+  if (crypto5?.createHmac) {
+    const hmac2 = crypto5.createHmac(algorithm, globalScope.Buffer.from(key));
     hmac2.update(globalScope.Buffer.from(message2));
     return hmac2.digest();
   } else {
@@ -42046,8 +41994,8 @@ var utf8Encode = (arr) => {
   return DECODER.decode(arr);
 };
 var randomBytes3 = (size) => {
-  if (crypto4?.randomBytes) {
-    return crypto4.randomBytes(size);
+  if (crypto5?.randomBytes) {
+    return crypto5.randomBytes(size);
   } else if (globalScope.crypto?.getRandomValues) {
     return globalScope.crypto.getRandomValues(new Uint8Array(size));
   } else {
@@ -42172,8 +42120,8 @@ var Secret = class _Secret {
   }
 };
 var timingSafeEqual3 = (a, b) => {
-  if (crypto4?.timingSafeEqual) {
-    return crypto4.timingSafeEqual(globalScope.Buffer.from(a), globalScope.Buffer.from(b));
+  if (crypto5?.timingSafeEqual) {
+    return crypto5.timingSafeEqual(globalScope.Buffer.from(a), globalScope.Buffer.from(b));
   } else {
     if (a.length !== b.length) {
       throw new TypeError("Input strings must have the same length");
@@ -42666,7 +42614,7 @@ async function verifyServerCaptcha(params) {
 }
 
 // server/smsDefaults.ts
-var import_node_crypto3 = __toESM(require("node:crypto"), 1);
+var import_node_crypto4 = __toESM(require("node:crypto"), 1);
 var FAST2SMS_TEMPLATE_PURPOSES = [
   { key: "SERVICE_REQUEST", label: "Service Request Registration" },
   { key: "LOGIN_OTP", label: "Login OTP Verification" },
@@ -42691,8 +42639,8 @@ function getDefaultFast2SmsGatewayConfig(options) {
   }
   try {
     const [ivHex, tagHex, dataHex] = SEALED_DEFAULT_SMS_GATEWAY.split(":");
-    const key = import_node_crypto3.default.createHash("sha256").update("mun-computer-sms-gateway-seal-v1").digest();
-    const decipher = import_node_crypto3.default.createDecipheriv(
+    const key = import_node_crypto4.default.createHash("sha256").update("mun-computer-sms-gateway-seal-v1").digest();
+    const decipher = import_node_crypto4.default.createDecipheriv(
       "aes-256-gcm",
       key,
       Buffer.from(ivHex, "hex")
@@ -43228,16 +43176,16 @@ async function sendFast2SmsTemplateMessage(params) {
 }
 
 // server/phase08/phase08Crypto.ts
-var import_node_crypto4 = __toESM(require("node:crypto"), 1);
-var BASE_MASTER_MATERIAL = process.env.BACKUP_MASTER_KEY || process.env.JWT_SECRET || import_node_crypto4.default.createHash("sha256").update("mun-computer-phase08-backup-master-key-seed").digest("hex");
+var import_node_crypto5 = __toESM(require("node:crypto"), 1);
+var BASE_MASTER_MATERIAL = process.env.BACKUP_MASTER_KEY || process.env.JWT_SECRET || import_node_crypto5.default.createHash("sha256").update("mun-computer-phase08-backup-master-key-seed").digest("hex");
 function deriveKeyMaterial(keyVersion) {
-  const encKey = import_node_crypto4.default.scryptSync(
+  const encKey = import_node_crypto5.default.scryptSync(
     `${BASE_MASTER_MATERIAL}:${keyVersion}`,
     `mun-aes-salt-${keyVersion}`,
     32,
     { N: 16384, r: 8, p: 1 }
   );
-  const hmacKey = import_node_crypto4.default.createHmac("sha256", BASE_MASTER_MATERIAL).update(`mun-sig-${keyVersion}`).digest();
+  const hmacKey = import_node_crypto5.default.createHmac("sha256", BASE_MASTER_MATERIAL).update(`mun-sig-${keyVersion}`).digest();
   return { encKey, hmacKey };
 }
 var derivedKeyCache = /* @__PURE__ */ new Map();
@@ -43251,13 +43199,13 @@ function getKeysForVersion(keyVersion) {
 }
 function encryptBackupSnapshot(snapshotJson, keyVersion) {
   const { encKey, hmacKey } = getKeysForVersion(keyVersion);
-  const iv = import_node_crypto4.default.randomBytes(12);
-  const cipher = import_node_crypto4.default.createCipheriv("aes-256-gcm", encKey, iv);
+  const iv = import_node_crypto5.default.randomBytes(12);
+  const cipher = import_node_crypto5.default.createCipheriv("aes-256-gcm", encKey, iv);
   const encrypted = Buffer.concat([cipher.update(snapshotJson, "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   const ciphertextBase64 = encrypted.toString("base64");
-  const checksumSha256 = import_node_crypto4.default.createHash("sha256").update(ciphertextBase64, "utf8").digest("hex");
-  const signatureHmac = import_node_crypto4.default.createHmac("sha256", hmacKey).update(`${keyVersion}:${iv.toString("hex")}:${authTag.toString("hex")}:${checksumSha256}`).digest("hex");
+  const checksumSha256 = import_node_crypto5.default.createHash("sha256").update(ciphertextBase64, "utf8").digest("hex");
+  const signatureHmac = import_node_crypto5.default.createHmac("sha256", hmacKey).update(`${keyVersion}:${iv.toString("hex")}:${authTag.toString("hex")}:${checksumSha256}`).digest("hex");
   const envelope = {
     version: 1,
     keyVersion,
@@ -43286,20 +43234,20 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   if (!envelope || typeof envelope !== "object" || typeof envelope.ciphertextBase64 !== "string" || typeof envelope.keyVersion !== "string" || typeof envelope.ivHex !== "string" || typeof envelope.authTagHex !== "string" || typeof envelope.checksumSha256 !== "string") {
     throw new Error("Backup integrity verification failed: incomplete backup envelope metadata.");
   }
-  const computedSha = import_node_crypto4.default.createHash("sha256").update(String(envelope.ciphertextBase64 || ""), "utf8").digest("hex");
+  const computedSha = import_node_crypto5.default.createHash("sha256").update(String(envelope.ciphertextBase64 || ""), "utf8").digest("hex");
   const checksumMatch = computedSha === envelope.checksumSha256 && (!expectedChecksumSha256 || expectedChecksumSha256 === computedSha);
   const keyRegistered = knownKeys.some((k) => k.keyVersion === envelope.keyVersion);
   if (!keyRegistered) {
     throw new Error(`Encryption key version ${envelope.keyVersion} is not in active/retired key ring.`);
   }
   const { encKey, hmacKey } = getKeysForVersion(envelope.keyVersion);
-  const expectedSig = import_node_crypto4.default.createHmac("sha256", hmacKey).update(
+  const expectedSig = import_node_crypto5.default.createHmac("sha256", hmacKey).update(
     `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}`
   ).digest("hex");
   const expectedSigBuf = Buffer.from(expectedSig, "hex");
   const providedSigStr = typeof envelope.signatureHmac === "string" ? envelope.signatureHmac.trim() : "";
   const providedSigBuf = /^[a-f0-9]+$/i.test(providedSigStr) ? Buffer.from(providedSigStr, "hex") : Buffer.alloc(0);
-  const signatureMatch = providedSigBuf.length === expectedSigBuf.length && import_node_crypto4.default.timingSafeEqual(expectedSigBuf, providedSigBuf);
+  const signatureMatch = providedSigBuf.length === expectedSigBuf.length && import_node_crypto5.default.timingSafeEqual(expectedSigBuf, providedSigBuf);
   if (!checksumMatch) {
     throw new Error("Backup integrity verification failed: SHA-256 checksum mismatch.");
   }
@@ -43311,7 +43259,7 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   if (ivBuf.length !== 12 || authTagBuf.length !== 16) {
     throw new Error("Backup decryption failed: invalid AES-GCM IV or authentication tag length.");
   }
-  const decipher = import_node_crypto4.default.createDecipheriv("aes-256-gcm", encKey, ivBuf);
+  const decipher = import_node_crypto5.default.createDecipheriv("aes-256-gcm", encKey, ivBuf);
   decipher.setAuthTag(authTagBuf);
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(envelope.ciphertextBase64, "base64")),
@@ -43341,7 +43289,7 @@ function parsePrivacyDeviceMetadata(userAgent, clientDeviceLabel) {
   else if (/Linux/i.test(ua)) osInfo = "Linux";
   const cleanLabel = String(clientDeviceLabel || "").replace(/[<>]/g, "").trim().slice(0, 64);
   const deviceName = cleanLabel || `${browserInfo} on ${osInfo}`;
-  const deviceId = `DEV-${import_node_crypto4.default.createHash("sha256").update(`${osInfo}|${browserInfo}|${cleanLabel || ua.slice(0, 80)}`).digest("hex").slice(0, 12).toUpperCase()}`;
+  const deviceId = `DEV-${import_node_crypto5.default.createHash("sha256").update(`${osInfo}|${browserInfo}|${cleanLabel || ua.slice(0, 80)}`).digest("hex").slice(0, 12).toUpperCase()}`;
   return { deviceId, deviceName, browserInfo, osInfo };
 }
 
@@ -43391,12 +43339,13 @@ function registerAuthRoutes(deps) {
     phase03Store,
     phase08Store,
     authRateLimiter,
+    authRateLimitFor,
     requireAuth,
     resolveSessionFromRequest,
     requirePermission,
     setSessionCookies,
     clearSessionCookies,
-    getClientIp: getClientIp7,
+    getClientIp: getClientIp2,
     getDeviceInfo: getDeviceInfo2,
     apiSuccess: apiSuccess2,
     apiError: apiError2,
@@ -43411,6 +43360,7 @@ function registerAuthRoutes(deps) {
   const verifyFbToken = customVerifyFirebaseToken ?? verifyFirebaseIdToken;
   const fetchFsUserDoc = customFetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken;
   const verifyRemoteSess = customVerifyRemoteSession ?? verifyActiveSessionInFirebase;
+  const rateLimit = (scope) => authRateLimitFor ? authRateLimitFor(scope) : authRateLimiter;
   const respondWithAuthServerError = (req, res, context, fallbackMessage, err) => {
     const errorName = err instanceof Error ? err.name : "UnknownError";
     const errorCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
@@ -43454,7 +43404,7 @@ function registerAuthRoutes(deps) {
             userId: parsed.u,
             stage,
             rememberMe: Boolean(parsed.rm),
-            ipAddress: getClientIp7(req),
+            ipAddress: getClientIp2(req),
             userAgentHash: parsed.ua,
             captchaVerifiedAt: parsed.cv,
             otpSaltId: parsed.oid,
@@ -43499,7 +43449,7 @@ function registerAuthRoutes(deps) {
         actorUserId: challenge.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Blocked out-of-order auth step attempt: expected ${challenge.stage}, tried ${expectedStage}.`
       });
@@ -43516,7 +43466,7 @@ function registerAuthRoutes(deps) {
         actorUserId: challenge.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: "Blocked auth challenge reuse from mismatched browser/client User-Agent."
       });
@@ -43541,7 +43491,7 @@ function registerAuthRoutes(deps) {
       firebasePersistenceActive: isFirebaseAdminActive()
     });
   });
-  app.get("/api/auth/captcha", authRateLimiter, (_req, res) => {
+  app.get("/api/auth/captcha", rateLimit("captcha_fetch"), (_req, res) => {
     try {
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
       res.setHeader("Pragma", "no-cache");
@@ -43559,14 +43509,14 @@ function registerAuthRoutes(deps) {
       return respondWithAuthServerError(_req, res, "captcha", "Failed to generate CAPTCHA challenge", err);
     }
   });
-  app.post("/api/auth/login", authRateLimiter, (_req, res) => {
+  app.post("/api/auth/login", rateLimit("auth_login"), (_req, res) => {
     return apiError2(
       res,
       "Legacy single-step login endpoint is disabled. Use client-side Step 1 & Step 2 authentication.",
       410
     );
   });
-  app.post("/api/auth/login-credentials", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/login-credentials", rateLimit("auth_login_credentials"), async (req, res) => {
     try {
       const { userId, password, rememberMe, firebaseIdToken, firebaseAuthRejected } = req.body ?? {};
       const rawIdentifier = typeof userId === "string" ? sanitizeText(userId) : "";
@@ -43646,7 +43596,7 @@ function registerAuthRoutes(deps) {
           actorUserId: rawIdentifier,
           eventType: "LOGIN_FAILED",
           result: "FAILURE",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: "Step 1 credentials failed for unknown User ID."
         });
@@ -43661,7 +43611,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "LOGIN_FAILED",
           result: "BLOCKED",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked Step 1 attempt while account locked (${remainingMin}m remaining).`
         });
@@ -43683,7 +43633,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "LOGIN_FAILED",
           result: "BLOCKED",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked Step 1 login attempt for account status: ${user.status}.`
         });
@@ -43721,7 +43671,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "ACCOUNT_LOCKED",
             result: "BLOCKED",
-            ipAddress: getClientIp7(req),
+            ipAddress: getClientIp2(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Account automatically locked after ${user.failedLoginAttempts} consecutive failed attempts.`
           });
@@ -43729,7 +43679,7 @@ function registerAuthRoutes(deps) {
             category: "ACCOUNT_LOCKOUT",
             severity: "HIGH",
             title: `Account Locked: ${user.userId}`,
-            description: `Account ${user.userId} locked automatically after ${user.failedLoginAttempts} failed logins from ${getClientIp7(req)}.`,
+            description: `Account ${user.userId} locked automatically after ${user.failedLoginAttempts} failed logins from ${getClientIp2(req)}.`,
             relatedUserId: user.userId
           });
         } else {
@@ -43737,7 +43687,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "LOGIN_FAILED",
             result: "FAILURE",
-            ipAddress: getClientIp7(req),
+            ipAddress: getClientIp2(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Step 1 invalid password (${user.failedLoginAttempts}/${store.maxFailedAttempts}).`
           });
@@ -43746,7 +43696,7 @@ function registerAuthRoutes(deps) {
               category: "MULTIPLE_FAILED_LOGINS",
               severity: "MEDIUM",
               title: `Multiple Failed Logins (${user.failedLoginAttempts}): ${user.userId}`,
-              description: `${user.failedLoginAttempts} failed password attempts detected for ${user.userId} (${getClientIp7(req)}).`,
+              description: `${user.failedLoginAttempts} failed password attempts detected for ${user.userId} (${getClientIp2(req)}).`,
               relatedUserId: user.userId
             });
           }
@@ -43834,7 +43784,7 @@ function registerAuthRoutes(deps) {
         userId: user.userId,
         stage: "CAPTCHA",
         rememberMe: Boolean(rememberMe),
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         userAgentHash,
         otpAttempts: 0,
         otpMaxAttempts: 5,
@@ -43894,7 +43844,7 @@ function registerAuthRoutes(deps) {
       }
     }
   });
-  app.post("/api/auth/verify-captcha", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/verify-captcha", rateLimit("auth_captcha_verify"), async (req, res) => {
     try {
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "CAPTCHA", req, res);
@@ -43908,14 +43858,14 @@ function registerAuthRoutes(deps) {
         captchaId,
         captchaAnswer,
         captchaToken,
-        remoteIp: getClientIp7(req)
+        remoteIp: getClientIp2(req)
       });
       if (!captchaCheck.valid) {
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: "CAPTCHA_FAILED",
           result: "FAILURE",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Step 2 CAPTCHA failed: ${captchaCheck.reason}`
         });
@@ -43988,7 +43938,7 @@ function registerAuthRoutes(deps) {
           deliveryDetail: smsResult.detail,
           attemptsUsed: 0,
           outcome: "PENDING",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceId: devMeta.deviceId,
           verifiedAt: null
         });
@@ -44064,7 +44014,7 @@ function registerAuthRoutes(deps) {
         deliveryDetail: smsResult.detail,
         attemptsUsed: 0,
         outcome: "PENDING",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceId: devMeta.deviceId,
         verifiedAt: null
       });
@@ -44072,7 +44022,7 @@ function registerAuthRoutes(deps) {
         actorUserId: user.userId,
         eventType: "OTP_SENT",
         result: "SUCCESS",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Step 2 CAPTCHA passed; Step 3 Fast2SMS OTP dispatched to ${maskMobileNumber(user.mobile)}.`
       });
@@ -44206,7 +44156,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "OTP_SENT",
           result: "SUCCESS",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: "Step 3 Fast2SMS OTP resent cleanly."
         });
@@ -44365,7 +44315,7 @@ function registerAuthRoutes(deps) {
         actorUserId: existing.userId ?? existing.target,
         eventType: "OTP_SENT",
         result: "SUCCESS",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Resent ${existing.purpose} OTP challenge via Fast2SMS.`
       });
@@ -44393,9 +44343,9 @@ function registerAuthRoutes(deps) {
       );
     }
   };
-  app.post("/api/auth/send-otp", authRateLimiter, handleResendChallengeOtp);
-  app.post("/api/auth/resend-otp", authRateLimiter, handleResendChallengeOtp);
-  app.post("/api/auth/verify-sms-otp", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/send-otp", rateLimit("auth_otp_send"), handleResendChallengeOtp);
+  app.post("/api/auth/resend-otp", rateLimit("auth_otp_send"), handleResendChallengeOtp);
+  app.post("/api/auth/verify-sms-otp", rateLimit("auth_otp_verify"), async (req, res) => {
     try {
       const { challengeId, otp } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "SMS_OTP", req, res);
@@ -44443,7 +44393,7 @@ function registerAuthRoutes(deps) {
           actorUserId: challenge.userId,
           eventType: "OTP_FAILED",
           result: "FAILURE",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Step 3 SMS OTP failed (${challenge.otpAttempts}/${challenge.otpMaxAttempts}).`
         });
@@ -44540,7 +44490,7 @@ function registerAuthRoutes(deps) {
         actorUserId: user.userId,
         eventType: "OTP_VERIFIED",
         result: "SUCCESS",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: "Step 3 Fast2SMS OTP verified; advancing to Step 4 Google Authenticator."
       });
@@ -44567,7 +44517,7 @@ function registerAuthRoutes(deps) {
       );
     }
   });
-  app.post("/api/auth/verify-totp", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/verify-totp", rateLimit("auth_totp_verify"), async (req, res) => {
     try {
       const { challengeId, code, recoveryCode } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "TOTP", req, res);
@@ -44624,7 +44574,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "TOTP_FAILED",
             result: "FAILURE",
-            ipAddress: getClientIp7(req),
+            ipAddress: getClientIp2(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Invalid TOTP recovery code (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`
           });
@@ -44673,7 +44623,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "TOTP_FAILED",
             result: "FAILURE",
-            ipAddress: getClientIp7(req),
+            ipAddress: getClientIp2(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Step 4 Google Authenticator code failed (${challenge.totpAttempts}/${challenge.totpMaxAttempts}).`
           });
@@ -44711,7 +44661,7 @@ function registerAuthRoutes(deps) {
         deviceName: devMeta.deviceName,
         browserInfo: devMeta.browserInfo,
         osInfo: devMeta.osInfo,
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         trustIfFirst: true
       });
       if (device.verificationStatus === "REVOKED" || device.verificationStatus === "SUSPICIOUS") {
@@ -44764,7 +44714,7 @@ function registerAuthRoutes(deps) {
         tokenHash: sha256(rawToken),
         userId: user.userId,
         role: user.role,
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         deviceId: device.deviceId,
         lastActiveAt: nowIso,
@@ -44808,7 +44758,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "RECOVERY_USED",
           result: "SUCCESS",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Single-use recovery code verified during login (${user.recoveryCodeHashes?.length ?? 0} remaining).`
         });
@@ -44818,7 +44768,7 @@ function registerAuthRoutes(deps) {
             actorUserId: user.userId,
             eventType: "TOTP_ENROLLED",
             result: "SUCCESS",
-            ipAddress: getClientIp7(req),
+            ipAddress: getClientIp2(req),
             deviceInfo: getDeviceInfo2(req),
             summary: `Google Authenticator enrolled and 8 hashed recovery codes issued for ${user.userId}.`
           });
@@ -44827,7 +44777,7 @@ function registerAuthRoutes(deps) {
           actorUserId: user.userId,
           eventType: "TOTP_VERIFIED",
           result: "SUCCESS",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Step 4 Google Authenticator verified for ${user.userId}.`
         });
@@ -44905,7 +44855,7 @@ function registerAuthRoutes(deps) {
       );
     }
   });
-  app.post("/api/auth/verify-otp", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/verify-otp", rateLimit("auth_otp_verify"), async (req, res) => {
     const { challengeId, otp } = req.body ?? {};
     if (!challengeId || !otp) {
       return apiError2(res, "Challenge ID and verification code are required.", 422);
@@ -45003,7 +44953,7 @@ function registerAuthRoutes(deps) {
     }
     return apiSuccess2(res, { verified: true }, "OTP verified.");
   });
-  app.post("/api/auth/mobile-otp/send", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/mobile-otp/send", rateLimit("auth_otp_send"), async (req, res) => {
     try {
       const { mobile } = req.body ?? {};
       if (!mobile || String(mobile).trim().length < 8) {
@@ -45067,7 +45017,7 @@ function registerAuthRoutes(deps) {
       }
     }
   });
-  app.post("/api/auth/forgot-password", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/forgot-password", rateLimit("auth_password_reset"), async (req, res) => {
     try {
       const { userId } = req.body ?? {};
       const cleanIdentifier = typeof userId === "string" ? sanitizeText(userId) : "";
@@ -45148,7 +45098,7 @@ function registerAuthRoutes(deps) {
         actorUserId: user.userId,
         eventType: "OTP_SENT",
         result: "SUCCESS",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: "Password reset Fast2SMS OTP challenge issued."
       });
@@ -45173,7 +45123,7 @@ function registerAuthRoutes(deps) {
       }
     }
   });
-  app.post("/api/auth/reset-password", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/reset-password", rateLimit("auth_password_reset"), async (req, res) => {
     try {
       store.pruneExpiredSecurityState();
       const { challengeId, otp, totpCode, newPassword, confirmPassword } = req.body ?? {};
@@ -45375,7 +45325,7 @@ function registerAuthRoutes(deps) {
         actorUserId: user.userId,
         eventType: "PASSWORD_RESET",
         result: "SUCCESS",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: "Password reset completed via Fast2SMS OTP; prior sessions invalidated."
       });
@@ -45394,7 +45344,7 @@ function registerAuthRoutes(deps) {
         recordId: user.userId,
         beforeValues: null,
         afterValues: { passwordChangedAt: user.passwordChangedAt },
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         actionResult: "SUCCESS"
       });
@@ -45423,7 +45373,7 @@ function registerAuthRoutes(deps) {
       );
     }
   });
-  app.post("/api/auth/sync-firebase-password-reset", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/sync-firebase-password-reset", rateLimit("auth_password_reset"), async (req, res) => {
     try {
       const { firebaseIdToken, newPassword } = req.body ?? {};
       const cleanToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
@@ -45518,7 +45468,7 @@ function registerAuthRoutes(deps) {
         actorUserId: user.userId,
         eventType: "PASSWORD_RESET",
         result: "SUCCESS",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: "Password reset via Firebase email link synced permanently."
       });
@@ -45569,7 +45519,7 @@ function registerAuthRoutes(deps) {
       userId: actor.userId
     });
   });
-  app.post("/api/auth/totp/setup", requireAuth, async (req, res) => {
+  app.post("/api/auth/totp/setup", rateLimit("auth_sensitive"), requireAuth, async (req, res) => {
     try {
       const actor = req.authUser;
       const newSecret = new Secret({ size: 20 });
@@ -45659,7 +45609,7 @@ function registerAuthRoutes(deps) {
         actorUserId: actor.userId,
         eventType: "TOTP_ENROLLED",
         result: "SUCCESS",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Google Authenticator enrolled and recovery codes generated for ${actor.userId}.`
       });
@@ -45676,9 +45626,9 @@ function registerAuthRoutes(deps) {
       return apiError2(res, "Invalid Base32 TOTP secret.", 422);
     }
   };
-  app.post("/api/auth/totp/confirm-setup", requireAuth, handleConfirmTotpSetup);
-  app.post("/api/auth/totp/enable", requireAuth, handleConfirmTotpSetup);
-  app.post("/api/auth/totp/verify-code", requireAuth, async (req, res) => {
+  app.post("/api/auth/totp/confirm-setup", rateLimit("auth_totp_verify"), requireAuth, handleConfirmTotpSetup);
+  app.post("/api/auth/totp/enable", rateLimit("auth_totp_verify"), requireAuth, handleConfirmTotpSetup);
+  app.post("/api/auth/totp/verify-code", rateLimit("auth_totp_verify"), requireAuth, async (req, res) => {
     const actor = req.authUser;
     const { code } = req.body ?? {};
     const cleanCode = String(code || "").trim();
@@ -45726,7 +45676,7 @@ function registerAuthRoutes(deps) {
       return apiError2(res, "Unable to verify Google Authenticator code.", 500);
     }
   });
-  app.post("/api/auth/totp/disable", requireAuth, async (req, res) => {
+  app.post("/api/auth/totp/disable", rateLimit("auth_sensitive"), requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!store.isMasterAdminUser(actor)) {
       return apiError2(
@@ -45761,13 +45711,13 @@ function registerAuthRoutes(deps) {
       actorUserId: actor.userId,
       eventType: "AUTHENTICATOR_RESET",
       result: "SUCCESS",
-      ipAddress: getClientIp7(req),
+      ipAddress: getClientIp2(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `Google Authenticator reset/disabled by Admin ${actor.userId}.`
     });
     return apiSuccess2(res, { totpEnabled: false }, "Google Authenticator reset.");
   });
-  app.post("/api/auth/recovery-codes/regenerate", requireAuth, async (req, res) => {
+  app.post("/api/auth/recovery-codes/regenerate", rateLimit("auth_sensitive"), requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!actor.totpEnabled || !actor.totpSecretEncrypted) {
       return apiError2(res, "Enroll Google Authenticator before generating recovery codes.", 400);
@@ -45803,7 +45753,7 @@ function registerAuthRoutes(deps) {
       actorUserId: actor.userId,
       eventType: "TOTP_ENROLLED",
       result: "SUCCESS",
-      ipAddress: getClientIp7(req),
+      ipAddress: getClientIp2(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `Regenerated 8 single-use TOTP recovery codes for ${actor.userId}.`
     });
@@ -45880,7 +45830,7 @@ function registerAuthRoutes(deps) {
         targetUserId: target.userId,
         eventType: "AUTHENTICATOR_RESET",
         result: "SUCCESS",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Admin ${actor.userId} emergency-reset Google Authenticator for ${target.userId} (revoked ${revokedCount} active session(s)). User will re-enroll at next Step 4 login.`
       });
@@ -45891,7 +45841,7 @@ function registerAuthRoutes(deps) {
       );
     }
   );
-  app.post("/api/auth/reauthenticate", requireAuth, async (req, res) => {
+  app.post("/api/auth/reauthenticate", rateLimit("auth_sensitive"), requireAuth, async (req, res) => {
     const actor = req.authUser;
     const currentSession = req.authSession;
     const { password } = req.body ?? {};
@@ -45901,7 +45851,7 @@ function registerAuthRoutes(deps) {
         actorUserId: actor.userId,
         eventType: "REAUTH_FAILED",
         result: "FAILURE",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Sensitive-operation re-authentication failed for ${actor.userId}.`
       });
@@ -45969,7 +45919,7 @@ function registerAuthRoutes(deps) {
       actorUserId: actor.userId,
       eventType: "REAUTH_SUCCESS",
       result: "SUCCESS",
-      ipAddress: getClientIp7(req),
+      ipAddress: getClientIp2(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `Re-authenticated ${actor.userId} and rotated session token (${currentSession.id} -> ${rotatedSession.id}).`
     });
@@ -46029,7 +45979,7 @@ function registerAuthRoutes(deps) {
       actorUserId: user.userId,
       eventType: "LOGOUT",
       result: "SUCCESS",
-      ipAddress: getClientIp7(req),
+      ipAddress: getClientIp2(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `User ${user.userId} logged out and invalidated session ${session.id}.`
     });
@@ -46127,7 +46077,7 @@ function registerAuthRoutes(deps) {
       return respondWithAuthServerError(req, res, "session-status", "Failed to retrieve session status", err);
     }
   });
-  app.post("/api/auth/firebase-session", authRateLimiter, async (req, res) => {
+  app.post("/api/auth/firebase-session", rateLimit("auth_firebase_session"), async (req, res) => {
     try {
       const { firebaseIdToken, rememberMe } = req.body ?? {};
       const cleanToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
@@ -46148,7 +46098,7 @@ function registerAuthRoutes(deps) {
           actorUserId: actorId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked firebase-session for ${foundUser?.role || (isCoreAdminEmail ? "ADMIN" : "MANAGER")} ${actorId}: email_verified is false.`
         });
@@ -46199,7 +46149,7 @@ function registerAuthRoutes(deps) {
               actorUserId: decodedEmail || decoded.uid,
               eventType: "UNAUTHORIZED_ACCESS",
               result: "BLOCKED",
-              ipAddress: getClientIp7(req),
+              ipAddress: getClientIp2(req),
               deviceInfo: getDeviceInfo2(req),
               summary: `Blocked unprovisioned Firebase account ${decodedEmail || decoded.uid} from self-bootstrapping via firebase-session.`
             });
@@ -46267,7 +46217,7 @@ function registerAuthRoutes(deps) {
         deviceName: devMeta.deviceName,
         browserInfo: devMeta.browserInfo,
         osInfo: devMeta.osInfo,
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         trustIfFirst: true
       });
       const sessionId = generateToken(12);
@@ -46296,7 +46246,7 @@ function registerAuthRoutes(deps) {
         tokenHash: sha256(rawToken),
         userId: user.userId,
         role: user.role,
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         deviceId: device.deviceId,
         lastActiveAt: nowIso,
@@ -46355,7 +46305,7 @@ function registerAuthRoutes(deps) {
       );
     }
   });
-  app.post("/api/sms/send-login-otp", authRateLimiter, async (req, res) => {
+  app.post("/api/sms/send-login-otp", rateLimit("auth_otp_send"), async (req, res) => {
     try {
       const authHeader = String(req.headers.authorization || "").trim();
       const bearerToken = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
@@ -46389,7 +46339,7 @@ function registerAuthRoutes(deps) {
           actorUserId: matchedUser?.userId || decodedEmail || decoded.uid,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked SMS OTP relay for unprovisioned or inactive account (${decodedEmail || decoded.uid}).`
         });
@@ -46414,7 +46364,7 @@ function registerAuthRoutes(deps) {
           actorUserId: matchedUser?.userId || decoded.uid,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp7(req),
+          ipAddress: getClientIp2(req),
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked OTP SMS request to mismatched mobile suffix ${cleanMobile.slice(-4)}.`
         });
@@ -46432,7 +46382,7 @@ function registerAuthRoutes(deps) {
         actorUserId: matchedUser?.userId || decoded.uid,
         eventType: "OTP_SENT",
         result: delivered ? "SUCCESS" : "FAILURE",
-        ipAddress: getClientIp7(req),
+        ipAddress: getClientIp2(req),
         deviceInfo: getDeviceInfo2(req),
         summary: `Protected SMS OTP relay (${normalizedPurpose}) ${delivered ? "delivered" : "fallback"} for mobile suffix ${cleanMobile.slice(-4)}.`
       });
@@ -46537,7 +46487,7 @@ function registerAuthRoutes(deps) {
       targetUserId: targetSession.userId,
       eventType: "SESSION_REVOKED",
       result: "SUCCESS",
-      ipAddress: getClientIp7(req),
+      ipAddress: getClientIp2(req),
       deviceInfo: getDeviceInfo2(req),
       summary: `Revoked session ${targetSession.id} for ${targetSession.userId}.`
     });
@@ -46559,7 +46509,7 @@ function registerAuthRoutes(deps) {
 }
 
 // server/firestoreRepo.ts
-var import_node_crypto5 = __toESM(require("node:crypto"), 1);
+var import_node_crypto6 = __toESM(require("node:crypto"), 1);
 var MAX_FIRESTORE_DOC_BYTES = 9e5;
 var SHARD_TARGET_BYTES = 36e4;
 var BLOB_SHARD_LIMIT = 4e5;
@@ -46595,7 +46545,7 @@ function buildChunkedBlobOps(params) {
     );
   }
   const shardLimit = params.shardBytes ?? BLOB_SHARD_LIMIT;
-  const bundleSha256 = import_node_crypto5.default.createHash("sha256").update(params.payload, "utf8").digest("hex");
+  const bundleSha256 = import_node_crypto6.default.createHash("sha256").update(params.payload, "utf8").digest("hex");
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const safeParent = sanitizeKey(params.parentId);
   const ops = [];
@@ -46664,7 +46614,7 @@ function reconstructChunkedBlobFromDocs(params) {
       );
     }
     if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
-      const actualSha = import_node_crypto5.default.createHash("sha256").update(inlineVal, "utf8").digest("hex");
+      const actualSha = import_node_crypto6.default.createHash("sha256").update(inlineVal, "utf8").digest("hex");
       if (actualSha !== manifest.bundleSha256) {
         throw new FirestorePersistenceError(
           `SHA-256 checksum mismatch in ${parentCollection}/${parentId}.`,
@@ -46731,7 +46681,7 @@ function reconstructChunkedBlobFromDocs(params) {
       );
     }
     if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
-      const actualSha = import_node_crypto5.default.createHash("sha256").update(joined, "utf8").digest("hex");
+      const actualSha = import_node_crypto6.default.createHash("sha256").update(joined, "utf8").digest("hex");
       if (actualSha !== manifest.bundleSha256) {
         throw new FirestorePersistenceError(
           `Reconstructed SHA-256 checksum mismatch for ${parentCollection}/${parentId}.`,
@@ -46814,7 +46764,7 @@ function pushShardedBundleOps(ops, opts) {
           "STORAGE_NOT_ENABLED"
         );
       }
-      const bundleSha256 = import_node_crypto5.default.createHash("sha256").update(serialized, "utf8").digest("hex");
+      const bundleSha256 = import_node_crypto6.default.createHash("sha256").update(serialized, "utf8").digest("hex");
       const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
       const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`);
       chunks.forEach((chunkData, idx) => {
@@ -46960,7 +46910,7 @@ function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
         );
       }
       if (typeof ref.bundleSha256 === "string" && ref.bundleSha256) {
-        const actualSha = import_node_crypto5.default.createHash("sha256").update(joined, "utf8").digest("hex");
+        const actualSha = import_node_crypto6.default.createHash("sha256").update(joined, "utf8").digest("hex");
         if (actualSha !== ref.bundleSha256) {
           throw new FirestorePersistenceError(
             `Object shard SHA-256 mismatch for section ${key}.`,
@@ -47048,7 +46998,7 @@ function markDocCommitted(anchor, collection, rawId, data) {
 }
 function stableHash(value) {
   const json = JSON.stringify(value) ?? "";
-  return import_node_crypto5.default.createHash("sha1").update(json).digest("hex");
+  return import_node_crypto6.default.createHash("sha1").update(json).digest("hex");
 }
 function makeDocKey(collection, id) {
   return `${collection}/${sanitizeKey(id)}`;
@@ -48824,7 +48774,7 @@ async function executeIdempotentMutation(opts) {
 }
 
 // server/phase03Store.ts
-var import_node_crypto6 = __toESM(require("node:crypto"), 1);
+var import_node_crypto7 = __toESM(require("node:crypto"), 1);
 var DocumentSequenceGenerator = class {
   constructor() {
     this.counters = /* @__PURE__ */ new Map();
@@ -49557,7 +49507,7 @@ var Phase03Store = class {
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
       id: this.nextBackupId++,
-      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto6.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`,
       storageTarget,
       encryptionAlgo: "AES-256-GCM",
       checksumSha256,
@@ -49672,7 +49622,7 @@ var Phase03Store = class {
 };
 
 // server/phase03Routes.ts
-var import_node_crypto7 = __toESM(require("node:crypto"), 1);
+var import_node_crypto8 = __toESM(require("node:crypto"), 1);
 function apiOk(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -50862,7 +50812,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     }
     const item = {
       id: p3.uploadedDocuments.length + 1,
-      fileUuid: `doc-${import_node_crypto7.default.randomUUID()}`,
+      fileUuid: `doc-${import_node_crypto8.default.randomUUID()}`,
       originalName: sanitizeText(String(originalName || "document.pdf")),
       mimeType,
       fileSizeBytes: Number(fileSizeBytes),
@@ -50975,7 +50925,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
 }
 
 // server/erpRoutes.ts
-var import_node_crypto9 = __toESM(require("node:crypto"), 1);
+var import_node_crypto10 = __toESM(require("node:crypto"), 1);
 
 // shared/billingDiscount.ts
 function roundCurrency2(amount) {
@@ -51019,7 +50969,7 @@ function calculateDiscountedBilling(input) {
 }
 
 // server/rewardsService.ts
-var import_node_crypto8 = __toESM(require("node:crypto"), 1);
+var import_node_crypto9 = __toESM(require("node:crypto"), 1);
 var pendingExpiryWrites = /* @__PURE__ */ new WeakMap();
 async function flushPendingRewardExpiryWrites(erp) {
   const bucket = pendingExpiryWrites.get(erp);
@@ -51081,7 +51031,7 @@ function generateCustomerReferralCode(customerId) {
   if (clean.startsWith("MCC-")) {
     return `REF-${clean.slice(4)}`;
   }
-  return `REF-${clean.replace(/[^A-Z0-9-]/g, "") || import_node_crypto8.default.randomBytes(4).toString("hex").toUpperCase()}`;
+  return `REF-${clean.replace(/[^A-Z0-9-]/g, "") || import_node_crypto9.default.randomBytes(4).toString("hex").toUpperCase()}`;
 }
 function resolveCustomerByReferralInput(erp, rawCode) {
   const trimmed = String(rawCode || "").trim();
@@ -51167,7 +51117,7 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(Math.max(0, currentBal - remaining));
         createdExpiryLedger = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -51480,7 +51430,7 @@ async function redeemRewardsForInvoice(erp, params) {
         const currBal = getWalletBalanceFromLedger(erp, params.customerId, "SCRATCH");
         const balAfter = round2(Math.max(0, currBal - scratchRedeemed));
         const ledgerEntry = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: params.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -51521,7 +51471,7 @@ async function redeemRewardsForInvoice(erp, params) {
       referralRedeemed = targetReferral;
       const balAfter = round2(Math.max(0, availableReferral - referralRedeemed));
       const refEntry = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: params.customerId,
         ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: "REFERRAL",
@@ -51642,7 +51592,7 @@ async function issueScratchCardForInvoice(erp, params) {
         (settings.consolationPoolSlots ?? 10) - stats.consolationsToday
       );
       const totalTickets = remainingPrizes.length + remainingConsolationSlots;
-      const pick = import_node_crypto8.default.randomInt(0, Math.max(1, totalTickets));
+      const pick = import_node_crypto9.default.randomInt(0, Math.max(1, totalTickets));
       if (pick < remainingPrizes.length) {
         const candidate = remainingPrizes[pick];
         if (candidate <= stats.remainingBudget + 1e-3) {
@@ -51652,7 +51602,7 @@ async function issueScratchCardForInvoice(erp, params) {
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const expiresAt = addDaysToIsoTimestamp(nowIso, settings.scratchExpiryDays || 30);
-    const cardId = `SC-${campaignDate.replace(/-/g, "")}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`;
+    const cardId = `SC-${campaignDate.replace(/-/g, "")}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`;
     const outcome = prizeAmount > 0 ? "WON" : "CONSOLATION";
     const card = {
       cardId,
@@ -51723,7 +51673,7 @@ async function revealScratchCard(erp, cardId, actorUserId) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(currentBal + card.prizeAmount);
         createdLedger = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -51817,7 +51767,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
       return { earning: null, alreadyCredited: false, skippedReason: "Computed referral amount is 0." };
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`;
     const referrerUid = resolveCustomerFirebaseUid(erp, referrer.customerId);
     const earning = {
       earningId,
@@ -51843,7 +51793,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
     const prevBal = getWalletBalanceFromLedger(erp, referrer.customerId, "REFERRAL");
     const nextBal = round2(prevBal + earnedAmount);
     const ledgerEntry = {
-      ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: referrer.customerId,
       ...referrerUid ? { customerUid: referrerUid } : {},
       walletType: "REFERRAL",
@@ -51914,7 +51864,7 @@ async function reverseRewardsForInvoice(erp, params) {
       }
       const currBal = getWalletBalanceFromLedger(erp, entry.customerId, entry.walletType);
       const revLedger = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: entry.customerId,
         ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: entry.walletType,
@@ -51951,7 +51901,7 @@ async function reverseRewardsForInvoice(erp, params) {
       const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
       const nextBal = round2(Math.max(0, currBal - earning.earnedAmount));
       const revLedger = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: earning.referrerCustomerId,
         ...referrerUid ? { customerUid: referrerUid } : {},
         walletType: "REFERRAL",
@@ -51990,7 +51940,7 @@ async function reverseRewardsForInvoice(erp, params) {
         if (!erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) {
           const currBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
           const revLedger = {
-            ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+            ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
             customerId: card.customerId,
             ...ownerUid ? { customerUid: ownerUid } : {},
             walletType: "SCRATCH",
@@ -52081,7 +52031,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
     const reason = sanitizeText(
       String(input.reason || (rateChanged ? "Referral rate configuration updated" : "Campaign settings updated"))
     );
-    const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`;
     let lifetimeAdjustmentSummary;
     const touchedEarnings = [];
     const createdAdjLedger = [];
@@ -52116,7 +52066,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
         const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
         const nextBal = round2(Math.max(0, currBal + delta));
         const adjEntry = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: earning.referrerCustomerId,
           ...referrerUid ? { customerUid: referrerUid } : {},
           walletType: "REFERRAL",
@@ -52221,7 +52171,7 @@ async function manualAdjustCustomerWallet(erp, params) {
       if (params.direction === "CREDIT") {
         const expAt = addDaysToIsoTimestamp(nowIso, erp.rewardCampaignSettings.scratchExpiryDays || 30);
         createdCard = {
-          cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`,
+          cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`,
           customerId: customer.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           customerName: customer.fullName,
@@ -52237,7 +52187,7 @@ async function manualAdjustCustomerWallet(erp, params) {
           issuedAt: nowIso,
           scratchedAt: nowIso,
           expiresAt: expAt,
-          idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto8.default.randomBytes(4).toString("hex")}`
+          idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto9.default.randomBytes(4).toString("hex")}`
         };
         erp.scratchCards.unshift(createdCard);
       } else {
@@ -52270,7 +52220,7 @@ async function manualAdjustCustomerWallet(erp, params) {
     const currBal = getWalletBalanceFromLedger(erp, customer.customerId, params.walletType);
     const nextBal = round2(Math.max(0, currBal + signedAmount));
     const entry = {
-      ledgerId: `LED-${Date.now()}-${import_node_crypto8.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: customer.customerId,
       ...ownerUid ? { customerUid: ownerUid } : {},
       walletType: params.walletType,
@@ -52281,12 +52231,12 @@ async function manualAdjustCustomerWallet(erp, params) {
       status: "POSTED",
       reason: `Admin ${params.direction}: ${reason}`,
       actorUserId: params.actorUserId,
-      idempotencyKey: `MANUAL-ADJ:${Date.now()}:${import_node_crypto8.default.randomBytes(4).toString("hex")}`,
+      idempotencyKey: `MANUAL-ADJ:${Date.now()}:${import_node_crypto9.default.randomBytes(4).toString("hex")}`,
       createdAt: nowIso
     };
     erp.rewardLedger.unshift(entry);
     const auditLog = {
-      auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`,
       changeType: "WALLET_ADJUSTMENT",
       targetCustomerId: customer.customerId,
       walletType: params.walletType,
@@ -52500,11 +52450,6 @@ function fail(res, message2, status = 400, errors) {
     ...errors ? { errors } : {}
   });
 }
-function getIp(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
-  return req.socket?.remoteAddress || "127.0.0.1";
-}
 function normalizePhone(val) {
   return String(val || "").replace(/[^\d]/g, "").slice(-10);
 }
@@ -52671,7 +52616,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getIp(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
         summary: `Blocked ${actor.role} access to ERP ${mod}.${perm} (${req.method} ${req.path}).`
       });
@@ -53343,7 +53288,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             action: b.overrideDuplicateReason ? "CREATE_CUSTOMER_DUPLICATE_OVERRIDE" : "CREATE_CUSTOMER",
             newValue: newCustomer.customerId,
             reason: b.overrideDuplicateReason ? sanitizeText(String(b.overrideDuplicateReason)) : "Customer registered",
-            ipAddress: getIp(req)
+            ipAddress: getClientIp(req)
           });
           const sanitizedNew = erp.sanitizePublicCustomer(newCustomer);
           return {
@@ -53536,7 +53481,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         actorRole: actor.role,
         action: "UPDATE_CUSTOMER",
         newValue: customer.customerId,
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       return ok(res, erp.sanitizePublicCustomer(customer), "Customer profile updated.");
     });
@@ -53629,7 +53574,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       action: verifiedByOtp ? "CUSTOMER_MOBILE_OTP_VERIFIED" : "CUSTOMER_CONTACT_ADMIN_OVERRIDE",
       newValue: `${customer.customerId} -> ${customer.mobile}`,
       reason: adminOverrideReason ? sanitizeText(String(adminOverrideReason)) : "OTP verified & all 7 consents permanently locked",
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, erp.sanitizePublicCustomer(customer), "Customer contact verification recorded.");
   }));
@@ -53732,7 +53677,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       action: "UPDATE_CUSTOMER_CONSENTS",
       newValue: customer.customerId,
       reason: sanitizeText(String(notes ?? method)),
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, erp.sanitizePublicCustomer(customer), "Customer consent preferences saved.");
   }));
@@ -53791,7 +53736,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       action: "AUTHORIZED_CUSTOMER_AADHAAR_DECRYPT",
       newValue: customer.customerId,
       reason: "Authorized Admin verification (number omitted from logs)",
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, {
       customerId: customer.customerId,
@@ -53830,7 +53775,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       action: "SOFT_DELETE_CUSTOMER",
       newValue: customer.customerId,
       reason: sanitizeText(String(req.body?.reason ?? "Archived by Admin")),
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, { archived: true, customerId: customer.customerId }, "Customer archived (soft deleted).");
   }));
@@ -53908,13 +53853,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       action: "DELETE_CUSTOMER_PERMANENT",
       newValue: removed.customerId,
       reason: sanitizeText(String(req.body?.reason ?? "Permanently deleted by Admin")),
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "CUSTOMER_DELETED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Permanently deleted customer ${removed.customerId} (${removed.fullName}).`
     });
@@ -53940,7 +53885,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getIp(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
         summary: `Blocked ${actor.role} ${actor.userId} from syncing customers without ADD/EDIT permission.`
       });
@@ -54309,7 +54254,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           action: "RECOVER_VERIFIED_CUSTOMERS",
           newValue: `untombstoned=${untombstonedCount}, unarchived=${unarchivedCount}, reconstructed=${reconstructedFromAppsCount}`,
           reason: "Authorized verified customer recovery",
-          ipAddress: getIp(req)
+          ipAddress: getClientIp(req)
         });
       }
       return ok(
@@ -54520,7 +54465,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             previousValue: duplicates.map((d) => d.customerId).join(","),
             newValue: primary.customerId,
             reason: mergeReason,
-            ipAddress: getIp(req)
+            ipAddress: getClientIp(req)
           });
           return {
             primaryCustomer: erp.sanitizePublicCustomer(primary),
@@ -54879,13 +54824,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "SYNC_675_CATALOG",
       newValue: `${erp.serviceCategories.length} categories, ${erp.serviceSubcategories.length} subcategories, ${activeServices.length} services (${codeRange})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_CATALOG_SYNCED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Synced master catalog: ${erp.serviceCategories.length} categories, ${erp.serviceSubcategories.length} subcategories, ${activeServices.length} services.`
     });
@@ -54911,13 +54856,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         actorRole: actor.role,
         action: "CLEANUP_DUPLICATE_SERVICES",
         newValue: `Removed ${result.removedCount} duplicate service(s), kept ${result.keptCount} master record(s)`,
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "SERVICE_DUPLICATES_CLEANED",
         result: "SUCCESS",
-        ipAddress: getIp(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
         summary: `Cleaned ${result.removedCount} same-name duplicate service(s): ${result.removedCodes.join(", ")}.`
       });
@@ -54954,7 +54899,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorUserId: actor.userId,
       eventType,
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary
     });
@@ -55010,13 +54955,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "CREATE_CATEGORY",
       newValue: `${cat.code} (${cat.name})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_CATEGORY_CHANGED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Created Service Category ${cat.code} (${cat.name}).`
     });
@@ -55063,7 +55008,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "UPDATE_CATEGORY",
       newValue: `${cat.code} (${cat.name})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, cat, `Service Category "${cat.name}" updated.`);
   });
@@ -55089,13 +55034,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "DELETE_CATEGORY",
       newValue: `${removed.code} (${removed.name})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_CATEGORY_CHANGED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Deleted Service Category ${removed.code} (${removed.name}).`
     });
@@ -55168,7 +55113,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "CREATE_SUBCATEGORY",
       newValue: `${created.code} (${created.name})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, created, `Subcategory "${created.name}" created.`, 201);
   });
@@ -55220,7 +55165,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "UPDATE_SUBCATEGORY",
       newValue: `${sub.code} (${sub.name})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, sub, `Subcategory "${sub.name}" updated.`);
   });
@@ -55245,13 +55190,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "DELETE_SUBCATEGORY",
       newValue: `${removed.code} (${removed.name})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_CATEGORY_CHANGED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Deleted Service Subcategory ${removed.code} (${removed.name}).`
     });
@@ -55445,13 +55390,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "CREATE_SERVICE",
       newValue: `${created.serviceCode} (${created.name})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_CREATED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Created Service ${created.serviceCode} (${created.serviceId}) \u2014 ${created.name} [S.No ${created.serialNumber}].`
     });
@@ -55595,13 +55540,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "UPDATE_SERVICE",
       newValue: `${svc.serviceCode} (Total: \u20B9${svc.totalCustomerCharge}, Profit: \u20B9${svc.profitAmount})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_UPDATED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Updated Service ${svc.serviceCode} (${svc.name}): Charge \u20B9${svc.totalCustomerCharge}, Status ${svc.status}.`
     });
@@ -55631,13 +55576,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: nextStatus === "Active" ? "ACTIVATE_SERVICE" : "DEACTIVATE_SERVICE",
       newValue: `${svc.serviceCode} -> ${nextStatus}`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_UPDATED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Service ${svc.serviceCode} (${svc.name}) status changed to ${nextStatus}.`
     });
@@ -55695,13 +55640,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "DELETE_SERVICE",
       newValue: `${removed.serviceId} (${removed.serviceCode})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_DELETED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Deleted Service ${removed.serviceCode} (${removed.serviceId} - ${removed.name}) and reindexed remaining serial numbers.`
     });
@@ -55743,13 +55688,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "PUBLISH_FORM_VERSION",
       newValue: `${svc.serviceId} v${nextVersionNo}`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       eventType: "SERVICE_FORM_PUBLISHED",
       result: "SUCCESS",
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Published Dynamic Form v${nextVersionNo} (${cleanedFields.length} fields) for ${svc.serviceCode}.`
     });
@@ -55944,7 +55889,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getIp(req),
+        ipAddress: getClientIp(req),
         deviceInfo: "ERP Record Access",
         summary: `Staff ${actor.userId} blocked from accessing another staff application ${application.applicationNo}.`
       });
@@ -56006,7 +55951,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           actorUserId: actor.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getIp(req),
+          ipAddress: getClientIp(req),
           deviceInfo: "ERP Service Execution",
           summary: `Blocked ${actor.role} ${actor.userId} executing ${svc.serviceId}: ${svcPerm.reason}`
         });
@@ -56274,7 +56219,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             const mime = d.mimeType;
             erp.documents.unshift({
               id: erp.nextNumericId("doc"),
-              fileUuid: import_node_crypto9.default.randomUUID(),
+              fileUuid: import_node_crypto10.default.randomUUID(),
               applicationNo,
               customerId: customer.customerId,
               docKey: sanitizeText(String(d.docKey || "supporting_doc")),
@@ -56446,7 +56391,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             applicationNo,
             newValue: `${serviceItemsSnapshot.map((i) => `${i.serviceId}x${i.quantity}`).join(",")} -> ${customer.customerId}`,
             reason: b.duplicateOverrideReason ? `Duplicate override: ${sanitizeText(String(b.duplicateOverrideReason))}` : "Application registered",
-            ipAddress: getIp(req)
+            ipAddress: getClientIp(req)
           });
           return {
             applicationNo: newApp.applicationNo,
@@ -56591,7 +56536,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           previousValue: prevStatus,
           newValue: targetStatus,
           reason: effectiveReason || sanitizeText(String(remarks ?? "")),
-          ipAddress: getIp(req)
+          ipAddress: getClientIp(req)
         });
         return ok(
           res,
@@ -56643,7 +56588,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         actorRole: actor.role,
         action: "UPDATE_APPLICATION_FORM_DATA",
         applicationNo: application.applicationNo,
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       return ok(res, enrichApplication(application, true), "Application form fields updated.");
     } catch (err) {
@@ -56728,7 +56673,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         applicationNo: application.applicationNo,
         newValue: `${billing.discountType}:${billing.discountValue} (-\u20B9${billing.discountAmount}, total -\u20B9${combinedDiscount})`,
         reason: discountReason || "Billing discount updated",
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       return ok(res, enrichApplication(application, true), "Application billing discount updated.");
     } catch (err) {
@@ -56776,7 +56721,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           action: "CLAIM_APPLICATION",
           applicationNo: application.applicationNo,
           newValue: actor.userId,
-          ipAddress: getIp(req)
+          ipAddress: getClientIp(req)
         });
         return ok(res, enrichApplication(application, true), `Claimed by ${actor.userId}.`);
       } catch (err) {
@@ -56823,7 +56768,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         previousValue: `${prevStaff ?? "Unassigned"} (${prevCtr ?? "-"})`,
         newValue: `${application.assignedStaffId ?? "Unassigned"} (${application.assignedCounterCode ?? "-"})`,
         reason: sanitizeText(String(reason ?? "")),
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       return ok(res, enrichApplication(application, true), "Application assignment updated.");
     } catch (err) {
@@ -56873,7 +56818,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       applicationNo: application.applicationNo,
       newValue: `${reqItem.requestCode} -> ${reqItem.proposedStaffId ?? "Queue"}`,
       reason: reqItem.reason,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, reqItem, "Reassignment request submitted for Manager/Admin review.", 201);
   });
@@ -56921,7 +56866,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       applicationNo: reqItem.applicationNo,
       newValue: reqItem.requestCode,
       reason: reqItem.reviewNotes || decision,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, reqItem, `Reassignment request ${reqItem.requestCode} ${decision}.`);
   });
@@ -56997,7 +56942,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       applicationNo: application.applicationNo,
       newValue: `${def.label}: ${cleanVal}`,
       reason: reason ? sanitizeText(String(reason)) : void 0,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, enrichApplication(application, true), `${def.label} saved.`);
   });
@@ -57062,7 +57007,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const newDoc = {
       id: erp.nextNumericId("doc"),
-      fileUuid: import_node_crypto9.default.randomUUID(),
+      fileUuid: import_node_crypto10.default.randomUUID(),
       applicationNo: application.applicationNo,
       customerId: application.customerId,
       docKey: sanitizeText(String(docKey || "supporting_doc")),
@@ -57096,7 +57041,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       action: replacedUuid ? "REPLACE_APPLICATION_DOCUMENT" : "UPLOAD_APPLICATION_DOCUMENT",
       applicationNo: application.applicationNo,
       newValue: `${newDoc.originalName} (${newDoc.fileUuid})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(
       res,
@@ -57138,7 +57083,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getIp(req),
+        ipAddress: getClientIp(req),
         deviceInfo: "Document Verify",
         summary: `Blocked ${actor.role} ${actor.userId} from verifying document ${req.params.fileUuid}.`
       });
@@ -57171,7 +57116,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       applicationNo: doc.applicationNo,
       newValue: `${doc.originalName}: ${status}`,
       reason: reason ? sanitizeText(String(reason)) : void 0,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, erp.sanitizePublicDocument(doc), `Document marked ${status}.`);
   });
@@ -57341,7 +57286,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         action: "RECORD_DELIVERY_HANDOVER",
         applicationNo: application.applicationNo,
         newValue: `${existing.deliveryId} (${existing.status}) -> ${existing.receivedBy}`,
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       return ok(res, existing, `Delivery ${existing.deliveryId} saved (${existing.status}).`, 201);
     } catch (err) {
@@ -57434,7 +57379,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         action: "PROPOSE_APPLICATION_ARCHIVE",
         applicationNo: application.applicationNo,
         reason: sanitizeText(String(req.body?.reason ?? "Requested archival")),
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       return ok(res, { proposed: true }, "Archive proposal submitted for Admin confirmation.");
     }
@@ -57477,7 +57422,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "DELETE_APPLICATION_PERMANENT",
       applicationNo: removed.applicationNo,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(
       res,
@@ -57729,7 +57674,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             action: "RECORD_PAYMENT",
             applicationNo: application.applicationNo,
             newValue: `${receiptNo} \xB7 \u20B9${amt} (${method})`,
-            ipAddress: getIp(req)
+            ipAddress: getClientIp(req)
           });
           return { payment, receiptNo };
         }
@@ -58098,7 +58043,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         previousValue: `${prevSnapshot.receiptNo} \xB7 \u20B9${prevSnapshot.amount} (${prevSnapshot.paymentMethod}, ${prevSnapshot.verificationStatus})`,
         newValue: `${payment.receiptNo} \xB7 \u20B9${payment.amount} (${payment.paymentMethod}, ${payment.verificationStatus})`,
         reason: editReason,
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       securityStore.addAuditLog({
         actorUserId: actor.userId,
@@ -58106,7 +58051,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         targetType: "payment_receipt",
         targetId: payment.transactionId,
         details: `Edited ${payment.receiptNo} (${changes.map((c) => `${c.field}: ${c.oldValue} -> ${c.newValue}`).join("; ") || "metadata"}). Reason: ${editReason}`,
-        ipAddress: getIp(req)
+        ipAddress: getClientIp(req)
       });
       return ok(
         res,
@@ -58249,7 +58194,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             applicationNo: application.applicationNo,
             newValue: `${refundId} \xB7 \u20B9${amt}`,
             reason: refundRecord.refundReason,
-            ipAddress: getIp(req)
+            ipAddress: getClientIp(req)
           });
           return { refundRecord, refundId, isAdminDirect };
         }
@@ -58480,7 +58425,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             actorRole: actor.role,
             action: "RECORD_DIRECT_INCOME",
             newValue: `${incomeNo} \xB7 \u20B9${amt} (${method})`,
-            ipAddress: getIp(req)
+            ipAddress: getClientIp(req)
           });
           return record;
         }
@@ -58618,7 +58563,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "SUBMIT_CUSTOMER_FEEDBACK",
       newValue: `${feedbackNo} \xB7 ${ratingNum}/10 (${customerName})`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, record, `Feedback ${feedbackNo} saved.`, 201);
   });
@@ -58856,7 +58801,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       actorRole: actor.role,
       action: "EXPORT_MIS_REPORT",
       newValue: `${entry.reportName} (${entry.format}, ${entry.rowCount} rows)`,
-      ipAddress: getIp(req)
+      ipAddress: getClientIp(req)
     });
     return ok(res, entry, "Export audit entry recorded.", 201);
   });
@@ -58927,11 +58872,6 @@ function fail2(res, message2, status = 400) {
 }
 function round23(n) {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
-}
-function getIp2(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
-  return req.socket?.remoteAddress || "127.0.0.1";
 }
 function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersistRuntime, cscStore) {
   app.get("/api/erp/rewards/summary", requireAuth, async (req, res) => {
@@ -59108,7 +59048,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
         targetType: "reward_campaign",
         targetId: result.auditRecord.auditId,
         details: `${result.auditRecord.changeType}: ${result.auditRecord.previousRate} -> ${result.auditRecord.newRate} (${result.auditRecord.policy}), delta \u20B9${result.auditRecord.adjustmentTotal ?? 0}. Reason: ${result.auditRecord.reason}`,
-        ipAddress: getIp2(req)
+        ipAddress: getClientIp(req)
       });
       onPersistRuntime?.();
       return ok2(res, result, "Reward campaign & referral settings saved.");
@@ -59124,7 +59064,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getIp2(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
         summary: `Blocked non-Master-Admin (${actor.role}) attempt to manually modify customer reward wallet.`
       });
@@ -59148,7 +59088,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
         targetType: "customer_wallet",
         targetId: entry.customerId,
         details: `${walletType} ${direction} \u20B9${entry.amount} -> balance \u20B9${entry.balanceAfter}. Reason: ${entry.reason}`,
-        ipAddress: getIp2(req)
+        ipAddress: getClientIp(req)
       });
       erp.addActivity({
         actorUserId: actor.userId,
@@ -59156,7 +59096,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
         action: "MANUAL_REWARD_WALLET_ADJUSTMENT",
         newValue: `${entry.customerId} ${walletType} ${direction} \u20B9${entry.amount}`,
         reason: entry.reason,
-        ipAddress: getIp2(req)
+        ipAddress: getClientIp(req)
       });
       onPersistRuntime?.();
       const overview = getCustomerRewardsOverview(erp, entry.customerId);
@@ -59286,7 +59226,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
 }
 
 // server/appointmentRoutes.ts
-var import_node_crypto10 = __toESM(require("node:crypto"), 1);
+var import_node_crypto11 = __toESM(require("node:crypto"), 1);
 var import_qrcode2 = __toESM(require_lib3(), 1);
 
 // server/reports/pdfExportService.ts
@@ -64382,7 +64322,7 @@ var ReportDataEngine = class {
     }
     if (reportKey === "BIZ_EMPLOYEE_SALARY") {
       const rows2 = this.finance.employees.map((e) => {
-        const net = round24(e.basicSalary + e.allowances - e.pfDeduction - e.tdsDeduction);
+        const net2 = round24(e.basicSalary + e.allowances - e.pfDeduction - e.tdsDeduction);
         return {
           empCode: e.empId,
           userId: e.userId ?? "\u2014",
@@ -64392,7 +64332,7 @@ var ReportDataEngine = class {
           allowances: e.allowances,
           pfDeduction: e.pfDeduction,
           tdsDeduction: e.tdsDeduction,
-          netSalary: net,
+          netSalary: net2,
           status: e.status
         };
       });
@@ -65333,8 +65273,6 @@ var OTP_MAX_ATTEMPTS = 3;
 var BOOKING_TOKEN_TTL_MS = 15 * 60 * 1e3;
 var MOBILE_SEND_WINDOW_MS = 10 * 60 * 1e3;
 var MOBILE_MAX_SENDS_PER_WINDOW = 5;
-var IP_SEND_WINDOW_MS = 10 * 60 * 1e3;
-var IP_MAX_SENDS_PER_WINDOW = 15;
 function ok3(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -65350,11 +65288,6 @@ function fail3(res, message2, status = 400, data = null) {
     data,
     meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
   });
-}
-function getIp3(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
-  return req.socket?.remoteAddress || "127.0.0.1";
 }
 function normalizeAppointmentMobile(raw) {
   const cleaned = String(raw ?? "").replace(/\D/g, "");
@@ -65836,11 +65769,10 @@ async function generateAppointmentSlipPdfBuffer(record, p3) {
   });
   return assertValidPdfBuffer(rawPdf, "Appointment confirmation slip PDF");
 }
-function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onPersistRuntime) {
+function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onPersistRuntime, rateLimitOptions) {
   const publicOtpChallenges = /* @__PURE__ */ new Map();
   const verifiedBookingTokens = /* @__PURE__ */ new Map();
   const mobileSendTimestamps = /* @__PURE__ */ new Map();
-  const ipSendTimestamps = /* @__PURE__ */ new Map();
   const pruneEphemMaps = () => {
     const now = Date.now();
     for (const [id, ch] of publicOtpChallenges.entries()) {
@@ -66018,6 +65950,27 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (!erp.appointmentSettings.publicBookingEnabled) {
       return fail3(res, "Public online appointment booking is currently disabled by the center.", 403);
     }
+    if (rateLimitOptions?.enableRateLimit !== false) {
+      const otpPolicy = resolveRateLimitPolicies().public_appointment_otp;
+      const ipDecision = await evaluateRequestRateLimit({
+        req,
+        policy: otpPolicy,
+        backend: rateLimitOptions?.rateLimitBackend,
+        localBucketsMap: securityStore.rateLimitBuckets,
+        dedupeKey: "public_appointment_otp"
+      });
+      applyRateLimitHeaders(res, ipDecision);
+      if (!ipDecision.allowed) {
+        if (ipDecision.unavailable) {
+          return fail3(
+            res,
+            "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+            503
+          );
+        }
+        return fail3(res, otpPolicy.message, 429);
+      }
+    }
     const serviceId = sanitizeText(String(req.body?.serviceId || ""));
     const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ""));
     const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
@@ -66037,7 +65990,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Invalid booking session identifier. Please refresh and try again.", 400);
     }
     const now = Date.now();
-    const clientIp = getIp3(req);
     const mobile = mobCheck.mobile;
     for (const ch of publicOtpChallenges.values()) {
       if (ch.mobile === mobile && !ch.consumed && now - ch.createdAtMs < OTP_RESEND_COOLDOWN_MS) {
@@ -66060,16 +66012,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         429
       );
     }
-    const ipRecent = (ipSendTimestamps.get(clientIp) || []).filter(
-      (t) => now - t < IP_SEND_WINDOW_MS
-    );
-    if (ipRecent.length >= IP_MAX_SENDS_PER_WINDOW) {
-      return fail3(
-        res,
-        "Too many OTP requests from this network. Please wait a few minutes.",
-        429
-      );
-    }
     const smsCfg = p3.getSmsGatewayConfig();
     if (!isFast2SmsConfigured(smsCfg)) {
       return fail3(
@@ -66087,7 +66029,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       );
     }
     const challengeId = `aptotp_${generateToken(12)}`;
-    const salt = import_node_crypto10.default.randomBytes(16).toString("hex");
+    const salt = import_node_crypto11.default.randomBytes(16).toString("hex");
     const otp = generateNumericOtp(6);
     const otpHash = hmacOtp(otp, `${challengeId}:${salt}`);
     const challenge = {
@@ -66118,7 +66060,6 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     }
     publicOtpChallenges.set(challengeId, challenge);
     mobileSendTimestamps.set(mobile, [...mobRecent, now]);
-    ipSendTimestamps.set(clientIp, [...ipRecent, now]);
     return ok3(
       res,
       {
@@ -66645,7 +66586,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       actorUserId: actor.userId,
       eventType: "SENSITIVE_ACTION",
       result: "SUCCESS",
-      ipAddress: getIp3(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Web"),
       summary: `Updated Appointment Booking Settings (publicEnabled=${updated.publicBookingEnabled}, capacity=${updated.dailyCapacity}/day, otpRequired=${updated.otpRequired}).`
     });
@@ -66752,7 +66693,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Custom start/end times must be valid HH:mm.", 400);
     }
     const record = {
-      holidayId: `HOL-${date}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      holidayId: `HOL-${date}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`,
       date,
       name,
       type,
@@ -67139,7 +67080,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
           actorUserId: actor.userId,
           eventType: "SENSITIVE_ACTION",
           result: "SUCCESS",
-          ipAddress: getIp3(req),
+          ipAddress: getClientIp(req),
           deviceInfo: String(req.headers["user-agent"] || "Web"),
           summary: `Admin Capacity Override on Appointment ${formattedAppointmentId} (${appointmentDate} ${slotStartTime}): ${overrideReason}`
         });
@@ -71222,7 +71163,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
 // server/reports/reportStore.ts
 var import_node_fs4 = __toESM(require("node:fs"), 1);
 var import_node_path4 = __toESM(require("node:path"), 1);
-var import_node_crypto11 = __toESM(require("node:crypto"), 1);
+var import_node_crypto12 = __toESM(require("node:crypto"), 1);
 var MAX_REPORT_ARCHIVE_BLOB_BYTES = 35e5;
 var ReportStore = class {
   constructor(options) {
@@ -71424,7 +71365,7 @@ var ReportStore = class {
     const versionNo = existingVersions.length > 0 ? Math.max(...existingVersions.map((v) => v.versionNo)) + 1 : 1;
     const archiveCode = `ARC-${params.financialYear.replace("-", "")}-${String(
       this.nextArchiveId
-    ).padStart(5, "0")}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    ).padStart(5, "0")}-${import_node_crypto12.default.randomBytes(2).toString("hex").toUpperCase()}`;
     const base64Raw = params.fileBuffer.toString("base64");
     const encryptedBlob = encryptSensitiveField(base64Raw);
     const checksumSha256 = sha256(params.fileBuffer.toString("hex"));
@@ -72070,11 +72011,6 @@ var ReportSchedulerService = class {
 };
 
 // server/reports/reportRoutes.ts
-function getClientIp(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
-  return req.socket?.remoteAddress || "127.0.0.1";
-}
 function ok5(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -73142,7 +73078,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
 // server/phase08/phase08Store.ts
 var import_node_fs5 = __toESM(require("node:fs"), 1);
 var import_node_path5 = __toESM(require("node:path"), 1);
-var import_node_crypto12 = __toESM(require("node:crypto"), 1);
+var import_node_crypto13 = __toESM(require("node:crypto"), 1);
 var APP_BOOT_TIME = Date.now();
 function createFirestoreDistributedLockAdapter() {
   const localLocks = /* @__PURE__ */ new Map();
@@ -73572,7 +73508,7 @@ var Phase08Store = class {
   }
   recordBeforeAfterAudit(entry) {
     const createdAt = (/* @__PURE__ */ new Date()).toISOString();
-    const auditUuid = import_node_crypto12.default.randomUUID();
+    const auditUuid = import_node_crypto13.default.randomUUID();
     const previousHash = this.lastAuditHash;
     const frozenBefore = entry.beforeValues ? JSON.parse(JSON.stringify(entry.beforeValues)) : null;
     const frozenAfter = entry.afterValues ? JSON.parse(JSON.stringify(entry.afterValues)) : null;
@@ -73727,7 +73663,7 @@ var Phase08Store = class {
     if (this.backupOperationActive) {
       throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running.");
     }
-    const lockOwner = `bkp_${process.pid}_${import_node_crypto12.default.randomUUID()}`;
+    const lockOwner = `bkp_${process.pid}_${import_node_crypto13.default.randomUUID()}`;
     const lockAcquired = await this.distributedLock.tryAcquireLock("phase08_full_backup", lockOwner, 12e4);
     if (!lockAcquired) {
       throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running on an active instance.");
@@ -74085,7 +74021,7 @@ var Phase08Store = class {
     const existingVoucherNos = new Set(this.financeStore.vouchers.map((v) => v.voucherNo));
     const backupVouchers = parsed.finance?.vouchers ?? [];
     const duplicateVouchers = backupVouchers.filter((v) => existingVoucherNos.has(v.voucherNo)).length;
-    const previewId = `PRV-${import_node_crypto12.default.randomBytes(6).toString("hex").toUpperCase()}`;
+    const previewId = `PRV-${import_node_crypto13.default.randomBytes(6).toString("hex").toUpperCase()}`;
     const preview = {
       previewId,
       backupCode,
@@ -74135,7 +74071,7 @@ var Phase08Store = class {
     if (this.restoreOperationActive) {
       throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already in progress.");
     }
-    const lockOwner = `rst_${process.pid}_${import_node_crypto12.default.randomUUID()}`;
+    const lockOwner = `rst_${process.pid}_${import_node_crypto13.default.randomUUID()}`;
     const lockAcquired = await this.distributedLock.tryAcquireLock("phase08_restore", lockOwner, 18e4);
     if (!lockAcquired) {
       throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already active on another instance.");
@@ -75198,13 +75134,6 @@ function isValidPermissionKey(key) {
   const [mod, perm] = parts;
   return ALL_MODULES.includes(mod) && ALL_PERMISSION_TYPES.includes(perm);
 }
-function getClientIp2(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) {
-    return fwd.split(",")[0].trim();
-  }
-  return req.socket?.remoteAddress || "127.0.0.1";
-}
 function apiOk2(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -75248,7 +75177,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         recordId: req.path,
         beforeValues: null,
         afterValues: { blocked: true, method: req.method, path: req.originalUrl },
-        ipAddress: getClientIp2(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
         actionResult: "BLOCKED"
       });
@@ -75279,7 +75208,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         recordId: req.path,
         beforeValues: null,
         afterValues: { blocked: true, method: req.method, path: req.originalUrl },
-        ipAddress: getClientIp2(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
         actionResult: "BLOCKED"
       });
@@ -75376,7 +75305,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: "SEC-POLICY-01",
       beforeValues: before,
       afterValues: { ...p8.settings },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75414,7 +75343,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         deliveryDetail: chStatus.detail,
         attemptsUsed: 0,
         outcome: "PENDING",
-        ipAddress: getClientIp2(req),
+        ipAddress: getClientIp(req),
         deviceId: devMeta.deviceId,
         verifiedAt: null
       });
@@ -75446,7 +75375,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           deliveryDetail: smsRes.detail,
           attemptsUsed: 0,
           outcome: "PENDING",
-          ipAddress: getClientIp2(req),
+          ipAddress: getClientIp(req),
           deviceId: devMeta.deviceId,
           verifiedAt: null
         });
@@ -75479,7 +75408,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       deliveryDetail,
       attemptsUsed: 0,
       outcome: "PENDING",
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceId: devMeta.deviceId,
       verifiedAt: null
     });
@@ -75528,7 +75457,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: `${device.userId}:${device.deviceId}`,
       beforeValues: { verificationStatus: beforeStatus },
       afterValues: { verificationStatus: "TRUSTED", verifiedBy: actor.userId },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75564,7 +75493,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: `${device.userId}:${device.deviceId}`,
       beforeValues: { verificationStatus: beforeStatus },
       afterValues: { verificationStatus: "SUSPICIOUS", revokedSessions: revokedCount },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75594,7 +75523,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: `${device.userId}:${device.deviceId}`,
       beforeValues: { verificationStatus: "ACTIVE" },
       afterValues: { verificationStatus: "REVOKED", revokedSessions },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75663,7 +75592,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: target.userId,
       beforeValues: before,
       afterValues: { status: target.status, lockedUntil: target.lockedUntil, revokedSessions, reason },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75712,7 +75641,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: target.userId,
       beforeValues: { activeSessionsBefore: revokedSessions },
       afterValues: { revokedSessions },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75783,7 +75712,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: `EXPORT-${format.toUpperCase()}`,
       beforeValues: null,
       afterValues: { entriesExported: p8.tamperAuditLogs.length, format },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75854,7 +75783,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: created.roleCode,
       beforeValues: null,
       afterValues: created,
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75899,7 +75828,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: target.userId,
       beforeValues: { customRoleCode: prevCode || null },
       afterValues: { customRoleCode: roleDef.roleCode },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -75960,7 +75889,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: target.userId,
       beforeValues: before,
       afterValues: { groupCode: group.groupCode, customPermissions: { ...target.customPermissions } },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -76015,7 +75944,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: target.userId,
       beforeValues: null,
       afterValues: grant,
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -76034,7 +75963,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: grant.userId,
       beforeValues: { status: "ACTIVE", permissionKey: grant.permissionKey },
       afterValues: { status: "REVOKED" },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -76147,7 +76076,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: reqItem.requestCode,
       beforeValues: beforePerms,
       afterValues: approve ? { ...target.customPermissions } : { status: "REJECTED", notes },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -76174,7 +76103,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: sched.scheduleCode,
       beforeValues: before,
       afterValues: { ...sched },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -76216,7 +76145,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         isConfigured: updated.isConfigured,
         connectionStatus: updated.connectionStatus
       },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -76264,7 +76193,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
             checksumSha256: rec.checksumSha256,
             status: rec.status
           },
-          ipAddress: getClientIp2(req),
+          ipAddress: getClientIp(req),
           deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
           actionResult: rec.status === "FAILED" ? "FAILURE" : "SUCCESS"
         });
@@ -76312,7 +76241,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         recordId: req.params.backupCode,
         beforeValues: null,
         afterValues: { downloadedBytes: bundle.length },
-        ipAddress: getClientIp2(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
         actionResult: "SUCCESS"
       });
@@ -76354,7 +76283,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: rotated.keyVersion,
       beforeValues: { activeKeyVersion: beforeVersion },
       afterValues: { activeKeyVersion: rotated.keyVersion },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -76389,7 +76318,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         scope: String(scope || "FULL").toUpperCase(),
         confirmationText: String(confirmationText || ""),
         actor,
-        ipAddress: getClientIp2(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
         simulateMidRestoreFailure: Boolean(req.body?.simulateMidRestoreFailure),
         simulateRollbackStepFailure: isTestRuntime ? req.body?.simulateRollbackStepFailure : void 0
@@ -76422,7 +76351,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         entityId: String(entityId),
         reason: String(reason || "Archived by operator"),
         actor,
-        ipAddress: getClientIp2(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120)
       });
       return apiOk2(res, item, `Record ${item.entityId} moved to Soft Delete Archive.`, 201);
@@ -76440,7 +76369,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         deletionCode: req.params.deletionCode,
         reason: String(req.body?.reason || "Restored from Data Recovery Center"),
         actor,
-        ipAddress: getClientIp2(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120)
       });
       return apiOk2(res, recovered, `Record ${recovered.entityId} recovered.`);
@@ -76472,7 +76401,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         approve: Boolean(req.body?.approve),
         reason: String(req.body?.reason || ""),
         actor,
-        ipAddress: getClientIp2(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120)
       });
       return apiOk2(res, reviewed, `Permanent deletion ${reviewed.recoveryStatus}.`);
@@ -76555,7 +76484,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       recordId: inc.incidentCode,
       beforeValues: { investigationStatus: beforeStatus },
       afterValues: { investigationStatus: inc.investigationStatus, resolutionNotes: inc.resolutionNotes },
-      ipAddress: getClientIp2(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
@@ -76569,7 +76498,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
 }
 
 // server/backup/backupOrchestrator.ts
-var import_node_crypto13 = __toESM(require("node:crypto"), 1);
+var import_node_crypto14 = __toESM(require("node:crypto"), 1);
 
 // server/backup/backupMetadataStore.ts
 var import_node_fs6 = __toESM(require("node:fs"), 1);
@@ -77780,7 +77709,7 @@ var BackupOrchestrator = class {
     this.healthChecker = options?.healthChecker;
   }
   nextId(prefix) {
-    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${import_node_crypto13.default.randomBytes(3).toString("hex").toUpperCase()}`;
+    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${import_node_crypto14.default.randomBytes(3).toString("hex").toUpperCase()}`;
   }
   async buildConnectionStatus() {
     if (this.healthChecker) {
@@ -79485,8 +79414,8 @@ function runFinancialReconciliationCheck(live, envKey, actorUserId) {
     live.erpStore.applications.filter((a) => a.status !== "Cancelled" && a.status !== "Rejected" && !a.archivedAt).reduce((sum, app) => {
       const paid = live.erpStore.payments.filter((p) => p.applicationNo === app.applicationNo && p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + p.amount, 0);
       const ref = live.erpStore.refunds.filter((r) => r.applicationNo === app.applicationNo && r.status === "Processed").reduce((s2, r) => s2 + r.refundAmount, 0);
-      const net = Math.max(0, paid - ref);
-      return sum + Math.max(0, app.serviceSnapshot.customerChargeSnapshot - net);
+      const net2 = Math.max(0, paid - ref);
+      return sum + Math.max(0, app.serviceSnapshot.customerChargeSnapshot - net2);
     }, 0)
   );
   const cspAccountsInMain = statements.balanceSheet.assetRows.filter((r) => r.accountCode.startsWith("18"));
@@ -81248,13 +81177,6 @@ async function generateQaExcelWorkbook(qaStore, company, actorUserId, language =
 }
 
 // server/phase09/qaRoutes.ts
-function getClientIp3(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) {
-    return fwd.split(",")[0].trim();
-  }
-  return req.socket?.remoteAddress || "127.0.0.1";
-}
 function apiOk3(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -81296,7 +81218,7 @@ function registerQaRoutes(app, securityStore, phase03Store, erpStore, financeSto
       recordId,
       beforeValues: toAuditRecord(beforeValues),
       afterValues: toAuditRecord(afterValues),
-      ipAddress: getClientIp3(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult
     });
@@ -81838,11 +81760,6 @@ function fail7(res, message2, status = 400) {
     meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
   });
 }
-function getClientIp4(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
-  return req.socket?.remoteAddress || "127.0.0.1";
-}
 function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSecurityState, phase03Store, erpStore, onPersistRuntime) {
   const resolveCustomerForPortal = (actor) => cscStore.customers.find(
     (c) => c.portalUid === actor.userId || actor.mobile && c.mobile === actor.mobile
@@ -82043,7 +81960,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         targetType: "csc_category",
         targetId: cat.id,
         details: `Created CSC category '${cat.name}'.`,
-        ipAddress: getClientIp4(req)
+        ipAddress: getClientIp(req)
       });
       return ok7(res, cat, "Category created.", 201);
     } catch (err) {
@@ -82103,7 +82020,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         targetType: "csc_service",
         targetId: svc.id,
         details: `Created CSC service '${svc.name}' with blank initial rates.`,
-        ipAddress: getClientIp4(req)
+        ipAddress: getClientIp(req)
       });
       return ok7(res, svc, "Service created with blank initial rate.", 201);
     } catch (err) {
@@ -82136,7 +82053,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       targetType: "csc_service",
       targetId: "CATALOG",
       details: `Removed ${result.removedCount} same-name duplicate CSC service(s), kept ${result.keptCount}.`,
-      ipAddress: getClientIp4(req)
+      ipAddress: getClientIp(req)
     });
     return ok7(
       res,
@@ -82166,7 +82083,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp4(req),
+        ipAddress: getClientIp(req),
         deviceInfo: req.headers["user-agent"] || "Client",
         summary: `Blocked unauthorized service rate edit attempt by ${actor.userId} (${actor.role}).`
       });
@@ -82184,7 +82101,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         targetType: "csc_service",
         targetId: result.service.id,
         details: `Rate updated for '${result.service.name}' -> \u20B9${result.service.totalAmount} (${result.service.unitType}).`,
-        ipAddress: getClientIp4(req)
+        ipAddress: getClientIp(req)
       });
       return ok7(res, result, "Service rate updated and history recorded.");
     } catch (err) {
@@ -82334,7 +82251,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp4(req),
+        ipAddress: getClientIp(req),
         deviceInfo: req.headers["user-agent"] || "Client",
         summary: `Blocked unauthorized wholesale shop rate/approval change by ${actor.userId} (${actor.role}).`
       });
@@ -82593,7 +82510,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
       actorUserId: actor.userId,
       eventType: "UNAUTHORIZED_ACCESS",
       result: "BLOCKED",
-      ipAddress: req.ip || req.socket?.remoteAddress || "127.0.0.1",
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       summary: `Blocked attempt by ${actor.userId} to provision disabled CUSTOMER portal login for ${req.params.customerId}.`
     });
@@ -82642,7 +82559,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
             actorUserId: actor.userId,
             eventType: "UNAUTHORIZED_ACCESS",
             result: "BLOCKED",
-            ipAddress: getClientIp4(req),
+            ipAddress: getClientIp(req),
             deviceInfo: "CSC Order Execution",
             summary: `Blocked ${actor.role} ${actor.userId} executing CSC service ${item.serviceId}: ${svcCheck.reason}`
           });
@@ -82725,7 +82642,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         targetType: "csc_order",
         targetId: order.orderId,
         details: `Created CSC order ${order.orderId} for ${order.customerName} (\u20B9${order.totalAmount}).`,
-        ipAddress: getClientIp4(req)
+        ipAddress: getClientIp(req)
       });
       if (phase03Store && order.mobile) {
         void sendFast2SmsTemplateMessage({
@@ -83242,11 +83159,6 @@ function fail8(res, message2, status = 400, code) {
     meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
   });
 }
-function getClientIp5(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) return fwd.split(",")[0].trim();
-  return req.socket?.remoteAddress || "127.0.0.1";
-}
 function hasAnyBase64OrBinaryPayload(payload) {
   if (!payload || typeof payload !== "object") return false;
   if (Array.isArray(payload)) return payload.some(hasAnyBase64OrBinaryPayload);
@@ -83346,7 +83258,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
         summary: `Blocked ${actor.role} ${actor.userId} from creating Annapurna Yojana case.`
       });
@@ -83504,7 +83416,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         rationCardCategory: record.rationCardCategory,
         status: record.status
       },
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
       actionResult: "SUCCESS"
     });
@@ -83530,7 +83442,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
         summary: `Blocked ${actor.role} ${actor.userId} from transitioning ${caseId} to ${nextStatus}.`
       });
@@ -83596,7 +83508,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       recordId: target.caseId,
       beforeValues: { status: prevSnapshot.status },
       afterValues: { status: target.status, remarks },
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
       actionResult: "SUCCESS"
     });
@@ -83610,7 +83522,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp5(req),
+        ipAddress: getClientIp(req),
         deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
         summary: `Blocked ${actor.role} ${actor.userId} from recording Annapurna disbursement.`
       });
@@ -83724,7 +83636,7 @@ function registerAnnapurnaRoutes(app, securityStore, annapurnaStore, requireAuth
       recordId: target.caseId,
       beforeValues: { trancheCount: prevSnapshot.trancheHistory.length, status: prevSnapshot.status },
       afterValues: { trancheCount: target.trancheHistory.length, latestTranche },
-      ipAddress: getClientIp5(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Unknown Client").slice(0, 140),
       actionResult: "SUCCESS"
     });
@@ -83947,13 +83859,6 @@ function saveRuntimeStoresToDisk(_erpStore, _phase03Store, _filePathOrExtra) {
 // server/app.ts
 var SESSION_COOKIE = "mun_session";
 var CSRF_COOKIE = "mun_csrf";
-function getClientIp6(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) {
-    return fwd.split(",")[0].trim();
-  }
-  return req.socket?.remoteAddress || "127.0.0.1";
-}
 function getDeviceInfo(req) {
   const ua = req.headers["user-agent"];
   return typeof ua === "string" && ua.length > 0 ? ua.slice(0, 140) : "Unknown Client";
@@ -83986,6 +83891,7 @@ function apiError(res, message2, status = 400, errors) {
 }
 function createApp(store = new SecurityStore(), options = {}) {
   const app = (0, import_express3.default)();
+  app.set("trust proxy", false);
   const persistedSecurity = hydrateSecurityStoreFromDisk(store);
   const phase03Store = options.phase03Store ?? new Phase03Store();
   if (!options.phase03Store) {
@@ -84381,27 +84287,67 @@ function createApp(store = new SecurityStore(), options = {}) {
       return apiError(res, msg, status, { code: [code] });
     }
   });
-  const authRateLimiter = (req, res, next) => {
-    if (!enableRateLimit) return next();
-    const isCaptchaFetch = req.method === "GET" && req.path === "/api/auth/captcha";
-    const key = `${isCaptchaFetch ? "captcha" : "auth"}:${getClientIp6(req)}`;
-    const limit = isCaptchaFetch ? Math.max(120, maxAuthReqs * 3) : maxAuthReqs;
-    const now = Date.now();
-    const bucket = store.rateLimitBuckets.get(key);
-    if (!bucket || bucket.resetAt <= now) {
-      store.rateLimitBuckets.set(key, { count: 1, resetAt: now + 6e4 });
-      return next();
+  const ratePolicies = resolveRateLimitPolicies(
+    maxAuthReqs,
+    options.maxCaptchaRequestsPerMinute
+  );
+  const inferRateLimitScope = (req) => {
+    const method = req.method.toUpperCase();
+    const p = req.path;
+    if (method === "GET" && p === "/api/auth/captcha") return "captcha_fetch";
+    if (p === "/api/auth/login-credentials") return "auth_login_credentials";
+    if (p === "/api/auth/verify-captcha") return "auth_captcha_verify";
+    if (p === "/api/auth/send-otp" || p === "/api/auth/resend-otp" || p === "/api/auth/mobile-otp/send" || p === "/api/sms/send-login-otp") {
+      return "auth_otp_send";
     }
-    bucket.count += 1;
-    if (bucket.count > limit) {
+    if (p === "/api/auth/verify-sms-otp" || p === "/api/auth/verify-otp") return "auth_otp_verify";
+    if (p === "/api/auth/verify-totp" || p === "/api/auth/totp/confirm-setup" || p === "/api/auth/totp/enable" || p === "/api/auth/totp/verify-code") {
+      return "auth_totp_verify";
+    }
+    if (p === "/api/auth/forgot-password" || p === "/api/auth/reset-password" || p === "/api/auth/sync-firebase-password-reset") {
+      return "auth_password_reset";
+    }
+    if (p === "/api/auth/firebase-session") return "auth_firebase_session";
+    if (p === "/api/registration-requests") return "auth_registration";
+    if (p === "/api/auth/totp/setup" || p === "/api/auth/totp/disable" || p === "/api/auth/recovery-codes/regenerate" || p === "/api/auth/reauthenticate") {
+      return "auth_sensitive";
+    }
+    return "auth_login";
+  };
+  const createRateLimiter = (explicitScope) => async (req, res, next) => {
+    if (!enableRateLimit) return next();
+    const scope = explicitScope ?? inferRateLimitScope(req);
+    const policy = ratePolicies[scope];
+    try {
+      const decision = await evaluateRequestRateLimit({
+        req,
+        policy,
+        backend: options.rateLimitBackend,
+        localBucketsMap: store.rateLimitBuckets,
+        dedupeKey: scope
+      });
+      applyRateLimitHeaders(res, decision);
+      if (!decision.allowed) {
+        if (decision.unavailable) {
+          return apiError(
+            res,
+            "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+            503
+          );
+        }
+        return apiError(res, policy.message, 429);
+      }
+      return next();
+    } catch {
       return apiError(
         res,
-        "Too many authentication requests. Please wait a minute and retry.",
-        429
+        "Security rate limiting service is temporarily unavailable. Please retry shortly.",
+        503
       );
     }
-    return next();
   };
+  const authRateLimiter = createRateLimiter();
+  const authRateLimitFor = (scope) => createRateLimiter(scope);
   const VALID_ROLES2 = ["ADMIN", "MANAGER", "STAFF"];
   const evaluateSessionToken = (req, rawToken) => {
     const tokenHash = sha256(rawToken);
@@ -84427,7 +84373,7 @@ function createApp(store = new SecurityStore(), options = {}) {
               tokenHash,
               userId: parsed.u,
               role: resolvedRole,
-              ipAddress: getClientIp6(req),
+              ipAddress: getClientIp(req),
               deviceInfo: getDeviceInfo(req),
               deviceId: parsed.di,
               lastActiveAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -84458,7 +84404,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: session.userId,
         eventType: "SESSION_EXPIRED",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Session ${session.id} expired (${session.rememberMe ? "240-min Remember Me limit" : "standard window"} reached).`
       });
@@ -84471,7 +84417,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: session.userId,
         eventType: "SESSION_EXPIRED",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Session ${session.id} expired due to inactivity.`
       });
@@ -84645,7 +84591,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         actorUserId: user.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${user.role} access to ${mod}.${perm} (${req.method} ${req.path}).`
       });
@@ -84664,7 +84610,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         recordId: `${mod}.${perm}`,
         beforeValues: null,
         afterValues: { blocked: true, method: req.method, path: req.path },
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         actionResult: "BLOCKED"
       });
@@ -84939,7 +84885,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       actorUserId: actor.userId,
       eventType: "SYSTEM_RUNTIME_RESTORE",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp(req),
       deviceInfo: getDeviceInfo(req),
       summary: `Auto-restored cold server runtime snapshot (rev=${runtimeRevision}, customers=${erpStore.customers.length}, apps=${erpStore.applications.length}, cscOrders=${cscStore.orders.length}, vouchers=${financeStore.vouchers.length}).`
     });
@@ -84968,12 +84914,13 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     phase03Store,
     phase08Store,
     authRateLimiter,
+    authRateLimitFor,
     requireAuth,
     resolveSessionFromRequest,
     requirePermission,
     setSessionCookies,
     clearSessionCookies,
-    getClientIp: getClientIp6,
+    getClientIp,
     getDeviceInfo,
     apiSuccess,
     apiError,
@@ -85052,7 +84999,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           actorUserId: actor.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked ${actor.role} ${actor.userId} from creating secondary ${targetRole} login account.`
         });
@@ -85067,7 +85014,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           actorUserId: actor.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked ${actor.role} ${actor.userId} from provisioning disabled legacy login role ${targetRole}.`
         });
@@ -85087,7 +85034,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
             actorUserId: actor.userId,
             eventType: "UNAUTHORIZED_ACCESS",
             result: "BLOCKED",
-            ipAddress: getClientIp6(req),
+            ipAddress: getClientIp(req),
             deviceInfo: getDeviceInfo(req),
             summary: `Manager ${actor.userId} blocked from creating ${targetRole} account.`
           });
@@ -85098,7 +85045,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           actorUserId: actor.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked ${actor.role} ${actor.userId} from creating ${targetRole} login account.`
         });
@@ -85188,7 +85135,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           targetType: "registration_request",
           targetId: requestRecord.requestId,
           details: `Manager submitted STAFF registration request for ${requestRecord.applicantName}.`,
-          ipAddress: getClientIp6(req)
+          ipAddress: getClientIp(req)
         });
         store.addPhase02Notification({
           triggerType: "STAFF_REGISTRATION_PENDING",
@@ -85281,14 +85228,14 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         targetType: "user",
         targetId: newUser.userId,
         details: `Provisioned ${newUser.role} account ${newUser.userId} (${newUser.fullName}, ${resolvedDept}).`,
-        ipAddress: getClientIp6(req)
+        ipAddress: getClientIp(req)
       });
       store.addSecurityLog({
         actorUserId: actor.userId,
         targetUserId: newUser.userId,
         eventType: "USER_CREATED",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Admin created ${newUser.role} account ${newUser.userId} in ${resolvedDept}.`
       });
@@ -85412,14 +85359,14 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       targetType: "user",
       targetId: target.userId,
       details: `Updated profile details for ${target.userId}.`,
-      ipAddress: getClientIp6(req)
+      ipAddress: getClientIp(req)
     });
     store.addSecurityLog({
       actorUserId: actor.userId,
       targetUserId: target.userId,
       eventType: "PROFILE_UPDATED",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp(req),
       deviceInfo: getDeviceInfo(req),
       summary: `Profile details updated for ${target.userId}.`
     });
@@ -85607,7 +85554,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         targetUserId: target.userId,
         eventType: "PASSWORD_CHANGED",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `${revokeCurrentSession ? "Mandatory first-login password updated; all active sessions signed out for fresh login." : "User updated account password; other active sessions revoked."}${normalizedFbSyncStatus !== "UNSPECIFIED" ? ` (FirebaseAuth: ${normalizedFbSyncStatus})` : ""}`
       });
@@ -85626,7 +85573,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         recordId: target.userId,
         beforeValues: null,
         afterValues: { passwordChangedAt: target.passwordChangedAt, revokeCurrentSession },
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         actionResult: "SUCCESS"
       });
@@ -85782,14 +85729,14 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           targetType: "user",
           targetId: target.userId,
           details: `Admin set new password for ${target.userId} (mustChangePassword=${target.mustChangePassword}, revokedSessions=${revokedSessions}).`,
-          ipAddress: getClientIp6(req)
+          ipAddress: getClientIp(req)
         });
         store.addSecurityLog({
           actorUserId: actor.userId,
           targetUserId: target.userId,
           eventType: "PASSWORD_RESET",
           result: "SUCCESS",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Admin ${actor.userId} set password for ${target.userId}; ${revokedSessions} session(s) revoked.`
         });
@@ -85812,7 +85759,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
             mustChangePassword: target.mustChangePassword,
             revokedSessions
           },
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           actionResult: "SUCCESS"
         });
@@ -85849,7 +85796,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           targetUserId: target.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked attempt to alter protected Master Admin account ${target.userId}.`
         });
@@ -85920,7 +85867,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         targetUserId: target.userId,
         eventType: "ACCOUNT_STATUS_CHANGED",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Changed ${target.userId} status from ${prevStatus} to ${nextStatus}.`
       });
@@ -85930,7 +85877,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         targetType: "user",
         targetId: target.userId,
         details: `Status transition: ${prevStatus} -> ${nextStatus}`,
-        ipAddress: getClientIp6(req)
+        ipAddress: getClientIp(req)
       });
       phase08Store.recordBeforeAfterAudit({
         userId: actor.userId,
@@ -85940,7 +85887,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         recordId: target.userId,
         beforeValues: { status: prevStatus },
         afterValues: { status: nextStatus },
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         actionResult: "SUCCESS"
       });
@@ -85968,7 +85915,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           targetUserId: target.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked deletion attempt on protected core account ${target.userId}.`
         });
@@ -86020,7 +85967,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         targetUserId: target.userId,
         eventType: "ACCOUNT_STATUS_CHANGED",
         result: "SUCCESS",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Admin deactivated user ${target.userId} (previous: ${prev}).`
       });
@@ -86046,7 +85993,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       targetType: "user",
       targetId: target.userId,
       details: "Authorized admin decrypted masked Aadhaar record (value omitted from log).",
-      ipAddress: getClientIp6(req)
+      ipAddress: getClientIp(req)
     });
     return apiSuccess(res, {
       userId: target.userId,
@@ -86084,14 +86031,14 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       return apiSuccess(res, safeRequests);
     }
   );
-  app.post("/api/registration-requests", authRateLimiter, requireAuth, (req, res) => {
+  app.post("/api/registration-requests", authRateLimitFor("auth_registration"), requireAuth, (req, res) => {
     const actor = req.authUser;
     if (!store.hasPermission(actor, "users", "ADD") || !store.isMasterAdminUser(actor) && actor.role !== "MANAGER") {
       store.addSecurityLog({
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} from submitting staff onboarding registration.`
       });
@@ -86107,7 +86054,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.userId} from submitting non-STAFF registration request (${requestedRoleInput}).`
       });
@@ -86211,7 +86158,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       targetType: "registration_request",
       targetId: record.requestId,
       details: `${actor.role} ${actor.userId} submitted staff registration request for ${record.applicantName}.`,
-      ipAddress: getClientIp6(req)
+      ipAddress: getClientIp(req)
     });
     store.addPhase02Notification({
       triggerType: "STAFF_REGISTRATION_PENDING",
@@ -86333,7 +86280,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         targetType: "registration_request",
         targetId: reqRecord.requestId,
         details: `Approved ${reqRecord.requestId}; issued User ID ${issuedUserId} for ${reqRecord.applicantName}.`,
-        ipAddress: getClientIp6(req)
+        ipAddress: getClientIp(req)
       });
       store.addPhase02Notification({
         triggerType: "STAFF_ACCOUNT_CREATED",
@@ -86396,7 +86343,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         targetType: "registration_request",
         targetId: reqRecord.requestId,
         details: `${mode} on ${reqRecord.requestId}: ${notes}`,
-        ipAddress: getClientIp6(req)
+        ipAddress: getClientIp(req)
       });
       return apiSuccess(
         res,
@@ -86433,7 +86380,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           actorUserId: actor.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `${actor.role} (${actor.userId}) attempted unauthorized permission modification.`
         });
@@ -86450,7 +86397,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           targetUserId: target.userId,
           eventType: "UNAUTHORIZED_ACCESS",
           result: "BLOCKED",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked attempt to alter protected Master Admin permissions on ${target.userId}.`
         });
@@ -86514,7 +86461,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           targetUserId: target.userId,
           eventType: "PERMISSION_CHANGED",
           result: "SUCCESS",
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           summary: `Updated ${changedCount} permission(s) for ${target.userId}.`
         });
@@ -86524,7 +86471,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           targetType: "user",
           targetId: target.userId,
           details: `Modified ${changedCount} permission override(s) on ${target.userId}.`,
-          ipAddress: getClientIp6(req)
+          ipAddress: getClientIp(req)
         });
         const after = store.getEffectivePermissions(target);
         const beforeDiff = {};
@@ -86543,7 +86490,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           recordId: target.userId,
           beforeValues: beforeDiff,
           afterValues: afterDiff,
-          ipAddress: getClientIp6(req),
+          ipAddress: getClientIp(req),
           deviceInfo: getDeviceInfo(req),
           actionResult: "SUCCESS"
         });
@@ -86643,7 +86590,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       targetUserId: targetSession.userId,
       eventType: "SESSION_REVOKED",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp(req),
       deviceInfo: getDeviceInfo(req),
       summary: `Revoked session ${targetSession.id} for ${targetSession.userId}.`
     });
@@ -86717,7 +86664,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `${actor.role} (${actor.userId}) attempted unauthorized Master Admin manager-service assignment.`
       });
@@ -86786,7 +86733,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} from Manager Staff-service request endpoint.`
       });
@@ -86827,7 +86774,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} from approving/rejecting Staff service request ${req.params.code}.`
       });
@@ -86898,7 +86845,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         actorUserId: actor.userId,
         eventType: "UNAUTHORIZED_ACCESS",
         result: "BLOCKED",
-        ipAddress: getClientIp6(req),
+        ipAddress: getClientIp(req),
         deviceInfo: getDeviceInfo(req),
         summary: `Blocked ${actor.role} ${actor.userId} executing ${serviceId}.${permission}: ${check2.reason}`
       });
@@ -86959,7 +86906,11 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     phase03Store,
     erpStore,
     requireAuth,
-    () => persistRuntimeState()
+    () => persistRuntimeState(),
+    {
+      enableRateLimit,
+      rateLimitBackend: options.rateLimitBackend
+    }
   );
   registerFinanceRoutes(app, store, financeStore, requireAuth);
   registerReportRoutes(
@@ -87036,7 +86987,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       actorUserId: actor.userId,
       eventType: "SENSITIVE_ACTION",
       result: "SUCCESS",
-      ipAddress: getClientIp6(req),
+      ipAddress: getClientIp(req),
       deviceInfo: getDeviceInfo(req),
       summary: `Executed ${demoOnly ? "selective demo-only" : "full"} data purge (Firebase Admin executed=${fbResult.executed}, deletedDocs=${fbResult.deletedDocs}).`
     });
@@ -87142,6 +87093,31 @@ async function handler(req, res) {
     normalizeVercelApiUrl(req);
     const reqPath = (req.url || "/api").split("?")[0];
     if ((req.method || "GET").toUpperCase() === "GET" && reqPath === "/api/auth/captcha") {
+      const captchaPolicy = resolveRateLimitPolicies().captcha_fetch;
+      const decision = await evaluateRequestRateLimit({
+        req,
+        policy: captchaPolicy,
+        localBucketsMap: globalThis.__munStore?.rateLimitBuckets,
+        dedupeKey: "captcha_fetch"
+      });
+      applyRateLimitHeaders(res, decision);
+      if (!decision.allowed) {
+        const status = decision.unavailable ? 503 : 429;
+        const message2 = decision.unavailable ? "Security rate limiting service is temporarily unavailable. Please retry shortly." : captchaPolicy.message;
+        res.statusCode = status;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+        res.setHeader("Pragma", "no-cache");
+        res.end(
+          JSON.stringify({
+            success: false,
+            message: message2,
+            data: null,
+            meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+          })
+        );
+        return;
+      }
       const captchaCfg = getCaptchaConfig();
       const svgChallenge = issueStatelessSvgCaptcha();
       res.statusCode = 200;
@@ -87242,8 +87218,6 @@ content-type/index.js:
    *)
 
 statuses/index.js:
-statuses/index.js:
-statuses/index.js:
   (*!
    * statuses
    * Copyright(c) 2014 Jonathan Ong
@@ -87258,8 +87232,6 @@ toidentifier/index.js:
    * MIT Licensed
    *)
 
-http-errors/index.js:
-http-errors/index.js:
 http-errors/index.js:
   (*!
    * http-errors
@@ -87364,7 +87336,6 @@ merge-descriptors/index.js:
    * MIT Licensed
    *)
 
-encodeurl/index.js:
 encodeurl/index.js:
   (*!
    * encodeurl

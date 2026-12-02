@@ -61,6 +61,7 @@ import {
   isPredictableDefaultPasswordFormat,
   validateStrongPassword,
 } from '../shared/passwordPolicy.js';
+import type { RateLimitPolicyScope } from './rateLimiter.js';
 
 export interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -90,6 +91,9 @@ export interface AuthRoutesDeps {
   phase03Store: Phase03Store;
   phase08Store: Phase08Store;
   authRateLimiter: (req: Request, res: Response, next: NextFunction) => void;
+  authRateLimitFor?: (
+    scope: RateLimitPolicyScope
+  ) => (req: Request, res: Response, next: NextFunction) => void;
   requireAuth: (req: AuthedRequest, res: Response, next: NextFunction) => void;
   resolveSessionFromRequest: (req: Request) => ResolvedSessionResult;
   requirePermission: (
@@ -191,6 +195,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     phase03Store,
     phase08Store,
     authRateLimiter,
+    authRateLimitFor,
     requireAuth,
     resolveSessionFromRequest,
     requirePermission,
@@ -211,6 +216,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   const verifyFbToken = customVerifyFirebaseToken ?? verifyFirebaseIdToken;
   const fetchFsUserDoc = customFetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken;
   const verifyRemoteSess = customVerifyRemoteSession ?? verifyActiveSessionInFirebase;
+  const rateLimit = (scope: RateLimitPolicyScope) =>
+    authRateLimitFor ? authRateLimitFor(scope) : authRateLimiter;
 
   const respondWithAuthServerError = (
     req: Request,
@@ -385,7 +392,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   // CAPTCHA Challenge Generator
-  app.get('/api/auth/captcha', authRateLimiter, (_req, res) => {
+  app.get('/api/auth/captcha', rateLimit('captcha_fetch'), (_req, res) => {
     try {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
       res.setHeader('Pragma', 'no-cache');
@@ -405,7 +412,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   // Disable legacy shortcut login endpoint cleanly
-  app.post('/api/auth/login', authRateLimiter, (_req, res) => {
+  app.post('/api/auth/login', rateLimit('auth_login'), (_req, res) => {
     return apiError(
       res,
       'Legacy single-step login endpoint is disabled. Use client-side Step 1 & Step 2 authentication.',
@@ -416,7 +423,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // LAYER 1: USER ID + PASSWORD VERIFICATION
   // =========================================================================
-  app.post('/api/auth/login-credentials', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/login-credentials', rateLimit('auth_login_credentials'), async (req, res) => {
     try {
       const { userId, password, rememberMe, firebaseIdToken, firebaseAuthRejected } = req.body ?? {};
       const rawIdentifier = typeof userId === 'string' ? sanitizeText(userId) : '';
@@ -815,7 +822,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // LAYER 2: CAPTCHA VERIFICATION -> TRIGGERS STEP 3 FAST2SMS OTP
   // =========================================================================
-  app.post('/api/auth/verify-captcha', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/verify-captcha', rateLimit('auth_captcha_verify'), async (req, res) => {
     try {
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, 'CAPTCHA', req, res);
@@ -1366,10 +1373,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   };
 
-  app.post('/api/auth/send-otp', authRateLimiter, handleResendChallengeOtp);
-  app.post('/api/auth/resend-otp', authRateLimiter, handleResendChallengeOtp);
+  app.post('/api/auth/send-otp', rateLimit('auth_otp_send'), handleResendChallengeOtp);
+  app.post('/api/auth/resend-otp', rateLimit('auth_otp_send'), handleResendChallengeOtp);
 
-  app.post('/api/auth/verify-sms-otp', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/verify-sms-otp', rateLimit('auth_otp_verify'), async (req, res) => {
     try {
       const { challengeId, otp } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, 'SMS_OTP', req, res);
@@ -1561,7 +1568,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // LAYER 4: GOOGLE AUTHENTICATOR (TOTP) / RECOVERY -> ISSUES SESSION COOKIES
   // =========================================================================
-  app.post('/api/auth/verify-totp', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/verify-totp', rateLimit('auth_totp_verify'), async (req, res) => {
     try {
       const { challengeId, code, recoveryCode } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, 'TOTP', req, res);
@@ -1936,7 +1943,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // NON-LOGIN OTP VERIFICATION (MOBILE_VERIFICATION / SENSITIVE_ACTION ONLY)
   // =========================================================================
-  app.post('/api/auth/verify-otp', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/verify-otp', rateLimit('auth_otp_verify'), async (req, res) => {
     const { challengeId, otp } = req.body ?? {};
     if (!challengeId || !otp) {
       return apiError(res, 'Challenge ID and verification code are required.', 422);
@@ -2040,7 +2047,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     return apiSuccess(res, { verified: true }, 'OTP verified.');
   });
 
-  app.post('/api/auth/mobile-otp/send', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/mobile-otp/send', rateLimit('auth_otp_send'), async (req, res) => {
     try {
       const { mobile } = req.body ?? {};
       if (!mobile || String(mobile).trim().length < 8) {
@@ -2111,7 +2118,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // PASSWORD RESET & MIGRATION FLOW (FAST2SMS OTP + TOTP CHECK)
   // =========================================================================
-  app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/forgot-password', rateLimit('auth_password_reset'), async (req, res) => {
     try {
       const { userId } = req.body ?? {};
       const cleanIdentifier = typeof userId === 'string' ? sanitizeText(userId) : '';
@@ -2228,7 +2235,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   });
 
-  app.post('/api/auth/reset-password', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/reset-password', rateLimit('auth_password_reset'), async (req, res) => {
     try {
       store.pruneExpiredSecurityState();
       const { challengeId, otp, totpCode, newPassword, confirmPassword } = req.body ?? {};
@@ -2508,7 +2515,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   });
 
-  app.post('/api/auth/sync-firebase-password-reset', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/sync-firebase-password-reset', rateLimit('auth_password_reset'), async (req, res) => {
     try {
       const { firebaseIdToken, newPassword } = req.body ?? {};
       const cleanToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
@@ -2675,7 +2682,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     });
   });
 
-  app.post('/api/auth/totp/setup', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/auth/totp/setup', rateLimit('auth_sensitive'), requireAuth, async (req: AuthedRequest, res) => {
     try {
       const actor = req.authUser!;
       const newSecret = new OTPAuth.Secret({ size: 20 });
@@ -2790,10 +2797,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   };
 
-  app.post('/api/auth/totp/confirm-setup', requireAuth, handleConfirmTotpSetup);
-  app.post('/api/auth/totp/enable', requireAuth, handleConfirmTotpSetup);
+  app.post('/api/auth/totp/confirm-setup', rateLimit('auth_totp_verify'), requireAuth, handleConfirmTotpSetup);
+  app.post('/api/auth/totp/enable', rateLimit('auth_totp_verify'), requireAuth, handleConfirmTotpSetup);
 
-  app.post('/api/auth/totp/verify-code', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/auth/totp/verify-code', rateLimit('auth_totp_verify'), requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const { code } = req.body ?? {};
     const cleanCode = String(code || '').trim();
@@ -2842,7 +2849,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   });
 
-  app.post('/api/auth/totp/disable', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/auth/totp/disable', rateLimit('auth_sensitive'), requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!store.isMasterAdminUser(actor)) {
       return apiError(
@@ -2884,7 +2891,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     return apiSuccess(res, { totpEnabled: false }, 'Google Authenticator reset.');
   });
 
-  app.post('/api/auth/recovery-codes/regenerate', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/auth/recovery-codes/regenerate', rateLimit('auth_sensitive'), requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (!actor.totpEnabled || !actor.totpSecretEncrypted) {
       return apiError(res, 'Enroll Google Authenticator before generating recovery codes.', 400);
@@ -3020,7 +3027,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   // SESSION LIFECYCLE, RE-AUTHENTICATION & AUTH AUDIT LOGS
   // =========================================================================
-  app.post('/api/auth/reauthenticate', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/auth/reauthenticate', rateLimit('auth_sensitive'), requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const currentSession = req.authSession!;
     const { password } = req.body ?? {};
@@ -3280,7 +3287,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   // Optional Firebase ID Token -> Backend HTTP-Only Session Bridge (called after client Step 1 + Step 2)
-  app.post('/api/auth/firebase-session', authRateLimiter, async (req, res) => {
+  app.post('/api/auth/firebase-session', rateLimit('auth_firebase_session'), async (req, res) => {
     try {
       const { firebaseIdToken, rememberMe } = req.body ?? {};
       const cleanToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
@@ -3553,7 +3560,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   // Protected Server-Side Login OTP SMS Relay (never exposes Fast2SMS API secrets to the browser)
-  app.post('/api/sms/send-login-otp', authRateLimiter, async (req, res) => {
+  app.post('/api/sms/send-login-otp', rateLimit('auth_otp_send'), async (req, res) => {
     try {
       const authHeader = String(req.headers.authorization || '').trim();
       const bearerToken = authHeader.toLowerCase().startsWith('bearer ')

@@ -27,6 +27,7 @@ import {
 } from './firebaseAdminDb.js';
 import { validateStrongPassword } from '../shared/passwordPolicy.js';
 import { commitRecordRevision, executeIdempotentMutation, withOperationLock } from './firestoreRepo.js';
+import { getClientIp } from './clientIp.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -49,12 +50,6 @@ function fail(res: Response, message: string, status = 400) {
     data: null,
     meta: { timestamp: new Date().toISOString() },
   });
-}
-
-function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || '127.0.0.1';
 }
 
 export function registerCscRoutes(
@@ -988,7 +983,7 @@ export function registerCscRoutes(
       actorUserId: actor.userId,
       eventType: 'UNAUTHORIZED_ACCESS',
       result: 'BLOCKED',
-      ipAddress: req.ip || req.socket?.remoteAddress || '127.0.0.1',
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
       summary: `Blocked attempt by ${actor.userId} to provision disabled CUSTOMER portal login for ${req.params.customerId}.`,
     });

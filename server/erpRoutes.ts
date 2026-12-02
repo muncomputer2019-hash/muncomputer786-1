@@ -57,6 +57,7 @@ import {
   reverseRewardsForInvoice,
   validateAndBindReferralForNewCustomer,
 } from './rewardsService.js';
+import { getClientIp as getIp } from './clientIp.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -95,12 +96,6 @@ function fail(
     meta: { timestamp: new Date().toISOString() },
     ...(errors ? { errors } : {}),
   });
-}
-
-function getIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || '127.0.0.1';
 }
 
 function normalizePhone(val: string): string {

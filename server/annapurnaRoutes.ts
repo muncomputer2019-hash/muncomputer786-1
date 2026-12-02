@@ -24,6 +24,7 @@ import { commitRecordRevision, executeIdempotentMutation } from './firestoreRepo
 import { Phase08Store } from './phase08/phase08Store.js';
 import { SecurityStore } from './securityStore.js';
 import { ServerSession, ServerUser } from './types.js';
+import { getClientIp } from './clientIp.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -46,12 +47,6 @@ function fail(res: Response, message: string, status = 400, code?: string) {
     data: code ? { code } : null,
     meta: { timestamp: new Date().toISOString() },
   });
-}
-
-function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || '127.0.0.1';
 }
 
 function hasAnyBase64OrBinaryPayload(payload: unknown): boolean {

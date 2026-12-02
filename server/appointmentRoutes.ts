@@ -32,6 +32,13 @@ import {
   syncAppointmentToFirebase,
   syncNotificationToFirebase,
 } from './firebaseAdminDb.js';
+import { getClientIp } from './clientIp.js';
+import {
+  applyRateLimitHeaders,
+  evaluateRequestRateLimit,
+  resolveRateLimitPolicies,
+  type RateLimitBackend,
+} from './rateLimiter.js';
 import { assertValidPdfBuffer } from './reports/pdfExportService.js';
 import {
   AppointmentHolidayRecord,
@@ -83,8 +90,6 @@ const OTP_MAX_ATTEMPTS = 3;
 const BOOKING_TOKEN_TTL_MS = 15 * 60 * 1000;
 const MOBILE_SEND_WINDOW_MS = 10 * 60 * 1000;
 const MOBILE_MAX_SENDS_PER_WINDOW = 5;
-const IP_SEND_WINDOW_MS = 10 * 60 * 1000;
-const IP_MAX_SENDS_PER_WINDOW = 15;
 
 function ok(res: Response, data: unknown, message = 'OK', status = 200) {
   return res.status(status).json({
@@ -107,12 +112,6 @@ function fail(
     data,
     meta: { timestamp: new Date().toISOString() },
   });
-}
-
-function getIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || '127.0.0.1';
 }
 
 export function normalizeAppointmentMobile(raw: unknown): {
@@ -836,12 +835,15 @@ export function registerAppointmentRoutes(
   p3: Phase03Store,
   erp: ErpStore,
   requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void,
-  onPersistRuntime?: () => void
+  onPersistRuntime?: () => void,
+  rateLimitOptions?: {
+    enableRateLimit?: boolean;
+    rateLimitBackend?: RateLimitBackend;
+  }
 ) {
   const publicOtpChallenges = new Map<string, PublicOtpChallengeRecord>();
   const verifiedBookingTokens = new Map<string, VerifiedBookingTokenRecord>();
   const mobileSendTimestamps = new Map<string, number[]>();
-  const ipSendTimestamps = new Map<string, number[]>();
 
   const pruneEphemMaps = () => {
     const now = Date.now();
@@ -1045,6 +1047,28 @@ export function registerAppointmentRoutes(
       return fail(res, 'Public online appointment booking is currently disabled by the center.', 403);
     }
 
+    if (rateLimitOptions?.enableRateLimit !== false) {
+      const otpPolicy = resolveRateLimitPolicies().public_appointment_otp;
+      const ipDecision = await evaluateRequestRateLimit({
+        req,
+        policy: otpPolicy,
+        backend: rateLimitOptions?.rateLimitBackend,
+        localBucketsMap: securityStore.rateLimitBuckets,
+        dedupeKey: 'public_appointment_otp',
+      });
+      applyRateLimitHeaders(res, ipDecision);
+      if (!ipDecision.allowed) {
+        if (ipDecision.unavailable) {
+          return fail(
+            res,
+            'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+            503
+          );
+        }
+        return fail(res, otpPolicy.message, 429);
+      }
+    }
+
     const serviceId = sanitizeText(String(req.body?.serviceId || ''));
     const bookingSessionId = sanitizeText(String(req.body?.bookingSessionId || ''));
     const mobCheck = normalizeAppointmentMobile(req.body?.mobile);
@@ -1070,7 +1094,6 @@ export function registerAppointmentRoutes(
     }
 
     const now = Date.now();
-    const clientIp = getIp(req);
     const mobile = mobCheck.mobile;
 
     // 45-second resend cooldown per mobile
@@ -1098,18 +1121,6 @@ export function registerAppointmentRoutes(
       return fail(
         res,
         'Too many OTP requests for this mobile number. Please wait 10 minutes before retrying.',
-        429
-      );
-    }
-
-    // Per-IP window rate limit
-    const ipRecent = (ipSendTimestamps.get(clientIp) || []).filter(
-      (t) => now - t < IP_SEND_WINDOW_MS
-    );
-    if (ipRecent.length >= IP_MAX_SENDS_PER_WINDOW) {
-      return fail(
-        res,
-        'Too many OTP requests from this network. Please wait a few minutes.',
         429
       );
     }
@@ -1168,7 +1179,6 @@ export function registerAppointmentRoutes(
 
     publicOtpChallenges.set(challengeId, challenge);
     mobileSendTimestamps.set(mobile, [...mobRecent, now]);
-    ipSendTimestamps.set(clientIp, [...ipRecent, now]);
 
     return ok(
       res,
@@ -1836,7 +1846,7 @@ export function registerAppointmentRoutes(
       actorUserId: actor.userId,
       eventType: 'SENSITIVE_ACTION',
       result: 'SUCCESS',
-      ipAddress: getIp(req),
+      ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Web'),
       summary: `Updated Appointment Booking Settings (publicEnabled=${updated.publicBookingEnabled}, capacity=${updated.dailyCapacity}/day, otpRequired=${updated.otpRequired}).`,
     });
@@ -2470,7 +2480,7 @@ export function registerAppointmentRoutes(
           actorUserId: actor.userId,
           eventType: 'SENSITIVE_ACTION',
           result: 'SUCCESS',
-          ipAddress: getIp(req),
+          ipAddress: getClientIp(req),
           deviceInfo: String(req.headers['user-agent'] || 'Web'),
           summary: `Admin Capacity Override on Appointment ${formattedAppointmentId} (${appointmentDate} ${slotStartTime}): ${overrideReason}`,
         });

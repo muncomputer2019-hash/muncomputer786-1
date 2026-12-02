@@ -2,6 +2,11 @@ import 'dotenv/config';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createApp } from './app.js';
 import { getCaptchaConfig, issueStatelessSvgCaptcha } from './captchaService.js';
+import {
+  applyRateLimitHeaders,
+  evaluateRequestRateLimit,
+  resolveRateLimitPolicies,
+} from './rateLimiter.js';
 import { SecurityStore } from './securityStore.js';
 
 declare global {
@@ -112,6 +117,34 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     normalizeVercelApiUrl(req);
     const reqPath = (req.url || '/api').split('?')[0];
     if ((req.method || 'GET').toUpperCase() === 'GET' && reqPath === '/api/auth/captcha') {
+      const captchaPolicy = resolveRateLimitPolicies().captcha_fetch;
+      const decision = await evaluateRequestRateLimit({
+        req,
+        policy: captchaPolicy,
+        localBucketsMap: globalThis.__munStore?.rateLimitBuckets,
+        dedupeKey: 'captcha_fetch',
+      });
+      applyRateLimitHeaders(res, decision);
+      if (!decision.allowed) {
+        const status = decision.unavailable ? 503 : 429;
+        const message = decision.unavailable
+          ? 'Security rate limiting service is temporarily unavailable. Please retry shortly.'
+          : captchaPolicy.message;
+        res.statusCode = status;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+        res.setHeader('Pragma', 'no-cache');
+        res.end(
+          JSON.stringify({
+            success: false,
+            message,
+            data: null,
+            meta: { timestamp: new Date().toISOString() },
+          })
+        );
+        return;
+      }
+
       const captchaCfg = getCaptchaConfig();
       const svgChallenge = issueStatelessSvgCaptcha();
       res.statusCode = 200;

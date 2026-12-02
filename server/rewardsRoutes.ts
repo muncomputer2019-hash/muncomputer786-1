@@ -19,6 +19,7 @@ import {
 } from './rewardsService.js';
 import type { RewardWalletType } from '../shared/rewardsTypes.js';
 import { FirestorePersistenceError } from './firebaseAdminDb.js';
+import { getClientIp as getIp } from './clientIp.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
@@ -44,12 +45,6 @@ function fail(res: Response, message: string, status = 400) {
 
 function round2(n: number): number {
   return Math.round((Number.isFinite(Number(n)) ? Number(n) : 0) * 100) / 100;
-}
-
-function getIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || '127.0.0.1';
 }
 
 export function registerRewardsRoutes(

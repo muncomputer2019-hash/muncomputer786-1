@@ -25,18 +25,11 @@ import {
   QaSecurityFinding,
   QaTestCaseDef,
 } from './qaTypes.js';
+import { getClientIp } from '../clientIp.js';
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
   authSession?: ServerSession;
-}
-
-function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket?.remoteAddress || '127.0.0.1';
 }
 
 function apiOk(res: Response, data: unknown, message = 'OK', status = 200) {

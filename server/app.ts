@@ -12,6 +12,14 @@ import {
   sha256,
   verifyPassword,
 } from './crypto.js';
+import { getClientIp } from './clientIp.js';
+import {
+  applyRateLimitHeaders,
+  evaluateRequestRateLimit,
+  resolveRateLimitPolicies,
+  type RateLimitBackend,
+  type RateLimitPolicyScope,
+} from './rateLimiter.js';
 import {
   ALL_MODULES,
   ALL_PERMISSION_TYPES,
@@ -117,6 +125,8 @@ interface AuthedRequest extends Request {
 export interface CreateAppOptions {
   enableRateLimit?: boolean;
   maxAuthRequestsPerMinute?: number;
+  maxCaptchaRequestsPerMinute?: number;
+  rateLimitBackend?: RateLimitBackend;
   phase03Store?: Phase03Store;
   erpStore?: ErpStore;
   financeStore?: FinanceStore;
@@ -150,14 +160,6 @@ export interface CreateAppOptions {
 
 const SESSION_COOKIE = 'mun_session';
 const CSRF_COOKIE = 'mun_csrf';
-
-function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket?.remoteAddress || '127.0.0.1';
-}
 
 function getDeviceInfo(req: Request): string {
   const ua = req.headers['user-agent'];
@@ -207,6 +209,9 @@ export function createApp(
   options: CreateAppOptions = {}
 ) {
   const app = express();
+  // Explicitly disable Express trust proxy so Express never implicitly trusts arbitrary X-Forwarded-For values;
+  // trusted client IP extraction is centralized in server/clientIp.ts.
+  app.set('trust proxy', false);
   const persistedSecurity = hydrateSecurityStoreFromDisk(store);
   const phase03Store = options.phase03Store ?? new Phase03Store();
   if (!options.phase03Store) {
@@ -660,28 +665,91 @@ export function createApp(
     }
   });
 
-  // Rate limiting middleware for /api/auth/*
-  const authRateLimiter = (req: Request, res: Response, next: NextFunction) => {
-    if (!enableRateLimit) return next();
-    const isCaptchaFetch = req.method === 'GET' && req.path === '/api/auth/captcha';
-    const key = `${isCaptchaFetch ? 'captcha' : 'auth'}:${getClientIp(req)}`;
-    const limit = isCaptchaFetch ? Math.max(120, maxAuthReqs * 3) : maxAuthReqs;
-    const now = Date.now();
-    const bucket = store.rateLimitBuckets.get(key);
-    if (!bucket || bucket.resetAt <= now) {
-      store.rateLimitBuckets.set(key, { count: 1, resetAt: now + 60_000 });
-      return next();
+  // Distributed rate limiting middleware for /api/auth/* and sensitive endpoints
+  const ratePolicies = resolveRateLimitPolicies(
+    maxAuthReqs,
+    options.maxCaptchaRequestsPerMinute
+  );
+  const inferRateLimitScope = (req: Request): RateLimitPolicyScope => {
+    const method = req.method.toUpperCase();
+    const p = req.path;
+    if (method === 'GET' && p === '/api/auth/captcha') return 'captcha_fetch';
+    if (p === '/api/auth/login-credentials') return 'auth_login_credentials';
+    if (p === '/api/auth/verify-captcha') return 'auth_captcha_verify';
+    if (
+      p === '/api/auth/send-otp' ||
+      p === '/api/auth/resend-otp' ||
+      p === '/api/auth/mobile-otp/send' ||
+      p === '/api/sms/send-login-otp'
+    ) {
+      return 'auth_otp_send';
     }
-    bucket.count += 1;
-    if (bucket.count > limit) {
-      return apiError(
-        res,
-        'Too many authentication requests. Please wait a minute and retry.',
-        429
-      );
+    if (p === '/api/auth/verify-sms-otp' || p === '/api/auth/verify-otp') return 'auth_otp_verify';
+    if (
+      p === '/api/auth/verify-totp' ||
+      p === '/api/auth/totp/confirm-setup' ||
+      p === '/api/auth/totp/enable' ||
+      p === '/api/auth/totp/verify-code'
+    ) {
+      return 'auth_totp_verify';
     }
-    return next();
+    if (
+      p === '/api/auth/forgot-password' ||
+      p === '/api/auth/reset-password' ||
+      p === '/api/auth/sync-firebase-password-reset'
+    ) {
+      return 'auth_password_reset';
+    }
+    if (p === '/api/auth/firebase-session') return 'auth_firebase_session';
+    if (p === '/api/registration-requests') return 'auth_registration';
+    if (
+      p === '/api/auth/totp/setup' ||
+      p === '/api/auth/totp/disable' ||
+      p === '/api/auth/recovery-codes/regenerate' ||
+      p === '/api/auth/reauthenticate'
+    ) {
+      return 'auth_sensitive';
+    }
+    return 'auth_login';
   };
+
+  const createRateLimiter =
+    (explicitScope?: RateLimitPolicyScope) =>
+    async (req: Request, res: Response, next: NextFunction) => {
+      if (!enableRateLimit) return next();
+      const scope = explicitScope ?? inferRateLimitScope(req);
+      const policy = ratePolicies[scope];
+      try {
+        const decision = await evaluateRequestRateLimit({
+          req,
+          policy,
+          backend: options.rateLimitBackend,
+          localBucketsMap: store.rateLimitBuckets,
+          dedupeKey: scope,
+        });
+        applyRateLimitHeaders(res, decision);
+        if (!decision.allowed) {
+          if (decision.unavailable) {
+            return apiError(
+              res,
+              'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+              503
+            );
+          }
+          return apiError(res, policy.message, 429);
+        }
+        return next();
+      } catch {
+        return apiError(
+          res,
+          'Security rate limiting service is temporarily unavailable. Please retry shortly.',
+          503
+        );
+      }
+    };
+
+  const authRateLimiter = createRateLimiter();
+  const authRateLimitFor = (scope: RateLimitPolicyScope) => createRateLimiter(scope);
 
   const VALID_ROLES: RoleName[] = ['ADMIN', 'MANAGER', 'STAFF'];
 
@@ -1417,6 +1485,7 @@ export function createApp(
     phase03Store,
     phase08Store,
     authRateLimiter,
+    authRateLimitFor,
     requireAuth,
     resolveSessionFromRequest,
     requirePermission,
@@ -2660,7 +2729,7 @@ export function createApp(
     }
   );
 
-  app.post('/api/registration-requests', authRateLimiter, requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/registration-requests', authRateLimitFor('auth_registration'), requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
       !store.hasPermission(actor, 'users', 'ADD') ||
@@ -3653,8 +3722,17 @@ export function createApp(
     () => persistRuntimeState(),
     cscStore
   );
-  registerAppointmentRoutes(app, store, phase03Store, erpStore, requireAuth, () =>
-    persistRuntimeState()
+  registerAppointmentRoutes(
+    app,
+    store,
+    phase03Store,
+    erpStore,
+    requireAuth,
+    () => persistRuntimeState(),
+    {
+      enableRateLimit,
+      rateLimitBackend: options.rateLimitBackend,
+    }
   );
 
   // ==========================================================================
