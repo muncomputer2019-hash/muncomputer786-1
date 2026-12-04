@@ -788,14 +788,17 @@ export class SecurityStore {
     this.sequenceService.seedExisting('MC2627110001', 'ADMIN', 2026, 1, 11);
     this.sequenceService.seedExisting('MC2627110002', 'MANAGER', 2026, 2, 11);
 
-    this.addSecurityLog({
-      actorUserId: 'MC2627110001',
-      eventType: 'LOGIN_SUCCESS',
-      result: 'SUCCESS',
-      ipAddress: '127.0.0.1',
-      deviceInfo: 'System Initialization',
-      summary: 'Initial Master Admin identity MC2627110001 provisioned.',
-    });
+    this.addSecurityLog(
+      {
+        actorUserId: 'MC2627110001',
+        eventType: 'LOGIN_SUCCESS',
+        result: 'SUCCESS',
+        ipAddress: '127.0.0.1',
+        deviceInfo: 'System Initialization',
+        summary: 'Initial Master Admin identity MC2627110001 provisioned.',
+      },
+      { skipFirebaseSync: true }
+    );
   }
 
   private externalPermissionResolver?: (userId: string, customRoleCode?: string) => Record<string, boolean>;
@@ -1580,7 +1583,8 @@ export class SecurityStore {
   }
 
   public addSecurityLog(
-    entry: Omit<SecurityLogRecord, 'id' | 'createdAt'>
+    entry: Omit<SecurityLogRecord, 'id' | 'createdAt'>,
+    opts?: { skipFirebaseSync?: boolean }
   ): SecurityLogRecord {
     const record: SecurityLogRecord = {
       id: this.nextLogId++,
@@ -1588,12 +1592,14 @@ export class SecurityStore {
       createdAt: new Date().toISOString(),
     };
     this.securityLogs.unshift(record);
-    void syncSecurityLogToFirebase(record).catch((err) => {
-      console.error(
-        '[Firestore Sync Warning] securityLogs write:',
-        err instanceof Error ? err.message : String(err)
-      );
-    });
+    if (!opts?.skipFirebaseSync) {
+      void syncSecurityLogToFirebase(record).catch((err) => {
+        console.error(
+          '[Firestore Sync Warning] securityLogs write:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+    }
     return record;
   }
 

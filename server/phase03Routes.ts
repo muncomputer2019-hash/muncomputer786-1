@@ -1551,11 +1551,9 @@ export function registerPhase03Routes(
     }
   );
 
-  const uiPrefsByUser = new Map<string, { lang?: string; theme?: 'light' | 'dark' }>();
-
   app.get('/api/master-settings/ui-prefs', requireAuth, (req: AuthedRequest, res) => {
     const user = req.authUser!;
-    const prefs = uiPrefsByUser.get(user.userId) ?? {
+    const prefs = p3.userUiPrefs.get(user.userId) ?? {
       lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
       theme: p3.appearanceTheme,
     };
@@ -1564,7 +1562,7 @@ export function registerPhase03Routes(
 
   app.put('/api/master-settings/ui-prefs', requireAuth, (req: AuthedRequest, res) => {
     const user = req.authUser!;
-    const existing = uiPrefsByUser.get(user.userId) ?? {
+    const existing = p3.userUiPrefs.get(user.userId) ?? {
       lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
       theme: p3.appearanceTheme,
     };
@@ -1576,7 +1574,7 @@ export function registerPhase03Routes(
         ? req.body.theme
         : existing.theme;
     const updated = { lang: nextLang, theme: nextTheme };
-    uiPrefsByUser.set(user.userId, updated);
+    p3.userUiPrefs.set(user.userId, updated);
     if (nextLang && ['en', 'bn', 'hi'].includes(nextLang)) {
       p3.userLanguagePrefs.set(user.userId, nextLang as LanguageCode);
     }

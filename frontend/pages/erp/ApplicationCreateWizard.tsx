@@ -465,6 +465,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
   // Inline registration in Service-First or Customer-First workflow
   const [inlineCustOpen, setInlineCustOpen] = useState(false);
   const [inlineCust, setInlineCust] = useState({ fullName: '', mobile: '', village: '', country: 'India' });
+  const [inlineCreating, setInlineCreating] = useState(false);
 
   // Dynamic form values
   const [formData, setFormData] = useState<Record<string, unknown>>({});
@@ -834,6 +835,8 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
   }, [selectedCustomerId, selectedServicesList]);
 
   const handleInlineCustomerCreate = async () => {
+    if (inlineCreating) return;
+    setInlineCreating(true);
     try {
       const res = await erpApi.createCustomer({
         fullName: inlineCust.fullName,
@@ -865,6 +868,8 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
       onShowToast('success', 'Customer Saved', `${savedCustomer.customerId} • Ref: ${savedCustomer.referenceNo || ''}`);
     } catch (err) {
       onShowToast('error', 'Inline Customer Registration Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setInlineCreating(false);
     }
   };
 
@@ -1377,7 +1382,7 @@ export const ApplicationCreateWizard: React.FC<ApplicationCreateWizardProps> = (
                   className="h-8 px-2 border rounded bg-white dark:bg-neutral-900"
                 />
               </div>
-              <Button size="sm" variant="primary" onClick={handleInlineCustomerCreate}>
+              <Button size="sm" variant="primary" loading={inlineCreating} disabled={inlineCreating} onClick={handleInlineCustomerCreate}>
                 Save &amp; Select Customer
               </Button>
             </div>

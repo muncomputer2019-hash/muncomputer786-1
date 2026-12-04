@@ -75,6 +75,7 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
   const [wizardOpen, setWizardOpen] = useState(startWizardOnOpen);
   const [selectedAppNo, setSelectedAppNo] = useState<string | null>(null);
   const [selectedAppTab, setSelectedAppTab] = useState<'overview' | 'print'>(initialSelectedTab);
+  const [reviewingCode, setReviewingCode] = useState<string | null>(null);
 
   // Admin custom reference field creation
   const [newRefForm, setNewRefForm] = useState({
@@ -416,11 +417,20 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
                     <Button
                       size="sm"
                       variant="primary"
+                      loading={reviewingCode === r.requestCode}
+                      disabled={Boolean(reviewingCode)}
                       icon={<UserCheck className="h-3.5 w-3.5" />}
                       onClick={async () => {
-                        await erpApi.reviewReassignment(r.requestCode, 'Approved', 'Approved by supervisor');
-                        onShowToast('success', 'Reassignment Approved', r.requestCode);
-                        loadData();
+                        setReviewingCode(r.requestCode);
+                        try {
+                          await erpApi.reviewReassignment(r.requestCode, 'Approved', 'Approved by supervisor');
+                          onShowToast('success', 'Reassignment Approved', r.requestCode);
+                          loadData();
+                        } catch (err) {
+                          onShowToast('error', 'Approval Failed', extractFriendlyErrorMessage(err));
+                        } finally {
+                          setReviewingCode(null);
+                        }
                       }}
                     >
                       Approve
@@ -428,9 +438,19 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
                     <Button
                       size="sm"
                       variant="outline"
+                      loading={reviewingCode === r.requestCode}
+                      disabled={Boolean(reviewingCode)}
                       onClick={async () => {
-                        await erpApi.reviewReassignment(r.requestCode, 'Rejected', 'Rejected by supervisor');
-                        loadData();
+                        setReviewingCode(r.requestCode);
+                        try {
+                          await erpApi.reviewReassignment(r.requestCode, 'Rejected', 'Rejected by supervisor');
+                          onShowToast('info', 'Reassignment Rejected', r.requestCode);
+                          loadData();
+                        } catch (err) {
+                          onShowToast('error', 'Rejection Failed', extractFriendlyErrorMessage(err));
+                        } finally {
+                          setReviewingCode(null);
+                        }
                       }}
                     >
                       Reject

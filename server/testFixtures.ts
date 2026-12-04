@@ -1,5 +1,5 @@
 import { Phase03Store } from './phase03Store.js';
-import { ErpStore } from './erpStore.js';
+import { applyPermanentOtpConsentLockToCustomer, ErpStore } from './erpStore.js';
 import { FinanceStore } from './finance/financeStore.js';
 import { ErpApplication, ErpCustomer, ErpPaymentRecord } from './erpTypes.js';
 
@@ -256,9 +256,10 @@ export function seedTestFixtures(stores: {
       ];
 
       for (const c of fixtureCustomers) {
-        const cust: ErpCustomer = {
+        const cust: ErpCustomer = applyPermanentOtpConsentLockToCustomer({
           id: erpStore.nextNumericId('customer'),
           customerId: c.customerId,
+          referenceNo: `MCR-${c.customerId.replace(/^MCC-/, '')}`,
           fullName: c.fullName,
           fatherOrHusbandName: c.fatherOrHusbandName,
           dob: '1992-08-14',
@@ -271,6 +272,7 @@ export function seedTestFixtures(stores: {
           postOffice: 'Juginda',
           policeStation: 'Domkal',
           district: c.district,
+          country: 'India',
           pinCode: '742406',
           presentAddress: `${c.village}, Domkal, ${c.district}`,
           permanentAddress: `${c.village}, Domkal, ${c.district}`,
@@ -285,11 +287,12 @@ export function seedTestFixtures(stores: {
           contactHistory: [],
           notesAndFollowUps: [],
           statusHistory: [],
+          isArchived: false,
           deletedAt: null,
           createdBy: 'MC2627110001',
           createdAt: now,
           updatedAt: now,
-        };
+        });
         erpStore.customers.push(cust);
       }
 

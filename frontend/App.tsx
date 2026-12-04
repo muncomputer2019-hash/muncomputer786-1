@@ -1423,9 +1423,9 @@ export function MunComputerApp() {
   const handleUpdateApplicationStatus = async (
     id: number,
     status: ApplicationRecord['status']
-  ) => {
+  ): Promise<boolean> => {
     const target = applications.find((app) => app.id === id);
-    if (!target?.applicationNo) return;
+    if (!target?.applicationNo) return false;
     try {
       const res = await erpApi.transitionStatus(target.applicationNo, {
         nextStatus: status,
@@ -1434,12 +1434,14 @@ export function MunComputerApp() {
       await saveApplicationToFirestore(res.data);
       await loadPhase03Workspace(currentUser?.role);
       showToast('success', 'Status Saved', `${target.applicationNo} moved to ${status}.`);
+      return true;
     } catch (err) {
       showToast(
         'error',
         'Status Update Failed',
         extractFriendlyErrorMessage(err, 'Could not save application status.')
       );
+      return false;
     }
   };
 

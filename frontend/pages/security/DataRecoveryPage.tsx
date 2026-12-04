@@ -20,6 +20,7 @@ export const DataRecoveryPage: React.FC<DataRecoveryPageProps> = ({
     Array<{ id: number; deletionCode: string; action: string; actorUserId: string; reason: string; createdAt: string }>
   >([]);
   const [loading, setLoading] = useState(true);
+  const [busyCode, setBusyCode] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -39,26 +40,36 @@ export const DataRecoveryPage: React.FC<DataRecoveryPageProps> = ({
   }, [loadData]);
 
   const handleRecover = async (item: DeletedRecordEntry) => {
+    if (busyCode) return;
+    setBusyCode(`recover:${item.deletionCode}`);
     try {
       await phase08Api.recoverRecord(item.deletionCode, `Restored via Data Recovery Center by ${currentUser.userId}`);
       onShowToast('success', 'Record Recovered', `${item.displayLabel} restored to active records.`);
       loadData();
     } catch (err) {
       onShowToast('error', 'Recovery failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyCode(null);
     }
   };
 
   const handleRequestPermDelete = async (item: DeletedRecordEntry) => {
+    if (busyCode) return;
+    setBusyCode(`req-purge:${item.deletionCode}`);
     try {
       await phase08Api.requestPermanentDelete(item.deletionCode, 'Approved archive cleanup request');
       onShowToast('info', 'Permanent Delete Queued', 'Awaiting Admin review and approval.');
       loadData();
     } catch (err) {
       onShowToast('error', 'Request Blocked', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyCode(null);
     }
   };
 
   const handleReviewPermDelete = async (item: DeletedRecordEntry, approve: boolean) => {
+    if (busyCode) return;
+    setBusyCode(`${approve ? 'approve' : 'reject'}:${item.deletionCode}`);
     try {
       await phase08Api.reviewPermanentDelete(
         item.deletionCode,
@@ -73,6 +84,8 @@ export const DataRecoveryPage: React.FC<DataRecoveryPageProps> = ({
       loadData();
     } catch (err) {
       onShowToast('error', 'Review Blocked', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyCode(null);
     }
   };
 
@@ -120,22 +133,22 @@ export const DataRecoveryPage: React.FC<DataRecoveryPageProps> = ({
         <div className="flex justify-end gap-1.5">
           {(r.recoveryStatus === 'SOFT_DELETED' || r.recoveryStatus === 'PENDING_PERMANENT_DELETE') &&
             (currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER') && (
-              <Button variant="outline" size="sm" onClick={() => handleRecover(r)} icon={<RotateCcw className="h-3.5 w-3.5 text-emerald-600" />}>
+              <Button variant="outline" size="sm" loading={busyCode === `recover:${r.deletionCode}`} disabled={Boolean(busyCode)} onClick={() => handleRecover(r)} icon={<RotateCcw className="h-3.5 w-3.5 text-emerald-600" />}>
                 Recover
               </Button>
             )}
           {r.recoveryStatus === 'SOFT_DELETED' &&
             (currentUser.role === 'ADMIN' || currentUser.role === 'MANAGER') && (
-              <Button variant="outline" size="sm" onClick={() => handleRequestPermDelete(r)} icon={<Trash2 className="h-3.5 w-3.5 text-red-600" />}>
+              <Button variant="outline" size="sm" loading={busyCode === `req-purge:${r.deletionCode}`} disabled={Boolean(busyCode)} onClick={() => handleRequestPermDelete(r)} icon={<Trash2 className="h-3.5 w-3.5 text-red-600" />}>
                 Request Purge
               </Button>
             )}
           {r.recoveryStatus === 'PENDING_PERMANENT_DELETE' && currentUser.role === 'ADMIN' && (
             <>
-              <Button variant="outline" size="sm" onClick={() => handleReviewPermDelete(r, false)}>
+              <Button variant="outline" size="sm" loading={busyCode === `reject:${r.deletionCode}`} disabled={Boolean(busyCode)} onClick={() => handleReviewPermDelete(r, false)}>
                 Reject
               </Button>
-              <Button variant="danger" size="sm" onClick={() => handleReviewPermDelete(r, true)}>
+              <Button variant="danger" size="sm" loading={busyCode === `approve:${r.deletionCode}`} disabled={Boolean(busyCode)} onClick={() => handleReviewPermDelete(r, true)}>
                 Approve Purge
               </Button>
             </>

@@ -647,6 +647,7 @@ export class Phase03Store {
 
   public appearanceTheme: ThemeMode = 'light';
   public userLanguagePrefs = new Map<string, LanguageCode>();
+  public userUiPrefs = new Map<string, { lang?: string; theme?: 'light' | 'dark' }>();
 
   public maintenanceSettings: MaintenanceSettingsConfig = {
     maintenanceMode: false,
@@ -841,7 +842,7 @@ export class Phase03Store {
   }
 
   public getSmsGatewayConfig(): {
-    apiKey: string;
+    apiKey?: string;
     senderId: string;
     route: string;
     dltTemplateId: string;
@@ -851,14 +852,15 @@ export class Phase03Store {
     const sms = this.apiIntegrations.find((i) => i.channel === 'SMS');
     const savedSecret = this.getIntegrationCredential('SMS');
     const dltTemplates = this.buildMergedDltTemplates(sms?.dltTemplates);
+    const resolvedApiKey =
+      savedSecret ||
+      cleanFast2SmsApiKey(
+        process.env.FAST2SMS_API_KEY ||
+          process.env.SMS_API_KEY ||
+          ''
+      );
     return {
-      apiKey:
-        savedSecret ||
-        cleanFast2SmsApiKey(
-          process.env.FAST2SMS_API_KEY ||
-            process.env.SMS_API_KEY ||
-            ''
-        ),
+      apiKey: resolvedApiKey || undefined,
       senderId: (
         sms?.senderOrFrom?.trim() ||
         process.env.FAST2SMS_SENDER_ID ||
@@ -944,6 +946,7 @@ export class Phase03Store {
       reportSettings: this.reportSettings,
       appearanceTheme: this.appearanceTheme,
       userLanguagePrefs: Object.fromEntries(this.userLanguagePrefs.entries()),
+      userUiPrefs: Object.fromEntries(this.userUiPrefs.entries()),
       maintenanceSettings: this.maintenanceSettings,
       backupLogs: this.backupLogs,
       lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
@@ -1001,6 +1004,17 @@ export class Phase03Store {
       this.userLanguagePrefs.clear();
       for (const [k, v] of Object.entries(snapshot.userLanguagePrefs)) {
         if (v) this.userLanguagePrefs.set(k, v);
+      }
+    }
+    if (snapshot.userUiPrefs && typeof snapshot.userUiPrefs === 'object') {
+      this.userUiPrefs.clear();
+      for (const [k, v] of Object.entries(snapshot.userUiPrefs)) {
+        if (v && typeof v === 'object') {
+          this.userUiPrefs.set(k, {
+            ...(typeof v.lang === 'string' ? { lang: v.lang } : {}),
+            ...(v.theme === 'dark' || v.theme === 'light' ? { theme: v.theme } : {}),
+          });
+        }
       }
     }
     if (snapshot.maintenanceSettings) this.maintenanceSettings = snapshot.maintenanceSettings;

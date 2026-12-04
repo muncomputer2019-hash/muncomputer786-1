@@ -6,6 +6,7 @@ import {
   assertRequiredAdminFirestoreWrite,
   formatAdminFirestoreError,
   getFirebaseAdminFirestore,
+  hydrateAuthStateFromFirebase,
   isFirebaseAdminActive,
   isTestRuntimeWithoutEmulator,
   preloadFirebaseAdminModules,
@@ -975,6 +976,11 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       id: 'userSequence',
       data: { ...sec.sequenceService.exportState(), kind: 'userSequence' },
     });
+    ops.push({
+      collection: 'sequences',
+      id: 'securityCounters',
+      data: { ...sec.exportAuthSnapshot().counters, kind: 'securityCounters' },
+    });
   }
 
   // 2. Phase 03: Master Settings, Service Rates, Branches, Counters, Proposals, Daily Cash, Uploaded Docs
@@ -994,6 +1000,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       ['appearanceTheme', p3.appearanceTheme as unknown as Record<string, unknown>],
       ['maintenanceSettings', p3.maintenanceSettings as unknown as Record<string, unknown>],
       ['userLanguagePrefs', { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
+      ['userUiPrefs', { prefs: Object.fromEntries(p3.userUiPrefs.entries()) }],
       ['integrationsConfig', p3.exportIntegrationsSnapshot() as unknown as Record<string, unknown>],
       ['settingsHistory', { items: p3.settingsHistory.slice(0, 500) }],
       ['completedRateSnapshots', { items: p3.completedRateSnapshots.slice(0, 500) }],
@@ -1023,6 +1030,19 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       collection: 'sequences',
       id: 'docSequence',
       data: { ...p3.docSequence.exportState(), kind: 'docSequence' },
+    });
+    ops.push({
+      collection: 'sequences',
+      id: 'phase03Counters',
+      data: {
+        nextHistoryId: p3.nextHistoryId,
+        nextProposalNum: p3.nextProposalNum,
+        nextRateId: p3.nextRateId,
+        nextBackupId: p3.nextBackupId,
+        nextClosingId: p3.nextClosingId,
+        lastSuccessfulBackupAt: p3.lastSuccessfulBackupAt,
+        kind: 'phase03Counters',
+      },
     });
   }
 
@@ -1392,6 +1412,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         blobFieldName: 'serializedBundle',
         rawKey: k,
         payload: v,
+        maxTotalBytes: 25_000_000,
       });
       ops.push(...blobOps);
     }
@@ -1516,11 +1537,36 @@ export async function commitDomainToFirestore(
   const hashMap = getHashMap(stores);
   const colIdMap = getCollectionIdMap(stores);
 
+  // Detect hard-deletes and cold-start safety using hydratedAnchors:
+  // if this StoreBundle has NOT completed full cloud hydration (e.g. an auth route
+  // running on a cold instance), skip aggregate/seeded/config docs so default
+  // constructor values never overwrite real Firestore state.
+  const isHydrated = hydratedAnchors.has(stores);
+  const UNHYDRATED_SKIP_COLS = new Set<string>([
+    'departments',
+    'sequences',
+    'systemSecurityConfig',
+    'systemSecurityChunks',
+    'systemSecurity',
+    'managerServiceAssignments',
+    'staffServiceRequests',
+    'staffServicePermissions',
+    'deletedRecords',
+    'securityIncidents',
+    'systemBackups',
+    'systemRestoreHistory',
+    'phase08_backup_bundles',
+    'phase08_backup_bundle_chunks',
+  ]);
+
   const changedOps: PendingDocOp[] = [];
   const nextHashes = new Map<string, string>();
   const currentIdsByCol = new Map<string, Set<string>>();
 
   for (const op of ops) {
+    if (!isHydrated && UNHYDRATED_SKIP_COLS.has(op.collection)) {
+      continue;
+    }
     const cleanId = sanitizeKey(op.id);
     if (!cleanId) continue;
     recordCommittedId(currentIdsByCol, op.collection, cleanId);
@@ -1532,10 +1578,6 @@ export async function commitDomainToFirestore(
       changedOps.push(op.delete ? op : { ...op, data: cleanData as Record<string, unknown> });
     }
   }
-
-  // Detect hard-deletes ONLY after full cloud hydration has completed on this StoreBundle
-  // so an incomplete or unhydrated instance never deletes existing cloud documents.
-  const isHydrated = hydratedAnchors.has(stores);
   const activeDomains: Array<Exclude<RepoDomain, 'all'>> =
     domain === 'all'
       ? (Object.keys(DOMAIN_SYNCED_COLLECTIONS) as Array<Exclude<RepoDomain, 'all'>>)
@@ -1911,7 +1953,12 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   }
   hydratedAnchors.add(stores);
 
-  const masterMap = new Map(masterSettingsDocs.map((d) => [d.id, d.data]));
+  const masterMap = new Map(
+    masterSettingsDocs.map((d) => {
+      const { docId: _omitDocId, ...rest } = d.data || {};
+      return [d.id, rest];
+    })
+  );
   const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
 
   // Hydrate Security RBAC collections
@@ -1950,9 +1997,16 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
       ...serviceApprovalLogs.map((d) => d.data as never)
     );
   }
+  await hydrateAuthStateFromFirebase(stores.securityStore);
   const userSeq = seqMap.get('userSequence');
   if (userSeq) {
     stores.securityStore.sequenceService.hydrateState(userSeq as never);
+  }
+  const secCounters = seqMap.get('securityCounters');
+  if (secCounters) {
+    stores.securityStore.hydrateAuthSnapshot({
+      counters: secCounters as ReturnType<SecurityStore['exportAuthSnapshot']>['counters'],
+    });
   }
 
   // Hydrate Phase 03
@@ -1960,6 +2014,16 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   if (docSeq) {
     stores.phase03Store.docSequence.hydrateState(docSeq as never);
   }
+  const p3Counters = seqMap.get('phase03Counters') as
+    | {
+        nextHistoryId?: number;
+        nextProposalNum?: number;
+        nextRateId?: number;
+        nextBackupId?: number;
+        nextClosingId?: number;
+        lastSuccessfulBackupAt?: string | null;
+      }
+    | undefined;
   stores.phase03Store.hydrateSnapshot({
     ...(masterMap.get('companyProfile') ? { companyProfile: masterMap.get('companyProfile') as never } : {}),
     ...(masterMap.get('globalConfig') ? { globalConfig: masterMap.get('globalConfig') as never } : {}),
@@ -1985,6 +2049,9 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
       : {}),
     ...(masterMap.get('userLanguagePrefs')?.prefs
       ? { userLanguagePrefs: masterMap.get('userLanguagePrefs')!.prefs as never }
+      : {}),
+    ...(masterMap.get('userUiPrefs')?.prefs
+      ? { userUiPrefs: masterMap.get('userUiPrefs')!.prefs as never }
       : {}),
     ...(Array.isArray(masterMap.get('settingsHistory')?.items)
       ? { settingsHistory: masterMap.get('settingsHistory')!.items as never }
@@ -2015,6 +2082,14 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
             .map((d) => d.data as never),
         }
       : {}),
+    ...(p3Counters ? {
+      ...(typeof p3Counters.nextHistoryId === 'number' ? { nextHistoryId: p3Counters.nextHistoryId } : {}),
+      ...(typeof p3Counters.nextProposalNum === 'number' ? { nextProposalNum: p3Counters.nextProposalNum } : {}),
+      ...(typeof p3Counters.nextRateId === 'number' ? { nextRateId: p3Counters.nextRateId } : {}),
+      ...(typeof p3Counters.nextBackupId === 'number' ? { nextBackupId: p3Counters.nextBackupId } : {}),
+      ...(typeof p3Counters.nextClosingId === 'number' ? { nextClosingId: p3Counters.nextClosingId } : {}),
+      ...(p3Counters.lastSuccessfulBackupAt !== undefined ? { lastSuccessfulBackupAt: p3Counters.lastSuccessfulBackupAt } : {}),
+    } : {}),
   });
   if (masterMap.get('integrationsConfig')) {
     stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get('integrationsConfig') as never);
@@ -2437,6 +2512,9 @@ const READ_ONLY_POST_PATHS = new Set<string>([
   '/api/reports/preview',
   '/api/v1/reports/preview',
   '/api/reports/custom-builder/preview',
+  '/api/v1/security/restore/preview',
+  '/api/security/restore/preview',
+  '/api/phase08/restore/preview',
 ]);
 
 export function resolveDomainsForApiPath(method: string, reqPath: string): RepoDomain[] {
@@ -2485,7 +2563,8 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
       clean.startsWith('/api/auth/sessions') ||
       clean.startsWith('/api/auth/totp') ||
       clean.startsWith('/api/auth/verify-') ||
-      clean.startsWith('/api/auth/password-reset')
+      clean.startsWith('/api/auth/password-reset') ||
+      clean.startsWith('/api/auth/admin/')
     ) {
       return ['security', 'phase08'];
     }

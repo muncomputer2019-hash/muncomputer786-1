@@ -1136,6 +1136,42 @@ export async function hydrateAuthStateFromFirebase(
           if (typeof rec.customRoleCode === 'string') {
             existing.customRoleCode = rec.customRoleCode || undefined;
           }
+          if (typeof rec.designation === 'string' && rec.designation) {
+            existing.designation = rec.designation;
+          }
+          if (typeof rec.departmentCode === 'string' && rec.departmentCode) {
+            existing.departmentCode = rec.departmentCode;
+          }
+          if (typeof rec.joiningDate === 'string' && rec.joiningDate) {
+            existing.joiningDate = rec.joiningDate;
+          }
+          if (typeof rec.branch === 'string' && rec.branch) {
+            existing.branch = rec.branch;
+          }
+          if (typeof rec.emergencyContact === 'string' && rec.emergencyContact) {
+            existing.emergencyContact = rec.emergencyContact;
+          }
+          if (typeof rec.aadhaarEncrypted === 'string' && rec.aadhaarEncrypted) {
+            existing.aadhaarEncrypted = rec.aadhaarEncrypted;
+          }
+          if (typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4) {
+            existing.aadhaarLast4 = rec.aadhaarLast4;
+          }
+          if (typeof rec.createdAt === 'string' && rec.createdAt) {
+            existing.createdAt = rec.createdAt;
+          }
+          if (typeof rec.updatedAt === 'string' && rec.updatedAt) {
+            existing.updatedAt = rec.updatedAt;
+          }
+          if (
+            !canOverwritePassword &&
+            existingIsSeed &&
+            recIsSeed &&
+            typeof rec.passwordChangedAt === 'string' &&
+            rec.passwordChangedAt
+          ) {
+            existing.passwordChangedAt = rec.passwordChangedAt;
+          }
           // Enforce single designated Admin (MC2627110001: SARMINA KHATUN) and Manager (MC2627110002: MAMUN REJA)
           if (upperId === 'MC2627110001') {
             existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
@@ -1203,6 +1239,15 @@ export async function hydrateAuthStateFromFirebase(
                 ? rec.departmentCode
                 : 'DEPT-CSC',
             joiningDate: typeof rec.joiningDate === 'string' ? rec.joiningDate : '',
+            ...(typeof rec.emergencyContact === 'string' && rec.emergencyContact
+              ? { emergencyContact: rec.emergencyContact }
+              : {}),
+            ...(typeof rec.aadhaarEncrypted === 'string' && rec.aadhaarEncrypted
+              ? { aadhaarEncrypted: rec.aadhaarEncrypted }
+              : {}),
+            ...(typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4
+              ? { aadhaarLast4: rec.aadhaarLast4 }
+              : {}),
             branch: typeof rec.branch === 'string' && rec.branch ? rec.branch : 'Main Service Center',
             status: rec.status || 'ACTIVE',
             mobileVerified: Boolean(rec.mobileVerified),

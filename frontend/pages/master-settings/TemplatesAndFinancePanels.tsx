@@ -170,6 +170,8 @@ export const PrintAndTemplatesPanel: React.FC<{
   const [disclaimer, setDisclaimer] = useState(currentTpl.disclaimer);
   const [showQr, setShowQr] = useState(currentTpl.showQr);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [savingPrint, setSavingPrint] = useState(false);
+  const [savingTpl, setSavingTpl] = useState(false);
 
   useEffect(() => {
     setPDraft(printSettings);
@@ -197,6 +199,8 @@ export const PrintAndTemplatesPanel: React.FC<{
   };
 
   const handleSavePrint = async () => {
+    if (savingPrint) return;
+    setSavingPrint(true);
     try {
       await securityRequest('/api/master-settings/print-settings', {
         method: 'PUT',
@@ -207,10 +211,14 @@ export const PrintAndTemplatesPanel: React.FC<{
       onRefresh();
     } catch (err) {
       onShowToast('error', 'Save Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setSavingPrint(false);
     }
   };
 
   const handleSaveTemplate = async () => {
+    if (savingTpl) return;
+    setSavingTpl(true);
     try {
       const res = await securityRequest<DocumentTemplateItem>('/api/master-settings/document-templates', {
         method: 'PUT',
@@ -238,6 +246,8 @@ export const PrintAndTemplatesPanel: React.FC<{
       onRefresh();
     } catch (err) {
       onShowToast('error', 'Save Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setSavingTpl(false);
     }
   };
 
@@ -255,7 +265,7 @@ export const PrintAndTemplatesPanel: React.FC<{
               </p>
             </div>
             {isAdmin && (
-              <Button variant="primary" size="sm" onClick={handleSavePrint} icon={<Save className="h-3.5 w-3.5" />}>
+              <Button variant="primary" size="sm" loading={savingPrint} disabled={savingPrint} onClick={handleSavePrint} icon={<Save className="h-3.5 w-3.5" />}>
                 Save Print Settings
               </Button>
             )}
@@ -339,7 +349,7 @@ export const PrintAndTemplatesPanel: React.FC<{
               Print / PDF Preview
             </Button>
             {isAdmin && (
-              <Button variant="primary" size="sm" onClick={handleSaveTemplate} icon={<Save className="h-3.5 w-3.5" />}>
+              <Button variant="primary" size="sm" loading={savingTpl} disabled={savingTpl} onClick={handleSaveTemplate} icon={<Save className="h-3.5 w-3.5" />}>
                 Save Template v{currentTpl.versionNo + 1}
               </Button>
             )}
@@ -434,6 +444,7 @@ export const PaymentQrPanel: React.FC<{
 }> = ({ initial, isAdmin, onRefresh, onShowToast }) => {
   const [form, setForm] = useState<PaymentQrSettings>(initial);
   const [uploadingQr, setUploadingQr] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setForm(initial);
@@ -458,6 +469,8 @@ export const PaymentQrPanel: React.FC<{
   };
 
   const handleSave = async () => {
+    if (saving) return;
+    setSaving(true);
     try {
       const payload: PaymentQrSettings = {
         ...form,
@@ -477,6 +490,8 @@ export const PaymentQrPanel: React.FC<{
       onRefresh();
     } catch (err) {
       onShowToast('error', 'Save Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -492,7 +507,7 @@ export const PaymentQrPanel: React.FC<{
           </p>
         </div>
         {isAdmin && (
-          <Button variant="primary" size="sm" onClick={handleSave} icon={<Save className="h-3.5 w-3.5" />}>
+          <Button variant="primary" size="sm" loading={saving} disabled={saving} onClick={handleSave} icon={<Save className="h-3.5 w-3.5" />}>
             Save Payment Settings
           </Button>
         )}
@@ -674,12 +689,15 @@ export const CustomerPrivacyPanel: React.FC<{
   onShowToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }> = ({ initial, isAdmin, onRefresh, onShowToast }) => {
   const [form, setForm] = useState<CustomerPrivacyConfig>(initial);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setForm(initial);
   }, [initial]);
 
   const handleSave = async () => {
+    if (saving) return;
+    setSaving(true);
     try {
       await securityRequest('/api/master-settings/customer-privacy', {
         method: 'PUT',
@@ -690,6 +708,8 @@ export const CustomerPrivacyPanel: React.FC<{
       onRefresh();
     } catch (err) {
       onShowToast('error', 'Save Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -705,7 +725,7 @@ export const CustomerPrivacyPanel: React.FC<{
           </p>
         </div>
         {isAdmin && (
-          <Button variant="primary" size="sm" onClick={handleSave} icon={<Save className="h-3.5 w-3.5" />}>
+          <Button variant="primary" size="sm" loading={saving} disabled={saving} onClick={handleSave} icon={<Save className="h-3.5 w-3.5" />}>
             Save Privacy Policy
           </Button>
         )}
@@ -783,6 +803,7 @@ export const DashboardAndReportsConfigPanel: React.FC<{
   const [period, setPeriod] = useState<'Today' | 'This Week' | 'This Month'>(dashboardPref.defaultPeriod);
   const [widgets, setWidgets] = useState<string[]>(dashboardPref.enabledWidgets);
   const [rForm, setRForm] = useState<ReportSettingsConfig>(reportSettings);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setRoleTarget(dashboardPref.role);
@@ -808,6 +829,8 @@ export const DashboardAndReportsConfigPanel: React.FC<{
   ];
 
   const handleSaveDashboard = async () => {
+    if (saving) return;
+    setSaving(true);
     try {
       const nextPref: DashboardPreferenceConfig = {
         role: roleTarget,
@@ -823,10 +846,14 @@ export const DashboardAndReportsConfigPanel: React.FC<{
       onRefresh();
     } catch (err) {
       onShowToast('error', 'Save Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleSaveReports = async () => {
+    if (saving) return;
+    setSaving(true);
     try {
       await securityRequest('/api/master-settings/reports', {
         method: 'PUT',
@@ -837,6 +864,8 @@ export const DashboardAndReportsConfigPanel: React.FC<{
       onRefresh();
     } catch (err) {
       onShowToast('error', 'Save Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -900,7 +929,7 @@ export const DashboardAndReportsConfigPanel: React.FC<{
               Open Reports Center
             </Button>
             {isAdmin && (
-              <Button variant="primary" size="sm" onClick={handleSaveReports} icon={<Save className="h-3.5 w-3.5" />}>
+              <Button variant="primary" size="sm" loading={saving} disabled={saving} onClick={handleSaveReports} icon={<Save className="h-3.5 w-3.5" />}>
                 Save Report Config
               </Button>
             )}
@@ -959,7 +988,7 @@ export const DashboardAndReportsConfigPanel: React.FC<{
           </p>
         </div>
         {isAdmin && (
-          <Button variant="primary" size="sm" onClick={handleSaveDashboard} icon={<Save className="h-3.5 w-3.5" />}>
+          <Button variant="primary" size="sm" loading={saving} disabled={saving} onClick={handleSaveDashboard} icon={<Save className="h-3.5 w-3.5" />}>
             Save Widget Layout
           </Button>
         )}

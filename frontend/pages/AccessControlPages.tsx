@@ -198,6 +198,7 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
   const [selectedUserId, setSelectedUserId] = useState<string>('');
   const [draftPerms, setDraftPerms] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
   // Phase 02 Final Master: 3-Tier Service RBAC State
   const [svcOverview, setSvcOverview] = useState<ServicePermissionsOverviewPayload | null>(null);
@@ -459,13 +460,18 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                   <Button
                     variant="outline"
                     size="sm"
+                    loading={busyAction === `grp:${grp.groupCode}`}
+                    disabled={Boolean(busyAction)}
                     onClick={async () => {
+                      setBusyAction(`grp:${grp.groupCode}`);
                       try {
                         await phase08Api.applyPermissionGroup(grp.groupCode, selectedUserId);
                         onShowToast('success', 'Permission Group Applied', `${grp.groupName} -> ${selectedUserId}`);
                         loadData();
                       } catch (err) {
                         onShowToast('error', 'Failed to Apply Group', extractFriendlyErrorMessage(err));
+                      } finally {
+                        setBusyAction(null);
                       }
                     }}
                   >
@@ -511,7 +517,10 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
               <Button
                 variant="outline"
                 size="sm"
+                loading={busyAction === 'grant-temp'}
+                disabled={Boolean(busyAction)}
                 onClick={async () => {
+                  setBusyAction('grant-temp');
                   try {
                     await phase08Api.grantTemporaryPermission({
                       userId: selectedUserId,
@@ -523,6 +532,8 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                     loadData();
                   } catch (err) {
                     onShowToast('error', 'Grant Failed', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
                   }
                 }}
               >
@@ -544,9 +555,19 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                     <Button
                       variant="outline"
                       size="sm"
+                      loading={busyAction === `revoke-temp:${g.grantCode}`}
+                      disabled={Boolean(busyAction)}
                       onClick={async () => {
-                        await phase08Api.revokeTemporaryPermission(g.grantCode);
-                        loadData();
+                        setBusyAction(`revoke-temp:${g.grantCode}`);
+                        try {
+                          await phase08Api.revokeTemporaryPermission(g.grantCode);
+                          onShowToast('info', 'Temporary Permission Revoked', g.permissionKey);
+                          loadData();
+                        } catch (err) {
+                          onShowToast('error', 'Revoke Failed', extractFriendlyErrorMessage(err));
+                        } finally {
+                          setBusyAction(null);
+                        }
                       }}
                     >
                       Revoke
@@ -578,13 +599,18 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                       <Button
                         variant="outline"
                         size="sm"
+                        loading={busyAction === `perm-approve:${reqItem.requestCode}`}
+                        disabled={Boolean(busyAction)}
                         onClick={async () => {
+                          setBusyAction(`perm-approve:${reqItem.requestCode}`);
                           try {
                             await phase08Api.reviewPermissionRequest(reqItem.requestCode, true, 'Approved by Admin');
                             onShowToast('success', 'Request Approved', reqItem.requestCode);
                             loadData();
                           } catch (err) {
                             onShowToast('error', 'Approval Failed', extractFriendlyErrorMessage(err));
+                          } finally {
+                            setBusyAction(null);
                           }
                         }}
                         icon={<Check className="h-3.5 w-3.5 text-emerald-600" />}
@@ -594,13 +620,18 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                       <Button
                         variant="outline"
                         size="sm"
+                        loading={busyAction === `perm-reject:${reqItem.requestCode}`}
+                        disabled={Boolean(busyAction)}
                         onClick={async () => {
+                          setBusyAction(`perm-reject:${reqItem.requestCode}`);
                           try {
                             await phase08Api.reviewPermissionRequest(reqItem.requestCode, false, 'Rejected by Admin');
                             onShowToast('info', 'Request Rejected', reqItem.requestCode);
                             loadData();
                           } catch (err) {
                             onShowToast('error', 'Rejection Failed', extractFriendlyErrorMessage(err));
+                          } finally {
+                            setBusyAction(null);
                           }
                         }}
                         icon={<X className="h-3.5 w-3.5 text-red-600" />}
@@ -673,7 +704,10 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                 <Button
                   variant="primary"
                   size="sm"
+                  loading={busyAction === 'assign-mgr-svc'}
+                  disabled={Boolean(busyAction)}
                   onClick={async () => {
+                    setBusyAction('assign-mgr-svc');
                     try {
                       await securityRequest('/api/service-permissions/manager-assignments', {
                         method: 'POST',
@@ -689,6 +723,8 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                       loadData();
                     } catch (err) {
                       onShowToast('error', 'Assignment Failed', err instanceof Error ? err.message : undefined);
+                    } finally {
+                      setBusyAction(null);
                     }
                   }}
                 >
@@ -739,8 +775,10 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={!reqSvcId}
+                  loading={busyAction === 'submit-staff-req'}
+                  disabled={!reqSvcId || Boolean(busyAction)}
                   onClick={async () => {
+                    setBusyAction('submit-staff-req');
                     try {
                       await securityRequest('/api/service-permissions/staff-requests', {
                         method: 'POST',
@@ -755,6 +793,8 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                       loadData();
                     } catch (err) {
                       onShowToast('error', 'Request Blocked', err instanceof Error ? err.message : undefined);
+                    } finally {
+                      setBusyAction(null);
                     }
                   }}
                 >
@@ -793,7 +833,10 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                         <Button
                           variant="outline"
                           size="sm"
+                          loading={busyAction === `suspend:${msa.assignmentCode}`}
+                          disabled={Boolean(busyAction)}
                           onClick={async () => {
+                            setBusyAction(`suspend:${msa.assignmentCode}`);
                             try {
                               await securityRequest(
                                 `/api/service-permissions/manager-assignments/${msa.assignmentCode}/status`,
@@ -803,6 +846,8 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                               loadData();
                             } catch (err) {
                               onShowToast('error', 'Suspend Failed', extractFriendlyErrorMessage(err));
+                            } finally {
+                              setBusyAction(null);
                             }
                           }}
                         >
@@ -813,7 +858,10 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                         <Button
                           variant="outline"
                           size="sm"
+                          loading={busyAction === `activate:${msa.assignmentCode}`}
+                          disabled={Boolean(busyAction)}
                           onClick={async () => {
+                            setBusyAction(`activate:${msa.assignmentCode}`);
                             try {
                               await securityRequest(
                                 `/api/service-permissions/manager-assignments/${msa.assignmentCode}/status`,
@@ -822,6 +870,8 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                               loadData();
                             } catch (err) {
                               onShowToast('error', 'Activation Failed', extractFriendlyErrorMessage(err));
+                            } finally {
+                              setBusyAction(null);
                             }
                           }}
                         >
@@ -855,7 +905,10 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                         <Button
                           variant="outline"
                           size="sm"
+                          loading={busyAction === `revoke-svc:${ssp.permissionCode}`}
+                          disabled={Boolean(busyAction)}
                           onClick={async () => {
+                            setBusyAction(`revoke-svc:${ssp.permissionCode}`);
                             try {
                               await securityRequest(
                                 `/api/service-permissions/staff-permissions/${ssp.permissionCode}/status`,
@@ -864,6 +917,8 @@ export const PermissionsPage: React.FC<PermissionsPageProps> = ({
                               loadData();
                             } catch (err) {
                               onShowToast('error', 'Revoke Failed', extractFriendlyErrorMessage(err));
+                            } finally {
+                              setBusyAction(null);
                             }
                           }}
                         >

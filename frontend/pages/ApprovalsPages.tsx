@@ -106,6 +106,8 @@ export const ApprovalsManagementPage: React.FC<ApprovalsPageProps> = ({
   };
 
   const handleDecideServiceRequest = async (requestCode: string, decision: 'APPROVE' | 'REJECT') => {
+    if (processing) return;
+    setProcessing(true);
     try {
       await securityRequest(`/api/service-permissions/staff-requests/${requestCode}/decide`, {
         method: 'POST',
@@ -122,6 +124,8 @@ export const ApprovalsManagementPage: React.FC<ApprovalsPageProps> = ({
       loadRequests();
     } catch (err) {
       onShowToast('error', 'Decision Failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setProcessing(false);
     }
   };
 
@@ -262,6 +266,8 @@ export const ApprovalsManagementPage: React.FC<ApprovalsPageProps> = ({
                       <Button
                         variant="secondary"
                         size="sm"
+                        loading={processing}
+                        disabled={processing}
                         onClick={() => handleDecideServiceRequest(sr.requestCode, 'APPROVE')}
                         icon={<CheckCircle2 className="h-3.5 w-3.5" />}
                       >
@@ -270,6 +276,8 @@ export const ApprovalsManagementPage: React.FC<ApprovalsPageProps> = ({
                       <Button
                         variant="danger"
                         size="sm"
+                        loading={processing}
+                        disabled={processing}
                         onClick={() => handleDecideServiceRequest(sr.requestCode, 'REJECT')}
                         icon={<XCircle className="h-3.5 w-3.5" />}
                       >

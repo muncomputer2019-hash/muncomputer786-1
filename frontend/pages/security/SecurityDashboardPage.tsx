@@ -57,6 +57,7 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
   const [idHistory, setIdHistory] = useState<IdGenerationHistoryItem[]>([]);
   const [secNotifs, setSecNotifs] = useState<Phase02NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
   // Incident modal
   const [incidentOpen, setIncidentOpen] = useState(false);
@@ -106,6 +107,8 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
   }, [loadData]);
 
   const handleVerifyAuditChain = async () => {
+    if (busyAction) return;
+    setBusyAction('verify-chain');
     try {
       const res = await phase08Api.verifyAuditChain();
       onShowToast(
@@ -116,31 +119,43 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
       loadData();
     } catch (err) {
       onShowToast('error', 'Verification failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleAcknowledgeAlert = async (alertCode: string) => {
+    if (busyAction) return;
+    setBusyAction(`ack:${alertCode}`);
     try {
       await phase08Api.acknowledgeAlert(alertCode);
       onShowToast('info', 'Alert Acknowledged', alertCode);
       loadData();
     } catch (err) {
       onShowToast('error', 'Action failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleResolveAlert = async (alertCode: string) => {
+    if (busyAction) return;
+    setBusyAction(`resolve:${alertCode}`);
     try {
       await phase08Api.resolveAlert(alertCode, 'Verified and resolved from Security Operations Center.');
       onShowToast('success', 'Alert Resolved', alertCode);
       loadData();
     } catch (err) {
       onShowToast('error', 'Resolve failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleCreateIncident = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyAction) return;
+    setBusyAction('create-incident');
     try {
       await phase08Api.createIncident({
         title: incTitle,
@@ -155,10 +170,14 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
       loadData();
     } catch (err) {
       onShowToast('error', 'Could not register incident', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleAdvanceIncident = async (incidentCode: string, nextStatus: string) => {
+    if (busyAction) return;
+    setBusyAction(`inc:${incidentCode}:${nextStatus}`);
     try {
       await phase08Api.updateIncident(incidentCode, {
         investigationStatus: nextStatus,
@@ -168,28 +187,36 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
       loadData();
     } catch (err) {
       onShowToast('error', 'Update failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleEmergencyLock = async () => {
-    if (!emergencyUserId) return;
+    if (!emergencyUserId || busyAction) return;
+    setBusyAction('emergency-lock');
     try {
       await phase08Api.emergencyLockUser(emergencyUserId, emergencyReason);
       onShowToast('success', 'Emergency Lock Applied', `${emergencyUserId} suspended and all sessions revoked.`);
       loadData();
     } catch (err) {
       onShowToast('error', 'Emergency lock failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleForceLogout = async () => {
-    if (!emergencyUserId) return;
+    if (!emergencyUserId || busyAction) return;
+    setBusyAction('force-logout');
     try {
       const res = await phase08Api.emergencyRevokeSessions(emergencyUserId);
       onShowToast('info', 'Sessions Revoked', (res as { message?: string }).message || 'All active tokens closed.');
       loadData();
     } catch (err) {
       onShowToast('error', 'Force logout failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -214,7 +241,7 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={handleVerifyAuditChain} icon={<CheckCircle2 className="h-3.5 w-3.5" />}>
+          <Button variant="outline" size="sm" loading={busyAction === 'verify-chain'} disabled={Boolean(busyAction)} onClick={handleVerifyAuditChain} icon={<CheckCircle2 className="h-3.5 w-3.5" />}>
             Verify Audit Chain
           </Button>
           <Button variant="outline" size="sm" onClick={() => setIncidentOpen(true)} icon={<Plus className="h-3.5 w-3.5" />}>
@@ -426,10 +453,10 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
               />
             </div>
             <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={handleForceLogout}>
+              <Button variant="outline" size="sm" loading={busyAction === 'force-logout'} disabled={Boolean(busyAction)} onClick={handleForceLogout}>
                 Force Logout Sessions
               </Button>
-              <Button variant="danger" size="sm" onClick={handleEmergencyLock}>
+              <Button variant="danger" size="sm" loading={busyAction === 'emergency-lock'} disabled={Boolean(busyAction)} onClick={handleEmergencyLock}>
                 Emergency Lock
               </Button>
             </div>
@@ -468,12 +495,12 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
                   <span className="font-mono">{alert.alertCode} · {alert.createdAt.slice(0, 19).replace('T', ' ')}</span>
                   <div className="flex gap-2">
                     {alert.status === 'OPEN' && (
-                      <Button variant="outline" size="sm" onClick={() => handleAcknowledgeAlert(alert.alertCode)}>
+                      <Button variant="outline" size="sm" loading={busyAction === `ack:${alert.alertCode}`} disabled={Boolean(busyAction)} onClick={() => handleAcknowledgeAlert(alert.alertCode)}>
                         Acknowledge
                       </Button>
                     )}
                     {currentUser.role === 'ADMIN' && alert.status !== 'RESOLVED' && (
-                      <Button variant="primary" size="sm" onClick={() => handleResolveAlert(alert.alertCode)}>
+                      <Button variant="primary" size="sm" loading={busyAction === `resolve:${alert.alertCode}`} disabled={Boolean(busyAction)} onClick={() => handleResolveAlert(alert.alertCode)}>
                         Resolve
                       </Button>
                     )}
@@ -506,16 +533,16 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
                   {currentUser.role === 'ADMIN' && inc.investigationStatus !== 'CLOSED' && (
                     <div className="flex gap-1.5">
                       {inc.investigationStatus === 'OPEN' && (
-                        <Button variant="outline" size="sm" onClick={() => handleAdvanceIncident(inc.incidentCode, 'INVESTIGATING')}>
+                        <Button variant="outline" size="sm" loading={busyAction === `inc:${inc.incidentCode}:INVESTIGATING`} disabled={Boolean(busyAction)} onClick={() => handleAdvanceIncident(inc.incidentCode, 'INVESTIGATING')}>
                           Investigate
                         </Button>
                       )}
                       {inc.investigationStatus !== 'RESOLVED' && (
-                        <Button variant="outline" size="sm" onClick={() => handleAdvanceIncident(inc.incidentCode, 'RESOLVED')}>
+                        <Button variant="outline" size="sm" loading={busyAction === `inc:${inc.incidentCode}:RESOLVED`} disabled={Boolean(busyAction)} onClick={() => handleAdvanceIncident(inc.incidentCode, 'RESOLVED')}>
                           Resolve
                         </Button>
                       )}
-                      <Button variant="primary" size="sm" onClick={() => handleAdvanceIncident(inc.incidentCode, 'CLOSED')}>
+                      <Button variant="primary" size="sm" loading={busyAction === `inc:${inc.incidentCode}:CLOSED`} disabled={Boolean(busyAction)} onClick={() => handleAdvanceIncident(inc.incidentCode, 'CLOSED')}>
                         Close
                       </Button>
                     </div>
@@ -604,8 +631,8 @@ export const SecurityDashboardPage: React.FC<SecurityDashboardPageProps> = ({
             />
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => setIncidentOpen(false)}>Cancel</Button>
-            <Button type="submit" variant="primary" size="sm">Register Incident</Button>
+            <Button type="button" variant="outline" size="sm" disabled={busyAction === 'create-incident'} onClick={() => setIncidentOpen(false)}>Cancel</Button>
+            <Button type="submit" variant="primary" size="sm" loading={busyAction === 'create-incident'} disabled={busyAction === 'create-incident'}>Register Incident</Button>
           </div>
         </form>
       </Modal>

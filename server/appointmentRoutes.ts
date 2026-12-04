@@ -2584,6 +2584,7 @@ export function registerAppointmentRoutes(
     return ok(
       res,
       {
+        appointmentId: record.appointmentId,
         appointment: sanitizeAppointmentForResponse(record),
         trackingToken,
         slip: buildConfirmationSlip(record, p3),

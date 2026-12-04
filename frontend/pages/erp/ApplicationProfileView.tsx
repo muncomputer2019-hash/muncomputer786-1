@@ -137,6 +137,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
   const [deletingApp, setDeletingApp] = useState(false);
   const [archivingApp, setArchivingApp] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const [catalogServices, setCatalogServices] = useState<ErpServiceItem[]>([]);
   const [printCopyLayout, setPrintCopyLayout] = useState<'dual' | 'single'>('dual');
@@ -243,7 +244,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   );
 
   const handleStatusTransition = async () => {
-    if (!app || !nextStatus) return;
+    if (!app || !nextStatus || busyAction) return;
     const trimmedReason = statusReason.trim();
     if (REASONS_REQUIRED_STATUSES.has(nextStatus) && trimmedReason.length < 3) {
       onShowToast(
@@ -255,6 +256,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
     }
     const effectiveReason =
       trimmedReason || (nextStatus === 'Completed' ? 'Marked as Completed' : 'Status updated');
+    setBusyAction('status');
     try {
       let updatedFromExpress: ErpApplicationItem | null = null;
       try {
@@ -300,11 +302,14 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       onUpdated();
     } catch (err) {
       onShowToast('error', 'Transition Rejected', extractFriendlyErrorMessage(err));
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleAssignOrReassign = async () => {
-    if (!app) return;
+    if (!app || busyAction) return;
+    setBusyAction('assign');
     try {
       const nowIso = new Date().toISOString();
       if (currentUser.role === 'STAFF') {
@@ -374,6 +379,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       onUpdated();
     } catch (err) {
       onShowToast('error', 'Assignment Failed', extractFriendlyErrorMessage(err));
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -392,7 +399,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
   };
 
   const handleUploadDoc = async (docKey: string, category: string, file: File | null, replaceUuid?: string) => {
-    if (!app || !file) return;
+    if (!app || !file || busyAction) return;
+    setBusyAction(`upload:${docKey}`);
     try {
       const cloudFile = await uploadAttachmentToFirebaseStorage({
         file,
@@ -455,6 +463,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       onUpdated();
     } catch (err) {
       onShowToast('error', 'Upload Rejected', extractFriendlyErrorMessage(err));
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -864,7 +874,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     className="h-9 px-2.5 border rounded bg-white dark:bg-neutral-950"
                   />
                 </div>
-                <Button size="sm" variant="primary" onClick={handleStatusTransition} disabled={!nextStatus}>
+                <Button size="sm" variant="primary" loading={busyAction === 'status'} onClick={handleStatusTransition} disabled={!nextStatus || Boolean(busyAction)}>
                   Apply Status Transition
                 </Button>
               </div>
@@ -894,7 +904,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   placeholder="Assignment / transfer reason..."
                   className="w-full h-8 px-2 border rounded bg-white dark:bg-neutral-950"
                 />
-                <Button size="sm" variant="outline" onClick={handleAssignOrReassign}>
+                <Button size="sm" variant="outline" loading={busyAction === 'assign'} disabled={Boolean(busyAction)} onClick={handleAssignOrReassign}>
                   {currentUser.role === 'STAFF' ? 'Submit Reassignment Request' : 'Update Assignment'}
                 </Button>
               </div>
@@ -966,8 +976,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   <Button
                     size="sm"
                     variant="outline"
+                    loading={busyAction === 'notify'}
+                    disabled={Boolean(busyAction)}
                     icon={<Send className="h-3 w-3" />}
                     onClick={async () => {
+                      setBusyAction('notify');
                       try {
                         const res = await erpApi.sendNotification({
                           customerId: app.customerId,
@@ -991,6 +1004,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                         onShowToast('info', `Channel Status: ${savedNotif.status}`, savedNotif.statusReason);
                       } catch (err) {
                         onShowToast('error', 'Notification Failed', extractFriendlyErrorMessage(err));
+                      } finally {
+                        setBusyAction(null);
                       }
                     }}
                   >
@@ -1096,8 +1111,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                           <Button
                             size="sm"
                             variant="primary"
+                            loading={busyAction === `doc-verify:${doc.fileUuid}`}
+                            disabled={Boolean(busyAction)}
                             icon={<CheckCircle2 className="h-3 w-3" />}
                             onClick={async () => {
+                              setBusyAction(`doc-verify:${doc.fileUuid}`);
                               try {
                                 try {
                                   await erpApi.verifyDocument(doc.fileUuid, 'Verified', 'Verified clear scan');
@@ -1123,6 +1141,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                                 onUpdated();
                               } catch (err) {
                                 onShowToast('error', 'Verification Failed', extractFriendlyErrorMessage(err));
+                              } finally {
+                                setBusyAction(null);
                               }
                             }}
                           >
@@ -1131,8 +1151,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                           <Button
                             size="sm"
                             variant="outline"
+                            loading={busyAction === `doc-reject:${doc.fileUuid}`}
+                            disabled={Boolean(busyAction)}
                             icon={<XCircle className="h-3 w-3" />}
                             onClick={async () => {
+                              setBusyAction(`doc-reject:${doc.fileUuid}`);
                               try {
                                 try {
                                   await erpApi.verifyDocument(doc.fileUuid, 'Rejected', 'Unclear or incomplete document scan');
@@ -1159,6 +1182,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                                 onUpdated();
                               } catch (err) {
                                 onShowToast('error', 'Rejection Failed', extractFriendlyErrorMessage(err));
+                              } finally {
+                                setBusyAction(null);
                               }
                             }}
                           >
@@ -1206,7 +1231,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
               <Button
                 size="sm"
                 variant="primary"
+                loading={busyAction === 'ref'}
+                disabled={Boolean(busyAction)}
                 onClick={async () => {
+                  setBusyAction('ref');
                   try {
                     let updatedApp: ErpApplicationItem | null = null;
                     try {
@@ -1250,6 +1278,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     onUpdated();
                   } catch (err) {
                     onShowToast('error', 'Reference Rejected', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
                   }
                 }}
               >
@@ -1303,8 +1333,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 <Button
                   size="sm"
                   variant="primary"
+                  loading={busyAction === 'note'}
+                  disabled={Boolean(busyAction)}
                   onClick={async () => {
                     if (!noteContent.trim()) return;
+                    setBusyAction('note');
                     try {
                       try {
                         await erpApi.addNote(app.applicationNo, noteType, noteContent);
@@ -1332,6 +1365,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                       onShowToast('success', 'Note Saved to Cloud');
                     } catch (err) {
                       onShowToast('error', 'Note Save Failed', extractFriendlyErrorMessage(err));
+                    } finally {
+                      setBusyAction(null);
                     }
                   }}
                 >
@@ -1371,8 +1406,11 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
               <Button
                 size="sm"
                 variant="outline"
+                loading={busyAction === 'followup'}
+                disabled={Boolean(busyAction)}
                 onClick={async () => {
                   if (!fuDate || !fuReason) return;
+                  setBusyAction('followup');
                   try {
                     try {
                       await erpApi.addFollowUp(app.applicationNo, {
@@ -1407,6 +1445,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     onShowToast('success', 'Follow-up Scheduled & Saved');
                   } catch (err) {
                     onShowToast('error', 'Follow-up Failed', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
                   }
                 }}
               >
@@ -1425,7 +1465,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                       <Button
                         size="sm"
                         variant="outline"
+                        loading={busyAction === `followup-done:${f.id}`}
+                        disabled={Boolean(busyAction)}
                         onClick={async () => {
+                          setBusyAction(`followup-done:${f.id}`);
                           try {
                             try {
                               await erpApi.updateFollowUp(f.id, { status: 'Completed' });
@@ -1443,6 +1486,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                             onShowToast('success', 'Follow-up Completed & Synced');
                           } catch (err) {
                             onShowToast('error', 'Update Failed', extractFriendlyErrorMessage(err));
+                          } finally {
+                            setBusyAction(null);
                           }
                         }}
                       >
@@ -1706,8 +1751,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={acknowledgementFinancials.balanceDue <= 0}
+                  loading={busyAction === 'payment'}
+                  disabled={acknowledgementFinancials.balanceDue <= 0 || Boolean(busyAction)}
                   onClick={async () => {
+                    setBusyAction('payment');
                     try {
                       let paymentItem: ErpPaymentItem | null = null;
                       try {
@@ -1769,6 +1816,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                       onUpdated();
                     } catch (err) {
                       onShowToast('error', 'Payment Rejected', extractFriendlyErrorMessage(err));
+                    } finally {
+                      setBusyAction(null);
                     }
                   }}
                 >
@@ -1828,8 +1877,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={!refundTxnId}
+                  loading={busyAction === 'refund'}
+                  disabled={!refundTxnId || Boolean(busyAction)}
                   onClick={async () => {
+                    setBusyAction('refund');
                     try {
                       let refundItem: ErpRefundItem | null = null;
                       try {
@@ -1872,6 +1923,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                       onUpdated();
                     } catch (err) {
                       onShowToast('error', 'Refund Blocked', extractFriendlyErrorMessage(err));
+                    } finally {
+                      setBusyAction(null);
                     }
                   }}
                 >
@@ -1928,7 +1981,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
               <Button
                 size="sm"
                 variant="primary"
+                loading={busyAction === 'delivery'}
+                disabled={Boolean(busyAction)}
                 onClick={async () => {
+                  setBusyAction('delivery');
                   try {
                     let deliveryId = `MCD_${Date.now().toString().slice(-6)}`;
                     try {
@@ -1984,6 +2040,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     onUpdated();
                   } catch (err) {
                     onShowToast('error', 'Delivery Error', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
                   }
                 }}
               >
@@ -2007,7 +2065,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
               <Button
                 size="sm"
                 variant="outline"
+                loading={busyAction === 'cancel-req'}
+                disabled={Boolean(busyAction)}
                 onClick={async () => {
+                  setBusyAction('cancel-req');
                   try {
                     try {
                       await erpApi.requestCancellation(app.applicationNo, cancelReason);
@@ -2036,6 +2097,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     onUpdated();
                   } catch (err) {
                     onShowToast('error', 'Cancellation Error', extractFriendlyErrorMessage(err));
+                  } finally {
+                    setBusyAction(null);
                   }
                 }}
               >
@@ -2048,7 +2111,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     <Button
                       size="sm"
                       variant="primary"
+                      loading={busyAction === `cancel-approve:${c.requestCode}`}
+                      disabled={Boolean(busyAction)}
                       onClick={async () => {
+                        setBusyAction(`cancel-approve:${c.requestCode}`);
                         try {
                           try {
                             await erpApi.reviewCancellation(c.requestCode, 'Approved', 'Approved via Profile');
@@ -2070,6 +2136,8 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                           onUpdated();
                         } catch (err) {
                           onShowToast('error', 'Approval Failed', extractFriendlyErrorMessage(err));
+                        } finally {
+                          setBusyAction(null);
                         }
                       }}
                     >

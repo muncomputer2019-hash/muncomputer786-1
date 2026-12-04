@@ -1097,6 +1097,7 @@ export class Phase08Store {
         lastAuditHash: this.lastAuditHash,
         otpLogs: structuredClone(this.otpLogs),
         backupSchedules: structuredClone(this.backupSchedules),
+        storageLocations: structuredClone(this.storageLocations),
         deletedRecords: structuredClone(this.deletedRecords),
         dataRecoveryLogs: structuredClone(this.dataRecoveryLogs),
         securityAlerts: structuredClone(this.securityAlerts),
@@ -1540,6 +1541,8 @@ export class Phase08Store {
         relatedUserId: params.actor.userId,
       });
 
+      const rollbackStorageLocations = structuredClone(this.storageLocations);
+
       // Mandatory Pre-Restore Safety Backup (unlocked internal helper since restore lock is held)
       const safetyBackup = await this._createFullBackupSnapshotUnlocked({
         frequency: 'PRE_RESTORE_SAFETY',
@@ -1633,6 +1636,9 @@ export class Phase08Store {
           }
           if (Array.isArray(parsed.security?.backupSchedules)) {
             this.backupSchedules.splice(0, this.backupSchedules.length, ...structuredClone(parsed.security.backupSchedules));
+          }
+          if (Array.isArray(parsed.security?.storageLocations)) {
+            this.storageLocations.splice(0, this.storageLocations.length, ...structuredClone(parsed.security.storageLocations));
           }
           if (Array.isArray(parsed.security?.deletedRecords)) {
             this.deletedRecords.splice(0, this.deletedRecords.length, ...structuredClone(parsed.security.deletedRecords));
@@ -1834,6 +1840,7 @@ export class Phase08Store {
           this.lastAuditHash = rollbackLastAuditHash;
           this.otpLogs.splice(0, this.otpLogs.length, ...rollbackOtpLogs);
           this.backupSchedules.splice(0, this.backupSchedules.length, ...rollbackBackupSchedules);
+          this.storageLocations.splice(0, this.storageLocations.length, ...rollbackStorageLocations);
           this.deletedRecords.splice(0, this.deletedRecords.length, ...rollbackDeletedRecords);
           this.dataRecoveryLogs.splice(0, this.dataRecoveryLogs.length, ...rollbackDataRecoveryLogs);
           this.securityAlerts.splice(0, this.securityAlerts.length, ...rollbackSecurityAlerts);

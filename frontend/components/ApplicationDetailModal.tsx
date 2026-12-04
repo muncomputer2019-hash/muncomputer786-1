@@ -10,7 +10,7 @@ import { formatIndianMobile } from '../services/formatters';
 interface ApplicationDetailModalProps {
   application: ApplicationRecord | null;
   onClose: () => void;
-  onUpdateStatus: (id: number, status: ApplicationRecord['status']) => void;
+  onUpdateStatus: (id: number, status: ApplicationRecord['status']) => Promise<boolean | void> | void;
   onOpenApplicationBill?: (appNo: string) => void;
 }
 
@@ -20,6 +20,8 @@ export const ApplicationDetailModal: React.FC<ApplicationDetailModalProps> = ({
   onUpdateStatus,
   onOpenApplicationBill,
 }) => {
+  const [updatingStatus, setUpdatingStatus] = React.useState<'Completed' | 'Processing' | null>(null);
+
   if (!application) return null;
 
   const balanceDue = Math.max(0, application.feeAmount - application.paidAmount);
@@ -52,9 +54,16 @@ export const ApplicationDetailModal: React.FC<ApplicationDetailModalProps> = ({
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => {
-                  onUpdateStatus(application.id, 'Completed');
-                  onClose();
+                loading={updatingStatus === 'Completed'}
+                disabled={Boolean(updatingStatus)}
+                onClick={async () => {
+                  setUpdatingStatus('Completed');
+                  try {
+                    const result = await onUpdateStatus(application.id, 'Completed');
+                    if (result !== false) onClose();
+                  } finally {
+                    setUpdatingStatus(null);
+                  }
                 }}
               >
                 Mark Completed
@@ -64,16 +73,23 @@ export const ApplicationDetailModal: React.FC<ApplicationDetailModalProps> = ({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => {
-                  onUpdateStatus(application.id, 'Processing');
-                  onClose();
+                loading={updatingStatus === 'Processing'}
+                disabled={Boolean(updatingStatus)}
+                onClick={async () => {
+                  setUpdatingStatus('Processing');
+                  try {
+                    const result = await onUpdateStatus(application.id, 'Processing');
+                    if (result !== false) onClose();
+                  } finally {
+                    setUpdatingStatus(null);
+                  }
                 }}
               >
                 Move to Processing
               </Button>
             )}
           </div>
-          <Button variant="outline" size="sm" onClick={onClose}>
+          <Button variant="outline" size="sm" disabled={Boolean(updatingStatus)} onClick={onClose}>
             Close
           </Button>
         </div>

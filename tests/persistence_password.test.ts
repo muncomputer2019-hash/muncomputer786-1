@@ -42,6 +42,7 @@ function requestJson(
       {
         method,
         headers: {
+          'User-Agent': 'node',
           ...(payload ? { 'Content-Type': 'application/json' } : {}),
           ...(cookieHeader ? { Cookie: cookieHeader } : {}),
           ...(cookies.mun_csrf ? { 'X-CSRF-Token': cookies.mun_csrf } : {}),

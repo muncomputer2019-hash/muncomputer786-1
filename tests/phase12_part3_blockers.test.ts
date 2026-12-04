@@ -234,6 +234,7 @@ class MockFirestore {
     const out: Record<string, string> = {};
     for (const col of Array.from(this.store.keys()).sort()) {
       const m = this.store.get(col)!;
+      if (m.size === 0) continue;
       const obj: Record<string, PlainDoc> = {};
       for (const id of Array.from(m.keys()).sort()) {
         obj[id] = m.get(id)!;
@@ -248,6 +249,7 @@ class MockFirestore {
     const tree: Record<string, Record<string, PlainDoc>> = {};
     for (const col of sortedCols) {
       const m = this.store.get(col)!;
+      if (m.size === 0) continue;
       const obj: Record<string, PlainDoc> = {};
       for (const id of Array.from(m.keys()).sort()) {
         obj[id] = m.get(id)!;
@@ -1389,13 +1391,19 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         healthChecker: fakeHealth,
         gcs: sharedGcs,
         firestoreRest: {
-          async exportDocuments() {
+          async exportDocuments(params: { outputUriPrefix: string }) {
             orchGateEntered();
             await orchGate;
+            const prefix = params.outputUriPrefix.replace(/^gs:\/\/appmuncomputerorg-dr-backups\//, '');
+            await sharedGcs.writeJsonObject(
+              'appmuncomputerorg-dr-backups',
+              `${prefix}/firestore.overall_export_metadata`,
+              { exported: true, operationId: 'op-1' }
+            );
             return {
               name: 'projects/appmuncomputerorg/databases/(default)/operations/op-1',
               done: true,
-              response: { outputUriPrefix: 'gs://appmuncomputerorg-dr-backups/firestore/op-1' },
+              response: { outputUriPrefix: params.outputUriPrefix },
             };
           },
           async importDocuments() {
@@ -1412,11 +1420,17 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         healthChecker: fakeHealth,
         gcs: sharedGcs,
         firestoreRest: {
-          async exportDocuments() {
+          async exportDocuments(params: { outputUriPrefix: string }) {
+            const prefix = params.outputUriPrefix.replace(/^gs:\/\/appmuncomputerorg-dr-backups\//, '');
+            await sharedGcs.writeJsonObject(
+              'appmuncomputerorg-dr-backups',
+              `${prefix}/firestore.overall_export_metadata`,
+              { exported: true, operationId: 'op-2' }
+            );
             return {
               name: 'projects/appmuncomputerorg/databases/(default)/operations/op-2',
               done: true,
-              response: { outputUriPrefix: 'gs://appmuncomputerorg-dr-backups/firestore/op-2' },
+              response: { outputUriPrefix: params.outputUriPrefix },
             };
           },
           async importDocuments() {
@@ -1683,7 +1697,7 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
       // Corrupt checksum / payload in chunk -> FIRESTORE_CHUNK_CORRUPT
       mockDb.setDocRaw('phase08_backup_bundle_chunks', targetChunk.id, {
         ...savedChunkData,
-        data: String(savedChunkData.data || '') + '_TAMPERED',
+        chunkData: String(savedChunkData.chunkData || '') + '_TAMPERED',
       });
       const coldCorrupt = createIsolatedInstance(mockDb, { skipSeed: true });
       await assert.rejects(
@@ -1841,8 +1855,9 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         'POST',
         '/api/csc/documents',
         {
-          docType: 'RATION_CARD',
-          originalName: 'ration-meta.pdf',
+          customerId: 'CSC-CUST-0001',
+          category: 'Ration Card',
+          docName: 'ration-meta.pdf',
           mimeType: 'application/pdf',
           storagePath: 'documents/ration-meta.pdf',
           fileSizeBytes: 18400,
@@ -2024,6 +2039,7 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
+      await commitDomainToFirestore('reports', schedInst.bundle);
       await repSched.tick();
       assert.equal(hydratedHookCalled, 1);
       assert.equal(commitHookCalled, 1);

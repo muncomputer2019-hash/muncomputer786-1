@@ -2678,7 +2678,11 @@ export class CscStore {
             /^PVC-IND-SLAB-[1-6]$/.test(s.id) &&
             (s.updatedBy === 'SYSTEM_SAMPLE' || !s.updatedBy)
         );
-      if (allUntouchedOldSample) {
+      if (
+        !exact &&
+        allUntouchedOldSample &&
+        (indSlabs.some((s) => s.id === 'PVC-IND-SLAB-6') || indSlabs.length !== 5)
+      ) {
         const wholesaleSlabs = hydratedSlabs.filter((s) => s.mode !== 'INDIVIDUAL');
         this.pvcSlabs = [
           ...buildInitialIndividualPvcSlabs(new Date().toISOString()),
@@ -2709,8 +2713,10 @@ export class CscStore {
       if (typeof s.custSeq === 'number') this.custSeq = exact ? s.custSeq : Math.max(this.custSeq, s.custSeq);
     }
 
-    // Automatically clean up any legacy same-name duplicate CSC services on hydration
-    this.deduplicateServicesByName();
+    // Automatically clean up any legacy same-name duplicate CSC services on hydration (preserve exact snapshots on verified restore)
+    if (!exact) {
+      this.deduplicateServicesByName();
+    }
   }
 
   public relinkCustomer(
