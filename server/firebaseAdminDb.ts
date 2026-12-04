@@ -1096,7 +1096,30 @@ export async function hydrateAuthStateFromFirebase(
               existing.passwordChanged = rec.passwordChanged;
             }
           }
-          if (typeof rec.totpEnabled === 'boolean') existing.totpEnabled = rec.totpEnabled;
+          if (typeof rec.createdAt === 'string' && rec.createdAt) {
+            existing.createdAt = rec.createdAt;
+          }
+          if (typeof rec.updatedAt === 'string' && rec.updatedAt) {
+            existing.updatedAt = rec.updatedAt;
+          }
+          if (typeof rec.aadhaarEncrypted === 'string' && rec.aadhaarEncrypted) {
+            existing.aadhaarEncrypted = rec.aadhaarEncrypted;
+          }
+          if (typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4) {
+            existing.aadhaarLast4 = rec.aadhaarLast4;
+          }
+          if (typeof rec.aadhaarConsentAt === 'string' && rec.aadhaarConsentAt) {
+            existing.aadhaarConsentAt = rec.aadhaarConsentAt;
+          }
+          if (typeof rec.totpEnabled === 'boolean') {
+            existing.totpEnabled = rec.totpEnabled;
+            if (!rec.totpEnabled) {
+              existing.totpSecretEncrypted = undefined;
+              existing.totpEnrolledAt = undefined;
+              existing.lastTotpStepUsed = undefined;
+              existing.recoveryCodeHashes = undefined;
+            }
+          }
           if (typeof rec.totpSecretEncrypted === 'string' && rec.totpSecretEncrypted) {
             existing.totpSecretEncrypted = rec.totpSecretEncrypted;
           }
@@ -1135,6 +1158,8 @@ export async function hydrateAuthStateFromFirebase(
           }
           if (typeof rec.customRoleCode === 'string') {
             existing.customRoleCode = rec.customRoleCode || undefined;
+          } else if (rec.customRoleCode === undefined && existing.customRoleCode) {
+            existing.customRoleCode = undefined;
           }
           // Enforce single designated Admin (MC2627110001: SARMINA KHATUN) and Manager (MC2627110002: MAMUN REJA)
           if (upperId === 'MC2627110001') {

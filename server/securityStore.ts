@@ -788,13 +788,15 @@ export class SecurityStore {
     this.sequenceService.seedExisting('MC2627110001', 'ADMIN', 2026, 1, 11);
     this.sequenceService.seedExisting('MC2627110002', 'MANAGER', 2026, 2, 11);
 
-    this.addSecurityLog({
+    this.securityLogs.unshift({
+      id: this.nextLogId++,
       actorUserId: 'MC2627110001',
       eventType: 'LOGIN_SUCCESS',
       result: 'SUCCESS',
       ipAddress: '127.0.0.1',
       deviceInfo: 'System Initialization',
       summary: 'Initial Master Admin identity MC2627110001 provisioned.',
+      createdAt: now,
     });
   }
 

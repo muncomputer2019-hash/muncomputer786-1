@@ -562,11 +562,22 @@ export function createApp(
             onFirestoreRollback?: Array<() => Promise<void>>;
           };
           try {
+            const isFullReplace =
+              req.path.includes('/restore/execute') ||
+              req.path === '/api/system/runtime-snapshot/restore';
             const commitDomains = domains.filter(
               (dom) => dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'
             );
             await Promise.all(
-              commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
+              commitDomains.map((dom) =>
+                commitDomainToFirestore(
+                  dom,
+                  storeBundle,
+                  isFullReplace && dom === 'all'
+                    ? { forceFull: true, replaceDocs: true }
+                    : undefined
+                )
+              )
             );
             if (Array.isArray(locals.onFirestoreCommit)) {
               for (const hook of locals.onFirestoreCommit) {
