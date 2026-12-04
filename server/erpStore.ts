@@ -847,9 +847,6 @@ export class ErpStore {
         .filter((c) => c && !this.deletedCustomerIds.has(c.customerId))
         .map((c) => {
           this.seedCustomerSequenceFromId(c.customerId);
-          if (exact) {
-            return structuredClone(c);
-          }
           const normalized: ErpCustomer = {
             ...c,
             country: String(c.country || 'India').trim() || 'India',

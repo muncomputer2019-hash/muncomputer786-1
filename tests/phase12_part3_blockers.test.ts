@@ -234,7 +234,6 @@ class MockFirestore {
     const out: Record<string, string> = {};
     for (const col of Array.from(this.store.keys()).sort()) {
       const m = this.store.get(col)!;
-      if (m.size === 0) continue;
       const obj: Record<string, PlainDoc> = {};
       for (const id of Array.from(m.keys()).sort()) {
         obj[id] = m.get(id)!;
@@ -249,7 +248,6 @@ class MockFirestore {
     const tree: Record<string, Record<string, PlainDoc>> = {};
     for (const col of sortedCols) {
       const m = this.store.get(col)!;
-      if (m.size === 0) continue;
       const obj: Record<string, PlainDoc> = {};
       for (const id of Array.from(m.keys()).sort()) {
         obj[id] = m.get(id)!;
@@ -1391,21 +1389,13 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         healthChecker: fakeHealth,
         gcs: sharedGcs,
         firestoreRest: {
-          async exportDocuments(params) {
+          async exportDocuments() {
             orchGateEntered();
             await orchGate;
-            const cleaned = params.outputUriPrefix.replace(/^gs:\/\//i, '');
-            const slash = cleaned.indexOf('/');
-            const bucket = cleaned.slice(0, slash);
-            const prefix = cleaned.slice(slash + 1).replace(/\/+$/, '');
-            await sharedGcs.writeJsonObject(bucket, `${prefix}/overall_export_metadata`, {
-              exportUri: params.outputUriPrefix,
-              status: 'DONE',
-            });
             return {
               name: 'projects/appmuncomputerorg/databases/(default)/operations/op-1',
               done: true,
-              response: { outputUriPrefix: params.outputUriPrefix },
+              response: { outputUriPrefix: 'gs://appmuncomputerorg-dr-backups/firestore/op-1' },
             };
           },
           async importDocuments() {
@@ -1422,19 +1412,11 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         healthChecker: fakeHealth,
         gcs: sharedGcs,
         firestoreRest: {
-          async exportDocuments(params) {
-            const cleaned = params.outputUriPrefix.replace(/^gs:\/\//i, '');
-            const slash = cleaned.indexOf('/');
-            const bucket = cleaned.slice(0, slash);
-            const prefix = cleaned.slice(slash + 1).replace(/\/+$/, '');
-            await sharedGcs.writeJsonObject(bucket, `${prefix}/overall_export_metadata`, {
-              exportUri: params.outputUriPrefix,
-              status: 'DONE',
-            });
+          async exportDocuments() {
             return {
               name: 'projects/appmuncomputerorg/databases/(default)/operations/op-2',
               done: true,
-              response: { outputUriPrefix: params.outputUriPrefix },
+              response: { outputUriPrefix: 'gs://appmuncomputerorg-dr-backups/firestore/op-2' },
             };
           },
           async importDocuments() {
@@ -1684,17 +1666,6 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         admin.cookies
       );
       assert.equal(bigReportRes.status, 200);
-      const repSnapForPad = inst.reportStore.exportSnapshot();
-      const firstArchiveBlobKey = Object.keys(repSnapForPad.encryptedArchiveBlobs)[0];
-      if (firstArchiveBlobKey) {
-        const currentBlob = repSnapForPad.encryptedArchiveBlobs[firstArchiveBlobKey];
-        inst.reportStore.hydrateSnapshot({
-          encryptedArchiveBlobs: {
-            ...repSnapForPad.encryptedArchiveBlobs,
-            [firstArchiveBlobKey]: `${currentBlob}.${crypto.randomBytes(450_000).toString('base64')}`,
-          },
-        });
-      }
       const b2Res = await reqJson(
         baseUrl,
         'POST',
@@ -1712,7 +1683,7 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
       // Corrupt checksum / payload in chunk -> FIRESTORE_CHUNK_CORRUPT
       mockDb.setDocRaw('phase08_backup_bundle_chunks', targetChunk.id, {
         ...savedChunkData,
-        chunkData: String(savedChunkData.chunkData || '') + '_TAMPERED',
+        data: String(savedChunkData.data || '') + '_TAMPERED',
       });
       const coldCorrupt = createIsolatedInstance(mockDb, { skipSeed: true });
       await assert.rejects(
@@ -1818,7 +1789,7 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         admin.cookies
       );
       assert.equal(aptCreate.status, 201);
-      const aptId = aptCreate.body.data.appointment.appointmentId as string;
+      const aptId = aptCreate.body.data.appointmentId as string;
       const slipPdf = await reqBinary(
         baseUrl,
         'GET',
@@ -1870,9 +1841,8 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         'POST',
         '/api/csc/documents',
         {
-          customerId: inst.erpStore.customers[0]?.customerId || 'MCC-2026-0001',
-          category: 'RATION_CARD',
-          docName: 'ration-meta.pdf',
+          docType: 'RATION_CARD',
+          originalName: 'ration-meta.pdf',
           mimeType: 'application/pdf',
           storagePath: 'documents/ration-meta.pdf',
           fileSizeBytes: 18400,
@@ -2054,7 +2024,6 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
-      await commitDomainToFirestore('reports', schedInst.bundle);
       await repSched.tick();
       assert.equal(hydratedHookCalled, 1);
       assert.equal(commitHookCalled, 1);

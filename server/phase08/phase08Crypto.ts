@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import zlib from 'node:zlib';
 import { EncryptionKeyRingEntry } from './phase08Types.js';
 
 function getBackupMasterMaterial(): string {
@@ -60,7 +59,6 @@ export function getKeysForVersion(keyVersion: string): { encKey: Buffer; hmacKey
 
 export interface EncryptedBackupEnvelope {
   version: 1;
-  encoding?: 'gzip';
   keyVersion: string;
   encryptionAlgo: 'AES-256-GCM';
   signatureAlgo: 'HMAC-SHA256';
@@ -80,22 +78,20 @@ export function encryptBackupSnapshot(
   fileSizeBytes: number;
 } {
   const { encKey, hmacKey } = getKeysForVersion(keyVersion);
-  const compressed = zlib.gzipSync(Buffer.from(snapshotJson, 'utf8'), { level: 6 });
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
-  const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const encrypted = Buffer.concat([cipher.update(snapshotJson, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
   const ciphertextBase64 = encrypted.toString('base64');
 
   const checksumSha256 = crypto.createHash('sha256').update(ciphertextBase64, 'utf8').digest('hex');
   const signatureHmac = crypto
     .createHmac('sha256', hmacKey)
-    .update(`${keyVersion}:${iv.toString('hex')}:${authTag.toString('hex')}:${checksumSha256}:gzip`)
+    .update(`${keyVersion}:${iv.toString('hex')}:${authTag.toString('hex')}:${checksumSha256}`)
     .digest('hex');
 
   const envelope: EncryptedBackupEnvelope = {
     version: 1,
-    encoding: 'gzip',
     keyVersion,
     encryptionAlgo: 'AES-256-GCM',
     signatureAlgo: 'HMAC-SHA256',
@@ -157,15 +153,11 @@ export function verifyAndDecryptBackupBundle(
   }
 
   const { encKey, hmacKey } = getKeysForVersion(envelope.keyVersion);
-  if (envelope.encoding !== undefined && envelope.encoding !== 'gzip') {
-    throw new Error('Backup integrity verification failed: unsupported backup payload encoding.');
-  }
-  const hmacInput = envelope.encoding
-    ? `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}:${envelope.encoding}`
-    : `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}`;
   const expectedSig = crypto
     .createHmac('sha256', hmacKey)
-    .update(hmacInput)
+    .update(
+      `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}`
+    )
     .digest('hex');
 
   const expectedSigBuf = Buffer.from(expectedSig, 'hex');
@@ -197,14 +189,13 @@ export function verifyAndDecryptBackupBundle(
     decipher.update(Buffer.from(envelope.ciphertextBase64, 'base64')),
     decipher.final(),
   ]);
-  const plaintextBuf = envelope.encoding === 'gzip' ? zlib.gunzipSync(decrypted) : decrypted;
 
   return {
     checksumMatch,
     signatureMatch,
     decryptionOk: true,
     envelope,
-    plaintextJson: plaintextBuf.toString('utf8'),
+    plaintextJson: decrypted.toString('utf8'),
   };
 }
 

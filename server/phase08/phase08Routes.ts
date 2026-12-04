@@ -513,7 +513,7 @@ export function registerPhase08Routes(
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       targetUserId: device.userId,
-      eventType: 'DEVICE_APPROVED',
+      eventType: 'ADMIN_ACTION',
       result: 'SUCCESS',
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
@@ -622,7 +622,7 @@ export function registerPhase08Routes(
     securityStore.addSecurityLog({
       actorUserId: actor.userId,
       targetUserId: device.userId,
-      eventType: 'DEVICE_APPROVED',
+      eventType: 'ADMIN_ACTION',
       result: 'SUCCESS',
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),

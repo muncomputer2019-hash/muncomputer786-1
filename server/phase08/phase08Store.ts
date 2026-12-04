@@ -1103,7 +1103,6 @@ export class Phase08Store {
         securityIncidents: structuredClone(this.securityIncidents),
         adminSecurityNotifications: structuredClone(this.adminSecurityNotifications),
         nextSeq: this.nextSeq,
-        storageLocations: structuredClone(this.storageLocations),
         passwordHistory: Array.from(this.passwordHistory.entries()),
         authSnapshot: structuredClone(this.securityStore.exportAuthSnapshot()),
       },
@@ -1541,9 +1540,6 @@ export class Phase08Store {
         relatedUserId: params.actor.userId,
       });
 
-      // Capture storageLocations before safety backup mutates replica counters
-      const rollbackStorageLocations = structuredClone(this.storageLocations);
-
       // Mandatory Pre-Restore Safety Backup (unlocked internal helper since restore lock is held)
       const safetyBackup = await this._createFullBackupSnapshotUnlocked({
         frequency: 'PRE_RESTORE_SAFETY',
@@ -1659,13 +1655,6 @@ export class Phase08Store {
           }
           if (typeof parsed.security?.nextSeq === 'number') {
             this.nextSeq = parsed.security.nextSeq;
-          }
-          if (Array.isArray(parsed.security?.storageLocations)) {
-            this.storageLocations.splice(
-              0,
-              this.storageLocations.length,
-              ...structuredClone(parsed.security.storageLocations)
-            );
           }
           if (parsed.phase03) {
             this.phase03Store.hydrateSnapshot(structuredClone(parsed.phase03), { exactRestore: true });
@@ -1855,7 +1844,6 @@ export class Phase08Store {
             ...rollbackAdminNotifications
           );
           this.nextSeq = rollbackNextSeq;
-          this.storageLocations.splice(0, this.storageLocations.length, ...rollbackStorageLocations);
         });
         runRollbackStep('phase03', () => {
           this.phase03Store.hydrateSnapshot(rollbackPhase03, { exactRestore: true });
