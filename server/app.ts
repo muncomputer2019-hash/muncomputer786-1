@@ -563,7 +563,7 @@ export function createApp(
           };
           try {
             const commitDomains = domains.filter(
-              (dom) => dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'
+              (dom) => dom === 'security' || coldHydrationStatus === 'ready'
             );
             await Promise.all(
               commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
@@ -637,16 +637,22 @@ export function createApp(
       cleanPath === '/health' ||
       cleanPath === '/system/health'
     ) {
+      await preloadFirebaseAdminModules().catch(() => {});
       return next();
     }
     try {
       await preloadFirebaseAdminModules();
       if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
-        const isAuthEndpoint = cleanPath.startsWith('/auth/');
-        if (isAuthEndpoint) {
-          await hydrateAuthStateFromFirebase(store);
-        } else {
+        const needsFullColdHydration =
+          !cleanPath.startsWith('/auth/') ||
+          cleanPath === '/auth/verify-totp' ||
+          cleanPath === '/auth/refresh' ||
+          cleanPath === '/auth/me' ||
+          cleanPath === '/auth/session-status';
+        if (needsFullColdHydration) {
           await ensureColdHydratedFn();
+        } else {
+          await hydrateAuthStateFromFirebase(store);
         }
       }
       return next();
@@ -734,6 +740,9 @@ export function createApp(
       const scope = explicitScope ?? inferRateLimitScope(req);
       const policy = ratePolicies[scope];
       try {
+        if (!options.rateLimitBackend) {
+          await preloadFirebaseAdminModules().catch(() => {});
+        }
         const decision = await evaluateRequestRateLimit({
           req,
           policy,

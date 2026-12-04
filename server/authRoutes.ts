@@ -17,7 +17,7 @@ import {
   verifyPassword,
   verifyTimingSafeHex,
 } from './crypto.js';
-import { getCaptchaConfig, issueSvgCaptcha, verifyServerCaptcha } from './captchaService.js';
+import { buildClientCaptchaPayload, getCaptchaConfig, verifyServerCaptcha } from './captchaService.js';
 import {
   isFast2SmsConfigured,
   isSandboxOtpAllowed,
@@ -362,6 +362,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       step1RouteRemoved: true,
       captchaProvider: captcha.provider,
       captchaSiteKey: captcha.siteKey,
+      captchaMisconfigured: captcha.misconfigured,
       fast2smsConfigured: isFast2SmsConfigured(smsCfg),
       fast2smsRoute: smsCfg.route,
       fast2smsTemplateConfigured: Boolean(smsCfg.dltTemplateId),
@@ -375,15 +376,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     try {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
       res.setHeader('Pragma', 'no-cache');
-      const captchaConfig = getCaptchaConfig();
-      const svgChallenge = issueSvgCaptcha(store);
-      return apiSuccess(res, {
-        provider: captchaConfig.provider,
-        siteKey: captchaConfig.siteKey,
-        challengeId: svgChallenge.captchaId,
-        svg: svgChallenge.svg,
-        questionHint: svgChallenge.questionHint,
-      });
+      const built = buildClientCaptchaPayload(store);
+      if (built.ok === false) {
+        return apiError(res, built.error, built.status);
+      }
+      return apiSuccess(res, built.payload);
     } catch (err) {
       console.error('[API Error] GET /api/auth/captcha 500:', err);
       return respondWithAuthServerError(_req, res, 'captcha', 'Failed to generate CAPTCHA challenge', err);
@@ -626,8 +623,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
       persistSecurityState?.();
 
-      const captchaCfg = getCaptchaConfig();
-      const svgChallenge = issueSvgCaptcha(store);
+      const builtCaptcha = buildClientCaptchaPayload(store);
+      if (builtCaptcha.ok === false) {
+        return apiError(res, builtCaptcha.error, builtCaptcha.status);
+      }
 
       return apiSuccess(
         res,
@@ -635,13 +634,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           challengeId,
           nextStep: 'CAPTCHA',
           userId: user.userId,
-          captcha: {
-            provider: captchaCfg.provider,
-            siteKey: captchaCfg.siteKey,
-            challengeId: svgChallenge.captchaId,
-            svg: svgChallenge.svg,
-            questionHint: svgChallenge.questionHint,
-          },
+          captcha: builtCaptcha.payload,
         },
         'Step 1 verified. Complete Step 2 CAPTCHA verification.'
       );
@@ -688,18 +681,15 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           deviceInfo: getDeviceInfo(req),
           summary: `Step 2 CAPTCHA failed: ${captchaCheck.reason}`,
         });
-        const freshCaptcha = issueSvgCaptcha(store);
+        const builtCaptcha = buildClientCaptchaPayload(store);
+        if (builtCaptcha.ok === false) {
+          return apiError(res, builtCaptcha.error, builtCaptcha.status);
+        }
         return res.status(422).json({
           success: false,
           message: captchaCheck.reason || 'Invalid or expired CAPTCHA.',
           data: {
-            captcha: {
-              provider: getCaptchaConfig().provider,
-              siteKey: getCaptchaConfig().siteKey,
-              challengeId: freshCaptcha.captchaId,
-              svg: freshCaptcha.svg,
-              questionHint: freshCaptcha.questionHint,
-            },
+            captcha: builtCaptcha.payload,
           },
           meta: { timestamp: new Date().toISOString() },
         });
@@ -711,19 +701,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         (ts) => ts > oneHourAgo
       );
       if (recentSends.length >= phase08Store.settings.otpMaxResendsPerHour) {
-        const freshCaptcha = issueSvgCaptcha(store);
+        const builtCaptcha = buildClientCaptchaPayload(store);
         return res.status(429).json({
           success: false,
           message: 'Hourly OTP dispatch limit reached. Try again later.',
-          data: {
-            captcha: {
-              provider: getCaptchaConfig().provider,
-              siteKey: getCaptchaConfig().siteKey,
-              challengeId: freshCaptcha.captchaId,
-              svg: freshCaptcha.svg,
-              questionHint: freshCaptcha.questionHint,
-            },
-          },
+          data: builtCaptcha.ok ? { captcha: builtCaptcha.payload } : null,
           meta: { timestamp: new Date().toISOString() },
         });
       }
@@ -767,19 +749,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           deviceId: devMeta.deviceId,
           verifiedAt: null,
         });
-        const freshCaptcha = issueSvgCaptcha(store);
+        const builtCaptcha = buildClientCaptchaPayload(store);
         return res.status(502).json({
           success: false,
           message: smsResult.detail || 'Failed to send Fast2SMS OTP.',
-          data: {
-            captcha: {
-              provider: getCaptchaConfig().provider,
-              siteKey: getCaptchaConfig().siteKey,
-              challengeId: freshCaptcha.captchaId,
-              svg: freshCaptcha.svg,
-              questionHint: freshCaptcha.questionHint,
-            },
-          },
+          data: builtCaptcha.ok ? { captcha: builtCaptcha.payload } : null,
           meta: { timestamp: new Date().toISOString() },
         });
       }

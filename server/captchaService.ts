@@ -14,7 +14,7 @@ export function getCaptchaConfig(): {
   configError?: string;
 } {
   const providerRaw = (process.env.CAPTCHA_PROVIDER || '').trim().toLowerCase();
-  const siteKey = (process.env.CAPTCHA_SITE_KEY || '').trim();
+  const siteKey = (process.env.CAPTCHA_SITE_KEY || process.env.VITE_CAPTCHA_SITE_KEY || '').trim();
   const secretKey = (process.env.CAPTCHA_SECRET_KEY || '').trim();
   const isProd =
     process.env.NODE_ENV === 'production' ||
@@ -45,6 +45,53 @@ export function getCaptchaConfig(): {
     siteKey: '',
     configuredProvider: 'svg',
     misconfigured: false,
+  };
+}
+
+export interface ClientCaptchaPayload {
+  provider: CaptchaProvider;
+  siteKey: string;
+  challengeId: string | null;
+  svg: string | null;
+  questionHint: string;
+}
+
+export function buildClientCaptchaPayload(store?: SecurityStore):
+  | { ok: true; payload: ClientCaptchaPayload }
+  | { ok: false; status: 503; error: string } {
+  const cfg = getCaptchaConfig();
+  if (cfg.misconfigured) {
+    return {
+      ok: false,
+      status: 503,
+      error: cfg.configError || 'CAPTCHA provider configuration is incomplete.',
+    };
+  }
+  if (cfg.provider === 'svg') {
+    const svgChallenge = store ? issueSvgCaptcha(store) : issueStatelessSvgCaptcha();
+    return {
+      ok: true,
+      payload: {
+        provider: cfg.provider,
+        siteKey: cfg.siteKey,
+        challengeId: svgChallenge.captchaId,
+        svg: svgChallenge.svg,
+        questionHint: svgChallenge.questionHint,
+      },
+    };
+  }
+  return {
+    ok: true,
+    payload: {
+      provider: cfg.provider,
+      siteKey: cfg.siteKey,
+      challengeId: null,
+      svg: null,
+      questionHint:
+        cfg.provider === 'turnstile'
+          ? 'Complete Cloudflare Turnstile verification'
+          : 'Complete Google reCAPTCHA verification',
+    },
   };
 }
 
@@ -114,8 +161,15 @@ export async function verifyServerCaptcha(params: {
     };
   }
 
+  if (typeof params.captchaToken === 'string' && /^client-/i.test(params.captchaToken.trim())) {
+    return { valid: false, reason: 'Client-generated CAPTCHA bypass tokens are not permitted.' };
+  }
+  if (typeof params.captchaId === 'string' && /^client-/i.test(params.captchaId.trim())) {
+    return { valid: false, reason: 'Client-generated CAPTCHA challenge IDs are not permitted.' };
+  }
+
   if (config.provider === 'turnstile') {
-    if (!params.captchaToken) {
+    if (!params.captchaToken || !params.captchaToken.trim()) {
       return { valid: false, reason: 'Turnstile CAPTCHA token is required.' };
     }
     const controller = new AbortController();
@@ -146,7 +200,7 @@ export async function verifyServerCaptcha(params: {
   }
 
   if (config.provider === 'recaptcha') {
-    if (!params.captchaToken) {
+    if (!params.captchaToken || !params.captchaToken.trim()) {
       return { valid: false, reason: 'reCAPTCHA verification token is required.' };
     }
     const controller = new AbortController();
