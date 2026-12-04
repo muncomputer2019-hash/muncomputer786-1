@@ -26,7 +26,6 @@ import {
 } from './fast2smsService.js';
 import {
   assertRequiredAdminFirestoreWrite,
-  fetchFirestoreUserDocWithIdToken,
   FirestorePersistenceError,
   isFirebaseAdminActive,
   logSafeFirestoreSyncError,
@@ -38,13 +37,9 @@ import {
   syncUserRecordToFirebase,
   type VerifiedFirestoreUserProfile,
   verifyActiveSessionInFirebase,
-  verifyFirebaseIdToken,
 } from './firebaseAdminDb.js';
-import {
-  isSeededDefaultPasswordHash,
-  MAX_REMEMBER_ME_MS,
-  SecurityStore,
-} from './securityStore.js';
+import { commitDomainToFirestore, type StoreBundle } from './firestoreRepo.js';
+import { MAX_REMEMBER_ME_MS, SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import { Phase08Store } from './phase08/phase08Store.js';
 import { parsePrivacyDeviceMetadata } from './phase08/phase08Crypto.js';
@@ -100,6 +95,7 @@ export interface AuthRoutesDeps {
     mod: ModuleKey,
     perm: PermissionType
   ) => (req: AuthedRequest, res: Response, next: NextFunction) => void;
+  validateMutationOrigin?: (req: Request) => string | null;
   setSessionCookies: (res: Response, rawToken: string, csrfToken: string, maxAgeMs: number) => void;
   clearSessionCookies: (res: Response) => void;
   getClientIp: (req: Request) => string;
@@ -142,22 +138,7 @@ export interface AuthRoutesDeps {
 }
 
 const CHALLENGE_TTL_MS = 15 * 60_000;
-const CORE_ADMIN_EMAIL = 'sarminakhatun482@gmail.com';
-const CORE_MANAGER_EMAIL = 'mamunreja482@gmail.com';
-const CORE_ROOT_ADMIN_UID = 'Tdzhlv7hycUNYItrcI9G0nAWf112';
-const VALID_ROLES = new Set<ServerUser['role']>([
-  'ADMIN',
-  'MANAGER',
-  'STAFF',
-]);
-
-function extractTenDigitIndianMobile(raw?: string | null): string | null {
-  if (!raw) return null;
-  const digits = String(raw).replace(/\D/g, '');
-  if (digits.length < 10) return null;
-  const ten = digits.slice(-10);
-  return /^[6-9]\d{9}$/.test(ten) ? ten : null;
-}
+const DUMMY_BCRYPT_HASH = hashPassword('MunDummyTimingGuard#2026!');
 
 function createTotpInstance(user: ServerUser, base32Secret: string): OTPAuth.TOTP {
   return new OTPAuth.TOTP({
@@ -199,6 +180,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     requireAuth,
     resolveSessionFromRequest,
     requirePermission,
+    validateMutationOrigin,
     setSessionCookies,
     clearSessionCookies,
     getClientIp,
@@ -209,12 +191,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     persistSecurityState,
     persistRuntimeState,
     getRuntimeMeta,
-    verifyFirebaseToken: customVerifyFirebaseToken,
-    fetchFirestoreUserDoc: customFetchFirestoreUserDoc,
     verifyRemoteSession: customVerifyRemoteSession,
   } = deps;
-  const verifyFbToken = customVerifyFirebaseToken ?? verifyFirebaseIdToken;
-  const fetchFsUserDoc = customFetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken;
   const verifyRemoteSess = customVerifyRemoteSession ?? verifyActiveSessionInFirebase;
   const rateLimit = (scope: RateLimitPolicyScope) =>
     authRateLimitFor ? authRateLimitFor(scope) : authRateLimiter;
@@ -262,6 +240,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return null;
     }
     if (
+      store.revokedTokenHashes.has(sha256(`ch1-used:${id}`)) ||
       store.revokedTokenHashes.has(sha256(`ch2-used:${id}`)) ||
       store.revokedTokenHashes.has(sha256(`ch3-used:${id}`))
     ) {
@@ -378,8 +357,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     const captcha = getCaptchaConfig();
     const smsCfg = phase03Store.getSmsGatewayConfig();
     return apiSuccess(res, {
-      authMode: 'client-step1-totp-step2',
-      firebaseAuthRemoved: false,
+      authMode: '4-layer-sequential',
+      firebaseAuthRemoved: true,
       step1RouteRemoved: true,
       captchaProvider: captcha.provider,
       captchaSiteKey: captcha.siteKey,
@@ -415,7 +394,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   app.post('/api/auth/login', rateLimit('auth_login'), (_req, res) => {
     return apiError(
       res,
-      'Legacy single-step login endpoint is disabled. Use client-side Step 1 & Step 2 authentication.',
+      'Legacy single-step login endpoint is disabled. Use sequential 4-layer authentication.',
       410
     );
   });
@@ -425,7 +404,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   // =========================================================================
   app.post('/api/auth/login-credentials', rateLimit('auth_login_credentials'), async (req, res) => {
     try {
-      const { userId, password, rememberMe, firebaseIdToken, firebaseAuthRejected } = req.body ?? {};
+      const { userId, password, rememberMe } = req.body ?? {};
       const rawIdentifier = typeof userId === 'string' ? sanitizeText(userId) : '';
       const cleanPassword = typeof password === 'string' ? password.trim() : '';
 
@@ -436,106 +415,13 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
       }
 
-      const cleanFbToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
-      const decodedFb = cleanFbToken ? await verifyFbToken(cleanFbToken) : null;
-      const fsDoc = decodedFb
-        ? await fetchFsUserDoc(decodedFb.uid, cleanFbToken)
-        : null;
-      const nowSec = Math.floor(Date.now() / 1000);
-      const isFreshFirebaseToken = Boolean(
-        decodedFb &&
-          typeof decodedFb.authTime === 'number' &&
-          nowSec - decodedFb.authTime <= 600
-      );
-
-      let user = store.findUserByIdentifier(rawIdentifier);
-      if (!user && decodedFb) {
-        const fbEmailLower = (decodedFb.email || '').trim().toLowerCase();
-        const isCoreManagerFb = (fbEmailLower === CORE_MANAGER_EMAIL || decodedFb.uid === 'fVhllWK74PaSS8Hr6ZzSltsx0Az2') && decodedFb.emailVerified === true;
-        const isCoreAdminFb = (fbEmailLower === CORE_ADMIN_EMAIL || decodedFb.uid === 'Tdzhlv7hycUNYItrcI9G0nAWf112') && decodedFb.emailVerified === true;
-        user =
-          (isCoreManagerFb ? store.findUserByUserId('MC2627110002') : undefined) ||
-          (isCoreAdminFb ? store.findUserByUserId('MC2627110001') : undefined) ||
-          store.users.find((u) => u.firebaseUid && u.firebaseUid === decodedFb.uid) ||
-          (decodedFb.uid === 'Tdzhlv7hycUNYItrcI9G0nAWf112' ? store.findUserByUserId('MC2627110001') : undefined) ||
-          (decodedFb.uid === 'fVhllWK74PaSS8Hr6ZzSltsx0Az2' ? store.findUserByUserId('MC2627110002') : undefined) ||
-          (fbEmailLower ? store.findUserByIdentifier(fbEmailLower) : undefined) ||
-          (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : undefined);
-      }
-
-      // Recover an explicitly Admin-provisioned Firestore user if the runtime cold-started without Admin SDK
-      if (!user && isFreshFirebaseToken && decodedFb && fsDoc?.userId) {
-        const cleanIdUpper = rawIdentifier.trim().toUpperCase();
-        const fbEmailLower = (decodedFb.email || '').trim().toLowerCase();
-        const matchesIdentifier =
-          fsDoc.userId.toUpperCase() === cleanIdUpper ||
-          (fbEmailLower.length > 0 && fbEmailLower === rawIdentifier.trim().toLowerCase());
-        const roleVal = String(fsDoc.role || '').toUpperCase() as ServerUser['role'];
-        const statusVal = String(fsDoc.status || 'PENDING').toUpperCase();
-        const hasValidProvisionedRole = VALID_ROLES.has(roleVal);
-        const allowAdminRoleRecovery =
-          roleVal !== 'ADMIN' ||
-          (decodedFb.emailVerified === true &&
-            (decodedFb.uid === CORE_ROOT_ADMIN_UID ||
-              fbEmailLower === CORE_ADMIN_EMAIL ||
-              fsDoc.userId === 'MC2627110001') &&
-            fbEmailLower !== CORE_MANAGER_EMAIL &&
-            fsDoc.userId !== 'MC2627110002');
-        if (matchesIdentifier && hasValidProvisionedRole && allowAdminRoleRecovery) {
-          const nowIso = new Date().toISOString();
-          const normalizedStatus = (
-            ['PENDING', 'ACTIVE', 'SUSPENDED', 'DEACTIVATED', 'REJECTED'].includes(statusVal)
-              ? statusVal
-              : 'PENDING'
-          ) as ServerUser['status'];
-          const fsAlreadyChanged =
-            fsDoc.passwordChanged === true && !fsDoc.mustChangePassword && !fsDoc.isFirstLogin;
-          const recoveredUser: ServerUser = {
-            id: store.users.length + 1,
-            userId: fsDoc.userId,
-            firebaseUid: decodedFb.uid,
-            isMasterAdmin:
-              (fbEmailLower === CORE_ADMIN_EMAIL && decodedFb.emailVerified === true) ||
-              (fsDoc.userId === 'MC2627110001' &&
-                roleVal === 'ADMIN' &&
-                fbEmailLower !== CORE_MANAGER_EMAIL),
-            fullName: fsDoc.fullName || decodedFb.email?.split('@')[0] || fsDoc.userId,
-            role: roleVal,
-            mobile: '',
-            email: decodedFb.email,
-            address: '',
-            designation: fsDoc.designation || 'Operator',
-            departmentCode: 'DEPT-CSC',
-            joiningDate: nowIso.slice(0, 10),
-            passwordHash: hashPassword(cleanPassword),
-            passwordAlgo: 'bcrypt-12',
-            mustChangePassword: fsAlreadyChanged ? false : Boolean(fsDoc.mustChangePassword),
-            passwordMigrationRequired: false,
-            isFirstLogin: fsAlreadyChanged ? false : Boolean(fsDoc.isFirstLogin),
-            passwordChanged: fsAlreadyChanged ? true : fsDoc.passwordChanged !== false,
-            branch: fsDoc.branch || 'Main Service Center',
-            status: normalizedStatus,
-            mobileVerified: false,
-            emailVerified: Boolean(decodedFb.emailVerified),
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            createdBy: 'ADMIN_PROVISIONED',
-            createdAt: nowIso,
-            updatedAt: nowIso,
-            passwordChangedAt: fsDoc.passwordChangedAt || nowIso,
-            customPermissions: {},
-          };
-          store.users.push(recoveredUser);
-          phase08Store.pushPasswordHistory(recoveredUser.userId, recoveredUser.passwordHash);
-          persistSecurityState?.();
-          user = recoveredUser;
-        }
-      }
+      const user = store.findUserByIdentifier(rawIdentifier);
 
       store.pruneExpiredSecurityState();
 
-      // Prevent User ID enumeration while still applying timing-safe failed checks
+      // Prevent User ID enumeration while still applying constant-time bcrypt work
       if (!user) {
+        verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
         store.addSecurityLog({
           actorUserId: rawIdentifier,
           eventType: 'LOGIN_FAILED',
@@ -607,26 +493,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       const localPasswordMatches = verifyPassword(cleanPassword, user.passwordHash);
-      const isSeededLocal = isSeededDefaultPasswordHash(user.passwordHash);
-      const decodedMatchesUser = Boolean(
-        decodedFb &&
-          ((user.firebaseUid && decodedFb.uid === user.firebaseUid) ||
-            (decodedFb.email && user.email && decodedFb.email.toLowerCase() === user.email.toLowerCase()) ||
-            (store.isMasterAdminUser(user) &&
-              ((decodedFb.email &&
-                decodedFb.email.trim().toLowerCase() === CORE_ADMIN_EMAIL &&
-                decodedFb.emailVerified === true) ||
-                (fsDoc?.userId && fsDoc.userId.toUpperCase() === user.userId.toUpperCase()))) ||
-            (fsDoc?.userId && fsDoc.userId.toUpperCase() === user.userId.toUpperCase()))
-      );
-      const firebaseFreshVerified = Boolean(isFreshFirebaseToken && decodedMatchesUser);
-      const staleDefaultRejectedByFirebase = Boolean(
-        isSeededLocal && firebaseAuthRejected === true && !firebaseFreshVerified
-      );
-
       const prevUserBeforeStep1 = structuredClone(user);
 
-      if (staleDefaultRejectedByFirebase || (!localPasswordMatches && !firebaseFreshVerified)) {
+      if (!localPasswordMatches) {
         const currentFailed =
           typeof user.failedLoginAttempts === 'number' && Number.isFinite(user.failedLoginAttempts)
             ? user.failedLoginAttempts
@@ -692,42 +561,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         );
       }
 
-      // Valid Step 1 credentials -> synchronize verified Firebase password & flags permanently
+      // Valid Step 1 credentials -> reset failed counters & upgrade legacy scrypt hashes cleanly
       const prevPwdHistory = [...(phase08Store.passwordHistory.get(user.userId) ?? [])];
       user.failedLoginAttempts = 0;
       user.lockedUntil = null;
-      if (firebaseFreshVerified && decodedFb) {
-        user.firebaseUid = decodedFb.uid;
-        if (decodedFb.email && (!user.email || user.email.endsWith('.local'))) {
-          user.email = decodedFb.email;
-          user.emailVerified = decodedFb.emailVerified;
-        }
-        if (!localPasswordMatches) {
-          const nextHash = hashPassword(cleanPassword);
-          user.passwordHash = nextHash;
-          user.passwordAlgo = 'bcrypt-12';
-          phase08Store.pushPasswordHistory(user.userId, nextHash);
-          user.passwordChangedAt = fsDoc?.passwordChangedAt || new Date().toISOString();
-          user.updatedAt = new Date().toISOString();
-        }
-        if (fsDoc) {
-          const fsChanged = fsDoc.passwordChanged === true && !fsDoc.mustChangePassword && !fsDoc.isFirstLogin;
-          if (fsChanged) {
-            user.passwordChanged = true;
-            user.mustChangePassword = false;
-            user.isFirstLogin = false;
-            user.passwordMigrationRequired = false;
-            if (fsDoc.passwordChangedAt) user.passwordChangedAt = fsDoc.passwordChangedAt;
-          }
-        } else if (!localPasswordMatches && isSeededLocal) {
-          // Cold-started from seeded default, while Firebase Auth authenticated the user's changed password
-          user.passwordChanged = true;
-          user.mustChangePassword = false;
-          user.isFirstLogin = false;
-          user.passwordMigrationRequired = false;
-          user.passwordChangedAt = new Date().toISOString();
-        }
-      } else if (user.passwordHash.startsWith('scrypt$')) {
+      if (user.passwordHash.startsWith('scrypt$')) {
         try {
           user.passwordHash = hashPassword(cleanPassword);
           user.passwordAlgo = 'bcrypt-12';
@@ -976,14 +814,24 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         ds: challenge.otpDeliveryStatus,
       });
       const prevChallengeSnap = structuredClone(challenge);
+      const ch1UsedHash = sha256(`ch1-used:${prevChallengeSnap.id}`);
+      const prevHadCh1Used = store.revokedTokenHashes.has(ch1UsedHash);
       const nextChallenge: AuthChallenge = { ...challenge, id: ch2Id };
+
+      store.revokedTokenHashes.add(ch1UsedHash);
+      store.authChallenges.delete(prevChallengeSnap.id);
       store.authChallenges.set(ch2Id, nextChallenge);
       try {
         await assertRequiredAdminFirestoreWrite(`auth_challenges/${ch2Id}`, () =>
-          syncAuthChallengeToFirebase(nextChallenge)
+          Promise.all([
+            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+            syncAuthChallengeToFirebase(nextChallenge),
+          ])
         );
       } catch (err) {
         store.authChallenges.delete(ch2Id);
+        store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        if (!prevHadCh1Used) store.revokedTokenHashes.delete(ch1UsedHash);
         Object.assign(challenge, prevChallengeSnap);
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiError(
@@ -1718,29 +1566,72 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
       }
 
-      // Device tracking & verification policy
+      // Device tracking, global 3-device quota & Master Admin approval policy
       const devMeta = parsePrivacyDeviceMetadata(
         req.headers['user-agent'],
         req.headers['x-device-name'] as string | undefined
       );
-      const { device, isNewDevice } = phase08Store.registerOrTouchDevice({
-        userId: user.userId,
-        deviceId: devMeta.deviceId,
-        deviceName: devMeta.deviceName,
-        browserInfo: devMeta.browserInfo,
-        osInfo: devMeta.osInfo,
-        ipAddress: getClientIp(req),
-        trustIfFirst: true,
-      });
+      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } =
+        phase08Store.registerOrTouchDevice({
+          userId: user.userId,
+          userRole: user.role,
+          deviceId: devMeta.deviceId,
+          deviceName: devMeta.deviceName,
+          browserInfo: devMeta.browserInfo,
+          osInfo: devMeta.osInfo,
+          ipAddress: getClientIp(req),
+          trustIfFirst: true,
+        });
 
       if (device.verificationStatus === 'REVOKED' || device.verificationStatus === 'SUSPICIOUS') {
         Object.assign(user, prevUserSnap);
         Object.assign(challenge, prevChallengeSnap);
         return apiError(
           res,
-          `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Admin to restore device access.`,
+          `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
           403
         );
+      }
+
+      if (device.verificationStatus === 'PENDING_VERIFICATION') {
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
+        persistSecurityState?.();
+        const bundle = app.locals.storeBundle as StoreBundle | undefined;
+        if (bundle && isFirebaseAdminActive()) {
+          await commitDomainToFirestore('phase08', bundle).catch((err) => {
+            logSafeFirestoreSyncError('verify-totp pending device phase08 sync', err);
+          });
+        }
+        store.addSecurityLog({
+          actorUserId: user.userId,
+          eventType: 'UNAUTHORIZED_ACCESS',
+          result: 'BLOCKED',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: `Blocked login on unapproved device ${device.deviceId} (${approvedDeviceCount}/${maxApprovedDevices} global approved devices used).`,
+        });
+        return res.status(403).json({
+          success: false,
+          message: quotaExceeded
+            ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.`
+            : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
+          data: {
+            code: 'DEVICE_APPROVAL_REQUIRED',
+            approvalRequired: true,
+            quotaExceeded,
+            approvedDeviceCount,
+            maxApprovedDevices,
+            device: {
+              deviceId: device.deviceId,
+              deviceName: device.deviceName,
+              browserInfo: device.browserInfo,
+              osInfo: device.osInfo,
+              verificationStatus: device.verificationStatus,
+            },
+          },
+          meta: { timestamp: new Date().toISOString() },
+        });
       }
 
       const prevSessionsSnap = new Map(
@@ -2515,158 +2406,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   });
 
-  app.post('/api/auth/sync-firebase-password-reset', rateLimit('auth_password_reset'), async (req, res) => {
-    try {
-      const { firebaseIdToken, newPassword } = req.body ?? {};
-      const cleanToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
-      const cleanNew = typeof newPassword === 'string' ? newPassword.trim() : '';
-      if (!cleanToken || !cleanNew) {
-        return apiError(res, 'Verified Firebase token and new password are required.', 422);
-      }
-      const pwdErr = validateStrongPassword(cleanNew);
-      if (pwdErr) {
-        return apiError(res, pwdErr, 422);
-      }
-      if (isPredictableDefaultPasswordFormat(cleanNew)) {
-        return apiError(
-          res,
-          'Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.',
-          422
-        );
-      }
-      const decoded = await verifyFbToken(cleanToken);
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (!decoded || typeof decoded.authTime !== 'number' || nowSec - decoded.authTime > 600) {
-        return apiError(res, 'Verified recent Firebase authentication token is required.', 401);
-      }
-      if (!decoded.emailVerified) {
-        return apiError(res, 'Verified email Firebase token is required to sync password reset.', 403);
-      }
-
-      const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
-      const resetEmailLower = (decoded.email || '').trim().toLowerCase();
-      const user =
-        (resetEmailLower === CORE_MANAGER_EMAIL && decoded.emailVerified
-          ? store.findUserByUserId('MC2627110002')
-          : undefined) ||
-        (resetEmailLower === CORE_ADMIN_EMAIL && decoded.emailVerified
-          ? store.findUserByUserId('MC2627110001')
-          : undefined) ||
-        store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) ||
-        (resetEmailLower ? store.findUserByIdentifier(resetEmailLower) : undefined) ||
-        (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : undefined);
-
-      if (!user) {
-        return apiSuccess(res, { synced: false }, 'Firebase password reset recorded.');
-      }
-
-      const prevUserSnap = structuredClone(user);
-      const prevHistory = [...(phase08Store.passwordHistory.get(user.userId) ?? [])];
-      const prevRevoked = new Set(store.revokedTokenHashes);
-      const prevSessionsSnap = new Map(
-        Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
-      );
-      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
-
-      const nextHash = hashPassword(cleanNew);
-      const nowIso = new Date().toISOString();
-      user.passwordHash = nextHash;
-      user.passwordAlgo = 'bcrypt-12';
-      user.firebaseUid = decoded.uid;
-      if (decoded.email && (!user.email || user.email.endsWith('.local'))) {
-        user.email = decoded.email;
-        user.emailVerified = decoded.emailVerified;
-      }
-      user.mustChangePassword = false;
-      user.passwordMigrationRequired = false;
-      user.isFirstLogin = false;
-      user.passwordChanged = true;
-      user.failedLoginAttempts = 0;
-      user.lockedUntil = null;
-      user.passwordChangedAt = nowIso;
-      user.updatedAt = nowIso;
-      phase08Store.pushPasswordHistory(user.userId, nextHash);
-      store.otpStep1Cooldowns.delete(user.userId);
-
-      const revokedSessionsToSync: ServerSession[] = [];
-      for (const [tokenHashKey, session] of store.sessions.entries()) {
-        if (session.userId === user.userId && session.status === 'ACTIVE') {
-          session.status = 'REVOKED';
-          store.revokedTokenHashes.add(tokenHashKey);
-          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          revokedSessionsToSync.push(session);
-        }
-      }
-
-      try {
-        await assertRequiredAdminFirestoreWrite(`sync-firebase-password-reset ${user.userId}`, () =>
-          Promise.all([
-            syncUserRecordToFirebase(user),
-            ...revokedSessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
-          ])
-        );
-      } catch (err) {
-        Object.assign(user, prevUserSnap);
-        phase08Store.passwordHistory.set(user.userId, prevHistory);
-        store.revokedTokenHashes.clear();
-        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
-        store.sessions.clear();
-        prevSessionsSnap.forEach((s, k) => store.sessions.set(k, s));
-        if (prevCooldown !== undefined) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
-        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-        return apiError(
-          res,
-          err instanceof Error ? err.message : 'Unable to persist Firebase password reset sync to Cloud Firestore.',
-          status
-        );
-      }
-
-      store.addSecurityLog({
-        actorUserId: user.userId,
-        eventType: 'PASSWORD_RESET',
-        result: 'SUCCESS',
-        ipAddress: getClientIp(req),
-        deviceInfo: getDeviceInfo(req),
-        summary: 'Password reset via Firebase email link synced permanently.',
-      });
-      store.addPhase02Notification({
-        triggerType: 'PASSWORD_CHANGED',
-        recipientUserId: user.userId,
-        title: 'Password Reset Completed',
-        message: 'Your MUN COMPUTER password was reset via Firebase link and previous sessions were revoked.',
-        severity: 'INFO',
-      });
-      persistSecurityState?.();
-      persistRuntimeState?.();
-      if (user.mobile) {
-        void sendFast2SmsTemplateMessage({
-          mobile: user.mobile,
-          purpose: 'PASSWORD_CHANGED',
-          variables: [user.userId],
-          fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
-          runtimeConfig: phase03Store.getSmsGatewayConfig(),
-        }).catch((err) => {
-          console.warn(
-            '[Auth Firebase Password Change SMS Warning]',
-            err instanceof Error ? err.message : String(err)
-          );
-        });
-      }
-
-      return apiSuccess(
-        res,
-        { synced: true, userId: user.userId, fullName: user.fullName, role: user.role },
-        'Password reset synchronized.'
-      );
-    } catch (err) {
-      return respondWithAuthServerError(
-        req,
-        res,
-        'Auth Firebase Password Sync Error',
-        'Server error while syncing password reset. Please retry',
-        err
-      );
-    }
+  app.post('/api/auth/sync-firebase-password-reset', rateLimit('auth_password_reset'), (_req, res) => {
+    return apiError(
+      res,
+      'Firebase email password reset sync is disabled. Use OTP + Authenticator password reset (/api/auth/forgot-password & /api/auth/reset-password).',
+      410
+    );
   });
 
   // =========================================================================
@@ -3287,410 +3032,119 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     }
   });
 
-  // Optional Firebase ID Token -> Backend HTTP-Only Session Bridge (called after client Step 1 + Step 2)
-  app.post('/api/auth/firebase-session', rateLimit('auth_firebase_session'), async (req, res) => {
+  // Silent session refresh endpoint bounded strictly by session.maxAllowedExpiresAt
+  app.post('/api/auth/refresh', rateLimit('auth_login'), async (req, res) => {
     try {
-      const { firebaseIdToken, rememberMe } = req.body ?? {};
-      const cleanToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
-      if (!cleanToken) {
-        return apiError(res, 'Firebase ID token is required.', 422);
-      }
-
-      const decoded = await verifyFbToken(cleanToken);
-      if (!decoded || !decoded.uid) {
-        return apiError(res, 'Firebase ID token verification unavailable or invalid.', 401);
-      }
-
-      const decodedEmail = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
-      const isCoreManagerEmail = decodedEmail === CORE_MANAGER_EMAIL;
-      const isCoreAdminEmail = decodedEmail === CORE_ADMIN_EMAIL;
-
-      // Core admin and manager emails are pre-authorized for session exchange
-
-
-      let foundUser =
-        (isCoreManagerEmail ? store.findUserByUserId('MC2627110002') : undefined) ||
-        (isCoreAdminEmail ? store.findUserByUserId('MC2627110001') : undefined) ||
-        store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) ||
-        (decodedEmail
-          ? store.users.find((u) => u.email && u.email.toLowerCase() === decodedEmail)
-          : undefined);
-
-      // Guard against any unverified email claiming an ADMIN or MANAGER user record
-      if (
-        ((foundUser && (foundUser.role === 'ADMIN' || foundUser.role === 'MANAGER')) ||
-          isCoreAdminEmail ||
-          isCoreManagerEmail) &&
-        decoded.emailVerified !== true
-      ) {
-        const actorId = foundUser?.userId || (isCoreAdminEmail ? 'MC2627110001' : 'MC2627110002');
-        store.addSecurityLog({
-          actorUserId: actorId,
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: getClientIp(req),
-          deviceInfo: getDeviceInfo(req),
-          summary: `Blocked firebase-session for ${foundUser?.role || (isCoreAdminEmail ? 'ADMIN' : 'MANAGER')} ${actorId}: email_verified is false.`,
-        });
-        return apiError(res, 'Verified email is required for ADMIN and MANAGER session synchronization.', 403);
-      }
-
-      let user: ServerUser;
-      if (!foundUser) {
-        if (isCoreAdminEmail || isCoreManagerEmail) {
-          const nowIso = new Date().toISOString();
-          const role = isCoreAdminEmail ? 'ADMIN' : 'MANAGER';
-          const coreUserId = isCoreAdminEmail ? 'MC2627110001' : 'MC2627110002';
-          user = {
-            id: store.users.reduce((maxId, u) => Math.max(maxId, u.id), 0) + 1,
-            userId: coreUserId,
-            firebaseUid: decoded.uid,
-            isMasterAdmin: isCoreAdminEmail,
-            fullName: isCoreManagerEmail ? 'MAMUN REJA' : 'SARMINA KHATUN',
-            role,
-            mobile: isCoreManagerEmail ? '+918101352105' : '+919735407045',
-            address:
-              'Vill Mamudpur, PO Juginda, PS Domkal, Dist Murshidabad, State West Bengal, Pin Code 742406',
-            branch: 'Main Branch',
-            status: 'ACTIVE',
-            mobileVerified: true,
-            emailVerified: Boolean(decoded.emailVerified),
-            passwordHash: hashPassword(generateToken(24)),
-            passwordAlgo: 'bcrypt-12',
-            mustChangePassword: false,
-            passwordMigrationRequired: false,
-            isFirstLogin: false,
-            passwordChanged: true,
-            passwordChangedAt: nowIso,
-            totpEnabled: true,
-            customPermissions: {},
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            createdBy: isCoreAdminEmail ? null : 'MC2627110001',
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-          store.users.push(user);
-          store.ensureCoreUsersIntegrity();
-        } else {
-          // Strict zero-self-bootstrap: recover ONLY from an Admin-provisioned Firestore users/{uid} record
-          const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
-          const roleVal = String(fsDoc?.role || '').toUpperCase() as ServerUser['role'];
-          const statusVal = String(fsDoc?.status || '').toUpperCase();
-          if (!fsDoc || !fsDoc.userId || !VALID_ROLES.has(roleVal)) {
-            store.addSecurityLog({
-              actorUserId: decodedEmail || decoded.uid,
-              eventType: 'UNAUTHORIZED_ACCESS',
-              result: 'BLOCKED',
-              ipAddress: getClientIp(req),
-              deviceInfo: getDeviceInfo(req),
-              summary: `Blocked unprovisioned Firebase account ${decodedEmail || decoded.uid} from self-bootstrapping via firebase-session.`,
-            });
-            return apiError(res, 'Account has not been provisioned by an Administrator yet.', 403);
-          }
-          if (statusVal !== 'ACTIVE') {
-            return apiError(res, 'User account is not active.', 403);
-          }
-          if (
-            (roleVal === 'ADMIN' &&
-              (decoded.emailVerified !== true ||
-                (decoded.uid !== CORE_ROOT_ADMIN_UID &&
-                  decodedEmail !== CORE_ADMIN_EMAIL &&
-                  fsDoc.userId !== 'MC2627110001') ||
-                decodedEmail === CORE_MANAGER_EMAIL ||
-                fsDoc.userId === 'MC2627110002')) ||
-            (roleVal === 'MANAGER' && decoded.emailVerified !== true)
-          ) {
-            return apiError(
-              res,
-              'ADMIN and MANAGER accounts require a verified email and valid Root Admin provisioning.',
-              403
-            );
-          }
-          const nowIso = new Date().toISOString();
-          user = {
-            id: store.users.reduce((maxId, u) => Math.max(maxId, u.id), 0) + 1,
-            userId: fsDoc.userId,
-            firebaseUid: decoded.uid,
-            isMasterAdmin:
-              roleVal === 'ADMIN' &&
-              fsDoc.userId === 'MC2627110001' &&
-              decodedEmail !== CORE_MANAGER_EMAIL,
-            fullName:
-              fsDoc.fullName ||
-              (decodedEmail ? decodedEmail.split('@')[0] : fsDoc.userId),
-            role: roleVal,
-            mobile: '',
-            email: decodedEmail || `${decoded.uid}@muncomputer.local`,
-            address: '',
-            branch: fsDoc.branch || 'Main Branch',
-            designation: fsDoc.designation,
-            status: 'ACTIVE',
-            mobileVerified: false,
-            emailVerified: Boolean(decoded.emailVerified),
-            passwordHash: hashPassword(generateToken(24)),
-            passwordAlgo: 'bcrypt-12',
-            mustChangePassword: Boolean(fsDoc.mustChangePassword),
-            passwordMigrationRequired: false,
-            isFirstLogin: Boolean(fsDoc.isFirstLogin),
-            passwordChanged: fsDoc.passwordChanged !== false,
-            passwordChangedAt: fsDoc.passwordChangedAt || nowIso,
-            totpEnabled: true,
-            customPermissions: {},
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            createdBy: 'ADMIN_PROVISIONED',
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-          store.users.push(user);
+      const resolved = resolveSessionFromRequest(req);
+      if (!resolved.ok) {
+        if (resolved.hasCookieToken) {
+          clearSessionCookies(res);
         }
-      } else {
-        foundUser.firebaseUid = decoded.uid;
-        foundUser.emailVerified = Boolean(decoded.emailVerified);
-        store.ensureCoreUsersIntegrity();
-        user = foundUser;
+        return apiError(res, resolved.message, resolved.status);
       }
 
-      if (user.status !== 'ACTIVE') {
-        return apiError(res, 'User account is not active.', 403);
+      const { user, session, rawToken, source, cookies } = resolved;
+      if (source === 'cookie') {
+        const originErr = validateMutationOrigin?.(req);
+        if (originErr) {
+          return apiError(res, originErr, 403);
+        }
+        const csrfCookie = cookies['mun_csrf'];
+        const csrfHeader = req.headers['x-csrf-token'];
+        if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+          return apiError(res, 'Invalid or missing CSRF token for session refresh.', 403);
+        }
       }
 
-      const devMeta = parsePrivacyDeviceMetadata(
-        req.headers['user-agent'],
-        req.headers['x-device-name'] as string | undefined
-      );
-      const { device } = phase08Store.registerOrTouchDevice({
-        userId: user.userId,
-        deviceId: devMeta.deviceId,
-        deviceName: devMeta.deviceName,
-        browserInfo: devMeta.browserInfo,
-        osInfo: devMeta.osInfo,
-        ipAddress: getClientIp(req),
-        trustIfFirst: true,
-      });
+      try {
+        const remote = await verifyRemoteSess(session.tokenHash, user.userId);
+        if (remote.checked && !remote.valid) {
+          session.status = 'REVOKED';
+          store.revokedTokenHashes.add(session.tokenHash);
+          store.revokedTokenHashes.add(sha256(rawToken));
+          clearSessionCookies(res);
+          return apiError(res, remote.reason || 'Session has been invalidated.', 401);
+        }
+      } catch (err) {
+        logSafeFirestoreSyncError('auth refresh remote check', err);
+        return apiError(res, 'Unable to verify active session state with Firestore.', 503);
+      }
 
-      const sessionId = generateToken(12);
-      const csrfToken = generateToken(24);
-      const ttl = rememberMe
+      if (session.deviceId) {
+        const devRec = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
+        if (devRec && devRec.verificationStatus !== 'TRUSTED') {
+          session.status = 'REVOKED';
+          store.revokedTokenHashes.add(session.tokenHash);
+          store.revokedTokenHashes.add(sha256(rawToken));
+          clearSessionCookies(res);
+          return apiError(
+            res,
+            `Device ${devRec.deviceId} is ${devRec.verificationStatus}; session terminated.`,
+            401
+          );
+        }
+      }
+
+      const nowMs = Date.now();
+      const ttl = session.rememberMe
         ? Math.min(store.rememberMeTtlMs, MAX_REMEMBER_ME_MS)
         : store.sessionTtlMs;
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      const expiresAt = nowMs + ttl;
-      const reauthenticatedUntil = nowMs + 10 * 60_000;
-      const rawToken = sealChallengeToken('sess1' as never, {
-        r: generateToken(6),
-        sid: sessionId,
-        u: user.userId,
-        role: user.role,
-        rm: Boolean(rememberMe),
-        di: device.deviceId,
-        ca: nowIso,
-        ea: expiresAt,
-        mea: expiresAt,
-        ra: reauthenticatedUntil,
-        mcp: Boolean(user.mustChangePassword || user.passwordMigrationRequired),
-        pca: user.passwordChangedAt,
-      }).replace(/^ch3\.|^ch2\.|^ch1\./, 'sess1.');
-
-      const session: ServerSession = {
-        id: sessionId,
-        tokenHash: sha256(rawToken),
-        userId: user.userId,
-        role: user.role,
-        ipAddress: getClientIp(req),
-        deviceInfo: getDeviceInfo(req),
-        deviceId: device.deviceId,
-        lastActiveAt: nowIso,
-        rememberMe: Boolean(rememberMe),
-        maxAllowedExpiresAt: expiresAt,
-        reauthenticatedUntil,
-        status: 'ACTIVE',
-        createdAt: nowIso,
-        expiresAt,
-      };
-
-      store.sessions.set(session.tokenHash, session);
-      try {
-        await assertRequiredAdminFirestoreWrite(`auth_sessions/${session.id}`, () =>
-          Promise.all([
-            syncUserRecordToFirebase(user),
-            syncSessionRecordToFirebase(session),
-          ])
-        );
-      } catch (err) {
-        store.sessions.delete(session.tokenHash);
-        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-        return apiError(
-          res,
-          err instanceof Error ? err.message : 'Unable to persist Firebase bridge session to Cloud Firestore.',
-          status
-        );
+      const nextExpiresAt = Math.min(nowMs + ttl, session.maxAllowedExpiresAt);
+      if (nextExpiresAt <= nowMs) {
+        session.status = 'EXPIRED';
+        clearSessionCookies(res);
+        return apiError(res, 'Maximum session lifetime reached. Please sign in again.', 401);
       }
+
+      session.lastActiveAt = new Date(nowMs).toISOString();
+      session.expiresAt = nextExpiresAt;
+      const remainingMs = Math.max(1000, nextExpiresAt - nowMs);
+      const nextCsrf =
+        (cookies['mun_csrf'] ? decodeURIComponent(cookies['mun_csrf']) : '') || generateToken(24);
+      setSessionCookies(res, rawToken, nextCsrf, remainingMs);
       persistSecurityState?.();
-      setSessionCookies(res, rawToken, csrfToken, ttl);
 
       return apiSuccess(
         res,
         {
+          refreshed: true,
           user: store.sanitizePublicUser(user, true),
           permissions: store.getEffectivePermissions(user),
-          csrfToken,
-          accessToken: rawToken,
+          csrfToken: nextCsrf,
           session: {
             id: session.id,
             expiresAt: new Date(session.expiresAt).toISOString(),
             maxAllowedExpiresAt: new Date(session.maxAllowedExpiresAt).toISOString(),
             rememberMe: session.rememberMe,
             rememberMeMaxMinutes: 240,
-            reauthenticated: true,
+            reauthenticated: Boolean(
+              session.reauthenticatedUntil && session.reauthenticatedUntil > nowMs
+            ),
           },
         },
-        'Backend session synchronized.'
+        'Session refreshed.'
       );
     } catch (err) {
-      respondWithAuthServerError(
-        req,
-        res,
-        'Firebase Session Bridge Error',
-        'Could not synchronize backend session',
-        err
-      );
+      return respondWithAuthServerError(req, res, 'auth-refresh', 'Failed to refresh session', err);
     }
   });
 
-  // Protected Server-Side Login OTP SMS Relay (never exposes Fast2SMS API secrets to the browser)
-  app.post('/api/sms/send-login-otp', rateLimit('auth_otp_send'), async (req, res) => {
-    try {
-      const authHeader = String(req.headers.authorization || '').trim();
-      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
-        ? authHeader.slice(7).trim()
-        : '';
-      if (!bearerToken) {
-        return apiError(res, 'Bearer Firebase ID token is required.', 401);
-      }
+  // Legacy Firebase Email/Password session bridge disabled (410 Gone)
+  app.post('/api/auth/firebase-session', rateLimit('auth_firebase_session'), (_req, res) => {
+    return apiError(
+      res,
+      'Firebase email/password session bridge is disabled. Use sequential 4-layer authentication (/api/auth/login-credentials -> /verify-captcha -> /verify-sms-otp -> /verify-totp).',
+      410
+    );
+  });
 
-      const decoded = await verifyFbToken(bearerToken);
-      if (!decoded || !decoded.uid) {
-        return apiError(res, 'Invalid or expired Firebase authentication token.', 401);
-      }
-
-      const decodedEmail = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
-      const isCoreManagerEmail = decodedEmail === CORE_MANAGER_EMAIL && decoded.emailVerified === true;
-      const isCoreAdminEmail = decodedEmail === CORE_ADMIN_EMAIL && decoded.emailVerified === true;
-
-      let matchedUser =
-        (isCoreManagerEmail ? store.findUserByUserId('MC2627110002') : undefined) ||
-        (isCoreAdminEmail ? store.findUserByUserId('MC2627110001') : undefined) ||
-        store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) ||
-        (decodedEmail
-          ? store.users.find((u) => u.email && u.email.toLowerCase() === decodedEmail)
-          : undefined);
-
-      let provisionedRole: ServerUser['role'] | null = matchedUser?.role ?? null;
-      let provisionedStatus: string | null = matchedUser?.status ?? null;
-      if (!matchedUser && !isCoreAdminEmail && !isCoreManagerEmail) {
-        const fsDoc = await fetchFsUserDoc(decoded.uid, bearerToken);
-        const roleVal = String(fsDoc?.role || '').toUpperCase() as ServerUser['role'];
-        const allowAdminRecovery =
-          roleVal !== 'ADMIN' ||
-          (decoded.emailVerified === true &&
-            (decoded.uid === CORE_ROOT_ADMIN_UID ||
-              decodedEmail === CORE_ADMIN_EMAIL ||
-              fsDoc?.userId === 'MC2627110001') &&
-            decodedEmail !== CORE_MANAGER_EMAIL &&
-            fsDoc?.userId !== 'MC2627110002');
-        if (fsDoc && VALID_ROLES.has(roleVal) && allowAdminRecovery) {
-          provisionedRole = roleVal;
-          provisionedStatus = String(fsDoc.status || 'PENDING').toUpperCase();
-        }
-      } else if (!matchedUser && (isCoreAdminEmail || isCoreManagerEmail)) {
-        provisionedRole = isCoreAdminEmail ? 'ADMIN' : 'MANAGER';
-        provisionedStatus = 'ACTIVE';
-      }
-
-      if (!provisionedRole || provisionedStatus !== 'ACTIVE') {
-        store.addSecurityLog({
-          actorUserId: matchedUser?.userId || decodedEmail || decoded.uid,
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: getClientIp(req),
-          deviceInfo: getDeviceInfo(req),
-          summary: `Blocked SMS OTP relay for unprovisioned or inactive account (${decodedEmail || decoded.uid}).`,
-        });
-        return apiError(res, 'Active provisioned account is required for OTP SMS delivery.', 403);
-      }
-
-      const { mobile, otp, purpose } = req.body ?? {};
-      const cleanMobile = extractTenDigitIndianMobile(typeof mobile === 'string' ? mobile : '');
-      const cleanOtp = typeof otp === 'string' ? otp.trim() : '';
-      const normalizedPurpose =
-        purpose === 'PORTAL_LOGIN_OTP' ? 'PORTAL_LOGIN_OTP' : purpose === 'LOGIN_OTP' ? 'LOGIN_OTP' : null;
-
-      if (!cleanMobile) {
-        return apiError(res, 'Valid 10-digit Indian mobile number is required.', 422);
-      }
-      if (!/^\d{6}$/.test(cleanOtp)) {
-        return apiError(res, 'Valid 6-digit OTP is required.', 422);
-      }
-      if (!normalizedPurpose) {
-        return apiError(res, 'Unsupported OTP purpose.', 422);
-      }
-
-      const storedMobile = extractTenDigitIndianMobile(matchedUser?.mobile);
-      if (storedMobile && storedMobile !== cleanMobile) {
-        store.addSecurityLog({
-          actorUserId: matchedUser?.userId || decoded.uid,
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: getClientIp(req),
-          deviceInfo: getDeviceInfo(req),
-          summary: `Blocked OTP SMS request to mismatched mobile suffix ${cleanMobile.slice(-4)}.`,
-        });
-        return apiError(res, 'Requested mobile number does not match the registered user profile.', 403);
-      }
-
-      const smsCfg = phase03Store.getSmsGatewayConfig();
-      const smsResult = await sendFast2SmsOtp({
-        mobile: cleanMobile,
-        otp: cleanOtp,
-        purpose: normalizedPurpose,
-        runtimeConfig: smsCfg,
-      });
-
-      const delivered = Boolean(smsResult.sent && !smsResult.sandboxMode);
-      store.addSecurityLog({
-        actorUserId: matchedUser?.userId || decoded.uid,
-        eventType: 'OTP_SENT',
-        result: delivered ? 'SUCCESS' : 'FAILURE',
-        ipAddress: getClientIp(req),
-        deviceInfo: getDeviceInfo(req),
-        summary: `Protected SMS OTP relay (${normalizedPurpose}) ${delivered ? 'delivered' : 'fallback'} for mobile suffix ${cleanMobile.slice(-4)}.`,
-      });
-      persistSecurityState?.();
-
-      return apiSuccess(
-        res,
-        {
-          delivered,
-          deliveryStatus: delivered ? 'DELIVERED' : 'FALLBACK',
-          senderId: smsCfg.senderId || 'MUNCMP',
-          detail: smsResult.detail,
-        },
-        delivered
-          ? 'OTP dispatched via protected SMS backend relay.'
-          : 'SMS gateway fallback reported cleanly.'
-      );
-    } catch (err) {
-      respondWithAuthServerError(
-        req,
-        res,
-        'SMS OTP Relay Error',
-        'Unable to relay OTP SMS via protected backend',
-        err
-      );
-    }
+  // Legacy client-relayed SMS OTP endpoint disabled (410 Gone)
+  app.post('/api/sms/send-login-otp', rateLimit('auth_otp_send'), (_req, res) => {
+    return apiError(
+      res,
+      'Client-relayed SMS OTP is disabled; OTP is generated and dispatched server-side after CAPTCHA verification (/api/auth/verify-captcha).',
+      410
+    );
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {

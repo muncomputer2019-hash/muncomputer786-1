@@ -116,6 +116,34 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'guard-public-secret-assets',
+        buildStart(): void {
+          const publicDir = path.resolve(__dirname, 'public');
+          if (!fs.existsSync(publicDir)) return;
+          const forbidden: string[] = [];
+          const walk = (dir: string) => {
+            for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                walk(full);
+              } else if (
+                /^Paste_/i.test(entry.name) ||
+                /^FIREBASE_/i.test(entry.name) ||
+                /API_KEY|apy_key|AIzaSy|\.env|\.pem$|\.key$/i.test(entry.name)
+              ) {
+                forbidden.push(path.relative(__dirname, full));
+              }
+            }
+          };
+          walk(publicDir);
+          if (forbidden.length > 0) {
+            throw new Error(
+              `Build aborted: potentially sensitive files found in public/: ${forbidden.join(', ')}`
+            );
+          }
+        },
+      },
     ],
     resolve: {
       alias: {

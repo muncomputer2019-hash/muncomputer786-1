@@ -39,7 +39,6 @@ import {
   isFast2SmsConfigured,
   sendFast2SmsTemplateMessage,
 } from './fast2smsService.js';
-import { getDefaultFast2SmsGatewayConfig } from './smsDefaults.js';
 import {
   assertRequiredAdminFirestoreWrite,
   checkFirebaseConnectionHealth,
@@ -170,9 +169,7 @@ function isSmsOrEmailConfigured(): boolean {
   return Boolean(
     process.env.SMTP_HOST ||
       process.env.FAST2SMS_API_KEY ||
-      process.env.SMS_API_KEY ||
-      process.env.VITE_FAST2SMS_API_KEY ||
-      getDefaultFast2SmsGatewayConfig()?.apiKey
+      process.env.SMS_API_KEY
   );
 }
 
@@ -566,7 +563,7 @@ export function createApp(
           };
           try {
             const commitDomains = domains.filter(
-              (dom) => dom === 'security' || coldHydrationStatus === 'ready'
+              (dom) => dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'
             );
             await Promise.all(
               commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
@@ -933,6 +930,21 @@ export function createApp(
       return { ok: false, status: 401, message: 'Session invalidated after password change.' };
     }
 
+    // Enforce registered device trust status across active sessions (instant lock on revocation)
+    if (session.deviceId) {
+      const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
+      if (regDevice && regDevice.verificationStatus !== 'TRUSTED') {
+        session.status = 'REVOKED';
+        store.revokedTokenHashes.add(tokenHash);
+        store.revokedTokenHashes.add(session.tokenHash);
+        return {
+          ok: false,
+          status: 401,
+          message: `Device ${regDevice.deviceId} is marked ${regDevice.verificationStatus}. Session terminated.`,
+        };
+      }
+    }
+
     // Always bind session role to authoritative backend user role (never trust stale token role)
     session.role = user.role;
 
@@ -1010,6 +1022,42 @@ export function createApp(
     };
   };
 
+  // Shared Origin validation for cookie-authenticated state-changing requests
+  const validateMutationOrigin = (req: Request): string | null => {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (!originHeader) return null;
+    const expectedHosts = new Set<string>();
+    const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+    if (reqHost) expectedHosts.add(reqHost);
+    const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const rawUrl of [
+      process.env.FRONTEND_URL,
+      process.env.STAGING_URL,
+      process.env.VERCEL_URL,
+      ...extraOrigins,
+    ]) {
+      if (!rawUrl) continue;
+      try {
+        const parsed = new URL(rawUrl.includes('://') ? rawUrl : `https://${rawUrl}`);
+        expectedHosts.add(parsed.host.toLowerCase());
+      } catch {
+        // ignore invalid env URL
+      }
+    }
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (expectedHosts.size > 0 && !expectedHosts.has(originHost)) {
+        return 'Cross-origin state mutation blocked by Origin policy.';
+      }
+    } catch {
+      return 'Malformed Origin header.';
+    }
+    return null;
+  };
+
   // Authentication & Session Expiration Middleware
   const remoteSessionCheckAt = new Map<string, number>();
   const requireAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
@@ -1064,11 +1112,30 @@ export function createApp(
       }
     }
 
-    // CSRF Protection for state-changing requests authenticated solely via cookies
+    // Enforce registered device trust status across active sessions (instant lock on revocation)
+    if (session.deviceId) {
+      const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
+      if (regDevice && regDevice.verificationStatus !== 'TRUSTED') {
+        session.status = 'REVOKED';
+        store.revokedTokenHashes.add(session.tokenHash);
+        store.revokedTokenHashes.add(sha256(rawToken));
+        return apiError(
+          res,
+          `Device ${regDevice.deviceId} is marked ${regDevice.verificationStatus}. Session terminated.`,
+          401
+        );
+      }
+    }
+
+    // CSRF & Origin Protection for state-changing requests authenticated via cookies
     if (
       source === 'cookie' &&
       ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())
     ) {
+      const originErr = validateMutationOrigin(req);
+      if (originErr) {
+        return apiError(res, originErr, 403);
+      }
       const csrfCookie = cookies[CSRF_COOKIE];
       const csrfHeader = req.headers['x-csrf-token'];
       if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
@@ -1167,7 +1234,7 @@ export function createApp(
     maxAgeMs: number
   ) => {
     const isHttps = isHttpsResponse(res);
-    const sameSite = isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax';
+    const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
     const maxAgeSec = Math.floor(maxAgeMs / 1000);
     res.setHeader('Set-Cookie', [
       `${SESSION_COOKIE}=${encodeURIComponent(rawToken)}; HttpOnly; ${sameSite}; Path=/; Max-Age=${maxAgeSec}`,
@@ -1177,7 +1244,7 @@ export function createApp(
 
   const clearSessionCookies = (res: Response) => {
     const isHttps = isHttpsResponse(res);
-    const sameSite = isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax';
+    const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
     res.setHeader('Set-Cookie', [
       `${SESSION_COOKIE}=; HttpOnly; ${sameSite}; Path=/; Max-Age=0`,
       `${CSRF_COOKIE}=; ${sameSite}; Path=/; Max-Age=0`,
@@ -1270,7 +1337,7 @@ export function createApp(
       appVersion: buildInfo.version,
       buildId: buildInfo.buildId,
       builtAt: buildInfo.builtAt,
-      firebaseAuthRemoved: false,
+      firebaseAuthRemoved: true,
       firebaseProjectId: fbHealth.projectId,
       firebaseDatabaseId: fbHealth.firestoreDatabaseId,
       firebaseStorageBucket: fbHealth.storageBucket,
@@ -1506,6 +1573,7 @@ export function createApp(
     requireAuth,
     resolveSessionFromRequest,
     requirePermission,
+    validateMutationOrigin,
     setSessionCookies,
     clearSessionCookies,
     getClientIp,

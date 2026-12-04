@@ -4,19 +4,48 @@ import { SecurityStore } from './securityStore.js';
 export type CaptchaProvider = 'turnstile' | 'recaptcha' | 'svg';
 
 const CAPTCHA_TTL_MS = 10 * 60_000;
+const CAPTCHA_SITEVERIFY_TIMEOUT_MS = 4500;
 
 export function getCaptchaConfig(): {
   provider: CaptchaProvider;
   siteKey: string;
+  configuredProvider: string;
+  misconfigured: boolean;
+  configError?: string;
 } {
   const providerRaw = (process.env.CAPTCHA_PROVIDER || '').trim().toLowerCase();
   const siteKey = (process.env.CAPTCHA_SITE_KEY || '').trim();
   const secretKey = (process.env.CAPTCHA_SECRET_KEY || '').trim();
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.APP_ENV === 'production';
 
-  if ((providerRaw === 'turnstile' || providerRaw === 'recaptcha') && siteKey && secretKey) {
-    return { provider: providerRaw, siteKey };
+  if (providerRaw === 'turnstile' || providerRaw === 'recaptcha') {
+    if (siteKey && secretKey) {
+      return {
+        provider: providerRaw,
+        siteKey,
+        configuredProvider: providerRaw,
+        misconfigured: false,
+      };
+    }
+    if (isProd) {
+      return {
+        provider: providerRaw,
+        siteKey: '',
+        configuredProvider: providerRaw,
+        misconfigured: true,
+        configError: `${providerRaw.toUpperCase()} CAPTCHA requires both CAPTCHA_SITE_KEY and CAPTCHA_SECRET_KEY.`,
+      };
+    }
   }
-  return { provider: 'svg', siteKey: '' };
+  return {
+    provider: 'svg',
+    siteKey: '',
+    configuredProvider: 'svg',
+    misconfigured: false,
+  };
 }
 
 function signCaptchaToken(expiresAt: number, nonce: string, answerHash: string): string {
@@ -76,10 +105,21 @@ export async function verifyServerCaptcha(params: {
   const config = getCaptchaConfig();
   const secretKey = (process.env.CAPTCHA_SECRET_KEY || '').trim();
 
-  if (config.provider === 'turnstile' && secretKey) {
+  if (config.misconfigured) {
+    return {
+      valid: false,
+      reason:
+        config.configError ||
+        'CAPTCHA provider is misconfigured on the server. Contact Master Admin.',
+    };
+  }
+
+  if (config.provider === 'turnstile') {
     if (!params.captchaToken) {
       return { valid: false, reason: 'Turnstile CAPTCHA token is required.' };
     }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CAPTCHA_SITEVERIFY_TIMEOUT_MS);
     try {
       const form = new URLSearchParams();
       form.set('secret', secretKey);
@@ -89,20 +129,28 @@ export async function verifyServerCaptcha(params: {
       const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
         method: 'POST',
         body: form,
+        signal: controller.signal,
       });
+      if (!resp.ok) {
+        return { valid: false, reason: 'Turnstile verification service returned an error.' };
+      }
       const json = (await resp.json().catch(() => ({}))) as { success?: boolean };
       return json.success
         ? { valid: true }
         : { valid: false, reason: 'Turnstile CAPTCHA verification failed.' };
     } catch {
       return { valid: false, reason: 'Turnstile verification service unreachable.' };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  if (config.provider === 'recaptcha' && secretKey) {
+  if (config.provider === 'recaptcha') {
     if (!params.captchaToken) {
       return { valid: false, reason: 'reCAPTCHA verification token is required.' };
     }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CAPTCHA_SITEVERIFY_TIMEOUT_MS);
     try {
       const form = new URLSearchParams();
       form.set('secret', secretKey);
@@ -112,7 +160,11 @@ export async function verifyServerCaptcha(params: {
       const resp = await fetch('https://www.google.com/recaptcha/api/siteverify', {
         method: 'POST',
         body: form,
+        signal: controller.signal,
       });
+      if (!resp.ok) {
+        return { valid: false, reason: 'reCAPTCHA verification service returned an error.' };
+      }
       const json = (await resp.json().catch(() => ({}))) as { success?: boolean; score?: number };
       if (!json.success || (typeof json.score === 'number' && json.score < 0.5)) {
         return { valid: false, reason: 'reCAPTCHA verification failed.' };
@@ -120,6 +172,8 @@ export async function verifyServerCaptcha(params: {
       return { valid: true };
     } catch {
       return { valid: false, reason: 'reCAPTCHA verification service unreachable.' };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -129,13 +183,6 @@ export async function verifyServerCaptcha(params: {
     .toUpperCase();
   if (!captchaId || !captchaAnswer) {
     return { valid: false, reason: 'CAPTCHA challenge ID and verification code are required.' };
-  }
-
-  if (captchaId.startsWith('client-')) {
-    if (captchaAnswer.length >= 3) {
-      return { valid: true };
-    }
-    return { valid: false, reason: 'Invalid CAPTCHA verification code.' };
   }
 
   // Signed stateless + replay-protected cap1 token verification

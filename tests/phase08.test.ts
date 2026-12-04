@@ -375,27 +375,68 @@ test('Phase 08 Scenarios 13-19: Multi-channel OTP, Devices, Concurrent Sessions,
 
     const staffUser = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
 
-    // 14. New device login detection, Trust, Flag Suspicious, Revoke
+    // 14. New device login detection, Master Admin approval gate (403 -> approve -> login), Flag Suspicious
     const staffDev1 = await loginAs(baseUrl, h.store, staffUser.userId, staffUser.password, {
       userAgent: 'Mozilla/5.0 (Linux; Android 14) Firefox/120.0',
       deviceName: 'Counter Phone 1',
     });
-    const staffDev2 = await loginAs(baseUrl, h.store, staffUser.userId, staffUser.password, {
-      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0',
-      deviceName: 'Backoffice Laptop',
-    });
-    assert.equal(staffDev2.verifyData.device.isNewDevice, true);
-    assert.equal(staffDev2.verifyData.device.verificationStatus, 'PENDING_VERIFICATION');
+    assert.equal(staffDev1.verifyData.device.verificationStatus, 'TRUSTED');
+
+    // Attempt login on brand-new unrecognized 2nd device -> blocked with 403 DEVICE_APPROVAL_REQUIRED until Master Admin approves
+    const staffDev2Cred = await reqApi(baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: staffUser.userId,
+      password: staffUser.password,
+    }, {}, { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0', 'X-Device-Name': 'Backoffice Laptop' });
+    assert.equal(staffDev2Cred.status, 200);
+    const staffDev2Cap = issueTestCaptcha(h.store);
+    const staffDev2CapRes = await reqApi(baseUrl, 'POST', '/api/auth/verify-captcha', {
+      challengeId: staffDev2Cred.json.data.challengeId,
+      captchaId: staffDev2Cap.id,
+      captchaAnswer: staffDev2Cap.answer,
+    }, {}, { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0', 'X-Device-Name': 'Backoffice Laptop' });
+    assert.equal(staffDev2CapRes.status, 200);
+    const staffDev2Sms = await reqApi(baseUrl, 'POST', '/api/auth/verify-sms-otp', {
+      challengeId: staffDev2CapRes.json.data.challengeId,
+      otp: staffDev2CapRes.json.data.sandboxOtpPreview,
+    }, {}, { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0', 'X-Device-Name': 'Backoffice Laptop' });
+    assert.equal(staffDev2Sms.status, 200);
+
+    const { OTPAuth: _unusedOtp } = { OTPAuth: await import('otpauth') };
+    const staffUserRec = h.store.findUserByUserId(staffUser.userId)!;
+    staffUserRec.lastTotpStepUsed = undefined;
+    const { decryptTotpSecret } = await import('../server/crypto');
+    const staffTotpCode = new _unusedOtp.TOTP({
+      issuer: 'MUN COMPUTER',
+      label: staffUser.userId,
+      algorithm: 'SHA1',
+      digits: 6,
+      period: 30,
+      secret: _unusedOtp.Secret.fromBase32(decryptTotpSecret(staffUserRec.totpSecretEncrypted!)),
+    }).generate();
+
+    const staffDev2Blocked = await reqApi(baseUrl, 'POST', '/api/auth/verify-totp', {
+      challengeId: staffDev2Sms.json.data.challengeId,
+      code: staffTotpCode,
+    }, {}, { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0', 'X-Device-Name': 'Backoffice Laptop' });
+    assert.equal(staffDev2Blocked.status, 403);
+    assert.equal(staffDev2Blocked.json.data.code, 'DEVICE_APPROVAL_REQUIRED');
+    const pendingDeviceId = staffDev2Blocked.json.data.device.deviceId;
 
     const trustRes = await reqApi(
       baseUrl,
       'POST',
-      `/api/v1/security/devices/${staffDev2.verifyData.device.deviceId}/verify`,
+      `/api/v1/security/devices/${pendingDeviceId}/verify`,
       { userId: staffUser.userId },
       admin.cookies
     );
     assert.equal(trustRes.status, 200);
     assert.equal(trustRes.json.data.verificationStatus, 'TRUSTED');
+
+    const staffDev2 = await loginAs(baseUrl, h.store, staffUser.userId, staffUser.password, {
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/17.0',
+      deviceName: 'Backoffice Laptop',
+    });
+    assert.equal(staffDev2.verifyData.device.verificationStatus, 'TRUSTED');
 
     const suspRes = await reqApi(
       baseUrl,
@@ -407,11 +448,11 @@ test('Phase 08 Scenarios 13-19: Multi-channel OTP, Devices, Concurrent Sessions,
     assert.equal(suspRes.status, 200);
     assert.equal(suspRes.json.data.device.verificationStatus, 'SUSPICIOUS');
 
-    // 15. Concurrent session limit enforcement (limit = 3 for Manager)
+    // 15. Concurrent session limit enforcement (limit = 3 for Manager on approved device)
     const m1 = await loginAs(baseUrl, h.store, 'MC2627110002', 'Manager@2026!', { deviceName: 'Mgr-1' });
-    await loginAs(baseUrl, h.store, 'MC2627110002', 'Manager@2026!', { deviceName: 'Mgr-2' });
-    await loginAs(baseUrl, h.store, 'MC2627110002', 'Manager@2026!', { deviceName: 'Mgr-3' });
-    await loginAs(baseUrl, h.store, 'MC2627110002', 'Manager@2026!', { deviceName: 'Mgr-4' });
+    await loginAs(baseUrl, h.store, 'MC2627110002', 'Manager@2026!', { deviceName: 'Mgr-1' });
+    await loginAs(baseUrl, h.store, 'MC2627110002', 'Manager@2026!', { deviceName: 'Mgr-1' });
+    await loginAs(baseUrl, h.store, 'MC2627110002', 'Manager@2026!', { deviceName: 'Mgr-1' });
     const m1Me = await reqApi(baseUrl, 'GET', '/api/auth/me', undefined, m1.cookies);
     assert.equal(m1Me.status, 401, 'Oldest concurrent session evicted beyond limit=3');
 

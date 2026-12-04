@@ -4,6 +4,7 @@ import {
   SERVER_SECRET,
   generateCaptchaChallenge,
   generateToken,
+  getServerSecret,
   hmacOtp,
   verifyTimingSafeHex,
 } from './captchaCrypto.js';
@@ -15,12 +16,14 @@ const BCRYPT_COST = (() => {
   return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 12;
 })();
 
-const AES_KEY = crypto
-  .createHash('sha256')
-  .update(SERVER_SECRET + ':aadhaar-aes-256')
-  .digest();
+function getAesKey(): Buffer {
+  return crypto
+    .createHash('sha256')
+    .update(getServerSecret() + ':aadhaar-aes-256')
+    .digest();
+}
 
-const TOTP_AES_KEY = (() => {
+function getTotpAesKey(): Buffer {
   const raw = (process.env.TOTP_ENCRYPTION_KEY || '').trim();
   if (raw.length === 64 && /^[0-9a-fA-F]+$/.test(raw)) {
     return Buffer.from(raw, 'hex');
@@ -30,9 +33,11 @@ const TOTP_AES_KEY = (() => {
   }
   return crypto
     .createHash('sha256')
-    .update(SERVER_SECRET + ':totp-secret-aes-256')
+    .update(getServerSecret() + ':totp-secret-aes-256')
     .digest();
-})();
+}
+
+export { SERVER_SECRET };
 
 /**
  * Bcrypt cost-12 password hashing (never plaintext).
@@ -83,7 +88,7 @@ export function verifyPassword(password: unknown, storedHash: unknown): boolean 
  */
 export function encryptSensitiveField(plaintext: string): string {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', AES_KEY, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getAesKey(), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
@@ -96,7 +101,7 @@ export function decryptSensitiveField(payload: string): string {
   }
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm',
-    AES_KEY,
+    getAesKey(),
     Buffer.from(ivHex, 'hex')
   );
   decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
@@ -112,7 +117,7 @@ export function decryptSensitiveField(payload: string): string {
  */
 export function encryptTotpSecret(base32Secret: string): string {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', TOTP_AES_KEY, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getTotpAesKey(), iv);
   const encrypted = Buffer.concat([cipher.update(base32Secret, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `v2:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
@@ -128,7 +133,7 @@ export function decryptTotpSecret(payload: string): string {
   }
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm',
-    TOTP_AES_KEY,
+    getTotpAesKey(),
     Buffer.from(ivHex, 'hex')
   );
   decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
@@ -155,7 +160,7 @@ export function generateRecoveryCodes(count = 8): string[] {
 export function hashRecoveryCode(code: string): string {
   const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   return crypto
-    .createHmac('sha256', SERVER_SECRET)
+    .createHmac('sha256', getServerSecret())
     .update(`recovery:${normalized}`)
     .digest('hex');
 }
@@ -195,7 +200,7 @@ export function sanitizeText(value: string): string {
 
 export function signStoragePath(storagePath: string): string {
   return crypto
-    .createHmac('sha256', SERVER_SECRET)
+    .createHmac('sha256', getServerSecret())
     .update(`storage-file:${storagePath}`)
     .digest('hex')
     .slice(0, 32);

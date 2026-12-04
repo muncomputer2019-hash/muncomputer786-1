@@ -986,7 +986,7 @@ export const IntegrationsPanel: React.FC<{
                   !activeDltTemplateId.trim() && (
                     <div className="p-2.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
                       <span>
-                        DLT route requires your Fast2SMS DLT Template Message ID. If you only have a Fast2SMS API Key without DLT approval yet, switch to <strong>Quick SMS (route=q)</strong>.
+                        DLT route requires your Fast2SMS DLT Template Message ID (approve one OTP variable as <code className="font-mono">{'{#var#}'}</code> on DLT; the server injects the live 6-digit OTP without literal placeholder braces). If you do not have DLT approval yet, switch to <strong>Quick SMS (route=q)</strong>.
                       </span>
                       <button
                         type="button"

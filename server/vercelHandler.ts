@@ -7,6 +7,7 @@ import {
   evaluateRequestRateLimit,
   resolveRateLimitPolicies,
 } from './rateLimiter.js';
+import { preloadFirebaseAdminModules } from './firebaseAdminDb.js';
 import { SecurityStore } from './securityStore.js';
 
 declare global {
@@ -127,6 +128,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     normalizeVercelApiUrl(req);
     const reqPath = (req.url || '/api').split('?')[0];
     if ((req.method || 'GET').toUpperCase() === 'GET' && reqPath === '/api/auth/captcha') {
+      await preloadFirebaseAdminModules();
       const captchaPolicy = resolveRateLimitPolicies().captcha_fetch;
       const decision = await evaluateRequestRateLimit({
         req,
@@ -156,7 +158,23 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
 
       const captchaCfg = getCaptchaConfig();
-      const svgChallenge = issueStatelessSvgCaptcha();
+      if (captchaCfg.misconfigured) {
+        res.statusCode = 503;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+        res.setHeader('Pragma', 'no-cache');
+        res.end(
+          JSON.stringify({
+            success: false,
+            message: captchaCfg.configError || 'CAPTCHA provider configuration is incomplete.',
+            data: null,
+            meta: { timestamp: new Date().toISOString() },
+          })
+        );
+        return;
+      }
+
+      const svgChallenge = captchaCfg.provider === 'svg' ? issueStatelessSvgCaptcha() : null;
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
@@ -168,9 +186,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           data: {
             provider: captchaCfg.provider,
             siteKey: captchaCfg.siteKey,
-            challengeId: svgChallenge.captchaId,
-            svg: svgChallenge.svg,
-            questionHint: svgChallenge.questionHint,
+            challengeId: svgChallenge?.captchaId ?? null,
+            svg: svgChallenge?.svg ?? null,
+            questionHint:
+              svgChallenge?.questionHint ??
+              (captchaCfg.provider === 'turnstile'
+                ? 'Complete Cloudflare Turnstile verification'
+                : 'Complete Google reCAPTCHA verification'),
           },
           meta: { timestamp: new Date().toISOString() },
         })

@@ -163,6 +163,7 @@ test('Phase 12 Rules Audit: DRAFT_firestore.rules enforces pinned identities, ze
     'auth_users/{docId}',
     'auth_sessions/{docId}',
     'auth_challenges/{docId}',
+    'auth_rate_limits/{docId}',
     'auth_audit_logs/{docId}',
     'sequences/{seqId}',
     'masterSettings/{docId}',
@@ -297,55 +298,15 @@ test('Phase 12 Role Matrix (Master Admin, Secondary Admin, Manager, Staff): Dyna
   const baseUrl = `http://127.0.0.1:${(h.server.address() as AddressInfo).port}`;
 
   try {
-    // 1. Firebase Session Bridge Identity Verification & Anti-Spoofing
-    const unverifiedMaster = await postJson(baseUrl, '/api/auth/firebase-session', {
-      firebaseIdToken: 'fb-master-unverified',
-    });
-    assert.equal(unverifiedMaster.status, 403, 'Unverified Master Admin email must be rejected');
-
-    const unverifiedMgr = await postJson(baseUrl, '/api/auth/firebase-session', {
-      firebaseIdToken: 'fb-manager-unverified',
-    });
-    assert.equal(unverifiedMgr.status, 403, 'Unverified Manager email must be rejected');
-
-    const legacyBridge = await postJson(baseUrl, '/api/auth/firebase-session', {
-      firebaseIdToken: 'fb-legacy-uid',
-      role: 'ADMIN',
-      isMasterAdmin: true,
-    });
-    assert.equal(legacyBridge.status, 403, 'Legacy UID/email must not self-bootstrap');
-
-    const strangerBridge = await postJson(baseUrl, '/api/auth/firebase-session', {
-      firebaseIdToken: 'fb-unknown-signed-in',
-      role: 'ADMIN',
-      isMasterAdmin: true,
-    });
-    assert.equal(strangerBridge.status, 403, 'Unprovisioned signed-in Firebase user must be rejected');
-
-    // Verified Master Admin ignoring forged downgrade claims
-    const masterBridge = await postJson(baseUrl, '/api/auth/firebase-session', {
-      firebaseIdToken: 'fb-master-verified',
-      role: 'STAFF',
-      isMasterAdmin: false,
-    });
-    assert.equal(masterBridge.status, 200);
-    assert.equal(masterBridge.body.data.user.userId, 'MC2627110001');
-    assert.equal(masterBridge.body.data.user.role, 'ADMIN');
-    assert.equal(masterBridge.body.data.user.isMasterAdmin, true);
-
-    // Verified Manager ignoring forged privilege escalation claims
-    const mgrBridge = await postJson(baseUrl, '/api/auth/firebase-session', {
-      firebaseIdToken: 'fb-manager-verified',
-      role: 'ADMIN',
-      isMasterAdmin: true,
-      permissions: { 'settings.EDIT': true, 'permissions.EDIT': true },
-    });
-    assert.equal(mgrBridge.status, 200);
-    assert.equal(mgrBridge.body.data.user.userId, 'MC2627110002');
-    assert.equal(mgrBridge.body.data.user.role, 'MANAGER');
-    assert.equal(mgrBridge.body.data.user.isMasterAdmin, false);
-    assert.notEqual(mgrBridge.body.data.permissions['permissions.EDIT'], true);
-    assert.notEqual(mgrBridge.body.data.permissions['settings.EDIT'], true);
+    // 1. Firebase Session Bridge is permanently disabled (410 Gone across all inputs)
+    for (const token of ['fb-master-unverified', 'fb-manager-unverified', 'fb-legacy-uid', 'fb-unknown-signed-in', 'fb-master-verified', 'fb-manager-verified']) {
+      const bridgeAttempt = await postJson(baseUrl, '/api/auth/firebase-session', {
+        firebaseIdToken: token,
+        role: 'ADMIN',
+        isMasterAdmin: true,
+      });
+      assert.equal(bridgeAttempt.status, 410, `/api/auth/firebase-session must return 410 Gone for ${token}`);
+    }
 
     // 2. Full 4-layer logins for Master Admin, Secondary Admin, Manager, and Staff
     const master = await performFourLayerLogin(baseUrl, h.store, 'MC2627110001', '8101352105');

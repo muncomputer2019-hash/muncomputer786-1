@@ -1334,9 +1334,7 @@ export function registerPhase03Routes(
               p3.getIntegrationCredential('SMS') ||
                 cleanFast2SmsApiKey(
                   process.env.FAST2SMS_API_KEY ||
-                    process.env.SMS_API_KEY ||
-                    process.env.VITE_FAST2SMS_API_KEY ||
-                    getDefaultFast2SmsGatewayConfig()?.apiKey
+                    process.env.SMS_API_KEY
                 )
             );
           }

@@ -53,6 +53,13 @@ export interface OtpVerificationLogRecord {
   verifiedAt: string | null;
 }
 
+export interface DeviceHistoryEntry {
+  action: 'REGISTERED' | 'TRUSTED' | 'PENDING_APPROVAL' | 'REVOKED' | 'FLAGGED_SUSPICIOUS' | 'RECOVERED';
+  actorUserId: string;
+  reason?: string;
+  timestamp: string;
+}
+
 export interface RegisteredDeviceRecord {
   deviceId: string;
   userId: string;
@@ -65,6 +72,13 @@ export interface RegisteredDeviceRecord {
   lastActiveAt: string;
   verifiedBy: string | null;
   verifiedAt: string | null;
+  revokedBy?: string | null;
+  revokedAt?: string | null;
+  revocationReason?: string | null;
+  recoveredBy?: string | null;
+  recoveredAt?: string | null;
+  recoveryReason?: string | null;
+  history?: DeviceHistoryEntry[];
 }
 
 export interface CustomRoleDefinition {

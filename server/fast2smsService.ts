@@ -76,20 +76,15 @@ function normalizeFast2SmsEndpoint(raw?: string): string {
 
 export function resolveFast2SmsTemplateId(
   purpose?: Fast2SmsTemplatePurpose,
-  runtime?: Fast2SmsRuntimeConfig,
-  defaults = getDefaultFast2SmsGatewayConfig()
+  runtime?: Fast2SmsRuntimeConfig
 ): string {
   if (purpose) {
     const purposeSpecific = (
       runtime?.dltTemplates?.[purpose] ||
       process.env[`FAST2SMS_TEMPLATE_ID_${purpose}`] ||
-      process.env[`VITE_FAST2SMS_TEMPLATE_ID_${purpose}`] ||
-      defaults?.templates?.[purpose] ||
       (purpose === 'PORTAL_LOGIN_OTP'
         ? runtime?.dltTemplates?.LOGIN_OTP ||
           process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-          process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-          defaults?.templates?.LOGIN_OTP ||
           ''
         : '')
     ).trim();
@@ -102,10 +97,6 @@ export function resolveFast2SmsTemplateId(
     runtime?.dltTemplateId ||
     process.env.FAST2SMS_TEMPLATE_ID ||
     process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-    process.env.VITE_FAST2SMS_TEMPLATE_ID ||
-    process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-    defaults?.templateId ||
-    defaults?.templates?.LOGIN_OTP ||
     ''
   ).trim();
 }
@@ -114,24 +105,19 @@ function resolveFast2SmsConfig(
   runtime?: Fast2SmsRuntimeConfig,
   purpose?: Fast2SmsTemplatePurpose
 ) {
-  const defaults = getDefaultFast2SmsGatewayConfig();
   const apiKey = cleanFast2SmsApiKey(
     runtime?.apiKey ||
       process.env.FAST2SMS_API_KEY ||
       process.env.SMS_API_KEY ||
-      process.env.VITE_FAST2SMS_API_KEY ||
-      defaults?.apiKey ||
       ''
   );
 
-  const templateId = resolveFast2SmsTemplateId(purpose, runtime, defaults);
+  const templateId = resolveFast2SmsTemplateId(purpose, runtime);
 
   const senderId = (
     runtime?.senderId ||
     process.env.FAST2SMS_SENDER_ID ||
     process.env.SMS_SENDER_ID ||
-    process.env.VITE_FAST2SMS_SENDER_ID ||
-    defaults?.senderId ||
     'MUNCMP'
   ).trim();
 
@@ -139,9 +125,7 @@ function resolveFast2SmsConfig(
   // "Before using OTP Message API, complete website verification."
   const explicitRoute =
     normalizeRoute(runtime?.route) ||
-    normalizeRoute(process.env.FAST2SMS_ROUTE) ||
-    normalizeRoute(process.env.VITE_FAST2SMS_ROUTE) ||
-    defaults?.route;
+    normalizeRoute(process.env.FAST2SMS_ROUTE);
   const route: Fast2SmsRoute = explicitRoute ?? 'dlt';
 
   const endpoint = normalizeFast2SmsEndpoint(runtime?.endpoint);
@@ -283,12 +267,26 @@ export async function verifyFast2SmsApiKey(
   }
 }
 
+export function interpolateOtpTemplate(template: string, otp: string): string {
+  const cleanOtp = String(otp || '').trim();
+  return String(template || '')
+    .replace(/\{\{\s*(?:otp|otp_code|code|#?var\d*#?)\s*\}\}/gi, cleanOtp)
+    .replace(/\{#\s*var\d*\s*#\}/gi, cleanOtp)
+    .replace(/\{\s*(?:otp|otp_code|code|var\d*)\s*\}/gi, cleanOtp)
+    .replace(/%(?:otp|code)%/gi, cleanOtp);
+}
+
 function formatDltVariables(otp: string): string {
+  const cleanOtp = String(otp || '').trim();
   const customFormat = (process.env.FAST2SMS_VARIABLES_FORMAT || '').trim();
   if (customFormat) {
-    return customFormat.replace(/\{otp\}/gi, otp);
+    const rendered = interpolateOtpTemplate(customFormat, cleanOtp).trim();
+    if (!rendered || /\{[^{}]*\}|\{\{|\}\}/.test(rendered) || !rendered.includes(cleanOtp)) {
+      return cleanOtp;
+    }
+    return rendered;
   }
-  return otp;
+  return cleanOtp;
 }
 
 function buildPayloadForRoute(params: {
@@ -317,12 +315,17 @@ function buildPayloadForRoute(params: {
       process.env.FAST2SMS_DLT_MESSAGE ||
       'Your MUN COMPUTER login OTP is {otp}. Valid for 5 minutes. Do not share.'
     ).trim();
+    const rendered = interpolateOtpTemplate(messageTemplate, otp).trim();
+    const safeMessage =
+      rendered && rendered.includes(otp) && !/\{[^{}]*\}/.test(rendered)
+        ? rendered
+        : `Your MUN COMPUTER login OTP is ${otp}. Valid for 5 minutes. Do not share.`;
     return {
       route: 'dlt_manual',
       sender_id: senderId || 'MUNCMP',
       template_id: templateId,
       ...(entityId ? { entity_id: entityId } : {}),
-      message: messageTemplate.replace(/\{otp\}/gi, otp),
+      message: safeMessage,
       flash: 0,
       numbers: cleanNumber,
     };
@@ -340,7 +343,7 @@ function buildPayloadForRoute(params: {
   // 'otp' route (Quick OTP Message API — requires Fast2SMS website verification)
   return {
     route: 'otp',
-    variables_values: otp,
+    variables_values: formatDltVariables(otp),
     flash: 0,
     numbers: cleanNumber,
   };
@@ -667,7 +670,7 @@ export async function sendFast2SmsTemplateMessage(params: {
   }
 
   const normalizedVars = (params.variables ?? [])
-    .map((v) => String(v ?? '').trim().replace(/\|/g, '/'))
+    .map((v) => String(v ?? '').trim().replace(/\|/g, '/').replace(/\{[^{}]*\}/g, ''))
     .filter((v) => v.length > 0)
     .join('|');
 

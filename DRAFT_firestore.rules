@@ -458,6 +458,7 @@ service cloud.firestore {
     match /auth_users/{docId} { allow read, write: if false; }
     match /auth_sessions/{docId} { allow read, write: if false; }
     match /auth_challenges/{docId} { allow read, write: if false; }
+    match /auth_rate_limits/{docId} { allow read, write: if false; }
     match /auth_audit_logs/{docId} { allow read, write: if false; }
     match /sequences/{seqId} { allow read, write: if false; }
     match /masterSettings/{docId} { allow read, write: if false; }

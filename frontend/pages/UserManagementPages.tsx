@@ -832,9 +832,7 @@ export const UserProfilePage: React.FC<UserProfilePageProps> = ({
       setAdminNewPassword('');
       setAdminConfirmPassword('');
       setAdminUseServerDefault(false);
-      const successText = targetUser.email && !targetUser.email.endsWith('.local')
-        ? `Firebase password reset email sent to ${targetUser.email} and security status updated in Cloud Firestore for ${targetUser.userId}.`
-        : `Password policy flags updated in Cloud Firestore for ${targetUser.userId}.`;
+      const successText = `Password updated in backend store & Cloud Firestore for ${targetUser.userId}. Previous sessions revoked.`;
       setAdminPasswordFeedback({ type: 'success', text: successText });
       onShowToast(
         'success',

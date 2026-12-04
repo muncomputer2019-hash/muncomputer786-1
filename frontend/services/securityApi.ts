@@ -6,8 +6,6 @@ import {
   setAuthToken,
   setCsrfToken,
 } from './authTokenStorage';
-import { auth } from './firebase';
-import { refreshExpressSessionFromFirebaseAuth } from './firebaseSessionBridge';
 
 export { getAuthToken, getCsrfToken, setAuthToken, setCsrfToken };
 
@@ -45,6 +43,56 @@ export class SecurityApiError extends Error {
     this.errors = details.errors;
     this.data = details.data;
   }
+}
+
+let inFlightSessionRefresh: Promise<boolean> | null = null;
+
+async function attemptServerSessionRefresh(): Promise<boolean> {
+  if (inFlightSessionRefresh) {
+    return inFlightSessionRefresh;
+  }
+
+  inFlightSessionRefresh = (async () => {
+    try {
+      const targetUrl = resolveApiUrl('/api/auth/refresh');
+      const csrf = getCsrfToken();
+      const authToken = getAuthToken();
+      const res = await performFetchWithTimeout(
+        targetUrl,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+            ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
+          },
+          body: '{}',
+        },
+        8000
+      );
+      if (!res.ok) {
+        return false;
+      }
+      const payload = (await res.json().catch(() => null)) as ApiResponseEnvelope<{
+        refreshed?: boolean;
+        csrfToken?: string;
+      }> | null;
+      if (!payload?.success || !payload.data?.refreshed) {
+        return false;
+      }
+      if (typeof payload.data.csrfToken === 'string' && payload.data.csrfToken.trim()) {
+        setCsrfToken(payload.data.csrfToken.trim());
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inFlightSessionRefresh = null;
+    }
+  })();
+
+  return inFlightSessionRefresh;
 }
 
 async function performFetchWithTimeout(
@@ -203,12 +251,17 @@ export async function securityRequest<T>(
     return res!;
   };
 
-  const shouldAttemptFirebaseRefresh =
+  const shouldAttemptSessionRefresh =
     !path.startsWith('/api/auth/login') &&
     !path.startsWith('/api/auth/verify-') &&
+    !path.startsWith('/api/auth/resend-otp') &&
+    !path.startsWith('/api/auth/captcha') &&
+    !path.startsWith('/api/auth/config') &&
+    !path.startsWith('/api/auth/refresh') &&
     !path.startsWith('/api/auth/firebase-session') &&
     !path.startsWith('/api/auth/me') &&
     !path.startsWith('/api/auth/session-status') &&
+    !path.startsWith('/api/auth/forgot-password') &&
     !path.startsWith('/api/auth/reset-password') &&
     !path.startsWith('/api/auth/reauthenticate') &&
     !path.endsWith('/change-password');
@@ -296,18 +349,14 @@ export async function securityRequest<T>(
   if (
     response.status === 401 &&
     !hasRetriedAuth &&
-    shouldAttemptFirebaseRefresh &&
-    !fetchOptions.signal?.aborted &&
-    auth?.currentUser &&
-    !auth.currentUser.isAnonymous
+    shouldAttemptSessionRefresh &&
+    !fetchOptions.signal?.aborted
   ) {
     hasRetriedAuth = true;
-    try {
-      await refreshExpressSessionFromFirebaseAuth({ forceRefresh: true });
+    const refreshed = await attemptServerSessionRefresh();
+    if (refreshed) {
       response = await executeFetch();
       parsed = await parseResponsePayload(response);
-    } catch {
-      // Fall through to standard 401 expiry handling
     }
   }
 
@@ -339,7 +388,7 @@ export async function securityRequest<T>(
       });
     }
 
-    if (response.status === 401 && shouldAttemptFirebaseRefresh) {
+    if (response.status === 401 && shouldAttemptSessionRefresh) {
       setAuthToken(null);
       setCsrfToken(null);
       if (typeof window !== 'undefined') {
@@ -366,3 +415,5 @@ export async function securityRequest<T>(
 
   return payload;
 }
+
+export { attemptServerSessionRefresh };

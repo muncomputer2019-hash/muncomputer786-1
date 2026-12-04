@@ -115,204 +115,66 @@ test('Task 1: Admin and Manager role alignment enforces canonical IDs, emails, a
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rememberMe: true }),
     });
-    assert.equal(missingTokenRes.status, 422);
+    assert.equal(missingTokenRes.status, 410);
 
     const invalidTokenRes = await fetch(`${baseUrl}/api/auth/firebase-session`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ firebaseIdToken: 'not-a-valid-firebase-jwt', rememberMe: true }),
     });
-    assert.equal(invalidTokenRes.status, 401);
+    assert.equal(invalidTokenRes.status, 410);
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
 
-test('Task 2: Firebase-to-Express session bridge validates inputs, stores access/csrf tokens, and clears on failure', async () => {
+test('Task 2: Firebase session bridge helpers fail closed (410) without issuing tokens or touching sessionStorage', async () => {
   setAuthToken(null);
   setCsrfToken(null);
 
-  await assert.rejects(
-    () =>
-      exchangeFirebaseIdTokenForExpressSession({
-        firebaseUser: null,
-      }),
-    (err: unknown) =>
-      err instanceof FirebaseSessionBridgeError &&
-      err.status === 401 &&
-      err.code === 'unauthenticated'
-  );
-
+  let networkCalled = false;
   await assert.rejects(
     () =>
       exchangeFirebaseIdTokenForExpressSession({
         firebaseUser: {
-          uid: 'anon-1',
-          isAnonymous: true,
-          getIdToken: async () => 'token',
-        },
-      }),
-    (err: unknown) =>
-      err instanceof FirebaseSessionBridgeError &&
-      err.status === 401 &&
-      err.code === 'unauthenticated'
-  );
-
-  await assert.rejects(
-    () =>
-      exchangeFirebaseIdTokenForExpressSession({
-        firebaseUser: {
-          uid: 'u1',
+          uid: 'uid-admin-1',
           isAnonymous: false,
-          getIdToken: async () => '   ',
+          getIdToken: async () => 'mock-firebase-id-token-123',
         },
+        rememberMe: true,
+        fetchImpl: (async () => {
+          networkCalled = true;
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
       }),
     (err: unknown) =>
       err instanceof FirebaseSessionBridgeError &&
-      err.status === 401 &&
-      err.code === 'empty_firebase_id_token'
+      err.status === 410 &&
+      err.code === 'firebase_session_bridge_disabled'
   );
+  assert.equal(networkCalled, false);
+  assert.equal(getAuthToken(), null);
+  assert.equal(getCsrfToken(), null);
 
-  // Successful token exchange stores accessToken & csrfToken
-  let capturedEndpoint = '';
-  let capturedBody: Record<string, unknown> = {};
-  const bridged = await exchangeFirebaseIdTokenForExpressSession({
-    firebaseUser: {
-      uid: 'uid-admin-1',
-      isAnonymous: false,
-      getIdToken: async () => 'mock-firebase-id-token-123',
-    },
-    rememberMe: true,
-    fetchImpl: (async (url, init) => {
-      capturedEndpoint = String(url);
-      capturedBody = JSON.parse(String(init?.body || '{}'));
-      return new Response(
-        JSON.stringify({
-          success: true,
-          message: 'Bridged',
-          data: {
-            user: {
-              id: 1,
-              userId: 'MC2627110001',
-              fullName: 'SARMINA KHATUN',
-              email: 'sarminakhatun482@gmail.com',
-              role: 'ADMIN',
-              isMasterAdmin: true,
-              mobile: '+919735407045',
-              address: 'Mamudpur',
-              branch: 'Main Service Center',
-              status: 'ACTIVE',
-              totpEnabled: true,
-              mustChangePassword: false,
-            },
-            permissions: { canManageUsers: true },
-            accessToken: 'express-jwt-abc',
-            csrfToken: 'csrf-token-xyz',
-            session: {
-              id: 'sess-123',
-              expiresAt: '2026-12-01T00:00:00.000Z',
-              rememberMe: true,
-            },
-          },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }) as typeof fetch,
-  });
-
-  assert.equal(capturedEndpoint, '/api/auth/firebase-session');
-  assert.equal(capturedBody.firebaseIdToken, 'mock-firebase-id-token-123');
-  assert.equal(capturedBody.rememberMe, true);
-  assert.equal(bridged.user.userId, 'MC2627110001');
-  assert.equal(bridged.user.avatarInitials, 'SK');
-  assert.equal(getAuthToken(), 'express-jwt-abc');
-  assert.equal(getCsrfToken(), 'csrf-token-xyz');
-
-  // Refresh calls getIdToken(true) and updates tokens
-  let forcedRefreshArg: boolean | undefined;
-  await refreshExpressSessionFromFirebaseAuth({
-    firebaseUser: {
-      uid: 'uid-admin-1',
-      isAnonymous: false,
-      getIdToken: async (force?: boolean) => {
-        forcedRefreshArg = force;
-        return 'refreshed-firebase-token-456';
-      },
-    },
-    fetchImpl: (async () =>
-      new Response(
-        JSON.stringify({
-          success: true,
-          data: {
-            user: {
-              id: 1,
-              userId: 'MC2627110001',
-              fullName: 'SARMINA KHATUN',
-              email: 'sarminakhatun482@gmail.com',
-              role: 'ADMIN',
-              mobile: '+919735407045',
-              address: 'Mamudpur',
-              branch: 'Main Service Center',
-              status: 'ACTIVE',
-              totpEnabled: true,
-              mustChangePassword: false,
-            },
-            permissions: {},
-            accessToken: 'express-jwt-refreshed',
-            csrfToken: 'csrf-refreshed',
-          },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      )) as typeof fetch,
-  });
-  assert.equal(forcedRefreshArg, true);
-  assert.equal(getAuthToken(), 'express-jwt-refreshed');
-  assert.equal(getCsrfToken(), 'csrf-refreshed');
-
-  // Refresh clears tokens when backend rejects with 401
   await assert.rejects(
     () =>
       refreshExpressSessionFromFirebaseAuth({
         firebaseUser: {
           uid: 'uid-admin-1',
           isAnonymous: false,
-          getIdToken: async () => 'expired-token',
+          getIdToken: async () => 'refreshed-firebase-token-456',
         },
-        fetchImpl: (async () =>
-          new Response(
-            JSON.stringify({
-              success: false,
-              message: 'Firebase ID token verification failed.',
-            }),
-            { status: 401, headers: { 'Content-Type': 'application/json' } }
-          )) as typeof fetch,
-      }),
-    (err: unknown) => err instanceof FirebaseSessionBridgeError && err.status === 401
-  );
-  assert.equal(getAuthToken(), null);
-  assert.equal(getCsrfToken(), null);
-
-  // Malformed bridge payload lacking tokens is rejected
-  await assert.rejects(
-    () =>
-      exchangeFirebaseIdTokenForExpressSession({
-        firebaseUser: {
-          uid: 'uid-admin-1',
-          isAnonymous: false,
-          getIdToken: async () => 'valid-token',
-        },
-        fetchImpl: (async () =>
-          new Response(
-            JSON.stringify({
-              success: true,
-              data: { user: { userId: 'MC2627110001' } },
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } }
-          )) as typeof fetch,
+        fetchImpl: (async () => {
+          networkCalled = true;
+          return new Response('{}', { status: 200 });
+        }) as typeof fetch,
       }),
     (err: unknown) =>
-      err instanceof FirebaseSessionBridgeError && err.code === 'invalid_bridge_payload'
+      err instanceof FirebaseSessionBridgeError &&
+      err.status === 410 &&
+      err.code === 'firebase_session_bridge_disabled'
   );
+  assert.equal(networkCalled, false);
 });
 
 test('Task 3: Automatic legacy migration is disabled and localStorage customer auto-upload triggers are removed', async () => {

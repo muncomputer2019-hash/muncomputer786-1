@@ -83,9 +83,18 @@ export interface SecurityIncidentItem {
   updatedAt: string;
 }
 
+export interface DeviceHistoryEntry {
+  action: 'REGISTERED' | 'APPROVED' | 'REVOKED' | 'FLAGGED_SUSPICIOUS' | 'RECOVERED' | 'REPLACED';
+  actorUserId: string;
+  timestamp: string;
+  reason?: string;
+  replacedDeviceId?: string;
+}
+
 export interface RegisteredDeviceItem {
   deviceId: string;
   userId: string;
+  userRole?: string;
   deviceName: string;
   browserInfo: string;
   osInfo: string;
@@ -95,6 +104,30 @@ export interface RegisteredDeviceItem {
   lastActiveAt: string;
   verifiedBy: string | null;
   verifiedAt: string | null;
+  revokedBy?: string | null;
+  revokedAt?: string | null;
+  revocationReason?: string | null;
+  recoveredBy?: string | null;
+  recoveredAt?: string | null;
+  recoveryReason?: string | null;
+  history?: DeviceHistoryEntry[];
+}
+
+export interface DeviceQuotaSummary {
+  maxApprovedDevices: number;
+  approvedCount: number;
+  pendingCount: number;
+  suspiciousCount: number;
+  revokedCount: number;
+  remainingSlots: number;
+  approvedDevices: Array<{
+    deviceId: string;
+    deviceName: string;
+    browserInfo: string;
+    osInfo: string;
+    users: Array<{ userId: string; role: string }>;
+    lastActiveAt: string;
+  }>;
 }
 
 export interface OtpLogItem {
@@ -334,12 +367,37 @@ export const phase08Api = {
     securityRequest('/api/v1/security/settings', { method: 'PUT', body: JSON.stringify(payload) }),
 
   getDevices: () => securityRequest<RegisteredDeviceItem[]>('/api/v1/security/devices'),
-  verifyDevice: (deviceId: string, userId?: string) =>
-    securityRequest(`/api/v1/security/devices/${deviceId}/verify`, { method: 'POST', body: JSON.stringify({ userId }) }),
-  markDeviceSuspicious: (deviceId: string) =>
-    securityRequest(`/api/v1/security/devices/${deviceId}/suspicious`, { method: 'POST', body: '{}' }),
-  revokeDevice: (deviceId: string) =>
-    securityRequest(`/api/v1/security/devices/${deviceId}/revoke`, { method: 'POST', body: '{}' }),
+  getDeviceQuota: () => securityRequest<DeviceQuotaSummary>('/api/v1/security/devices/quota'),
+  verifyDevice: (deviceId: string, userId?: string, replaceDeviceId?: string, reason?: string) =>
+    securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ userId, replaceDeviceId, reason }),
+    }),
+  approveDevice: (deviceId: string, userId?: string, replaceDeviceId?: string, reason?: string) =>
+    securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ userId, replaceDeviceId, reason }),
+    }),
+  recoverDevice: (
+    deviceId: string,
+    reason: string,
+    userId?: string,
+    replaceDeviceId?: string
+  ) =>
+    securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}/recover`, {
+      method: 'POST',
+      body: JSON.stringify({ reason, userId, replaceDeviceId }),
+    }),
+  markDeviceSuspicious: (deviceId: string, reason?: string) =>
+    securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}/suspicious`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  revokeDevice: (deviceId: string, reason?: string) =>
+    securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
   getOtpLogs: () => securityRequest<OtpLogItem[]>('/api/v1/security/otp-logs'),
 
   emergencyLockUser: (userId: string, reason: string) =>

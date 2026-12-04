@@ -537,70 +537,39 @@ export class Phase03Store {
       senderOrFrom:
         process.env.FAST2SMS_SENDER_ID ||
         process.env.SMS_SENDER_ID ||
-        process.env.VITE_FAST2SMS_SENDER_ID ||
-        getDefaultFast2SmsGatewayConfig()?.senderId ||
         'MUNCMP',
       smsRoute: (['dlt', 'dlt_manual', 'otp', 'q'].includes(
-        (
-          process.env.FAST2SMS_ROUTE ||
-          process.env.VITE_FAST2SMS_ROUTE ||
-          getDefaultFast2SmsGatewayConfig()?.route ||
-          ''
-        )
-          .trim()
-          .toLowerCase()
+        (process.env.FAST2SMS_ROUTE || '').trim().toLowerCase()
       )
-        ? (
-            process.env.FAST2SMS_ROUTE ||
-            process.env.VITE_FAST2SMS_ROUTE ||
-            getDefaultFast2SmsGatewayConfig()?.route ||
-            ''
-          )
-            .trim()
-            .toLowerCase()
+        ? (process.env.FAST2SMS_ROUTE || '').trim().toLowerCase()
         : 'dlt') as 'dlt' | 'dlt_manual' | 'otp' | 'q',
       dltTemplateId: (
         process.env.FAST2SMS_TEMPLATE_ID ||
         process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-        process.env.VITE_FAST2SMS_TEMPLATE_ID ||
-        process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-        getDefaultFast2SmsGatewayConfig()?.templateId ||
-        getDefaultFast2SmsGatewayConfig()?.templates?.LOGIN_OTP ||
         ''
       ).trim(),
       dltTemplates: Object.fromEntries(
         FAST2SMS_TEMPLATE_PURPOSES.map(({ key }) => [
           key,
-          (
-            process.env[`FAST2SMS_TEMPLATE_ID_${key}`] ||
-            process.env[`VITE_FAST2SMS_TEMPLATE_ID_${key}`] ||
-            getDefaultFast2SmsGatewayConfig()?.templates?.[key] ||
-            ''
-          ).trim(),
+          (process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || '').trim(),
         ]).filter(([, val]) => Boolean(val))
       ) as Partial<Record<Fast2SmsTemplatePurpose, string>>,
       isConfigured: Boolean(
         cleanFast2SmsApiKey(
           process.env.FAST2SMS_API_KEY ||
-            process.env.SMS_API_KEY ||
-            process.env.VITE_FAST2SMS_API_KEY ||
-            getDefaultFast2SmsGatewayConfig()?.apiKey
+            process.env.SMS_API_KEY
         )
       ),
       hasSecret: Boolean(
         cleanFast2SmsApiKey(
           process.env.FAST2SMS_API_KEY ||
-            process.env.SMS_API_KEY ||
-            process.env.VITE_FAST2SMS_API_KEY ||
-            getDefaultFast2SmsGatewayConfig()?.apiKey
+            process.env.SMS_API_KEY
         )
       ),
       lastTestedAt: null,
       lastTestStatus: cleanFast2SmsApiKey(
         process.env.FAST2SMS_API_KEY ||
-          process.env.SMS_API_KEY ||
-          process.env.VITE_FAST2SMS_API_KEY ||
-          getDefaultFast2SmsGatewayConfig()?.apiKey
+          process.env.SMS_API_KEY
       )
         ? 'Connected'
         : 'Not Tested',
@@ -821,10 +790,7 @@ export class Phase03Store {
             target.dltTemplateId = (
               process.env.FAST2SMS_TEMPLATE_ID ||
               process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-              process.env.VITE_FAST2SMS_TEMPLATE_ID ||
-              process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
               target.dltTemplates?.LOGIN_OTP ||
-              getDefaultFast2SmsGatewayConfig()?.templateId ||
               ''
             ).trim();
           }
@@ -835,9 +801,7 @@ export class Phase03Store {
             ? Boolean(
                 cleanFast2SmsApiKey(
                   process.env.FAST2SMS_API_KEY ||
-                    process.env.SMS_API_KEY ||
-                    process.env.VITE_FAST2SMS_API_KEY ||
-                    getDefaultFast2SmsGatewayConfig()?.apiKey
+                    process.env.SMS_API_KEY
                 )
               )
             : target.channel === 'EMAIL_SMTP'
@@ -858,19 +822,14 @@ export class Phase03Store {
   public buildMergedDltTemplates(
     overrides?: Partial<Record<Fast2SmsTemplatePurpose, string>>
   ): Partial<Record<Fast2SmsTemplatePurpose, string>> {
-    const defaults = getDefaultFast2SmsGatewayConfig();
     const merged: Partial<Record<Fast2SmsTemplatePurpose, string>> = {};
     for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
       const val = (
         overrides?.[key] ||
         process.env[`FAST2SMS_TEMPLATE_ID_${key}`] ||
-        process.env[`VITE_FAST2SMS_TEMPLATE_ID_${key}`] ||
-        defaults?.templates?.[key] ||
         (key === 'PORTAL_LOGIN_OTP'
           ? overrides?.LOGIN_OTP ||
             process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-            process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-            defaults?.templates?.LOGIN_OTP ||
             ''
           : '')
       ).trim();
@@ -891,7 +850,6 @@ export class Phase03Store {
   } {
     const sms = this.apiIntegrations.find((i) => i.channel === 'SMS');
     const savedSecret = this.getIntegrationCredential('SMS');
-    const defaults = getDefaultFast2SmsGatewayConfig();
     const dltTemplates = this.buildMergedDltTemplates(sms?.dltTemplates);
     return {
       apiKey:
@@ -899,23 +857,17 @@ export class Phase03Store {
         cleanFast2SmsApiKey(
           process.env.FAST2SMS_API_KEY ||
             process.env.SMS_API_KEY ||
-            process.env.VITE_FAST2SMS_API_KEY ||
-            defaults?.apiKey ||
             ''
         ),
       senderId: (
         sms?.senderOrFrom?.trim() ||
         process.env.FAST2SMS_SENDER_ID ||
         process.env.SMS_SENDER_ID ||
-        process.env.VITE_FAST2SMS_SENDER_ID ||
-        defaults?.senderId ||
         'MUNCMP'
       ).trim(),
       route: (
         sms?.smsRoute ||
         process.env.FAST2SMS_ROUTE ||
-        process.env.VITE_FAST2SMS_ROUTE ||
-        defaults?.route ||
         'dlt'
       )
         .trim()
@@ -924,10 +876,7 @@ export class Phase03Store {
         sms?.dltTemplateId?.trim() ||
         process.env.FAST2SMS_TEMPLATE_ID ||
         process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-        process.env.VITE_FAST2SMS_TEMPLATE_ID ||
-        process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
         dltTemplates.LOGIN_OTP ||
-        defaults?.templateId ||
         ''
       ).trim(),
       dltTemplates,

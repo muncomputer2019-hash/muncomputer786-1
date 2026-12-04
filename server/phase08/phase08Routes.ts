@@ -417,7 +417,7 @@ export function registerPhase08Routes(
   });
 
   // ============================================================================
-  // 3. DEVICE MONITORING & EMERGENCY CONTROLS
+  // 3. DEVICE MONITORING, GLOBAL 3-DEVICE QUOTA & EMERGENCY RECOVERY
   // ============================================================================
   router.get('/devices', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
@@ -430,22 +430,66 @@ export function registerPhase08Routes(
     );
   });
 
-  router.post('/devices/:deviceId/verify', requireAuth, (req: AuthedRequest, res) => {
+  router.get('/devices/quota', requireAuth, requireSecurityViewer, (_req: AuthedRequest, res) => {
+    const summary = p8.getGlobalApprovedDevicesSummary();
+    return apiOk(res, summary);
+  });
+
+  const handleApproveDevice = async (req: AuthedRequest, res: Response) => {
     const actor = req.authUser!;
-    const canManageAll = securityStore.hasPermission(actor, 'security_logs', 'MANAGE');
-    const targetUserId = String(req.body?.userId || actor.userId);
-    if (!canManageAll && targetUserId !== actor.userId) {
-      return apiFail(res, 'Forbidden: cannot trust device for another user.', 403);
-    }
+    const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const replaceDeviceId = typeof req.body?.replaceDeviceId === 'string' ? req.body.replaceDeviceId.trim() : '';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (canManageAll ? d.userId === targetUserId || !req.body?.userId : d.userId === actor.userId)
+      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
     );
     if (!device) return apiFail(res, 'Registered device not found.', 404);
 
     const beforeStatus = device.verificationStatus;
-    device.verificationStatus = 'TRUSTED';
-    device.verifiedBy = actor.userId;
-    device.verifiedAt = new Date().toISOString();
+    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)] as const);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+    );
+
+    const outcome = p8.approveOrRecoverDevice({
+      device,
+      actorUserId: actor.userId,
+      mode: 'APPROVE',
+      reason: reason || undefined,
+      replaceDeviceId: replaceDeviceId || undefined,
+    });
+
+    if (!outcome.ok) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+        data: { code: outcome.code, quota: outcome.summary },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
+    if (outcome.revokedSessions.length > 0) {
+      try {
+        await assertRequiredAdminFirestoreWrite(`phase08 device approve/replace (${device.deviceId})`, () =>
+          Promise.all(outcome.revokedSessions.map((s) => syncSessionRecordToFirebase(s)))
+        );
+      } catch (err) {
+        p8.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
+        securityStore.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+        securityStore.sessions.clear();
+        prevSessions.forEach((s, k) => securityStore.sessions.set(k, s));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist replaced device session revocation to Cloud Firestore.',
+          status
+        );
+      }
+    }
 
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
@@ -454,30 +498,191 @@ export function registerPhase08Routes(
       module: 'device_monitoring',
       recordId: `${device.userId}:${device.deviceId}`,
       beforeValues: { verificationStatus: beforeStatus },
-      afterValues: { verificationStatus: 'TRUSTED', verifiedBy: actor.userId },
+      afterValues: {
+        verificationStatus: 'TRUSTED',
+        verifiedBy: actor.userId,
+        replacedDeviceIds: outcome.replacedDeviceIds,
+        revokedSessions: outcome.revokedSessions.length,
+        approvedDeviceCount: outcome.summary.approvedDeviceCount,
+        maxApprovedDevices: outcome.summary.maxApprovedDevices,
+      },
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
       actionResult: 'SUCCESS',
     });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      targetUserId: device.userId,
+      eventType: 'ADMIN_ACTION',
+      result: 'SUCCESS',
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Master Admin ${actor.userId} approved device ${device.deviceId} for ${device.userId}${outcome.replacedDeviceIds.length > 0 ? ` (replaced ${outcome.replacedDeviceIds.join(', ')})` : ''}.`,
+    });
+    persistSecurityState?.();
 
-    return apiOk(res, device, `Device ${device.deviceId} verified as TRUSTED.`);
+    return apiOk(
+      res,
+      {
+        ...device,
+        quota: outcome.summary,
+        replacedDeviceIds: outcome.replacedDeviceIds,
+      },
+      `Device ${device.deviceId} approved as TRUSTED (${outcome.summary.approvedDeviceCount}/${outcome.summary.maxApprovedDevices} slots used).`
+    );
+  };
+
+  router.post('/devices/:deviceId/verify', requireAuth, requireMasterAdmin, handleApproveDevice);
+  router.post('/devices/:deviceId/approve', requireAuth, requireMasterAdmin, handleApproveDevice);
+
+  router.post('/devices/:deviceId/recover', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const replaceDeviceId = typeof req.body?.replaceDeviceId === 'string' ? req.body.replaceDeviceId.trim() : '';
+    const reason = sanitizeText(String(req.body?.reason || '')).trim();
+    if (reason.length < 5) {
+      return apiFail(res, 'A documented recovery reason (minimum 5 characters) is required.', 422);
+    }
+
+    const device = Array.from(p8.registeredDevices.values()).find(
+      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+    );
+    if (!device) return apiFail(res, 'Registered device not found.', 404);
+
+    const beforeStatus = device.verificationStatus;
+    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)] as const);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+    );
+
+    const outcome = p8.approveOrRecoverDevice({
+      device,
+      actorUserId: actor.userId,
+      mode: 'RECOVER',
+      reason,
+      replaceDeviceId: replaceDeviceId || undefined,
+    });
+
+    if (!outcome.ok) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+        data: { code: outcome.code, quota: outcome.summary },
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
+    if (outcome.revokedSessions.length > 0) {
+      try {
+        await assertRequiredAdminFirestoreWrite(`phase08 device recover (${device.deviceId})`, () =>
+          Promise.all(outcome.revokedSessions.map((s) => syncSessionRecordToFirebase(s)))
+        );
+      } catch (err) {
+        p8.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
+        securityStore.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+        securityStore.sessions.clear();
+        prevSessions.forEach((s, k) => securityStore.sessions.set(k, s));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist device recovery session changes to Cloud Firestore.',
+          status
+        );
+      }
+    }
+
+    p8.raiseSecurityAlert({
+      category: 'SECURITY_INCIDENT',
+      severity: 'MEDIUM',
+      title: `Emergency Device Recovery: ${device.deviceId}`,
+      description: `Master Admin ${actor.userId} recovered ${device.verificationStatus} device ${device.deviceId} for ${device.userId}: ${reason}`,
+      relatedUserId: device.userId,
+    });
+
+    p8.recordBeforeAfterAudit({
+      userId: actor.userId,
+      userRole: actor.role,
+      actionType: 'RECOVER_DEVICE',
+      module: 'device_monitoring',
+      recordId: `${device.userId}:${device.deviceId}`,
+      beforeValues: { verificationStatus: beforeStatus },
+      afterValues: {
+        verificationStatus: 'TRUSTED',
+        recoveredBy: actor.userId,
+        recoveryReason: reason,
+        replacedDeviceIds: outcome.replacedDeviceIds,
+      },
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      actionResult: 'SUCCESS',
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      targetUserId: device.userId,
+      eventType: 'ADMIN_ACTION',
+      result: 'SUCCESS',
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Master Admin ${actor.userId} recovered device ${device.deviceId} for ${device.userId} (${beforeStatus} -> TRUSTED): ${reason}`,
+    });
+    persistSecurityState?.();
+
+    return apiOk(
+      res,
+      {
+        device,
+        quota: outcome.summary,
+        replacedDeviceIds: outcome.replacedDeviceIds,
+      },
+      `Device ${device.deviceId} recovered to TRUSTED.`
+    );
   });
 
-  router.post('/devices/:deviceId/suspicious', requireAuth, requireSecurityAdmin, (req: AuthedRequest, res) => {
+  router.post('/devices/:deviceId/suspicious', requireAuth, requireSecurityAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const reason = sanitizeText(String(req.body?.reason || 'Flagged suspicious by Security Admin'));
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId
+      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
     );
     if (!device) return apiFail(res, 'Device not found.', 404);
 
     const beforeStatus = device.verificationStatus;
-    device.verificationStatus = 'SUSPICIOUS';
-    // Revoke active sessions associated with that device
-    let revokedCount = 0;
-    for (const [tokenHashKey, s] of securityStore.sessions.entries()) {
-      if (s.userId === device.userId && s.deviceId === device.deviceId && s.status === 'ACTIVE') {
-        markSessionRevokedLocal(tokenHashKey, s);
-        revokedCount += 1;
+    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)] as const);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+    );
+
+    const { revokedSessions } = p8.revokePhysicalDevice({
+      deviceId: device.deviceId,
+      userId: targetUserId || undefined,
+      actorUserId: actor.userId,
+      reason,
+      markSuspicious: true,
+    });
+
+    if (revokedSessions.length > 0) {
+      try {
+        await assertRequiredAdminFirestoreWrite(`phase08 suspicious device (${device.deviceId})`, () =>
+          Promise.all(revokedSessions.map((s) => syncSessionRecordToFirebase(s)))
+        );
+      } catch (err) {
+        p8.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
+        securityStore.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+        securityStore.sessions.clear();
+        prevSessions.forEach((s, k) => securityStore.sessions.set(k, s));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist suspicious device session revocation to Cloud Firestore.',
+          status
+        );
       }
     }
 
@@ -485,7 +690,7 @@ export function registerPhase08Routes(
       category: 'NEW_DEVICE_LOGIN',
       severity: 'HIGH',
       title: `Suspicious Device Flagged: ${device.deviceId}`,
-      description: `Admin ${actor.userId} flagged ${device.deviceName} for ${device.userId} as SUSPICIOUS (${revokedCount} session(s) revoked).`,
+      description: `Admin ${actor.userId} flagged ${device.deviceName} for ${device.userId} as SUSPICIOUS (${revokedSessions.length} session(s) revoked).`,
       relatedUserId: device.userId,
     });
 
@@ -496,30 +701,65 @@ export function registerPhase08Routes(
       module: 'device_monitoring',
       recordId: `${device.userId}:${device.deviceId}`,
       beforeValues: { verificationStatus: beforeStatus },
-      afterValues: { verificationStatus: 'SUSPICIOUS', revokedSessions: revokedCount },
+      afterValues: { verificationStatus: 'SUSPICIOUS', revokedSessions: revokedSessions.length },
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
       actionResult: 'SUCCESS',
     });
     persistSecurityState?.();
 
-    return apiOk(res, { device, revokedSessions: revokedCount }, 'Device flagged suspicious and sessions revoked.');
+    return apiOk(
+      res,
+      { device, revokedSessions: revokedSessions.length },
+      'Device flagged suspicious and sessions revoked.'
+    );
   });
 
-  router.post('/devices/:deviceId/revoke', requireAuth, (req: AuthedRequest, res) => {
+  router.post('/devices/:deviceId/revoke', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const canManageAll = securityStore.hasPermission(actor, 'security_logs', 'MANAGE');
+    const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const reason = sanitizeText(String(req.body?.reason || 'Revoked by authorized user or Administrator'));
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (canManageAll || d.userId === actor.userId)
+      (d) =>
+        d.deviceId === req.params.deviceId &&
+        (canManageAll ? !targetUserId || d.userId === targetUserId : d.userId === actor.userId)
     );
     if (!device) return apiFail(res, 'Device not found or access denied.', 404);
 
-    device.verificationStatus = 'REVOKED';
-    let revokedSessions = 0;
-    for (const [tokenHashKey, s] of securityStore.sessions.entries()) {
-      if (s.userId === device.userId && s.deviceId === device.deviceId && s.status === 'ACTIVE') {
-        markSessionRevokedLocal(tokenHashKey, s);
-        revokedSessions += 1;
+    const beforeStatus = device.verificationStatus;
+    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)] as const);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
+    );
+
+    const { revokedSessions } = p8.revokePhysicalDevice({
+      deviceId: device.deviceId,
+      userId: canManageAll ? targetUserId || undefined : actor.userId,
+      actorUserId: actor.userId,
+      reason,
+      markSuspicious: false,
+    });
+
+    if (revokedSessions.length > 0) {
+      try {
+        await assertRequiredAdminFirestoreWrite(`phase08 revoke device (${device.deviceId})`, () =>
+          Promise.all(revokedSessions.map((s) => syncSessionRecordToFirebase(s)))
+        );
+      } catch (err) {
+        p8.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
+        securityStore.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+        securityStore.sessions.clear();
+        prevSessions.forEach((s, k) => securityStore.sessions.set(k, s));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail(
+          res,
+          err instanceof Error ? err.message : 'Unable to persist device revocation to Cloud Firestore.',
+          status
+        );
       }
     }
 
@@ -529,15 +769,24 @@ export function registerPhase08Routes(
       actionType: 'REVOKE_DEVICE',
       module: 'device_monitoring',
       recordId: `${device.userId}:${device.deviceId}`,
-      beforeValues: { verificationStatus: 'ACTIVE' },
-      afterValues: { verificationStatus: 'REVOKED', revokedSessions },
+      beforeValues: { verificationStatus: beforeStatus },
+      afterValues: { verificationStatus: 'REVOKED', revokedSessions: revokedSessions.length, reason },
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
       actionResult: 'SUCCESS',
     });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      targetUserId: device.userId,
+      eventType: 'SESSION_REVOKED',
+      result: 'SUCCESS',
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
+      summary: `Revoked device ${device.deviceId} for ${device.userId} (${revokedSessions.length} active session(s) terminated).`,
+    });
     persistSecurityState?.();
 
-    return apiOk(res, { device, revokedSessions }, 'Device revoked.');
+    return apiOk(res, { device, revokedSessions: revokedSessions.length }, 'Device revoked.');
   });
 
   router.post('/emergency/lock-user/:userId', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {

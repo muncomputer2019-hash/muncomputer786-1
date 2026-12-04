@@ -520,31 +520,119 @@ export class Phase08Store {
     return rec;
   }
 
+  public static readonly MAX_GLOBAL_APPROVED_DEVICES = 3;
+  private static readonly OPERATIONAL_DEVICE_ROLES = new Set<RoleName>(['ADMIN', 'MANAGER', 'STAFF']);
+
+  private isOperationalDeviceOwner(userId: string): boolean {
+    const user = this.securityStore.findUserByUserId(userId);
+    if (!user) return true;
+    return Phase08Store.OPERATIONAL_DEVICE_ROLES.has(user.role);
+  }
+
+  private appendDeviceHistory(
+    device: RegisteredDeviceRecord,
+    entry: {
+      action: 'REGISTERED' | 'TRUSTED' | 'PENDING_APPROVAL' | 'REVOKED' | 'FLAGGED_SUSPICIOUS' | 'RECOVERED';
+      actorUserId: string;
+      reason?: string;
+      timestamp?: string;
+    }
+  ): void {
+    if (!Array.isArray(device.history)) {
+      device.history = [];
+    }
+    device.history.unshift({
+      action: entry.action,
+      actorUserId: entry.actorUserId,
+      ...(entry.reason ? { reason: sanitizeText(entry.reason) } : {}),
+      timestamp: entry.timestamp || new Date().toISOString(),
+    });
+    if (device.history.length > 50) {
+      device.history.length = 50;
+    }
+  }
+
+  public getGlobalApprovedDevicesSummary(): {
+    maxApprovedDevices: number;
+    approvedDeviceCount: number;
+    approvedDeviceIds: string[];
+    approvedDevices: RegisteredDeviceRecord[];
+    pendingDeviceCount: number;
+    revokedDeviceCount: number;
+    suspiciousDeviceCount: number;
+  } {
+    const all = Array.from(this.registeredDevices.values());
+    const approvedDevices = all.filter(
+      (d) => d.verificationStatus === 'TRUSTED' && this.isOperationalDeviceOwner(d.userId)
+    );
+    const approvedDeviceIds = Array.from(new Set(approvedDevices.map((d) => d.deviceId)));
+    return {
+      maxApprovedDevices: Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+      approvedDeviceCount: approvedDeviceIds.length,
+      approvedDeviceIds,
+      approvedDevices,
+      pendingDeviceCount: all.filter((d) => d.verificationStatus === 'PENDING_VERIFICATION').length,
+      revokedDeviceCount: all.filter((d) => d.verificationStatus === 'REVOKED').length,
+      suspiciousDeviceCount: all.filter((d) => d.verificationStatus === 'SUSPICIOUS').length,
+    };
+  }
+
   public registerOrTouchDevice(params: {
     userId: string;
+    userRole?: RoleName;
     deviceId: string;
     deviceName: string;
     browserInfo: string;
     osInfo: string;
     ipAddress: string;
     trustIfFirst?: boolean;
-  }): { device: RegisteredDeviceRecord; isNewDevice: boolean } {
+  }): {
+    device: RegisteredDeviceRecord;
+    isNewDevice: boolean;
+    quotaExceeded: boolean;
+    approvedDeviceCount: number;
+    maxApprovedDevices: number;
+  } {
     const mapKey = `${params.userId}:${params.deviceId}`;
     const existing = this.registeredDevices.get(mapKey);
     const now = new Date().toISOString();
+    const summary = this.getGlobalApprovedDevicesSummary();
 
     if (existing) {
       existing.lastActiveAt = now;
       existing.lastIp = params.ipAddress;
-      return { device: existing, isNewDevice: false };
+      if (params.deviceName && !existing.deviceName) {
+        existing.deviceName = params.deviceName;
+      }
+      return {
+        device: existing,
+        isNewDevice: false,
+        quotaExceeded:
+          existing.verificationStatus === 'PENDING_VERIFICATION' &&
+          !summary.approvedDeviceIds.includes(existing.deviceId) &&
+          summary.approvedDeviceCount >= Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+        approvedDeviceCount: summary.approvedDeviceCount,
+        maxApprovedDevices: Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+      };
     }
 
     const userDevicesCount = Array.from(this.registeredDevices.values()).filter(
       (d) => d.userId === params.userId
     ).length;
 
+    const isOperational = params.userRole
+      ? Phase08Store.OPERATIONAL_DEVICE_ROLES.has(params.userRole)
+      : this.isOperationalDeviceOwner(params.userId);
+    const alreadyGlobalTrustedId = summary.approvedDeviceIds.includes(params.deviceId);
+    const globalSlotAvailable =
+      !isOperational ||
+      alreadyGlobalTrustedId ||
+      summary.approvedDeviceCount < Phase08Store.MAX_GLOBAL_APPROVED_DEVICES;
+
     const status: RegisteredDeviceRecord['verificationStatus'] =
-      params.trustIfFirst && userDevicesCount === 0 ? 'TRUSTED' : 'PENDING_VERIFICATION';
+      params.trustIfFirst && userDevicesCount === 0 && globalSlotAvailable
+        ? 'TRUSTED'
+        : 'PENDING_VERIFICATION';
 
     const device: RegisteredDeviceRecord = {
       deviceId: params.deviceId,
@@ -558,20 +646,205 @@ export class Phase08Store {
       lastActiveAt: now,
       verifiedBy: status === 'TRUSTED' ? 'SYSTEM_INITIAL_DEVICE' : null,
       verifiedAt: status === 'TRUSTED' ? now : null,
+      revokedBy: null,
+      revokedAt: null,
+      revocationReason: null,
+      recoveredBy: null,
+      recoveredAt: null,
+      recoveryReason: null,
+      history: [],
     };
+    this.appendDeviceHistory(device, {
+      action: status === 'TRUSTED' ? 'TRUSTED' : 'PENDING_APPROVAL',
+      actorUserId: status === 'TRUSTED' ? 'SYSTEM_INITIAL_DEVICE' : params.userId,
+      reason:
+        status === 'TRUSTED'
+          ? `Approved initial device (${Math.min(
+              Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+              summary.approvedDeviceCount + (alreadyGlobalTrustedId ? 0 : 1)
+            )}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).`
+          : !globalSlotAvailable
+            ? `Global approved device limit (${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) reached; Master Admin approval required.`
+            : 'Additional unrecognized device requires Master Admin approval.',
+      timestamp: now,
+    });
     this.registeredDevices.set(mapKey, device);
 
-    if (userDevicesCount > 0) {
+    const quotaExceeded = !globalSlotAvailable;
+    if (status === 'PENDING_VERIFICATION') {
       this.raiseSecurityAlert({
         category: 'NEW_DEVICE_LOGIN',
-        severity: 'MEDIUM',
-        title: `New Device Sign-In: ${params.userId}`,
-        description: `User ${params.userId} signed in from unrecognized device ${params.deviceName} (${params.ipAddress}).`,
+        severity: quotaExceeded ? 'HIGH' : 'MEDIUM',
+        title: quotaExceeded
+          ? `Blocked 4th/Excess Device Login: ${params.userId}`
+          : `Unrecognized Device Pending Approval: ${params.userId}`,
+        description: quotaExceeded
+          ? `Blocked sign-in from ${params.deviceName} (${params.deviceId}, ${params.ipAddress}) because global approved device quota (${summary.approvedDeviceCount}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) is full.`
+          : `User ${params.userId} attempted sign-in from unrecognized device ${params.deviceName} (${params.ipAddress}). Master Admin approval required.`,
         relatedUserId: params.userId,
       });
     }
 
-    return { device, isNewDevice: true };
+    const updatedSummary = this.getGlobalApprovedDevicesSummary();
+    return {
+      device,
+      isNewDevice: true,
+      quotaExceeded,
+      approvedDeviceCount: updatedSummary.approvedDeviceCount,
+      maxApprovedDevices: Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+    };
+  }
+
+  public revokePhysicalDevice(params: {
+    deviceId: string;
+    userId?: string;
+    actorUserId: string;
+    reason?: string;
+    markSuspicious?: boolean;
+  }): {
+    updatedDevices: RegisteredDeviceRecord[];
+    revokedSessions: import('../types.js').ServerSession[];
+  } {
+    const now = new Date().toISOString();
+    const targetStatus: RegisteredDeviceRecord['verificationStatus'] = params.markSuspicious
+      ? 'SUSPICIOUS'
+      : 'REVOKED';
+    const matchingDevices = Array.from(this.registeredDevices.values()).filter(
+      (d) => d.deviceId === params.deviceId && (!params.userId || d.userId === params.userId)
+    );
+    const revokedSessions: import('../types.js').ServerSession[] = [];
+    for (const dev of matchingDevices) {
+      dev.verificationStatus = targetStatus;
+      dev.revokedBy = params.actorUserId;
+      dev.revokedAt = now;
+      dev.revocationReason = sanitizeText(
+        params.reason ||
+          (params.markSuspicious
+            ? 'Flagged as suspicious by Administrator'
+            : 'Revoked by authorized user or Master Admin')
+      );
+      this.appendDeviceHistory(dev, {
+        action: params.markSuspicious ? 'FLAGGED_SUSPICIOUS' : 'REVOKED',
+        actorUserId: params.actorUserId,
+        reason: dev.revocationReason,
+        timestamp: now,
+      });
+      for (const [tokenHashKey, s] of this.securityStore.sessions.entries()) {
+        if (s.userId === dev.userId && s.deviceId === dev.deviceId && s.status === 'ACTIVE') {
+          s.status = 'REVOKED';
+          this.securityStore.revokedTokenHashes.add(tokenHashKey);
+          if (s.tokenHash) this.securityStore.revokedTokenHashes.add(s.tokenHash);
+          revokedSessions.push(s);
+        }
+      }
+    }
+    return { updatedDevices: matchingDevices, revokedSessions };
+  }
+
+  public approveOrRecoverDevice(params: {
+    device: RegisteredDeviceRecord;
+    actorUserId: string;
+    mode: 'APPROVE' | 'RECOVER';
+    reason?: string;
+    replaceDeviceId?: string;
+  }):
+    | {
+        ok: true;
+        device: RegisteredDeviceRecord;
+        replacedDeviceIds: string[];
+        revokedSessions: import('../types.js').ServerSession[];
+        summary: ReturnType<Phase08Store['getGlobalApprovedDevicesSummary']>;
+      }
+    | {
+        ok: false;
+        status: number;
+        code: string;
+        message: string;
+        summary: ReturnType<Phase08Store['getGlobalApprovedDevicesSummary']>;
+      } {
+    const dev = params.device;
+    const now = new Date().toISOString();
+
+    if (params.mode === 'APPROVE' && (dev.verificationStatus === 'REVOKED' || dev.verificationStatus === 'SUSPICIOUS')) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DEVICE_RECOVERY_REQUIRED',
+        message: `Device ${dev.deviceId} is ${dev.verificationStatus}. Use Master Admin Emergency Recovery with a documented reason to restore it.`,
+        summary: this.getGlobalApprovedDevicesSummary(),
+      };
+    }
+
+    if (params.mode === 'RECOVER' && dev.verificationStatus !== 'REVOKED' && dev.verificationStatus !== 'SUSPICIOUS') {
+      return {
+        ok: false,
+        status: 400,
+        code: 'DEVICE_NOT_REVOKED',
+        message: `Device ${dev.deviceId} has status ${dev.verificationStatus} and does not require emergency recovery.`,
+        summary: this.getGlobalApprovedDevicesSummary(),
+      };
+    }
+
+    const summary = this.getGlobalApprovedDevicesSummary();
+    const isOperational = this.isOperationalDeviceOwner(dev.userId);
+    const alreadyGlobalTrusted = summary.approvedDeviceIds.includes(dev.deviceId);
+    const needsNewSlot = isOperational && !alreadyGlobalTrusted && dev.verificationStatus !== 'TRUSTED';
+
+    let replacedDeviceIds: string[] = [];
+    let revokedSessions: import('../types.js').ServerSession[] = [];
+
+    if (needsNewSlot && summary.approvedDeviceCount >= Phase08Store.MAX_GLOBAL_APPROVED_DEVICES) {
+      const replaceId = String(params.replaceDeviceId || '').trim();
+      if (!replaceId || replaceId === dev.deviceId || !summary.approvedDeviceIds.includes(replaceId)) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'DEVICE_QUOTA_EXCEEDED',
+          message: `Global approved device limit reached (${summary.approvedDeviceCount}/${Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}). Select an existing approved device (replaceDeviceId) to revoke first.`,
+          summary,
+        };
+      }
+      const revokeRes = this.revokePhysicalDevice({
+        deviceId: replaceId,
+        actorUserId: params.actorUserId,
+        reason: `Replaced during Master Admin approval of device ${dev.deviceId}`,
+      });
+      replacedDeviceIds = revokeRes.updatedDevices.map((d) => `${d.userId}:${d.deviceId}`);
+      revokedSessions = revokeRes.revokedSessions;
+    }
+
+    dev.verificationStatus = 'TRUSTED';
+    dev.verifiedBy = params.actorUserId;
+    dev.verifiedAt = now;
+    if (params.mode === 'RECOVER') {
+      dev.recoveredBy = params.actorUserId;
+      dev.recoveredAt = now;
+      dev.recoveryReason = sanitizeText(params.reason || 'Emergency device recovery approved by Master Admin');
+      dev.revokedBy = null;
+      dev.revokedAt = null;
+      dev.revocationReason = null;
+      this.appendDeviceHistory(dev, {
+        action: 'RECOVERED',
+        actorUserId: params.actorUserId,
+        reason: dev.recoveryReason,
+        timestamp: now,
+      });
+    } else {
+      this.appendDeviceHistory(dev, {
+        action: 'TRUSTED',
+        actorUserId: params.actorUserId,
+        reason: params.reason ? sanitizeText(params.reason) : 'Approved by Master Admin',
+        timestamp: now,
+      });
+    }
+
+    return {
+      ok: true,
+      device: dev,
+      replacedDeviceIds,
+      revokedSessions,
+      summary: this.getGlobalApprovedDevicesSummary(),
+    };
   }
 
   public recordBeforeAfterAudit(entry: {

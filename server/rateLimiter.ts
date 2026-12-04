@@ -69,7 +69,7 @@ export interface RateLimitBackend {
 }
 
 const RATE_LIMIT_COLLECTION = 'auth_rate_limits';
-const FIRESTORE_OP_TIMEOUT_MS = 3000;
+const FIRESTORE_OP_TIMEOUT_MS = 6500;
 const RETENTION_GRACE_MS = 10 * 60_000;
 const CLEANUP_INTERVAL_MS = 5 * 60_000;
 const CLEANUP_BATCH_LIMIT = 25;

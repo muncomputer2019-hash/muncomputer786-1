@@ -17,15 +17,10 @@ import {
 } from './modules/types';
 import { SIDEBAR_NAV_ITEMS } from './modules/navigation';
 import {
-  FirebaseAuthServiceError,
-  auth,
   cacheUiPrefs,
-  ensureBrowserLocalPersistence,
   extractFriendlyErrorMessage,
   getCachedUiPrefs,
-  isFirebaseConfigured,
   signOutFirebase,
-  syncFirstLoginOrProfileFirebasePassword,
   waitForFirebaseAuthReady,
 } from './services/firebase';
 import {
@@ -65,9 +60,14 @@ import {
   markPasswordChangedInFirestore,
   useCloudSync,
 } from './services/cloudSync';
-import { securityRequest, setAuthToken, setCsrfToken } from './services/securityApi';
+import { AUTH_SYNC_STORAGE_KEY, emitCrossTabAuthEvent } from './services/authTokenStorage';
 import {
-  restoreActiveFirestoreSession,
+  attemptServerSessionRefresh,
+  securityRequest,
+  setAuthToken,
+  setCsrfToken,
+} from './services/securityApi';
+import {
   revokeActiveFirestoreSession,
   subscribeCurrentUserFromFirestore,
 } from './services/usersFirestore';
@@ -366,70 +366,13 @@ export function MunComputerApp() {
     fsSyncLoadedRef.current = { customers: false, apps: false, payments: false, notifications: false };
   }, []);
 
-  // Persistent Firebase Email/Password Auth State Restoration (browserLocalPersistence)
+  // Authoritative HTTP-only server cookie session restoration across tabs
   useEffect(() => {
     let active = true;
     setCustomerCacheSession({ authenticated: false });
     setRuntimeSyncSession({ authenticated: false });
 
     const hydrateSession = async () => {
-      try {
-        await ensureBrowserLocalPersistence();
-
-        const fsSession = await restoreActiveFirestoreSession();
-        if (!active) return;
-        if (fsSession) {
-          if (fsSession.accessToken) {
-            setAuthToken(fsSession.accessToken);
-          }
-          if (fsSession.csrfToken) {
-            setCsrfToken(fsSession.csrfToken);
-          }
-          setCustomerCacheSession({
-            authenticated: true,
-            userId: fsSession.user.userId,
-            role: fsSession.user.role,
-          });
-          setRuntimeSyncSession({
-            authenticated: true,
-            userId: fsSession.user.userId,
-            role: fsSession.user.role,
-          });
-          setCurrentUser(fsSession.user);
-          setAuthReadyForData(true);
-          setSessionExpiresAt(fsSession.session.expiresAt);
-          setSessionRememberMe(fsSession.session.rememberMe);
-          if (fsSession.user.role === 'CUSTOMER') {
-            setActivePage('customer-portal');
-          }
-          if (active) setAuthChecking(false);
-          return;
-        }
-      } catch (restoreErr) {
-        if (!active) return;
-        if (auth?.currentUser && !auth.currentUser.isAnonymous) {
-          setCustomerCacheSession({ authenticated: false });
-          setRuntimeSyncSession({ authenticated: false });
-          wipeSensitiveUiState();
-          setCsrfToken(null);
-          setAuthToken(null);
-          setCurrentUser(null);
-          setAuthReadyForData(false);
-          setSessionExpiresAt(null);
-          setSessionRememberMe(false);
-          setAuthChecking(false);
-          showToast(
-            'error',
-            'Session Restoration Failed',
-            extractFriendlyErrorMessage(
-              restoreErr,
-              'Could not verify your ERP backend session. Please sign in again.'
-            )
-          );
-          return;
-        }
-      }
-
       securityRequest<{
         authenticated: boolean;
         user: Omit<UserProfile, 'avatarInitials'> | null;
@@ -573,11 +516,50 @@ export function MunComputerApp() {
         detail?.message || 'Saved on server, but browser-to-Firestore cloud sync is inactive.'
       );
     };
+    const clearLocalSessionState = () => {
+      clearClientAuthSessionStorage();
+      setCustomerCacheSession({ authenticated: false });
+      setRuntimeSyncSession({ authenticated: false });
+      clearCustomerLocalCache();
+      void clearBrowserRuntimeSnapshot();
+      wipeSensitiveUiState();
+      setCsrfToken(null);
+      setAuthToken(null);
+      setCurrentUser(null);
+      setAuthReadyForData(false);
+      setSessionExpiresAt(null);
+      setSessionRememberMe(false);
+      setLogoutConfirmOpen(false);
+    };
+
+    const handleStorageSync = (evt: StorageEvent) => {
+      if (!active || evt.key !== AUTH_SYNC_STORAGE_KEY || !evt.newValue) return;
+      try {
+        const parsed = JSON.parse(evt.newValue) as { type?: string };
+        if (parsed?.type === 'LOGOUT') {
+          clearLocalSessionState();
+        } else if (parsed?.type === 'LOGIN') {
+          hydrateServerSession();
+        }
+      } catch {
+        // Ignore malformed cross-tab event
+      }
+    };
+
+    const handleVisibilityRefresh = () => {
+      if (!active || typeof document === 'undefined') return;
+      if (document.visibilityState === 'visible') {
+        hydrateServerSession();
+      }
+    };
+
     if (typeof window !== 'undefined') {
       window.addEventListener('mun:auth-expired', handleAuthExpired);
       window.addEventListener('mun:auth-lost', handleFirebaseAuthLost);
       window.addEventListener('mun:password-change-required', handlePasswordChangeRequired);
       window.addEventListener('mun:cloud-write-skipped', handleCloudWriteSkipped);
+      window.addEventListener('storage', handleStorageSync);
+      document.addEventListener('visibilitychange', handleVisibilityRefresh);
     }
 
     if (typeof BroadcastChannel !== 'undefined') {
@@ -586,32 +568,28 @@ export function MunComputerApp() {
       channel.onmessage = (evt: MessageEvent<{ type?: string }>) => {
         if (!active) return;
         if (evt.data?.type === 'LOGOUT') {
-          clearClientAuthSessionStorage();
-          setCustomerCacheSession({ authenticated: false });
-          setRuntimeSyncSession({ authenticated: false });
-          clearCustomerLocalCache();
-          void clearBrowserRuntimeSnapshot();
-          wipeSensitiveUiState();
-          setCsrfToken(null);
-          setAuthToken(null);
-          setCurrentUser(null);
-          setAuthReadyForData(false);
-          setSessionExpiresAt(null);
-          setSessionRememberMe(false);
-          setLogoutConfirmOpen(false);
+          clearLocalSessionState();
         } else if (evt.data?.type === 'LOGIN') {
           hydrateServerSession();
         }
       };
     }
 
+    const silentRefreshTimer = setInterval(() => {
+      if (!active) return;
+      void attemptServerSessionRefresh().catch(() => {});
+    }, 10 * 60 * 1000);
+
     return () => {
       active = false;
+      clearInterval(silentRefreshTimer);
       if (typeof window !== 'undefined') {
         window.removeEventListener('mun:auth-expired', handleAuthExpired);
         window.removeEventListener('mun:auth-lost', handleFirebaseAuthLost);
         window.removeEventListener('mun:password-change-required', handlePasswordChangeRequired);
         window.removeEventListener('mun:cloud-write-skipped', handleCloudWriteSkipped);
+        window.removeEventListener('storage', handleStorageSync);
+        document.removeEventListener('visibilitychange', handleVisibilityRefresh);
       }
       authChannelRef.current?.close();
       authChannelRef.current = null;
@@ -1154,6 +1132,7 @@ export function MunComputerApp() {
         void clearBrowserRuntimeSnapshot();
         wipeSensitiveUiState();
         authChannelRef.current?.postMessage({ type: 'LOGOUT' });
+        emitCrossTabAuthEvent('LOGOUT');
         setCsrfToken(null);
         setAuthToken(null);
         setCurrentUser(null);
@@ -1274,9 +1253,9 @@ export function MunComputerApp() {
     const enrichedUser: UserProfile = {
       ...user,
       permissions,
-      mustChangePassword: false,
-      passwordMigrationRequired: false,
-      isFirstLogin: false,
+      mustChangePassword: Boolean(user.mustChangePassword),
+      passwordMigrationRequired: Boolean(user.passwordMigrationRequired),
+      isFirstLogin: Boolean(user.isFirstLogin),
     };
     initCloudSyncMonitor(enrichedUser);
     setCustomerCacheSession({
@@ -1300,6 +1279,7 @@ export function MunComputerApp() {
     setAuthReadyForData(true);
     void loadPhase03Workspace(user.role);
     authChannelRef.current?.postMessage({ type: 'LOGIN' });
+    emitCrossTabAuthEvent('LOGIN');
   };
 
   const handleLogout = async () => {
@@ -2082,6 +2062,7 @@ export function MunComputerApp() {
               wipeSensitiveUiState();
               void signOutFirebase().catch(() => {});
               authChannelRef.current?.postMessage({ type: 'LOGOUT' });
+              emitCrossTabAuthEvent('LOGOUT');
               setCsrfToken(null);
               setAuthToken(null);
               setCurrentUser(null);
@@ -2278,10 +2259,7 @@ const ForcePasswordChangeGate: React.FC<ForcePasswordChangeGateProps> = ({
         triggerRelogin();
       }, 1100);
     } catch (err) {
-      const msg =
-        err instanceof FirebaseAuthServiceError
-          ? err.message
-          : extractFriendlyErrorMessage(err, 'Unable to update password.');
+      const msg = extractFriendlyErrorMessage(err, 'Unable to update password.');
       setErrorMsg(msg);
       onShowToast('error', 'Password Change Failed', msg);
     } finally {

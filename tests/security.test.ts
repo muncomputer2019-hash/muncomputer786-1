@@ -112,7 +112,7 @@ test('1-3. Admin mandatory password change, Manager login, 2-step auth, and demo
   await withServer(async (baseUrl, store) => {
     const cfgRes = await requestJson(baseUrl, 'GET', '/api/auth/config');
     assert.equal(cfgRes.status, 200);
-    assert.equal(cfgRes.body.data.authMode, 'client-step1-totp-step2');
+    assert.equal(cfgRes.body.data.authMode, '4-layer-sequential');
     assert.equal(cfgRes.body.data.step1RouteRemoved, true);
 
     const removedStep1 = await requestJson(baseUrl, 'POST', '/api/auth/login-step1-send-otp', {
@@ -1232,15 +1232,16 @@ test('21. Sequential OTP dispatch handles missing mobile cleanly (422) and Login
   assert.equal(loginSrc.includes('/api/auth/login-step1-send-otp'), false);
   assert.equal(authRoutesSrc.includes('/api/auth/login-step1-send-otp'), false);
   assert.equal(loginSrc.includes('sendStep1ClientOtp'), false);
-  assert.equal(loginSrc.includes('Verify your User ID, password, security CAPTCHA, and SMS OTP.'), false);
-  assert.equal(
-    loginSrc.includes('New browser? Sign in once with your Registered Email Address'),
-    false
-  );
-  assert.ok(loginSrc.includes('verifyUserCredentialsInFirestore'));
+  assert.equal(loginSrc.includes('verifyUserCredentialsInFirestore'), false);
+  assert.equal(loginSrc.includes('signInFirebaseWithEmailPassword'), false);
+  assert.ok(loginSrc.includes('/api/auth/login-credentials'));
+  assert.ok(loginSrc.includes('/api/auth/verify-captcha'));
+  assert.ok(loginSrc.includes('/api/auth/verify-sms-otp'));
+  assert.ok(loginSrc.includes('/api/auth/verify-totp'));
   assert.ok(loginSrc.includes('onLoginSuccess'));
   assert.ok(loginSrc.includes('errorMsg'));
-  assert.ok(loginSrc.includes('extractFriendlyErrorMessage'));
+  assert.ok(loginSrc.includes('setErrorMsg'));
+  assert.ok(loginSrc.includes('SecurityApiError'));
   assert.ok(loginSrc.includes('successMsg'));
   assert.ok(loginSrc.includes('rememberMe'));
 });

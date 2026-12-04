@@ -167,17 +167,15 @@ test('Task 2: Privileged permission mutations enforce Admin-only authorization, 
     const customer = seedLegacyTestUser(h.store, { role: 'CUSTOMER' });
     const customerLogin = await performFourLayerLogin(baseUrl, h.store, customer.userId, customer.password);
 
-    // 1. Client-supplied role/isMasterAdmin cannot escalate Firebase session bridge
+    // 1. Firebase session bridge is permanently disabled (410 Gone)
     const bridgeRes = await reqApi(baseUrl, 'POST', '/api/auth/firebase-session', {
       firebaseIdToken: 'valid-staff-id-token',
       role: 'ADMIN',
       isMasterAdmin: true,
       permissions: { 'settings.EDIT': true },
     });
-    assert.equal(bridgeRes.status, 200);
-    assert.equal(bridgeRes.json.data.user.role, 'STAFF');
-    assert.equal(bridgeRes.json.data.user.isMasterAdmin, false);
-    assert.notEqual(bridgeRes.json.data.permissions['settings.EDIT'], true);
+    assert.equal(bridgeRes.status, 410);
+    assert.match(String(bridgeRes.json?.message || ''), /disabled/i);
 
     // 2. Non-Admin roles blocked from permission mutations
     for (const actorCookies of [manager.cookies, staffLogin.cookies, customerLogin.cookies]) {
@@ -545,6 +543,8 @@ test('Task 6: Draft rules keep Storage disabled, protect sensitive fields, and l
     /match \/notifications\/\{notificationId\}[\s\S]*allow create: if false;[\s\S]*allow update:[\s\S]*isValidNotificationReadUpdate\(incoming\(\), existing\(\)\);[\s\S]*allow delete: if false;/
   );
 
-  // Live firestore.rules remains distinct from DRAFT_firestore.rules (live rules were not overwritten/deployed)
-  assert.notEqual(draftFirestore, liveFirestore);
+  // Live firestore.rules and storage.rules are synchronized with hardened DRAFT rules
+  const liveStorage = fs.readFileSync(path.join(rootDir, 'storage.rules'), 'utf8');
+  assert.equal(liveFirestore, draftFirestore);
+  assert.equal(liveStorage, draftStorage);
 });

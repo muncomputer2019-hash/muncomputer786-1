@@ -11,6 +11,7 @@ import {
   generateCryptoNumericOtp,
   maskMobileNumber,
   resolveIdentifierToEmail,
+  sendStep1ClientOtp,
   sha256Hex,
 } from '../frontend/services/clientAuth';
 
@@ -64,85 +65,36 @@ test('Client directory resolves direct emails, cached User IDs, and rejects unca
   assert.equal(maskMobileNumber('+918101352105'), '*********2105');
 });
 
-test('Fast2SMS client dispatch calls protected /api/sms/send-login-otp relay or switches cleanly to fallback without exposing API keys', async () => {
-  // 1. Live protected backend relay success with Sender ID MUNCMP
-  let capturedUrl = '';
-  let capturedAuth = '';
-  let capturedMobile = '';
-  let capturedPurpose = '';
-  const okResult = await dispatchFast2SmsClientOtp({
+test('Legacy Fast2SMS client relay dispatch fails closed with zero browser SMS or API key exposure', async () => {
+  let networkCalled = false;
+  const dispatchRes = await dispatchFast2SmsClientOtp({
     mobile: '+918101352105',
     otp: '482913',
     firebaseIdToken: 'fb-id-token-123',
-    fetchImpl: (async (url, init) => {
-      capturedUrl = String(url);
-      capturedAuth = String((init?.headers as Record<string, string>)?.Authorization || '');
-      const parsed = JSON.parse(String(init?.body || '{}'));
-      capturedMobile = parsed.mobile;
-      capturedPurpose = parsed.purpose;
-      return new Response(
-        JSON.stringify({
-          success: true,
-          data: {
-            delivered: true,
-            deliveryStatus: 'DELIVERED',
-            senderId: 'MUNCMP',
-            detail: 'Delivered via backend Fast2SMS relay',
-          },
-        }),
-        {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        }
-      );
-    }) as typeof fetch,
-  });
-  assert.equal(capturedUrl, '/api/sms/send-login-otp');
-  assert.equal(capturedAuth, 'Bearer fb-id-token-123');
-  assert.equal(capturedMobile, '8101352105');
-  assert.equal(capturedPurpose, 'LOGIN_OTP');
-  assert.equal(okResult.deliveredViaSms, true);
-  assert.equal(okResult.deliveryStatus, 'DELIVERED');
-  assert.equal(okResult.sandboxOtpPreview, undefined);
-
-  // 2. Network/relay exception -> CORS_FALLBACK with clean OTP preview
-  const netErrResult = await dispatchFast2SmsClientOtp({
-    mobile: '8101352105',
-    otp: '739104',
-    firebaseIdToken: 'fb-id-token-123',
     fetchImpl: (async () => {
-      throw new TypeError('Failed to fetch (backend unavailable)');
+      networkCalled = true;
+      return new Response('{}', { status: 200 });
     }) as typeof fetch,
   });
-  assert.equal(netErrResult.deliveredViaSms, false);
-  assert.equal(netErrResult.deliveryStatus, 'CORS_FALLBACK');
-  assert.equal(netErrResult.senderId, 'MUNCMP');
-  assert.equal(netErrResult.sandboxOtpPreview, '739104');
-  assert.match(netErrResult.fallbackNotice || '', /MUNCMP/i);
+  assert.equal(dispatchRes.deliveredViaSms, false);
+  assert.equal(dispatchRes.deliveryStatus, 'FALLBACK');
+  assert.match(dispatchRes.detail, /permanently disabled/i);
+  assert.equal(networkCalled, false, 'Disabled client SMS relay must never fire network calls');
 
-  // 3. Backend HTTP 403/502 error -> CORS_FALLBACK with clean OTP preview
-  const rejectedResult = await dispatchFast2SmsClientOtp({
-    mobile: '8101352105',
-    otp: '619205',
-    firebaseIdToken: 'fb-id-token-123',
-    fetchImpl: (async () =>
-      new Response(JSON.stringify({ success: false, message: 'Forbidden: inactive account' }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' },
-      })) as typeof fetch,
-  });
-  assert.equal(rejectedResult.deliveredViaSms, false);
-  assert.equal(rejectedResult.deliveryStatus, 'CORS_FALLBACK');
-  assert.equal(rejectedResult.sandboxOtpPreview, '619205');
+  await assert.rejects(
+    () =>
+      sendStep1ClientOtp({
+        identifier: 'MC2627110001',
+        password: 'SamplePassword#1',
+        rememberMe: false,
+        captchaVerified: true,
+      }),
+    (err: unknown) => err instanceof ClientAuthError && err.status === 410
+  );
 
-  // 4. Missing mobile or Firebase ID token -> clean FALLBACK preview
-  const noMobile = await dispatchFast2SmsClientOtp({ mobile: '', otp: '551199', firebaseIdToken: 'tok' });
-  assert.equal(noMobile.deliveryStatus, 'FALLBACK');
-  assert.equal(noMobile.sandboxOtpPreview, '551199');
-
-  const noToken = await dispatchFast2SmsClientOtp({ mobile: '8101352105', otp: '228844', firebaseIdToken: '' });
-  assert.equal(noToken.deliveryStatus, 'FALLBACK');
-  assert.equal(noToken.sandboxOtpPreview, '228844');
+  const clientAuthSrc = fs.readFileSync(path.join(process.cwd(), 'frontend/services/clientAuth.ts'), 'utf8');
+  assert.equal(clientAuthSrc.includes('CLIENT_TOTP_STORAGE_PREFIX'), false);
+  assert.equal(clientAuthSrc.includes('/api/sms/send-login-otp'), false);
 });
 
 test('Zero references to removed /api/auth/login-step1-send-otp remain in server or frontend code', () => {

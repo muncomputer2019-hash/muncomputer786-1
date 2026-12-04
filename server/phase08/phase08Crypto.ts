@@ -1,27 +1,46 @@
 import crypto from 'node:crypto';
 import { EncryptionKeyRingEntry } from './phase08Types.js';
 
-const BASE_MASTER_MATERIAL =
-  process.env.BACKUP_MASTER_KEY ||
-  process.env.JWT_SECRET ||
-  crypto
+function getBackupMasterMaterial(): string {
+  const configured = (
+    process.env.BACKUP_MASTER_KEY ||
+    process.env.JWT_SECRET ||
+    process.env.SESSION_SECRET ||
+    ''
+  ).trim();
+  if (configured) return configured;
+
+  const isProd =
+    (process.env.NODE_ENV === 'production' ||
+      process.env.VERCEL_ENV === 'production' ||
+      process.env.APP_ENV === 'production') &&
+    process.env.NODE_ENV !== 'test' &&
+    !process.env.NODE_TEST_CONTEXT;
+  if (isProd) {
+    throw new Error(
+      'Production backup encryption secret is missing: configure BACKUP_MASTER_KEY (or SESSION_SECRET).'
+    );
+  }
+  return crypto
     .createHash('sha256')
     .update('mun-computer-phase08-backup-master-key-seed')
     .digest('hex');
+}
 
 /**
  * Derives a deterministic 32-byte AES-256 encryption key and a separate 32-byte HMAC-SHA256
  * signing key for a given keyVersion so prior backups ALWAYS remain decryptable after rotation.
  */
 function deriveKeyMaterial(keyVersion: string): { encKey: Buffer; hmacKey: Buffer } {
+  const masterMaterial = getBackupMasterMaterial();
   const encKey = crypto.scryptSync(
-    `${BASE_MASTER_MATERIAL}:${keyVersion}`,
+    `${masterMaterial}:${keyVersion}`,
     `mun-aes-salt-${keyVersion}`,
     32,
     { N: 16384, r: 8, p: 1 }
   );
   const hmacKey = crypto
-    .createHmac('sha256', BASE_MASTER_MATERIAL)
+    .createHmac('sha256', masterMaterial)
     .update(`mun-sig-${keyVersion}`)
     .digest();
   return { encKey, hmacKey };

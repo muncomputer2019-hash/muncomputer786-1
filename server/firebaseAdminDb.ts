@@ -103,6 +103,9 @@ export async function preloadFirebaseAdminModules(): Promise<void> {
         .catch(() => {}),
     ];
     await Promise.allSettled(loaders);
+    if (!initialized && preloadedRuntimeModules.app && preloadedRuntimeModules.firestore) {
+      initAttempted = false;
+    }
   })();
   return preloadPromise;
 }
@@ -805,6 +808,11 @@ export function sanitizeKey(raw: string): string {
   return raw.replace(/[.#$/[\]]/g, '_');
 }
 
+export function toFirestoreChallengeDocId(prefix: 'ac' | 'oc', rawId: string): string {
+  const digest = crypto.createHash('sha256').update(String(rawId || ''), 'utf8').digest('hex').slice(0, 48);
+  return `${prefix}_${digest}`;
+}
+
 export async function syncUserRecordToFirebase(user: ServerUser): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('auth user write');
@@ -895,7 +903,7 @@ export async function syncAuthChallengeToFirebase(challenge: AuthChallenge): Pro
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('auth challenge write');
 
-  const safeId = sanitizeKey(challenge.id);
+  const safeId = toFirestoreChallengeDocId('ac', challenge.id);
   const payload = Object.fromEntries(
     Object.entries(challenge).filter(([, value]) => value !== undefined)
   );
@@ -909,7 +917,7 @@ export async function syncAuthChallengeToFirebase(challenge: AuthChallenge): Pro
 export async function removeAuthChallengeFromFirebase(challengeId: string): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('auth challenge delete');
-  const safeId = sanitizeKey(challengeId);
+  const safeId = toFirestoreChallengeDocId('ac', challengeId);
   try {
     await firestore.collection('auth_challenges').doc(safeId).delete();
   } catch (err) {
@@ -920,7 +928,7 @@ export async function removeAuthChallengeFromFirebase(challengeId: string): Prom
 export async function syncOtpChallengeToFirebase(challenge: OtpChallenge): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('otp challenge write');
-  const safeId = sanitizeKey(challenge.id);
+  const safeId = toFirestoreChallengeDocId('oc', challenge.id);
   const payload = Object.fromEntries(
     Object.entries(challenge).filter(([, value]) => value !== undefined)
   );
@@ -934,7 +942,7 @@ export async function syncOtpChallengeToFirebase(challenge: OtpChallenge): Promi
 export async function removeOtpChallengeFromFirebase(challengeId: string): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('otp challenge delete');
-  const safeId = sanitizeKey(challengeId);
+  const safeId = toFirestoreChallengeDocId('oc', challengeId);
   try {
     await firestore.collection('otp_challenges').doc(safeId).delete();
   } catch (err) {

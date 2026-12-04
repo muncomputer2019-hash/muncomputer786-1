@@ -89,13 +89,13 @@ test('Phase 6B: GET /api/health reports aligned Firebase project/database and re
     const rawText = JSON.stringify(body);
     assert.equal(/BEGIN PRIVATE KEY|private_key|client_email/i.test(rawText), false);
 
-    // Real HTTP check verifying /api/auth/firebase-session rejects invalid ID tokens
+    // Real HTTP check verifying disabled /api/auth/firebase-session bridge returns 410 Gone
     const invalidAuth = await fetch(`${baseUrl}/api/auth/firebase-session`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ firebaseIdToken: 'header.payload.signature' }),
     });
-    assert.equal(invalidAuth.status, 401);
+    assert.equal(invalidAuth.status, 410);
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }

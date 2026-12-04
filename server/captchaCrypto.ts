@@ -1,8 +1,43 @@
 import crypto from 'node:crypto';
 
+function isTestOrEmulatorDevRuntime(): boolean {
+  if (
+    process.env.NODE_ENV === 'test' ||
+    Boolean(process.env.NODE_TEST_CONTEXT) ||
+    Boolean(process.env.VITEST)
+  ) {
+    return true;
+  }
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.APP_ENV === 'production';
+  return !isProd;
+}
+
+export function getServerSecret(): string {
+  const configured = (
+    process.env.SESSION_SECRET ||
+    process.env.JWT_SECRET ||
+    process.env.TOTP_ENCRYPTION_KEY ||
+    ''
+  ).trim();
+  if (configured) {
+    return configured;
+  }
+  if (isTestOrEmulatorDevRuntime()) {
+    return crypto
+      .createHash('sha256')
+      .update('mun-computer-phase02-dev-secret-key')
+      .digest('hex');
+  }
+  throw new Error(
+    'Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables.'
+  );
+}
+
 export const SERVER_SECRET =
-  process.env.SESSION_SECRET ||
-  process.env.JWT_SECRET ||
+  (process.env.SESSION_SECRET || process.env.JWT_SECRET || process.env.TOTP_ENCRYPTION_KEY || '').trim() ||
   crypto
     .createHash('sha256')
     .update('mun-computer-phase02-dev-secret-key')
@@ -19,7 +54,7 @@ export function verifyTimingSafeHex(a: string, b: string): boolean {
 
 export function hmacOtp(otp: string, challengeId: string): string {
   return crypto
-    .createHmac('sha256', SERVER_SECRET)
+    .createHmac('sha256', getServerSecret())
     .update(`${challengeId}:${otp}`)
     .digest('hex');
 }

@@ -258,6 +258,7 @@ test('Requirement 2 & 3: Frontend forms disable browser overwrite with autoCompl
     'ForcePasswordChangeGate in App.tsx must set autoComplete="new-password" on new/confirm inputs'
   );
   const usersFsSrc = fs.readFileSync(path.join(root, 'frontend/services/usersFirestore.ts'), 'utf8');
+  const clientAuthSrc = fs.readFileSync(path.join(root, 'frontend/services/clientAuth.ts'), 'utf8');
   assert.ok(
     (loginSrc.match(/autoComplete="new-password"/g) || []).length >= 2,
     'LoginPage.tsx must set autoComplete="new-password" on OOB password reset inputs'
@@ -269,20 +270,20 @@ test('Requirement 2 & 3: Frontend forms disable browser overwrite with autoCompl
     'Firebase password update failures must NEVER be swallowed with console.warn'
   );
 
-  const clientAuthSrc = fs.readFileSync(path.join(root, 'frontend/services/clientAuth.ts'), 'utf8');
   assert.ok(
-    loginSrc.includes('verifyUserCredentialsInFirestore') &&
-      usersFsSrc.includes('signInFirebaseWithEmailPassword') &&
-      clientAuthSrc.includes('signInFirebaseWithEmailPassword') &&
-      loginSrc.includes('confirmFirebasePasswordReset') &&
-      loginSrc.includes('verifyFirebasePasswordResetOobCode') &&
-      loginSrc.includes('sendFirebasePasswordResetLink'),
-    'LoginPage.tsx and usersFirestore.ts must wire Firebase email sign-in and password reset email/OOB handlers'
+    !loginSrc.includes('verifyUserCredentialsInFirestore') &&
+      !loginSrc.includes('signInFirebaseWithEmailPassword') &&
+      !loginSrc.includes('sendFirebasePasswordResetLink') &&
+      loginSrc.includes('/api/auth/login-credentials') &&
+      loginSrc.includes('/api/auth/forgot-password') &&
+      loginSrc.includes('/api/auth/reset-password'),
+    'LoginPage.tsx must use backend 4-layer auth and backend OTP+TOTP password reset without Firebase Email/Password sign-in'
   );
 
-  assert.ok(
-    appSrc.includes('parseFirebaseResetOobCodeFromLocation'),
-    'App.tsx must parse Firebase ?mode=resetPassword&oobCode=... query links'
+  assert.equal(
+    clientAuthSrc.includes('signInFirebaseWithEmailPassword') && usersFsSrc.includes('signInFirebaseWithEmailPassword'),
+    false,
+    'Firebase email/password sign-in must not be active across client auth helpers'
   );
 
   assert.ok(
@@ -395,32 +396,26 @@ test('Requirement 3 Integration: Firebase rejected login fails closed even on va
     assert.equal(newSession.user.userId, created.userId);
     assert.equal(newSession.user.passwordChanged, true);
 
-    // 4. Stale Default Password is rejected immediately when firebaseAuthRejected is true even if cold-start store has seeded hash
+    // 4. Server bcrypt verification ignores forged client firebaseAuthRejected flags and validates real server hash
     const managerSeedLogin = await postJson(baseUrl, '/api/auth/login-credentials', {
       userId: 'MC2627110002',
-      password: 'Manager@2026!',
+      password: 'WrongPassword#99',
       firebaseAuthRejected: true,
     });
     assert.equal(managerSeedLogin.status, 401);
 
-    // 5. /api/auth/sync-firebase-password-reset validates token & strong password strictly
+    // 5. /api/auth/sync-firebase-password-reset is permanently disabled (410 Gone)
     const missingTokenRes = await postJson(baseUrl, '/api/auth/sync-firebase-password-reset', {
       firebaseIdToken: '',
       newPassword: 'StrongPassword#2027',
     });
-    assert.equal(missingTokenRes.status, 422);
-
-    const weakPwdRes = await postJson(baseUrl, '/api/auth/sync-firebase-password-reset', {
-      firebaseIdToken: 'fake-token',
-      newPassword: '123',
-    });
-    assert.equal(weakPwdRes.status, 422);
+    assert.equal(missingTokenRes.status, 410);
 
     const invalidTokenRes = await postJson(baseUrl, '/api/auth/sync-firebase-password-reset', {
       firebaseIdToken: 'invalid.jwt.token',
       newPassword: 'StrongPassword#2027!',
     });
-    assert.equal(invalidTokenRes.status, 401);
+    assert.equal(invalidTokenRes.status, 410);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmpRoot, { recursive: true, force: true });

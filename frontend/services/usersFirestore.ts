@@ -10,39 +10,27 @@ import {
 import {
   auth,
   buildPermissionsForRole,
-  ensureBrowserLocalPersistence,
   extractFriendlyErrorMessage,
   isFirebaseConfigured,
   provisionFirebaseEmailUserWithoutSwitchingSession,
-  sendFirebasePasswordResetLink,
-  signInFirebaseWithEmailPassword,
   signOutFirebase,
-  syncFirstLoginOrProfileFirebasePassword,
-  waitForFirebaseAuthReady,
 } from './firebase';
 import {
   cacheClientUserDirectoryEntry,
   isEmailIdentifier,
-  readClientUserDirectory,
 } from './clientAuth';
 import { setAuthToken, setCsrfToken } from './authTokenStorage';
-import {
-  exchangeFirebaseIdTokenForExpressSession,
-  FirebaseSessionBridgeError,
-} from './firebaseSessionBridge';
 import {
   ensureFirestoreUserProfile,
   recordCloudSyncError,
   recordCloudSyncSuccess,
   reportModuleSyncError,
   reportModuleSyncState,
-  resolveCanonicalCoreProfile,
 } from './cloudSync';
 import {
   clearActiveCloudUserContext,
   ListenerAccessOptions,
   resolveFirestoreListenerScope,
-  setActiveCloudUserContext,
 } from './firestoreAccess';
 import { securityRequest } from './securityApi';
 import {
@@ -475,8 +463,7 @@ export async function updateUserProfileInFirestore(
 }
 
 /**
- * Updates the currently signed-in user's real Firebase Auth password via reauthentication
- * and persists the updated password hash + session rotation through `/api/users/:id/change-password`.
+ * Updates the currently signed-in user's password via `/api/users/:id/change-password`.
  */
 export async function changeUserPasswordInFirestore(
   userId: string,
@@ -491,25 +478,6 @@ export async function changeUserPasswordInFirestore(
     throw new Error('New password must be different from your current password.');
   }
 
-  let fbEmail: string | null = null;
-  try {
-    const meRes = await securityRequest<{ user?: UserProfile }>('/api/auth/me');
-    fbEmail = meRes.data?.user?.email || null;
-  } catch {
-    fbEmail = null;
-  }
-
-  const syncRes = await syncFirstLoginOrProfileFirebasePassword({
-    userId: cleanId,
-    currentPassword,
-    newPassword,
-    profileEmail: fbEmail || auth?.currentUser?.email || null,
-    hasLinkedFirebaseAccount: Boolean(auth?.currentUser),
-  });
-  if (syncRes.status !== 'SYNCED' && isFirebaseConfigured() && auth?.currentUser) {
-    throw new Error('Current password could not be verified with Firebase Authentication.');
-  }
-
   const res = await securityRequest<{
     user: UserProfile;
     accessToken?: string;
@@ -520,8 +488,7 @@ export async function changeUserPasswordInFirestore(
       currentPassword,
       newPassword,
       confirmPassword: newPassword,
-      firebaseIdToken: syncRes.firebaseIdToken,
-      firebaseAuthSyncStatus: syncRes.status,
+      firebaseAuthSyncStatus: 'EMAIL_PASSWORD_DISABLED',
     }),
   });
 
@@ -537,8 +504,7 @@ export async function changeUserPasswordInFirestore(
 }
 
 /**
- * Backend-authorized Admin password update (`POST /api/users/:id/set-password`)
- * paired with Firebase password reset email dispatch when the target has a real email.
+ * Backend-authorized Admin password update (`POST /api/users/:id/set-password`).
  */
 export async function adminSetUserPasswordInFirestore(
   userId: string,
@@ -569,16 +535,6 @@ export async function adminSetUserPasswordInFirestore(
   );
 
   const updated = normalizeServerUserProfile(res.data.user);
-  const targetEmail = String(updated.email || '').trim().toLowerCase();
-  if (
-    isFirebaseConfigured() &&
-    targetEmail &&
-    isEmailIdentifier(targetEmail) &&
-    !targetEmail.endsWith('.local')
-  ) {
-    await sendFirebasePasswordResetLink(targetEmail);
-  }
-
   emitApiSyncTopic(API_SYNC_TOPICS.users);
   return updated;
 }
@@ -595,188 +551,26 @@ export interface VerifiedFirestoreLoginResult {
   };
 }
 
-function resolveLoginEmailFromIdentifier(identifierInput: string): string {
-  const trimmed = String(identifierInput || '').trim();
-  if (!trimmed || trimmed.length < 3) {
-    throw new FirestoreAuthError(
-      'Enter your registered Email Address or User ID (e.g. sarminakhatun482@gmail.com or MC2627110001).',
-      'invalid-identifier'
-    );
-  }
-  if (isEmailIdentifier(trimmed)) {
-    return trimmed.toLowerCase();
-  }
-  const normalizedId = normalizeUserId(trimmed);
-  const directory = readClientUserDirectory();
-  const dirEntry = directory[normalizedId];
-  if (dirEntry?.email && isEmailIdentifier(dirEntry.email)) {
-    return dirEntry.email.toLowerCase();
-  }
-  const canonical = resolveCanonicalCoreProfile(null, null, normalizedId);
-  if (canonical?.email && isEmailIdentifier(canonical.email)) {
-    return canonical.email.toLowerCase();
-  }
+/**
+ * Disabled: Direct Firebase Email/Password authentication has been removed in favor of
+ * the backend 4-layer login flow (User ID+Password -> CAPTCHA -> SMS OTP -> TOTP).
+ */
+export async function verifyUserCredentialsInFirestore(
+  _identifierInput: string,
+  _passwordInput: string,
+  _rememberMe = true
+): Promise<VerifiedFirestoreLoginResult> {
   throw new FirestoreAuthError(
-    `User ID "${normalizedId}" is not cached on this browser yet. Sign in using your registered Email Address first.`,
-    'email-required'
+    'Direct Firebase Email/Password login has been removed. Sign in using the 4-layer security verification flow.',
+    'auth/disabled'
   );
 }
 
 /**
- * Real Firebase Email/Password authentication with browserLocalPersistence
- * bridged directly to server-authoritative Express session (`/api/auth/firebase-session`).
- */
-export async function verifyUserCredentialsInFirestore(
-  identifierInput: string,
-  passwordInput: string,
-  rememberMe = true
-): Promise<VerifiedFirestoreLoginResult> {
-  const password = String(passwordInput || '').trim();
-  if (!password) {
-    throw new FirestoreAuthError('Enter your password.', 'invalid-password');
-  }
-  if (!isFirebaseConfigured()) {
-    throw new FirestoreAuthError('Firebase Authentication is unavailable.', 'unavailable');
-  }
-
-  await ensureBrowserLocalPersistence();
-  const resolvedEmail = resolveLoginEmailFromIdentifier(identifierInput);
-
-  const { user: fbUser } = await signInFirebaseWithEmailPassword(resolvedEmail, password);
-  if (!fbUser || fbUser.isAnonymous) {
-    await signOutFirebase().catch(() => {});
-    throw new FirestoreAuthError(
-      'Anonymous authentication is strictly prohibited.',
-      'auth/operation-not-allowed'
-    );
-  }
-
-  let bridged;
-  try {
-    bridged = await exchangeFirebaseIdTokenForExpressSession({
-      firebaseUser: fbUser,
-      rememberMe: Boolean(rememberMe),
-      forceRefresh: true,
-    });
-  } catch (bridgeErr) {
-    setAuthToken(null);
-    setCsrfToken(null);
-    clearActiveCloudUserContext();
-    await signOutFirebase().catch(() => {});
-    throw bridgeErr;
-  }
-
-  const mergedUser: UserProfile = {
-    ...normalizeServerUserProfile(bridged.user),
-    firebaseUid: fbUser.uid,
-    email: bridged.user.email || fbUser.email || resolvedEmail,
-    emailVerified: Boolean(fbUser.emailVerified),
-    permissions:
-      Object.keys(bridged.permissions || {}).length > 0
-        ? bridged.permissions
-        : buildPermissionsForRole(bridged.user.role),
-  };
-
-  cacheClientUserDirectoryEntry({
-    userId: mergedUser.userId,
-    uid: fbUser.uid,
-    email: mergedUser.email,
-    fullName: mergedUser.fullName,
-    role: mergedUser.role,
-    maskedMobile: mergedUser.mobile,
-    updatedAt: new Date().toISOString(),
-  });
-
-  setActiveCloudUserContext({
-    role: mergedUser.role,
-    status: mergedUser.status,
-    uid: fbUser.uid,
-    userId: mergedUser.userId,
-  });
-
-  return {
-    user: mergedUser,
-    permissions: mergedUser.permissions ?? buildPermissionsForRole(mergedUser.role),
-    accessToken: bridged.accessToken,
-    csrfToken: bridged.csrfToken,
-    session: bridged.session,
-  };
-}
-
-/**
- * Restores an authenticated Email/Password Firebase Auth session via
- * `browserLocalPersistence` and bridges it into the authoritative Express session.
+ * Session restoration uses HTTP-only server cookies via `GET /api/auth/session-status`.
  */
 export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestoreLoginResult | null> {
-  if (!isFirebaseConfigured()) {
-    return null;
-  }
-
-  await ensureBrowserLocalPersistence();
-  const fbUser = await waitForFirebaseAuthReady();
-  if (!fbUser || fbUser.isAnonymous) {
-    setAuthToken(null);
-    setCsrfToken(null);
-    return null;
-  }
-
-  let bridged;
-  try {
-    bridged = await exchangeFirebaseIdTokenForExpressSession({
-      firebaseUser: fbUser,
-      rememberMe: true,
-      forceRefresh: false,
-    });
-  } catch (bridgeErr) {
-    setAuthToken(null);
-    setCsrfToken(null);
-    clearActiveCloudUserContext();
-    if (
-      bridgeErr instanceof FirebaseSessionBridgeError &&
-      (bridgeErr.status === 401 || bridgeErr.status === 403 || bridgeErr.code === 'unauthenticated')
-    ) {
-      await signOutFirebase().catch(() => {});
-    }
-    throw bridgeErr;
-  }
-
-  const mergedUser: UserProfile = {
-    ...normalizeServerUserProfile(bridged.user),
-    firebaseUid: fbUser.uid,
-    email: bridged.user.email || fbUser.email || '',
-    emailVerified: Boolean(fbUser.emailVerified),
-    permissions:
-      Object.keys(bridged.permissions || {}).length > 0
-        ? bridged.permissions
-        : buildPermissionsForRole(bridged.user.role),
-  };
-
-  if (mergedUser.email) {
-    cacheClientUserDirectoryEntry({
-      userId: mergedUser.userId,
-      uid: fbUser.uid,
-      email: mergedUser.email,
-      fullName: mergedUser.fullName,
-      role: mergedUser.role,
-      maskedMobile: mergedUser.mobile,
-      updatedAt: new Date().toISOString(),
-    });
-  }
-
-  setActiveCloudUserContext({
-    role: mergedUser.role,
-    status: mergedUser.status,
-    uid: fbUser.uid,
-    userId: mergedUser.userId,
-  });
-
-  return {
-    user: mergedUser,
-    permissions: mergedUser.permissions ?? buildPermissionsForRole(mergedUser.role),
-    accessToken: bridged.accessToken,
-    csrfToken: bridged.csrfToken,
-    session: bridged.session,
-  };
+  return null;
 }
 
 export async function revokeActiveFirestoreSession(): Promise<void> {

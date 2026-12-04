@@ -2471,6 +2471,7 @@ export function resolveDomainsForApiPath(method: string, reqPath: string): RepoD
   if (clean.startsWith('/api/auth/')) {
     if (
       clean === '/api/auth/logout' ||
+      clean === '/api/auth/refresh' ||
       clean === '/api/auth/firebase-session' ||
       clean === '/api/auth/login-credentials' ||
       clean === '/api/auth/forgot-password' ||
