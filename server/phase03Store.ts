@@ -841,7 +841,7 @@ export class Phase03Store {
   }
 
   public getSmsGatewayConfig(): {
-    apiKey: string | undefined;
+    apiKey: string;
     senderId: string;
     route: string;
     dltTemplateId: string;
@@ -850,17 +850,15 @@ export class Phase03Store {
   } {
     const sms = this.apiIntegrations.find((i) => i.channel === 'SMS');
     const savedSecret = this.getIntegrationCredential('SMS');
-    const resolvedKey = (
-      savedSecret ||
-      cleanFast2SmsApiKey(
-        process.env.FAST2SMS_API_KEY ||
-          process.env.SMS_API_KEY ||
-          ''
-      )
-    ).trim();
     const dltTemplates = this.buildMergedDltTemplates(sms?.dltTemplates);
     return {
-      apiKey: resolvedKey || undefined,
+      apiKey:
+        savedSecret ||
+        cleanFast2SmsApiKey(
+          process.env.FAST2SMS_API_KEY ||
+            process.env.SMS_API_KEY ||
+            ''
+        ),
       senderId: (
         sms?.senderOrFrom?.trim() ||
         process.env.FAST2SMS_SENDER_ID ||

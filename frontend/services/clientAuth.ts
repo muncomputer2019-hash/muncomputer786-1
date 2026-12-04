@@ -9,6 +9,7 @@ export const CORE_MANAGER_EMAIL = 'mamunreja482@gmail.com';
 export const CLIENT_USER_DIRECTORY_KEY = 'mun_client_user_directory_v1';
 export const CLIENT_STEP1_CHALLENGE_KEY = 'mun_step1_otp_challenge_v1';
 export const CLIENT_STEP2_CHALLENGE_KEY = 'mun_step2_totp_challenge_v1';
+export const CLIENT_TOTP_STORAGE_PREFIX = 'mun_client_totp_disabled_';
 export const CLIENT_VERIFIED_SESSION_KEY = 'mun_client_verified_session_v1';
 
 const FAST2SMS_DEFAULT_SENDER_ID = 'MUNCMP';

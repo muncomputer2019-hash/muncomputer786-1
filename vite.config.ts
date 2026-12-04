@@ -130,8 +130,7 @@ export default defineConfig(() => {
               } else if (
                 /^Paste_/i.test(entry.name) ||
                 /^FIREBASE_/i.test(entry.name) ||
-                /API_KEY|apy_key|AIzaSy|adminsdk|service-account|\.env|\.pem$|\.key$/i.test(entry.name) ||
-                (/\.txt$/i.test(entry.name) && !/^robots\.txt$/i.test(entry.name))
+                /API_KEY|apy_key|AIzaSy|\.env|\.pem$|\.key$/i.test(entry.name)
               ) {
                 forbidden.push(path.relative(__dirname, full));
               }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -53,83 +53,9 @@ type AuthStep =
 interface CaptchaChallengePayload {
   provider: 'svg' | 'turnstile' | 'recaptcha';
   siteKey: string | null;
-  challengeId: string | null;
-  svg: string | null;
+  challengeId: string;
+  svg: string;
   questionHint?: string;
-}
-
-interface TurnstileApi {
-  render: (
-    container: HTMLElement,
-    options: {
-      sitekey: string;
-      callback: (token: string) => void;
-      'expired-callback'?: () => void;
-      'error-callback'?: () => void;
-    }
-  ) => string;
-  reset: (widgetId?: string) => void;
-  remove?: (widgetId?: string) => void;
-}
-
-interface GrecaptchaApi {
-  ready?: (cb: () => void) => void;
-  render: (
-    container: HTMLElement,
-    options: {
-      sitekey: string;
-      callback: (token: string) => void;
-      'expired-callback'?: () => void;
-      'error-callback'?: () => void;
-    }
-  ) => number;
-  reset: (widgetId?: number) => void;
-}
-
-declare global {
-  interface Window {
-    turnstile?: TurnstileApi;
-    grecaptcha?: GrecaptchaApi;
-  }
-}
-
-function loadCaptchaScript(provider: 'turnstile' | 'recaptcha'): Promise<void> {
-  if (typeof document === 'undefined') return Promise.resolve();
-  if (provider === 'turnstile' && window.turnstile) return Promise.resolve();
-  if (provider === 'recaptcha' && window.grecaptcha?.render) return Promise.resolve();
-
-  const scriptId = `mun-captcha-sdk-${provider}`;
-  const src =
-    provider === 'turnstile'
-      ? 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
-      : 'https://www.google.com/recaptcha/api.js?render=explicit';
-
-  return new Promise((resolve, reject) => {
-    const existing = document.getElementById(scriptId) as HTMLScriptElement | null;
-    if (existing) {
-      if (
-        (provider === 'turnstile' && window.turnstile) ||
-        (provider === 'recaptcha' && window.grecaptcha)
-      ) {
-        resolve();
-        return;
-      }
-      existing.addEventListener('load', () => resolve(), { once: true });
-      existing.addEventListener('error', () => reject(new Error('Failed to load CAPTCHA script.')), {
-        once: true,
-      });
-      return;
-    }
-
-    const script = document.createElement('script');
-    script.id = scriptId;
-    script.src = src;
-    script.async = true;
-    script.defer = true;
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error('Failed to load external CAPTCHA verification widget.'));
-    document.head.appendChild(script);
-  });
 }
 
 interface PendingDeviceNotice {
@@ -163,12 +89,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [challengeId, setChallengeId] = useState<string>('');
   const [captchaData, setCaptchaData] = useState<CaptchaChallengePayload | null>(null);
   const [captchaAnswer, setCaptchaAnswer] = useState('');
-  const [captchaToken, setCaptchaToken] = useState('');
-  const captchaWidgetRef = useRef<HTMLDivElement | null>(null);
-  const captchaWidgetInstanceRef = useRef<{
-    provider: 'turnstile' | 'recaptcha';
-    id: string | number;
-  } | null>(null);
   const [maskedMobile, setMaskedMobile] = useState('');
 
   // Layer 3: Fast2SMS OTP state
@@ -235,90 +155,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     return () => clearInterval(timer);
   }, [step]);
 
-  const resetExternalCaptchaWidget = useCallback(() => {
-    setCaptchaToken('');
-    const activeWidget = captchaWidgetInstanceRef.current;
-    if (!activeWidget || typeof window === 'undefined') return;
-    try {
-      if (activeWidget.provider === 'turnstile' && typeof activeWidget.id === 'string') {
-        window.turnstile?.reset(activeWidget.id);
-      } else if (activeWidget.provider === 'recaptcha' && typeof activeWidget.id === 'number') {
-        window.grecaptcha?.reset(activeWidget.id);
-      }
-    } catch {
-      // Ignore widget reset failure if unmounted
-    }
-  }, []);
-
-  useEffect(() => {
-    if (
-      step !== 'CAPTCHA' ||
-      !captchaData ||
-      (captchaData.provider !== 'turnstile' && captchaData.provider !== 'recaptcha') ||
-      !captchaData.siteKey
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    const provider = captchaData.provider;
-    const siteKey = captchaData.siteKey;
-    setCaptchaToken('');
-
-    void (async () => {
-      try {
-        await loadCaptchaScript(provider);
-        if (cancelled || !captchaWidgetRef.current) return;
-        captchaWidgetRef.current.innerHTML = '';
-        if (provider === 'turnstile' && window.turnstile) {
-          const widgetId = window.turnstile.render(captchaWidgetRef.current, {
-            sitekey: siteKey,
-            callback: (token: string) => setCaptchaToken(token),
-            'expired-callback': () => setCaptchaToken(''),
-            'error-callback': () => setCaptchaToken(''),
-          });
-          captchaWidgetInstanceRef.current = { provider: 'turnstile', id: widgetId };
-        } else if (provider === 'recaptcha' && window.grecaptcha) {
-          const renderRecaptcha = () => {
-            if (cancelled || !captchaWidgetRef.current || !window.grecaptcha?.render) return;
-            captchaWidgetRef.current.innerHTML = '';
-            const widgetId = window.grecaptcha.render(captchaWidgetRef.current, {
-              sitekey: siteKey,
-              callback: (token: string) => setCaptchaToken(token),
-              'expired-callback': () => setCaptchaToken(''),
-              'error-callback': () => setCaptchaToken(''),
-            });
-            captchaWidgetInstanceRef.current = { provider: 'recaptcha', id: widgetId };
-          };
-          if (typeof window.grecaptcha.ready === 'function') {
-            window.grecaptcha.ready(renderRecaptcha);
-          } else {
-            renderRecaptcha();
-          }
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setErrorMsg(
-            err instanceof Error ? err.message : 'Unable to initialize CAPTCHA verification widget.'
-          );
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      const inst = captchaWidgetInstanceRef.current;
-      captchaWidgetInstanceRef.current = null;
-      if (inst?.provider === 'turnstile' && typeof inst.id === 'string') {
-        try {
-          window.turnstile?.remove?.(inst.id);
-        } catch {
-          // Ignore cleanup failure
-        }
-      }
-    };
-  }, [step, captchaData?.provider, captchaData?.siteKey]);
-
   const resetToCredentials = (keepUserId = true) => {
     setStep('CREDENTIALS');
     if (!keepUserId) setUserId('');
@@ -326,7 +162,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     setChallengeId('');
     setCaptchaData(null);
     setCaptchaAnswer('');
-    resetExternalCaptchaWidget();
     setSmsOtp('');
     setSandboxOtpPreview(null);
     setOtpDeliveryDetail(null);
@@ -341,7 +176,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
   const refreshServerCaptcha = async () => {
     setErrorMsg(null);
-    resetExternalCaptchaWidget();
     try {
       const res = await securityRequest<CaptchaChallengePayload>('/api/auth/captcha');
       setCaptchaData(res.data);
@@ -390,7 +224,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setMaskedMobile(res.data.maskedMobile || '');
       setCaptchaData(res.data.captcha);
       setCaptchaAnswer('');
-      setCaptchaToken('');
       setStep('CAPTCHA');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Authentication failed.';
@@ -409,18 +242,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       resetToCredentials();
       return;
     }
-
-    const isExternalWidget =
-      captchaData.provider === 'turnstile' || captchaData.provider === 'recaptcha';
-    const cleanToken = captchaToken.trim();
     const cleanAnswer = captchaAnswer.trim();
-
-    if (isExternalWidget) {
-      if (!cleanToken) {
-        setErrorMsg('Complete the security verification widget before continuing.');
-        return;
-      }
-    } else if (!cleanAnswer) {
+    if (!cleanAnswer) {
       setErrorMsg('Enter the characters shown in the CAPTCHA image.');
       return;
     }
@@ -437,18 +260,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         sandboxOtpPreview?: string;
       }>('/api/auth/verify-captcha', {
         method: 'POST',
-        body: JSON.stringify(
-          isExternalWidget
-            ? {
-                challengeId,
-                captchaToken: cleanToken,
-              }
-            : {
-                challengeId,
-                captchaId: captchaData.challengeId,
-                captchaAnswer: cleanAnswer,
-              }
-        ),
+        body: JSON.stringify({
+          challengeId,
+          captchaId: captchaData.challengeId,
+          captchaAnswer: cleanAnswer,
+        }),
       });
 
       setChallengeId(res.data.challengeId);
@@ -458,16 +274,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setOtpDeliveryDetail(res.data.deliveryDetail || null);
       setSandboxOtpPreview(res.data.sandboxOtpPreview || null);
       setSmsOtp('');
-      setCaptchaToken('');
       setStep('SMS_OTP');
       onShowToast('success', 'CAPTCHA Verified', `OTP sent to ${res.data.maskedMobile || 'registered mobile'}.`);
     } catch (err) {
-      if (isExternalWidget) {
-        resetExternalCaptchaWidget();
-      }
       if (err instanceof SecurityApiError && err.data && typeof err.data === 'object') {
         const maybeCaptcha = (err.data as { captcha?: CaptchaChallengePayload }).captcha;
-        if (maybeCaptcha && (maybeCaptcha.provider !== 'svg' || (maybeCaptcha.challengeId && maybeCaptcha.svg))) {
+        if (maybeCaptcha?.challengeId && maybeCaptcha?.svg) {
           setCaptchaData(maybeCaptcha);
           setCaptchaAnswer('');
         }
@@ -952,68 +764,40 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 </button>
               </div>
 
-              {captchaData?.provider === 'turnstile' || captchaData?.provider === 'recaptcha' ? (
-                <div className="p-3 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-neutral-700 dark:text-neutral-300">
-                      {captchaData.questionHint ||
-                        (captchaData.provider === 'turnstile'
-                          ? 'Cloudflare Turnstile Verification'
-                          : 'Google reCAPTCHA Verification')}
-                    </span>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={refreshServerCaptcha}
-                      icon={<RefreshCw className="h-3.5 w-3.5" />}
-                    >
-                      Reset
-                    </Button>
-                  </div>
-                  <div
-                    ref={captchaWidgetRef}
-                    className="min-h-[68px] flex items-center justify-center"
+              {captchaData?.svg && (
+                <div className="p-3 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3">
+                  <img
+                    src={`data:image/svg+xml;utf8,${encodeURIComponent(captchaData.svg)}`}
+                    alt="Security CAPTCHA Challenge"
+                    className="h-14 rounded border border-neutral-200 bg-white"
                   />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={refreshServerCaptcha}
+                    icon={<RefreshCw className="h-3.5 w-3.5" />}
+                  >
+                    Refresh
+                  </Button>
                 </div>
-              ) : (
-                <>
-                  {captchaData?.svg && (
-                    <div className="p-3 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3">
-                      <img
-                        src={`data:image/svg+xml;utf8,${encodeURIComponent(captchaData.svg)}`}
-                        alt="Security CAPTCHA Challenge"
-                        className="h-14 rounded border border-neutral-200 bg-white"
-                      />
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={refreshServerCaptcha}
-                        icon={<RefreshCw className="h-3.5 w-3.5" />}
-                      >
-                        Refresh
-                      </Button>
-                    </div>
-                  )}
-
-                  <div>
-                    <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
-                      CAPTCHA Code {captchaData?.questionHint ? `(${captchaData.questionHint})` : ''}
-                    </label>
-                    <input
-                      type="text"
-                      autoFocus
-                      autoComplete="off"
-                      required
-                      value={captchaAnswer}
-                      onChange={(e) => setCaptchaAnswer(e.target.value)}
-                      placeholder="Enter characters shown above"
-                      className="w-full h-10 px-3 text-sm font-mono tracking-widest bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white"
-                    />
-                  </div>
-                </>
               )}
+
+              <div>
+                <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
+                  CAPTCHA Code {captchaData?.questionHint ? `(${captchaData.questionHint})` : ''}
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  autoComplete="off"
+                  required
+                  value={captchaAnswer}
+                  onChange={(e) => setCaptchaAnswer(e.target.value)}
+                  placeholder="Enter characters shown above"
+                  className="w-full h-10 px-3 text-sm font-mono tracking-widest bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white"
+                />
+              </div>
 
               <Button
                 type="submit"

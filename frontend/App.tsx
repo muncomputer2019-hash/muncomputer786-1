@@ -523,7 +523,6 @@ export function MunComputerApp() {
       clearCustomerLocalCache();
       void clearBrowserRuntimeSnapshot();
       wipeSensitiveUiState();
-      void signOutFirebase().catch(() => {});
       setCsrfToken(null);
       setAuthToken(null);
       setCurrentUser(null);
