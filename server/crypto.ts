@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import {
-  SERVER_SECRET,
   generateCaptchaChallenge,
   generateToken,
   getServerSecret,
@@ -36,8 +35,6 @@ function getTotpAesKey(): Buffer {
     .update(getServerSecret() + ':totp-secret-aes-256')
     .digest();
 }
-
-export { SERVER_SECRET };
 
 /**
  * Bcrypt cost-12 password hashing (never plaintext).

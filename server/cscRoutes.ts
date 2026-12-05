@@ -101,6 +101,7 @@ export function registerCscRoutes(
         postOffice: 'Local PO',
         policeStation: 'Local PS',
         district: 'Local District',
+        country: 'India',
         pinCode: '700001',
         presentAddress: cscCust.address || 'Local Address',
         permanentAddress: cscCust.address || 'Local Address',
@@ -132,6 +133,7 @@ export function registerCscRoutes(
         createdBy: actorUserId,
         createdAt: now,
         updatedAt: now,
+        isArchived: false,
         deletedAt: null,
       };
       erpStore.customers.unshift(newCust);

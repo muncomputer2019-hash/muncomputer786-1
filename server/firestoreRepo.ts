@@ -572,6 +572,7 @@ export function validateBatchOpsSizes(ops: PendingDocOp[]): void {
 // are transmitted to Firestore on domain commits, eliminating redundant writes and avoiding 900 KB snapshots.
 const committedDocHashes = new WeakMap<object, Map<string, string>>();
 const committedCollectionIds = new WeakMap<object, Map<string, Set<string>>>();
+const committedCscCustomerIds = new WeakMap<object, Set<string>>();
 const hydratedAnchors = new WeakSet<object>();
 const activeOperationLocks = new Map<string, Promise<unknown>>();
 
@@ -617,6 +618,36 @@ function getCollectionIdMap(anchor: object): Map<string, Set<string>> {
   return map;
 }
 
+function getCscCustomerIdSet(anchor: object): Set<string> {
+  let set = committedCscCustomerIds.get(anchor);
+  if (!set) {
+    set = new Set<string>();
+    committedCscCustomerIds.set(anchor, set);
+  }
+  return set;
+}
+
+function isCscExtendedCustomerDoc(d: { id: string; data: Record<string, unknown> }): boolean {
+  if (d.data._cscExtended === true) return true;
+  if (d.data._cscExtended === false) return false;
+  const cid = typeof d.data.customerId === 'string' ? d.data.customerId : '';
+  return d.id.startsWith('CSC-') && Boolean(cid) && d.id === `CSC-${cid}`;
+}
+
+function isPhase03UploadedDoc(d: { id: string; data: Record<string, unknown> }): boolean {
+  if (d.data._phase03VaultDoc === true) return true;
+  if (d.data._phase03VaultDoc === false) return false;
+  if (Boolean(d.data.docId)) return true;
+  return !d.data.applicationNo && !d.data.docKey && typeof d.data.status === 'string';
+}
+
+function isPhase02NotificationDoc(d: { id: string; data: Record<string, unknown> }): boolean {
+  if (d.data._phase02Notification === true) return true;
+  if (d.data._phase02Notification === false) return false;
+  if (typeof d.data.notificationCode === 'string' && typeof d.data.triggerType === 'string') return true;
+  return String(d.id).startsWith('NTF-P2-');
+}
+
 function recordCommittedId(colIdMap: Map<string, Set<string>>, collection: string, cleanId: string): void {
   let set = colIdMap.get(collection);
   if (!set) {
@@ -638,6 +669,14 @@ export function markDocCommitted(
   const colIdMap = getCollectionIdMap(anchor);
   hashMap.set(makeDocKey(collection, cleanId), stableHash(stripUndefinedDeep(data)));
   recordCommittedId(colIdMap, collection, cleanId);
+  if (collection === 'erp_customers') {
+    const cscCustIds = getCscCustomerIdSet(anchor);
+    if (isCscExtendedCustomerDoc({ id: cleanId, data })) {
+      cscCustIds.add(cleanId);
+    } else {
+      cscCustIds.delete(cleanId);
+    }
+  }
 }
 
 function stableHash(value: unknown): string {
@@ -734,7 +773,6 @@ export async function upsertEntityWithRevision<T extends Record<string, unknown>
           (cleanPayload.createdAt as string | undefined) ||
           now,
         updatedAt: now,
-        ...(opts?.actorUserId ? { updatedBy: opts.actorUserId } : {}),
       }) as Record<string, unknown>;
 
       assertDocWithinLimit(collection, cleanId, toWrite);
@@ -957,6 +995,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
         channel: 'DASHBOARD',
         eventKey: String(n.triggerType || 'SECURITY_EVENT'),
         messagePreview: String(n.message || n.title || ''),
+        _phase02Notification: true,
       })
     );
     collectArrayDocs(ops, 'securityLogs', sec.securityLogs.slice(0, 500), (l) =>
@@ -1017,8 +1056,12 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
     collectArrayDocs(ops, 'dailyCashClosings', p3.dailyCashClosings, (c) =>
       String(c.closingCode || c.id)
     );
-    collectArrayDocs(ops, 'uploadedDocuments', p3.uploadedDocuments, (d) =>
-      String(d.docId || d.id)
+    collectArrayDocs(
+      ops,
+      'uploadedDocuments',
+      p3.uploadedDocuments,
+      (d) => String(d.docId || d.fileUuid || d.id),
+      () => ({ _phase03VaultDoc: true })
     );
     collectArrayDocs(
       ops,
@@ -1035,12 +1078,7 @@ function buildDomainOps(domain: RepoDomain, stores: StoreBundle): PendingDocOp[]
       collection: 'sequences',
       id: 'phase03Counters',
       data: {
-        nextHistoryId: p3.nextHistoryId,
-        nextProposalNum: p3.nextProposalNum,
-        nextRateId: p3.nextRateId,
-        nextBackupId: p3.nextBackupId,
-        nextClosingId: p3.nextClosingId,
-        lastSuccessfulBackupAt: p3.lastSuccessfulBackupAt,
+        ...p3.exportCounters(),
         kind: 'phase03Counters',
       },
     });
@@ -1562,6 +1600,7 @@ export async function commitDomainToFirestore(
   const changedOps: PendingDocOp[] = [];
   const nextHashes = new Map<string, string>();
   const currentIdsByCol = new Map<string, Set<string>>();
+  const curCscCustIds = new Set<string>();
 
   for (const op of ops) {
     if (!isHydrated && UNHYDRATED_SKIP_COLS.has(op.collection)) {
@@ -1570,6 +1609,9 @@ export async function commitDomainToFirestore(
     const cleanId = sanitizeKey(op.id);
     if (!cleanId) continue;
     recordCommittedId(currentIdsByCol, op.collection, cleanId);
+    if (op.collection === 'erp_customers' && !op.delete && op.data?._cscExtended === true) {
+      curCscCustIds.add(cleanId);
+    }
     const key = makeDocKey(op.collection, cleanId);
     const cleanData = op.delete ? { __deleted: true } : stripUndefinedDeep(op.data ?? {});
     const hash = stableHash(cleanData);
@@ -1599,16 +1641,18 @@ export async function commitDomainToFirestore(
       }
     }
   }
+  const cscCustIds = getCscCustomerIdSet(stores);
   // Scoped cleanup for shared collections (also gated on full hydration)
   if (isHydrated && (domain === 'all' || domain === 'erp' || domain === 'csc')) {
     const prevCusts = colIdMap.get('erp_customers');
     const curCusts = currentIdsByCol.get('erp_customers') ?? new Set<string>();
     if (prevCusts) {
       for (const prevId of prevCusts) {
+        const isCscCust = cscCustIds.has(prevId);
         const matchesScope =
           domain === 'all' ||
-          (domain === 'erp' && !prevId.startsWith('CSC-')) ||
-          (domain === 'csc' && prevId.startsWith('CSC-'));
+          (domain === 'erp' && !isCscCust) ||
+          (domain === 'csc' && isCscCust);
         if (matchesScope && !curCusts.has(prevId)) {
           changedOps.push({ collection: 'erp_customers', id: prevId, delete: true });
           deletedKeys.push({ col: 'erp_customers', id: prevId, key: makeDocKey('erp_customers', prevId) });
@@ -1617,13 +1661,15 @@ export async function commitDomainToFirestore(
     }
   }
   if (isHydrated && domain === 'all') {
-    const prevDocs = colIdMap.get('uploadedDocuments');
-    const curDocs = currentIdsByCol.get('uploadedDocuments') ?? new Set<string>();
-    if (prevDocs) {
-      for (const prevId of prevDocs) {
-        if (!curDocs.has(prevId)) {
-          changedOps.push({ collection: 'uploadedDocuments', id: prevId, delete: true });
-          deletedKeys.push({ col: 'uploadedDocuments', id: prevId, key: makeDocKey('uploadedDocuments', prevId) });
+    for (const sharedCol of ['uploadedDocuments', 'notifications']) {
+      const prevDocs = colIdMap.get(sharedCol);
+      const curDocs = currentIdsByCol.get(sharedCol) ?? new Set<string>();
+      if (prevDocs) {
+        for (const prevId of prevDocs) {
+          if (!curDocs.has(prevId)) {
+            changedOps.push({ collection: sharedCol, id: prevId, delete: true });
+            deletedKeys.push({ col: sharedCol, id: prevId, key: makeDocKey(sharedCol, prevId) });
+          }
         }
       }
     }
@@ -1663,14 +1709,25 @@ export async function commitDomainToFirestore(
     hashMap.set(k, h);
   }
   for (const [col, ids] of currentIdsByCol.entries()) {
-    if (col === 'erp_customers' && domain !== 'all') {
-      const existing = colIdMap.get('erp_customers') ?? new Set<string>();
-      for (const prevId of Array.from(existing)) {
-        if (domain === 'erp' && !prevId.startsWith('CSC-')) existing.delete(prevId);
-        if (domain === 'csc' && prevId.startsWith('CSC-')) existing.delete(prevId);
+    if (col === 'erp_customers') {
+      if (domain === 'all') {
+        colIdMap.set(col, ids);
+        cscCustIds.clear();
+        for (const id of curCscCustIds) cscCustIds.add(id);
+      } else {
+        const existing = colIdMap.get('erp_customers') ?? new Set<string>();
+        for (const prevId of Array.from(existing)) {
+          const isCscCust = cscCustIds.has(prevId);
+          if (domain === 'erp' && !isCscCust) existing.delete(prevId);
+          if (domain === 'csc' && isCscCust) existing.delete(prevId);
+        }
+        for (const id of ids) existing.add(id);
+        colIdMap.set('erp_customers', existing);
+        if (domain === 'csc') {
+          cscCustIds.clear();
+          for (const id of curCscCustIds) cscCustIds.add(id);
+        }
       }
-      for (const id of ids) existing.add(id);
-      colIdMap.set('erp_customers', existing);
     } else {
       colIdMap.set(col, ids);
     }
@@ -1678,6 +1735,9 @@ export async function commitDomainToFirestore(
   for (const d of deletedKeys) {
     hashMap.delete(d.key);
     colIdMap.get(d.col)?.delete(d.id);
+    if (d.col === 'erp_customers') {
+      cscCustIds.delete(d.id);
+    }
   }
   return changedOps.length;
 }
@@ -1781,6 +1841,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     expensesDocs,
     incomeDocs,
     feedbacksDocs,
+    notificationsDocs,
     appointmentsDocs,
     appSettingsDocs,
     rewardSettingsDocs,
@@ -1872,6 +1933,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('expenses'),
     loadCol('income'),
     loadCol('feedbacks'),
+    loadCol('notifications'),
     loadCol('appointments'),
     loadCol('settings'),
     loadCol('rewardSettings'),
@@ -1951,6 +2013,13 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   for (const [col, ids] of stagedColIds.entries()) {
     colIdMap.set(col, ids);
   }
+  const cscCustIds = getCscCustomerIdSet(stores);
+  cscCustIds.clear();
+  for (const d of erpCustomers) {
+    if (isCscExtendedCustomerDoc(d)) {
+      cscCustIds.add(sanitizeKey(d.id));
+    }
+  }
   hydratedAnchors.add(stores);
 
   const masterMap = new Map(
@@ -2003,9 +2072,25 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     stores.securityStore.sequenceService.hydrateState(userSeq as never);
   }
   const secCounters = seqMap.get('securityCounters');
-  if (secCounters) {
+  const hydratedPhase02Notifs = notificationsDocs
+    .filter((d) => isPhase02NotificationDoc(d))
+    .map((d) => ({
+      id: Number(d.data.id ?? 0),
+      notificationCode: String(d.data.notificationCode || d.id),
+      triggerType: String(d.data.triggerType || ''),
+      recipientUserId: String(d.data.recipientUserId || ''),
+      title: String(d.data.title || ''),
+      message: String(d.data.message || ''),
+      severity: (d.data.severity as 'INFO' | 'WARNING' | 'CRITICAL') || 'INFO',
+      isRead: Boolean(d.data.isRead),
+      ...(d.data.readAt !== undefined ? { readAt: (d.data.readAt as string | null) } : {}),
+      createdAt: String(d.data.createdAt || ''),
+    }))
+    .sort((a, b) => b.id - a.id);
+  if (secCounters || hydratedPhase02Notifs.length > 0) {
     stores.securityStore.hydrateAuthSnapshot({
-      counters: secCounters as ReturnType<SecurityStore['exportAuthSnapshot']>['counters'],
+      ...(secCounters ? { counters: secCounters as ReturnType<SecurityStore['exportAuthSnapshot']>['counters'] } : {}),
+      ...(hydratedPhase02Notifs.length > 0 ? { phase02Notifications: hydratedPhase02Notifs } : {}),
     });
   }
 
@@ -2024,6 +2109,13 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
         lastSuccessfulBackupAt?: string | null;
       }
     | undefined;
+  const p3UploadedDocs = uploadedDocs
+    .filter((d) => isPhase03UploadedDoc(d))
+    .map((d) => {
+      const copy = { ...d.data };
+      delete copy._phase03VaultDoc;
+      return copy as never;
+    });
   stores.phase03Store.hydrateSnapshot({
     ...(masterMap.get('companyProfile') ? { companyProfile: masterMap.get('companyProfile') as never } : {}),
     ...(masterMap.get('globalConfig') ? { globalConfig: masterMap.get('globalConfig') as never } : {}),
@@ -2068,13 +2160,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     ...(dailyCashClosings.length > 0
       ? { dailyCashClosings: dailyCashClosings.map((d) => d.data as never) }
       : {}),
-    ...(uploadedDocs.some((d) => d.data.docId)
-      ? {
-          uploadedDocuments: uploadedDocs
-            .filter((d) => Boolean(d.data.docId))
-            .map((d) => d.data as never),
-        }
-      : {}),
+    ...(p3UploadedDocs.length > 0 ? { uploadedDocuments: p3UploadedDocs } : {}),
     ...(sysBackupsDocs.some((d) => typeof d.data.storageTarget === 'string' && typeof d.data.versionNo !== 'number')
       ? {
           backupLogs: sysBackupsDocs
@@ -2098,13 +2184,16 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   // Hydrate ERP Core + Appointments + Rewards
   const erpAux = masterMap.get('erpWorkflowAux') ?? {};
   const erpSeq = seqMap.get('erpSequences') ?? {};
-  const appSettingsDoc = appSettingsDocs.find((d) => d.id === 'appointmentSettings')?.data;
+  const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === 'appointmentSettings')?.data;
+  const appSettingsDoc = rawAppSettingsDoc
+    ? (({ settingKey: _sk, updatedByUid: _ub, createdAt: _ca, ...rest }) => rest)(rawAppSettingsDoc)
+    : undefined;
   const appTokenSeq = seqMap.get('appointmentTokenSequences')?.tokens;
 
   const nonCscErpCustomers = [
     ...legacyCustomers.map((d) => d.data as unknown as ErpCustomer),
     ...erpCustomers
-      .filter((d) => !d.data._cscExtended && !d.id.startsWith('CSC-'))
+      .filter((d) => !isCscExtendedCustomerDoc(d))
       .map((d) => d.data as unknown as ErpCustomer),
   ];
   const dedupedErpCustomers = Array.from(
@@ -2138,10 +2227,10 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     ...(applicationsDocs.length > 0
       ? { applications: applicationsDocs.map((d) => d.data as never) }
       : {}),
-    ...(uploadedDocs.some((d) => d.data.fileUuid)
+    ...(uploadedDocs.some((d) => Boolean(d.data.fileUuid) && !isPhase03UploadedDoc(d))
       ? {
           documents: uploadedDocs
-            .filter((d) => Boolean(d.data.fileUuid))
+            .filter((d) => Boolean(d.data.fileUuid) && !isPhase03UploadedDoc(d))
             .map((d) => d.data as never),
         }
       : {}),
@@ -2151,6 +2240,14 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     ...(expensesDocs.length > 0 ? { expenses: expensesDocs.map((d) => d.data as never) } : {}),
     ...(incomeDocs.length > 0 ? { incomeVouchers: incomeDocs.map((d) => d.data as never) } : {}),
     ...(feedbacksDocs.length > 0 ? { feedbacks: feedbacksDocs.map((d) => d.data as never) } : {}),
+    ...(notificationsDocs.some((d) => !isPhase02NotificationDoc(d) && typeof d.data.id === 'number')
+      ? {
+          notifications: notificationsDocs
+            .filter((d) => !isPhase02NotificationDoc(d) && typeof d.data.id === 'number')
+            .map((d) => d.data as never)
+            .sort((a: { id: number }, b: { id: number }) => b.id - a.id),
+        }
+      : {}),
     ...(appointmentsDocs.length > 0
       ? { appointments: appointmentsDocs.map((d) => d.data as never) }
       : {}),
@@ -2204,7 +2301,7 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
   const cscPayMethods = masterMap.get('cscPaymentMethods') ?? {};
   const cscSeq = seqMap.get('cscSequences') as Record<string, number> | undefined;
   const cscCustomers = erpCustomers
-    .filter((d) => Boolean(d.data._cscExtended) || d.id.startsWith('CSC-'))
+    .filter((d) => isCscExtendedCustomerDoc(d))
     .map((d) => {
       const copy = { ...d.data };
       delete copy._cscExtended;

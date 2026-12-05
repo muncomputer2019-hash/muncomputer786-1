@@ -36,13 +36,6 @@ export function getServerSecret(): string {
   );
 }
 
-export const SERVER_SECRET =
-  (process.env.SESSION_SECRET || process.env.JWT_SECRET || process.env.TOTP_ENCRYPTION_KEY || '').trim() ||
-  crypto
-    .createHash('sha256')
-    .update('mun-computer-phase02-dev-secret-key')
-    .digest('hex');
-
 export function verifyTimingSafeHex(a: string, b: string): boolean {
   if (!a || !b || a.length !== b.length) return false;
   try {

@@ -924,6 +924,24 @@ export class Phase03Store {
     return record;
   }
 
+  public exportCounters(): {
+    nextHistoryId: number;
+    nextProposalNum: number;
+    nextRateId: number;
+    nextBackupId: number;
+    nextClosingId: number;
+    lastSuccessfulBackupAt: string | null;
+  } {
+    return {
+      nextHistoryId: this.nextHistoryId,
+      nextProposalNum: this.nextProposalNum,
+      nextRateId: this.nextRateId,
+      nextBackupId: this.nextBackupId,
+      nextClosingId: this.nextClosingId,
+      lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
+    };
+  }
+
   public exportSnapshot() {
     return {
       companyProfile: this.companyProfile,

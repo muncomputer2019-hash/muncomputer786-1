@@ -34142,7 +34142,25 @@ var bcryptjs_default = {
 
 // server/captchaCrypto.ts
 var import_node_crypto = __toESM(require("node:crypto"), 1);
-var SERVER_SECRET = process.env.SESSION_SECRET || process.env.JWT_SECRET || import_node_crypto.default.createHash("sha256").update("mun-computer-phase02-dev-secret-key").digest("hex");
+function isTestOrEmulatorDevRuntime() {
+  if (process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT) || Boolean(process.env.VITEST)) {
+    return true;
+  }
+  const isProd = process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production";
+  return !isProd;
+}
+function getServerSecret() {
+  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || process.env.TOTP_ENCRYPTION_KEY || "").trim();
+  if (configured) {
+    return configured;
+  }
+  if (isTestOrEmulatorDevRuntime()) {
+    return import_node_crypto.default.createHash("sha256").update("mun-computer-phase02-dev-secret-key").digest("hex");
+  }
+  throw new Error(
+    "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
+  );
+}
 function verifyTimingSafeHex(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   try {
@@ -34152,7 +34170,7 @@ function verifyTimingSafeHex(a, b) {
   }
 }
 function hmacOtp(otp, challengeId) {
-  return import_node_crypto.default.createHmac("sha256", SERVER_SECRET).update(`${challengeId}:${otp}`).digest("hex");
+  return import_node_crypto.default.createHmac("sha256", getServerSecret()).update(`${challengeId}:${otp}`).digest("hex");
 }
 function generateToken(bytes = 32) {
   return import_node_crypto.default.randomBytes(bytes).toString("hex");
@@ -34190,8 +34208,10 @@ var BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);
   return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 12;
 })();
-var AES_KEY = import_node_crypto2.default.createHash("sha256").update(SERVER_SECRET + ":aadhaar-aes-256").digest();
-var TOTP_AES_KEY = (() => {
+function getAesKey() {
+  return import_node_crypto2.default.createHash("sha256").update(getServerSecret() + ":aadhaar-aes-256").digest();
+}
+function getTotpAesKey() {
   const raw = (process.env.TOTP_ENCRYPTION_KEY || "").trim();
   if (raw.length === 64 && /^[0-9a-fA-F]+$/.test(raw)) {
     return Buffer.from(raw, "hex");
@@ -34199,8 +34219,8 @@ var TOTP_AES_KEY = (() => {
   if (raw.length > 0) {
     return import_node_crypto2.default.createHash("sha256").update(raw).digest();
   }
-  return import_node_crypto2.default.createHash("sha256").update(SERVER_SECRET + ":totp-secret-aes-256").digest();
-})();
+  return import_node_crypto2.default.createHash("sha256").update(getServerSecret() + ":totp-secret-aes-256").digest();
+}
 function hashPassword(password) {
   const salt = bcryptjs_default.genSaltSync(BCRYPT_COST);
   return bcryptjs_default.hashSync(password, salt);
@@ -34233,7 +34253,7 @@ function verifyPassword(password, storedHash) {
 }
 function encryptSensitiveField(plaintext) {
   const iv = import_node_crypto2.default.randomBytes(12);
-  const cipher = import_node_crypto2.default.createCipheriv("aes-256-gcm", AES_KEY, iv);
+  const cipher = import_node_crypto2.default.createCipheriv("aes-256-gcm", getAesKey(), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag2 = cipher.getAuthTag();
   return `${iv.toString("hex")}:${tag2.toString("hex")}:${encrypted.toString("hex")}`;
@@ -34245,7 +34265,7 @@ function decryptSensitiveField(payload) {
   }
   const decipher = import_node_crypto2.default.createDecipheriv(
     "aes-256-gcm",
-    AES_KEY,
+    getAesKey(),
     Buffer.from(ivHex, "hex")
   );
   decipher.setAuthTag(Buffer.from(tagHex, "hex"));
@@ -34257,7 +34277,7 @@ function decryptSensitiveField(payload) {
 }
 function encryptTotpSecret(base32Secret) {
   const iv = import_node_crypto2.default.randomBytes(12);
-  const cipher = import_node_crypto2.default.createCipheriv("aes-256-gcm", TOTP_AES_KEY, iv);
+  const cipher = import_node_crypto2.default.createCipheriv("aes-256-gcm", getTotpAesKey(), iv);
   const encrypted = Buffer.concat([cipher.update(base32Secret, "utf8"), cipher.final()]);
   const tag2 = cipher.getAuthTag();
   return `v2:${iv.toString("hex")}:${tag2.toString("hex")}:${encrypted.toString("hex")}`;
@@ -34272,7 +34292,7 @@ function decryptTotpSecret(payload) {
   }
   const decipher = import_node_crypto2.default.createDecipheriv(
     "aes-256-gcm",
-    TOTP_AES_KEY,
+    getTotpAesKey(),
     Buffer.from(ivHex, "hex")
   );
   decipher.setAuthTag(Buffer.from(tagHex, "hex"));
@@ -34296,7 +34316,7 @@ function generateRecoveryCodes(count = 8) {
 }
 function hashRecoveryCode(code) {
   const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-  return import_node_crypto2.default.createHmac("sha256", SERVER_SECRET).update(`recovery:${normalized}`).digest("hex");
+  return import_node_crypto2.default.createHmac("sha256", getServerSecret()).update(`recovery:${normalized}`).digest("hex");
 }
 function maskAadhaar(last4) {
   if (!last4) return "Not Provided";
@@ -34655,9 +34675,10 @@ function getClientIp(req) {
 }
 
 // server/rateLimiter.ts
-var import_node_crypto3 = __toESM(require("node:crypto"), 1);
+var import_node_crypto4 = __toESM(require("node:crypto"), 1);
 
 // server/firebaseAdminDb.ts
+var import_node_crypto3 = __toESM(require("node:crypto"), 1);
 var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_module = require("node:module");
 var import_node_path = __toESM(require("node:path"), 1);
@@ -37492,6 +37513,9 @@ var ErpStore = class {
     if (Array.isArray(snapshot.customers)) {
       this.customers = snapshot.customers.filter((c) => c && !this.deletedCustomerIds.has(c.customerId)).map((c) => {
         this.seedCustomerSequenceFromId(c.customerId);
+        if (exact) {
+          return structuredClone(c);
+        }
         const normalized = {
           ...c,
           country: String(c.country || "India").trim() || "India",
@@ -38341,6 +38365,9 @@ async function preloadFirebaseAdminModules() {
       })
     ];
     await Promise.allSettled(loaders);
+    if (!initialized && preloadedRuntimeModules.app && preloadedRuntimeModules.firestore) {
+      initAttempted = false;
+    }
   })();
   return preloadPromise;
 }
@@ -38855,6 +38882,10 @@ async function checkFirebaseConnectionHealth() {
 function sanitizeKey(raw) {
   return raw.replace(/[.#$/[\]]/g, "_");
 }
+function toFirestoreChallengeDocId(prefix, rawId) {
+  const digest2 = import_node_crypto3.default.createHash("sha256").update(String(rawId || ""), "utf8").digest("hex").slice(0, 48);
+  return `${prefix}_${digest2}`;
+}
 async function syncUserRecordToFirebase(user) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("auth user write");
@@ -38932,7 +38963,7 @@ async function syncSessionRecordToFirebase(session) {
 async function syncAuthChallengeToFirebase(challenge) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("auth challenge write");
-  const safeId = sanitizeKey(challenge.id);
+  const safeId = toFirestoreChallengeDocId("ac", challenge.id);
   const payload = Object.fromEntries(
     Object.entries(challenge).filter(([, value]) => value !== void 0)
   );
@@ -38945,7 +38976,7 @@ async function syncAuthChallengeToFirebase(challenge) {
 async function removeAuthChallengeFromFirebase(challengeId) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("auth challenge delete");
-  const safeId = sanitizeKey(challengeId);
+  const safeId = toFirestoreChallengeDocId("ac", challengeId);
   try {
     await firestore.collection("auth_challenges").doc(safeId).delete();
   } catch (err) {
@@ -38955,7 +38986,7 @@ async function removeAuthChallengeFromFirebase(challengeId) {
 async function syncOtpChallengeToFirebase(challenge) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("otp challenge write");
-  const safeId = sanitizeKey(challenge.id);
+  const safeId = toFirestoreChallengeDocId("oc", challenge.id);
   const payload = Object.fromEntries(
     Object.entries(challenge).filter(([, value]) => value !== void 0)
   );
@@ -38968,7 +38999,7 @@ async function syncOtpChallengeToFirebase(challenge) {
 async function removeOtpChallengeFromFirebase(challengeId) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("otp challenge delete");
-  const safeId = sanitizeKey(challengeId);
+  const safeId = toFirestoreChallengeDocId("oc", challengeId);
   try {
     await firestore.collection("otp_challenges").doc(safeId).delete();
   } catch (err) {
@@ -39106,6 +39137,36 @@ async function hydrateAuthStateFromFirebase(target, opts) {
           if (typeof rec.customRoleCode === "string") {
             existing.customRoleCode = rec.customRoleCode || void 0;
           }
+          if (typeof rec.designation === "string" && rec.designation) {
+            existing.designation = rec.designation;
+          }
+          if (typeof rec.departmentCode === "string" && rec.departmentCode) {
+            existing.departmentCode = rec.departmentCode;
+          }
+          if (typeof rec.joiningDate === "string" && rec.joiningDate) {
+            existing.joiningDate = rec.joiningDate;
+          }
+          if (typeof rec.branch === "string" && rec.branch) {
+            existing.branch = rec.branch;
+          }
+          if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
+            existing.emergencyContact = rec.emergencyContact;
+          }
+          if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
+            existing.aadhaarEncrypted = rec.aadhaarEncrypted;
+          }
+          if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
+            existing.aadhaarLast4 = rec.aadhaarLast4;
+          }
+          if (typeof rec.createdAt === "string" && rec.createdAt) {
+            existing.createdAt = rec.createdAt;
+          }
+          if (typeof rec.updatedAt === "string" && rec.updatedAt) {
+            existing.updatedAt = rec.updatedAt;
+          }
+          if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+            existing.passwordChangedAt = rec.passwordChangedAt;
+          }
           if (upperId === "MC2627110001") {
             existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
             existing.role = "ADMIN";
@@ -39140,6 +39201,9 @@ async function hydrateAuthStateFromFirebase(target, opts) {
             designation: typeof rec.designation === "string" ? rec.designation : "",
             departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
             joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
+            ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
+            ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
+            ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
             branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
             status: rec.status || "ACTIVE",
             mobileVerified: Boolean(rec.mobileVerified),
@@ -39332,68 +39396,11 @@ async function purgeDemoDataFromFirebaseAdmin(options) {
   }
   return { executed: true, deletedDocs };
 }
-function buildAdminCustomerRecord(c) {
-  const cleanUrl = typeof (c.photoDownloadURL || c.photoUrl) === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(
-    String(c.photoDownloadURL || c.photoUrl).trim()
-  ) ? String(c.photoDownloadURL || c.photoUrl).trim() : "";
-  return {
-    id: c.id,
-    customerId: c.customerId,
-    referenceNo: c.referenceNo || `MCR-${c.customerId.replace(/^MCC-/, "")}`,
-    fullName: c.fullName,
-    name: c.fullName,
-    fatherOrHusbandName: c.fatherOrHusbandName || "",
-    dob: c.dob || "",
-    gender: c.gender || "Male",
-    mobile: c.mobile,
-    whatsapp: c.whatsapp || c.mobile,
-    email: c.email || "",
-    aadhaarLast4: c.aadhaarLast4 || "",
-    aadhaarMasked: c.aadhaarLast4 ? `XXXX-XXXX-${c.aadhaarLast4}` : "",
-    panNumber: c.panNumber || "",
-    pan: c.panNumber || "",
-    voterId: c.voterId || "",
-    village: c.village || "",
-    postOffice: c.postOffice || "",
-    policeStation: c.policeStation || "",
-    district: c.district || "Murshidabad",
-    country: c.country || "India",
-    pinCode: c.pinCode || "",
-    presentAddress: c.presentAddress || "",
-    permanentAddress: c.permanentAddress || "",
-    sameAsPresent: c.sameAsPresent !== false,
-    photoStoragePath: c.photoStoragePath || "",
-    photoDownloadURL: cleanUrl,
-    photoUrl: cleanUrl,
-    photoNicVerified: typeof c.photoNicVerified === "boolean" ? c.photoNicVerified : Boolean(cleanUrl),
-    photoNicVerifiedAt: c.photoNicVerifiedAt ?? null,
-    photoNicVerifiedBy: c.photoNicVerifiedBy ?? null,
-    segment: c.segment || "Regular",
-    crmTag: c.crmTag || "New",
-    status: c.status || "Active",
-    verificationStatus: c.verificationStatus || "Unverified",
-    mobileOtpVerifiedAt: c.mobileOtpVerifiedAt ?? null,
-    consents: Array.isArray(c.consents) ? c.consents : [],
-    consentHistory: Array.isArray(c.consentHistory) ? c.consentHistory : [],
-    contactHistory: Array.isArray(c.contactHistory) ? c.contactHistory : [],
-    notesAndFollowUps: Array.isArray(c.notesAndFollowUps) ? c.notesAndFollowUps : [],
-    statusHistory: Array.isArray(c.statusHistory) ? c.statusHistory : [],
-    mergedFromCustomerIds: Array.isArray(c.mergedFromCustomerIds) ? c.mergedFromCustomerIds : [],
-    mergedIntoCustomerId: c.mergedIntoCustomerId || null,
-    mergedAt: c.mergedAt || null,
-    isArchived: Boolean(c.isArchived || c.deletedAt),
-    deletedAt: c.deletedAt ?? null,
-    deletedBy: c.deletedBy ?? null,
-    createdBy: c.createdBy || "SYSTEM",
-    createdAt: c.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
-    updatedAt: c.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
-  };
-}
 async function syncErpCustomerToFirebase(customer) {
   if (!customer?.customerId || isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("erp customer write");
   const safeId = sanitizeKey(customer.customerId);
-  const payload = buildAdminCustomerRecord(customer);
+  const payload = stripUndefinedDeep({ ...customer });
   try {
     await firestore.collection("erp_customers").doc(safeId).set(payload, { merge: true });
   } catch (err) {
@@ -39546,16 +39553,7 @@ async function syncRewardSettingsToFirebase(settings) {
   const firestore = await requireAdminFirestore("rewardSettings write");
   const safeId = sanitizeKey(settings.settingId || "default");
   try {
-    await firestore.collection("rewardSettings").doc(safeId).set(
-      {
-        ...settings,
-        settingId: settings.settingId || "default",
-        createdByUid: settings.updatedBy || "SYSTEM",
-        createdAt: settings.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
-        updatedAt: settings.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { merge: true }
-    );
+    await firestore.collection("rewardSettings").doc(safeId).set(stripUndefinedDeep({ ...settings }), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardSettings/${safeId}`, err);
   }
@@ -39565,15 +39563,7 @@ async function syncScratchCardToFirebase(card) {
   const firestore = await requireAdminFirestore("rewardScratchCards write");
   const safeId = sanitizeKey(card.cardId);
   try {
-    await firestore.collection("rewardScratchCards").doc(safeId).set(
-      {
-        ...card,
-        createdByUid: card.issuedBy || "SYSTEM",
-        createdAt: card.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
-        updatedAt: card.updatedAt || card.createdAt || (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { merge: true }
-    );
+    await firestore.collection("rewardScratchCards").doc(safeId).set(stripUndefinedDeep({ ...card }), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardScratchCards/${safeId}`, err);
   }
@@ -39583,15 +39573,7 @@ async function syncReferralEarningToFirebase(earning) {
   const firestore = await requireAdminFirestore("rewardReferralEarnings write");
   const safeId = sanitizeKey(earning.earningId);
   try {
-    await firestore.collection("rewardReferralEarnings").doc(safeId).set(
-      {
-        ...earning,
-        createdByUid: earning.createdBy || "SYSTEM",
-        createdAt: earning.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
-        updatedAt: earning.updatedAt || earning.createdAt || (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { merge: true }
-    );
+    await firestore.collection("rewardReferralEarnings").doc(safeId).set(stripUndefinedDeep({ ...earning }), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardReferralEarnings/${safeId}`, err);
   }
@@ -39601,14 +39583,7 @@ async function syncRewardLedgerEntryToFirebase(entry) {
   const firestore = await requireAdminFirestore("rewardLedger write");
   const safeId = sanitizeKey(entry.ledgerId);
   try {
-    await firestore.collection("rewardLedger").doc(safeId).set(
-      {
-        ...entry,
-        createdByUid: entry.actorUserId || "SYSTEM",
-        createdAt: entry.createdAt || (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { merge: true }
-    );
+    await firestore.collection("rewardLedger").doc(safeId).set(stripUndefinedDeep({ ...entry }), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardLedger/${safeId}`, err);
   }
@@ -39618,14 +39593,7 @@ async function syncRewardAuditLogToFirebase(audit) {
   const firestore = await requireAdminFirestore("rewardAuditLogs write");
   const safeId = sanitizeKey(audit.auditId);
   try {
-    await firestore.collection("rewardAuditLogs").doc(safeId).set(
-      {
-        ...audit,
-        createdByUid: audit.actorUserId || "SYSTEM",
-        createdAt: audit.createdAt || (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { merge: true }
-    );
+    await firestore.collection("rewardAuditLogs").doc(safeId).set(stripUndefinedDeep({ ...audit }), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardAuditLogs/${safeId}`, err);
   }
@@ -39669,14 +39637,7 @@ async function syncAnnapurnaCaseToFirebase(record) {
   const firestore = await requireAdminFirestore("Annapurna case write");
   const safeId = sanitizeKey(record.caseId);
   try {
-    await firestore.collection("annapurnaCases").doc(safeId).set(
-      stripUndefinedDeep({
-        ...record,
-        recordId: record.caseId,
-        updatedByUid: record.createdByUid
-      }),
-      { merge: true }
-    );
+    await firestore.collection("annapurnaCases").doc(safeId).set(stripUndefinedDeep({ ...record }), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`annapurnaCases/${safeId}`, err);
   }
@@ -39684,13 +39645,13 @@ async function syncAnnapurnaCaseToFirebase(record) {
 
 // server/rateLimiter.ts
 var RATE_LIMIT_COLLECTION = "auth_rate_limits";
-var FIRESTORE_OP_TIMEOUT_MS = 3e3;
+var FIRESTORE_OP_TIMEOUT_MS = 6500;
 var RETENTION_GRACE_MS = 10 * 6e4;
 var CLEANUP_INTERVAL_MS = 5 * 6e4;
 var CLEANUP_BATCH_LIMIT = 25;
 var MAX_IN_MEMORY_BUCKETS = 5e3;
 function buildRateLimitBucketKey(scope, identity) {
-  const digest2 = import_node_crypto3.default.createHash("sha256").update(`${scope}:${identity}`, "utf8").digest("hex");
+  const digest2 = import_node_crypto4.default.createHash("sha256").update(`${scope}:${identity}`, "utf8").digest("hex");
   return `rl_${digest2.slice(0, 40)}`;
 }
 function resolveRateLimitPolicies(baseAuthMaxPerMin = 40, captchaMaxPerMin) {
@@ -40925,14 +40886,17 @@ var SecurityStore = class {
     this.users.push(adminUser, managerUser);
     this.sequenceService.seedExisting("MC2627110001", "ADMIN", 2026, 1, 11);
     this.sequenceService.seedExisting("MC2627110002", "MANAGER", 2026, 2, 11);
-    this.addSecurityLog({
-      actorUserId: "MC2627110001",
-      eventType: "LOGIN_SUCCESS",
-      result: "SUCCESS",
-      ipAddress: "127.0.0.1",
-      deviceInfo: "System Initialization",
-      summary: "Initial Master Admin identity MC2627110001 provisioned."
-    });
+    this.addSecurityLog(
+      {
+        actorUserId: "MC2627110001",
+        eventType: "LOGIN_SUCCESS",
+        result: "SUCCESS",
+        ipAddress: "127.0.0.1",
+        deviceInfo: "System Initialization",
+        summary: "Initial Master Admin identity MC2627110001 provisioned."
+      },
+      { skipFirebaseSync: true }
+    );
   }
   setExternalPermissionResolver(resolver) {
     this.externalPermissionResolver = resolver;
@@ -41563,19 +41527,21 @@ var SecurityStore = class {
     });
     return notif;
   }
-  addSecurityLog(entry) {
+  addSecurityLog(entry, opts) {
     const record = {
       id: this.nextLogId++,
       ...entry,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     this.securityLogs.unshift(record);
-    void syncSecurityLogToFirebase(record).catch((err) => {
-      console.error(
-        "[Firestore Sync Warning] securityLogs write:",
-        err instanceof Error ? err.message : String(err)
-      );
-    });
+    if (!opts?.skipFirebaseSync) {
+      void syncSecurityLogToFirebase(record).catch((err) => {
+        console.error(
+          "[Firestore Sync Warning] securityLogs write:",
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+    }
     return record;
   }
   addAuditLog(entry) {
@@ -42010,7 +41976,7 @@ function validateStrongPassword(password) {
 }
 
 // node_modules/otpauth/dist/otpauth.node.mjs
-var crypto5 = __toESM(require("node:crypto"), 1);
+var crypto6 = __toESM(require("node:crypto"), 1);
 var uintDecode = (num) => {
   const buf = new ArrayBuffer(8);
   const arr = new Uint8Array(buf);
@@ -42068,8 +42034,8 @@ var canonicalizeAlgorithm = (algorithm) => {
   }
 };
 var hmacDigest = (algorithm, key, message2) => {
-  if (crypto5?.createHmac) {
-    const hmac2 = crypto5.createHmac(algorithm, globalScope.Buffer.from(key));
+  if (crypto6?.createHmac) {
+    const hmac2 = crypto6.createHmac(algorithm, globalScope.Buffer.from(key));
     hmac2.update(globalScope.Buffer.from(message2));
     return hmac2.digest();
   } else {
@@ -42168,8 +42134,8 @@ var utf8Encode = (arr) => {
   return DECODER.decode(arr);
 };
 var randomBytes3 = (size) => {
-  if (crypto5?.randomBytes) {
-    return crypto5.randomBytes(size);
+  if (crypto6?.randomBytes) {
+    return crypto6.randomBytes(size);
   } else if (globalScope.crypto?.getRandomValues) {
     return globalScope.crypto.getRandomValues(new Uint8Array(size));
   } else {
@@ -42294,8 +42260,8 @@ var Secret = class _Secret {
   }
 };
 var timingSafeEqual3 = (a, b) => {
-  if (crypto5?.timingSafeEqual) {
-    return crypto5.timingSafeEqual(globalScope.Buffer.from(a), globalScope.Buffer.from(b));
+  if (crypto6?.timingSafeEqual) {
+    return crypto6.timingSafeEqual(globalScope.Buffer.from(a), globalScope.Buffer.from(b));
   } else {
     if (a.length !== b.length) {
       throw new TypeError("Input strings must have the same length");
@@ -42653,14 +42619,37 @@ var import_qrcode = __toESM(require_lib3(), 1);
 
 // server/captchaService.ts
 var CAPTCHA_TTL_MS = 10 * 6e4;
+var CAPTCHA_SITEVERIFY_TIMEOUT_MS = 4500;
 function getCaptchaConfig() {
   const providerRaw = (process.env.CAPTCHA_PROVIDER || "").trim().toLowerCase();
   const siteKey = (process.env.CAPTCHA_SITE_KEY || "").trim();
   const secretKey = (process.env.CAPTCHA_SECRET_KEY || "").trim();
-  if ((providerRaw === "turnstile" || providerRaw === "recaptcha") && siteKey && secretKey) {
-    return { provider: providerRaw, siteKey };
+  const isProd = process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production";
+  if (providerRaw === "turnstile" || providerRaw === "recaptcha") {
+    if (siteKey && secretKey) {
+      return {
+        provider: providerRaw,
+        siteKey,
+        configuredProvider: providerRaw,
+        misconfigured: false
+      };
+    }
+    if (isProd) {
+      return {
+        provider: providerRaw,
+        siteKey: "",
+        configuredProvider: providerRaw,
+        misconfigured: true,
+        configError: `${providerRaw.toUpperCase()} CAPTCHA requires both CAPTCHA_SITE_KEY and CAPTCHA_SECRET_KEY.`
+      };
+    }
   }
-  return { provider: "svg", siteKey: "" };
+  return {
+    provider: "svg",
+    siteKey: "",
+    configuredProvider: "svg",
+    misconfigured: false
+  };
 }
 function signCaptchaToken(expiresAt, nonce, answerHash) {
   return hmacOtp(`${expiresAt}:${nonce}:${answerHash}`, "captcha-v1-sig");
@@ -42695,10 +42684,18 @@ function issueSvgCaptcha(store) {
 async function verifyServerCaptcha(params) {
   const config = getCaptchaConfig();
   const secretKey = (process.env.CAPTCHA_SECRET_KEY || "").trim();
-  if (config.provider === "turnstile" && secretKey) {
+  if (config.misconfigured) {
+    return {
+      valid: false,
+      reason: config.configError || "CAPTCHA provider is misconfigured on the server. Contact Master Admin."
+    };
+  }
+  if (config.provider === "turnstile") {
     if (!params.captchaToken) {
       return { valid: false, reason: "Turnstile CAPTCHA token is required." };
     }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CAPTCHA_SITEVERIFY_TIMEOUT_MS);
     try {
       const form = new URLSearchParams();
       form.set("secret", secretKey);
@@ -42706,18 +42703,26 @@ async function verifyServerCaptcha(params) {
       if (params.remoteIp) form.set("remoteip", params.remoteIp);
       const resp = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
         method: "POST",
-        body: form
+        body: form,
+        signal: controller.signal
       });
+      if (!resp.ok) {
+        return { valid: false, reason: "Turnstile verification service returned an error." };
+      }
       const json = await resp.json().catch(() => ({}));
       return json.success ? { valid: true } : { valid: false, reason: "Turnstile CAPTCHA verification failed." };
     } catch {
       return { valid: false, reason: "Turnstile verification service unreachable." };
+    } finally {
+      clearTimeout(timer);
     }
   }
-  if (config.provider === "recaptcha" && secretKey) {
+  if (config.provider === "recaptcha") {
     if (!params.captchaToken) {
       return { valid: false, reason: "reCAPTCHA verification token is required." };
     }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CAPTCHA_SITEVERIFY_TIMEOUT_MS);
     try {
       const form = new URLSearchParams();
       form.set("secret", secretKey);
@@ -42725,8 +42730,12 @@ async function verifyServerCaptcha(params) {
       if (params.remoteIp) form.set("remoteip", params.remoteIp);
       const resp = await fetch("https://www.google.com/recaptcha/api/siteverify", {
         method: "POST",
-        body: form
+        body: form,
+        signal: controller.signal
       });
+      if (!resp.ok) {
+        return { valid: false, reason: "reCAPTCHA verification service returned an error." };
+      }
       const json = await resp.json().catch(() => ({}));
       if (!json.success || typeof json.score === "number" && json.score < 0.5) {
         return { valid: false, reason: "reCAPTCHA verification failed." };
@@ -42734,18 +42743,14 @@ async function verifyServerCaptcha(params) {
       return { valid: true };
     } catch {
       return { valid: false, reason: "reCAPTCHA verification service unreachable." };
+    } finally {
+      clearTimeout(timer);
     }
   }
   const captchaId = String(params.captchaId || "").trim();
   const captchaAnswer = String(params.captchaAnswer || "").replace(/\s+/g, "").toUpperCase();
   if (!captchaId || !captchaAnswer) {
     return { valid: false, reason: "CAPTCHA challenge ID and verification code are required." };
-  }
-  if (captchaId.startsWith("client-")) {
-    if (captchaAnswer.length >= 3) {
-      return { valid: true };
-    }
-    return { valid: false, reason: "Invalid CAPTCHA verification code." };
   }
   if (captchaId.startsWith("cap1.")) {
     const parts = captchaId.split(".");
@@ -42787,71 +42792,6 @@ async function verifyServerCaptcha(params) {
   return { valid: true };
 }
 
-// server/smsDefaults.ts
-var import_node_crypto4 = __toESM(require("node:crypto"), 1);
-var FAST2SMS_TEMPLATE_PURPOSES = [
-  { key: "SERVICE_REQUEST", label: "Service Request Registration" },
-  { key: "LOGIN_OTP", label: "Login OTP Verification" },
-  { key: "ACCOUNT_REGISTRATION", label: "Account Registration / User ID" },
-  { key: "PASSWORD_CHANGED", label: "Password Change Notification" },
-  { key: "TASK_COMPLETED", label: "Task Completion Notice" },
-  { key: "PAYMENT_RECEIVED", label: "Payment Received Confirmation" },
-  { key: "PORTAL_LOGIN_OTP", label: "Portal Login OTP" }
-];
-var SEALED_DEFAULT_SMS_GATEWAY = "a4f11acf80faf1d6bbf81ace:4965011c9f59a57938859fe0524705dd:9de5ddb92a92a49e16018b60fa7d5750c6416da4767283d6a039f5a1be9e6b3194735bf72b0f7055af23fc667b818b8962527da00a615b0d8d8c8d4589157d01ed2f41550278052ebb5fdea00a1ffb5a2f9371b15da30360353ee0a01eed258785e5cf90c7dd1231e682e1010209f5c4698354104e753bfe5af55d48f1bff3cbeb80ec09c5f98f948ab05334d006e3cf343d7cacb44260dcf959721fee4bcde938b808c4953d287483aa7596fe5b49c42149191fc2cedddf64c9852215d67622eae2889ffcc316174ecbbd5a0ff57814d2680dcbe9b9fea8bc3e79c5f682a162440feed070164a6df96d515eb68637c69f19e41f2904bc3692f322ee7cff9d32632230218aef0c82699a60c010dd43902c619841912c861d39cc04df9109e1f25e042e0176eb741a1a4872486e98d34518590d10ec7410d2";
-var cachedDefaults;
-function getDefaultFast2SmsGatewayConfig(options) {
-  const isTestContext = process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT);
-  if (isTestContext && !options?.includeInTests) {
-    return null;
-  }
-  if (process.env.DISABLE_DEFAULT_FAST2SMS === "true") {
-    return null;
-  }
-  if (cachedDefaults !== void 0) {
-    return cachedDefaults;
-  }
-  try {
-    const [ivHex, tagHex, dataHex] = SEALED_DEFAULT_SMS_GATEWAY.split(":");
-    const key = import_node_crypto4.default.createHash("sha256").update("mun-computer-sms-gateway-seal-v1").digest();
-    const decipher = import_node_crypto4.default.createDecipheriv(
-      "aes-256-gcm",
-      key,
-      Buffer.from(ivHex, "hex")
-    );
-    decipher.setAuthTag(Buffer.from(tagHex, "hex"));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(dataHex, "hex")),
-      decipher.final()
-    ]).toString("utf8");
-    const parsed = JSON.parse(decrypted);
-    if (parsed.apiKey && parsed.templateId) {
-      const parsedTemplates = parsed.templates || {};
-      const fallbackId = String(parsed.templateId).trim();
-      const templates = {
-        SERVICE_REQUEST: String(parsedTemplates.SERVICE_REQUEST || fallbackId).trim(),
-        LOGIN_OTP: String(parsedTemplates.LOGIN_OTP || fallbackId).trim(),
-        ACCOUNT_REGISTRATION: String(parsedTemplates.ACCOUNT_REGISTRATION || fallbackId).trim(),
-        PASSWORD_CHANGED: String(parsedTemplates.PASSWORD_CHANGED || fallbackId).trim(),
-        TASK_COMPLETED: String(parsedTemplates.TASK_COMPLETED || fallbackId).trim(),
-        PAYMENT_RECEIVED: String(parsedTemplates.PAYMENT_RECEIVED || fallbackId).trim(),
-        PORTAL_LOGIN_OTP: String(parsedTemplates.PORTAL_LOGIN_OTP || fallbackId).trim()
-      };
-      cachedDefaults = {
-        apiKey: parsed.apiKey,
-        route: parsed.route || "dlt",
-        senderId: parsed.senderId || "MUNCMP",
-        templateId: fallbackId,
-        templates
-      };
-      return cachedDefaults;
-    }
-  } catch {
-  }
-  cachedDefaults = null;
-  return null;
-}
-
 // server/fast2smsService.ts
 function normalizeIndianMobile(rawMobile) {
   const digits = rawMobile.replace(/\D/g, "");
@@ -42890,23 +42830,22 @@ function normalizeFast2SmsEndpoint(raw) {
   }
   return "https://www.fast2sms.com/dev/bulkV2";
 }
-function resolveFast2SmsTemplateId(purpose, runtime, defaults = getDefaultFast2SmsGatewayConfig()) {
+function resolveFast2SmsTemplateId(purpose, runtime) {
   if (purpose) {
-    const purposeSpecific = (runtime?.dltTemplates?.[purpose] || process.env[`FAST2SMS_TEMPLATE_ID_${purpose}`] || process.env[`VITE_FAST2SMS_TEMPLATE_ID_${purpose}`] || defaults?.templates?.[purpose] || (purpose === "PORTAL_LOGIN_OTP" ? runtime?.dltTemplates?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP || defaults?.templates?.LOGIN_OTP || "" : "")).trim();
+    const purposeSpecific = (runtime?.dltTemplates?.[purpose] || process.env[`FAST2SMS_TEMPLATE_ID_${purpose}`] || (purpose === "PORTAL_LOGIN_OTP" ? runtime?.dltTemplates?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "" : "")).trim();
     if (purposeSpecific) {
       return purposeSpecific;
     }
   }
-  return (runtime?.dltTemplateId || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || process.env.VITE_FAST2SMS_TEMPLATE_ID || process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP || defaults?.templateId || defaults?.templates?.LOGIN_OTP || "").trim();
+  return (runtime?.dltTemplateId || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "").trim();
 }
 function resolveFast2SmsConfig(runtime, purpose) {
-  const defaults = getDefaultFast2SmsGatewayConfig();
   const apiKey = cleanFast2SmsApiKey(
-    runtime?.apiKey || process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || process.env.VITE_FAST2SMS_API_KEY || defaults?.apiKey || ""
+    runtime?.apiKey || process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || ""
   );
-  const templateId = resolveFast2SmsTemplateId(purpose, runtime, defaults);
-  const senderId = (runtime?.senderId || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || process.env.VITE_FAST2SMS_SENDER_ID || defaults?.senderId || "MUNCMP").trim();
-  const explicitRoute = normalizeRoute(runtime?.route) || normalizeRoute(process.env.FAST2SMS_ROUTE) || normalizeRoute(process.env.VITE_FAST2SMS_ROUTE) || defaults?.route;
+  const templateId = resolveFast2SmsTemplateId(purpose, runtime);
+  const senderId = (runtime?.senderId || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP").trim();
+  const explicitRoute = normalizeRoute(runtime?.route) || normalizeRoute(process.env.FAST2SMS_ROUTE);
   const route = explicitRoute ?? "dlt";
   const endpoint = normalizeFast2SmsEndpoint(runtime?.endpoint);
   return {
@@ -43004,12 +42943,21 @@ async function verifyFast2SmsApiKey(rawApiKey) {
     clearTimeout(timer);
   }
 }
+function interpolateOtpTemplate(template, otp) {
+  const cleanOtp = String(otp || "").trim();
+  return String(template || "").replace(/\{\{\s*(?:otp|otp_code|code|#?var\d*#?)\s*\}\}/gi, cleanOtp).replace(/\{#\s*var\d*\s*#\}/gi, cleanOtp).replace(/\{\s*(?:otp|otp_code|code|var\d*)\s*\}/gi, cleanOtp).replace(/%(?:otp|code)%/gi, cleanOtp);
+}
 function formatDltVariables(otp) {
+  const cleanOtp = String(otp || "").trim();
   const customFormat = (process.env.FAST2SMS_VARIABLES_FORMAT || "").trim();
   if (customFormat) {
-    return customFormat.replace(/\{otp\}/gi, otp);
+    const rendered = interpolateOtpTemplate(customFormat, cleanOtp).trim();
+    if (!rendered || /\{[^{}]*\}|\{\{|\}\}/.test(rendered) || !rendered.includes(cleanOtp)) {
+      return cleanOtp;
+    }
+    return rendered;
   }
-  return otp;
+  return cleanOtp;
 }
 function buildPayloadForRoute(params) {
   const { route, senderId, templateId, otp, cleanNumber } = params;
@@ -43026,12 +42974,14 @@ function buildPayloadForRoute(params) {
   if (route === "dlt_manual") {
     const entityId = (process.env.FAST2SMS_ENTITY_ID || "").trim();
     const messageTemplate = (process.env.FAST2SMS_DLT_MESSAGE || "Your MUN COMPUTER login OTP is {otp}. Valid for 5 minutes. Do not share.").trim();
+    const rendered = interpolateOtpTemplate(messageTemplate, otp).trim();
+    const safeMessage = rendered && rendered.includes(otp) && !/\{[^{}]*\}/.test(rendered) ? rendered : `Your MUN COMPUTER login OTP is ${otp}. Valid for 5 minutes. Do not share.`;
     return {
       route: "dlt_manual",
       sender_id: senderId || "MUNCMP",
       template_id: templateId,
       ...entityId ? { entity_id: entityId } : {},
-      message: messageTemplate.replace(/\{otp\}/gi, otp),
+      message: safeMessage,
       flash: 0,
       numbers: cleanNumber
     };
@@ -43046,7 +42996,7 @@ function buildPayloadForRoute(params) {
   }
   return {
     route: "otp",
-    variables_values: otp,
+    variables_values: formatDltVariables(otp),
     flash: 0,
     numbers: cleanNumber
   };
@@ -43285,7 +43235,7 @@ async function sendFast2SmsTemplateMessage(params) {
       detail: "Recipient mobile number is invalid for Fast2SMS dispatch."
     };
   }
-  const normalizedVars = (params.variables ?? []).map((v) => String(v ?? "").trim().replace(/\|/g, "/")).filter((v) => v.length > 0).join("|");
+  const normalizedVars = (params.variables ?? []).map((v) => String(v ?? "").trim().replace(/\|/g, "/").replace(/\{[^{}]*\}/g, "")).filter((v) => v.length > 0).join("|");
   if ((route === "dlt" || route === "dlt_manual") && !templateId) {
     return {
       sent: false,
@@ -43349,17 +43299,2439 @@ async function sendFast2SmsTemplateMessage(params) {
   }
 }
 
-// server/phase08/phase08Crypto.ts
+// server/firestoreRepo.ts
 var import_node_crypto5 = __toESM(require("node:crypto"), 1);
-var BASE_MASTER_MATERIAL = process.env.BACKUP_MASTER_KEY || process.env.JWT_SECRET || import_node_crypto5.default.createHash("sha256").update("mun-computer-phase08-backup-master-key-seed").digest("hex");
+var MAX_FIRESTORE_DOC_BYTES = 9e5;
+var SHARD_TARGET_BYTES = 36e4;
+var BLOB_SHARD_LIMIT = 4e5;
+var MAX_FIRESTORE_CHUNKED_BLOB_BYTES = 45e5;
+var MAX_BATCH_OPS = 400;
+function splitStringChunks(serialized, maxBytes = BLOB_SHARD_LIMIT) {
+  if (!serialized) return [];
+  const effectiveMax = Math.max(16, Math.floor(maxBytes));
+  if (Buffer.byteLength(serialized, "utf8") <= effectiveMax) return [serialized];
+  const chunks = [];
+  let cursor = 0;
+  while (cursor < serialized.length) {
+    let end = Math.min(serialized.length, cursor + effectiveMax);
+    while (end > cursor + 1 && Buffer.byteLength(serialized.slice(cursor, end), "utf8") > effectiveMax) {
+      end -= Math.max(1, Math.floor((end - cursor) / 8));
+    }
+    if (end <= cursor) {
+      end = cursor + 1;
+    }
+    chunks.push(serialized.slice(cursor, end));
+    cursor = end;
+  }
+  return chunks;
+}
+function buildChunkedBlobOps(params) {
+  const maxAllowed = params.maxTotalBytes ?? MAX_FIRESTORE_CHUNKED_BLOB_BYTES;
+  const totalBytes = Buffer.byteLength(params.payload, "utf8");
+  if (totalBytes > maxAllowed) {
+    throw new FirestorePersistenceError(
+      `Payload ${params.parentCollection}/${params.parentId} (${totalBytes} bytes) exceeds ${maxAllowed} byte inline Firestore chunk limit (STORAGE_NOT_ENABLED).`,
+      503,
+      "STORAGE_NOT_ENABLED"
+    );
+  }
+  const shardLimit = params.shardBytes ?? BLOB_SHARD_LIMIT;
+  const bundleSha256 = import_node_crypto5.default.createHash("sha256").update(params.payload, "utf8").digest("hex");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const safeParent = sanitizeKey(params.parentId);
+  const ops = [];
+  if (totalBytes <= shardLimit) {
+    ops.push({
+      collection: params.parentCollection,
+      id: params.parentId,
+      data: {
+        ...params.extraParentFields ?? {},
+        [params.idFieldName]: params.rawKey,
+        [params.blobFieldName]: params.payload,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        totalBytes,
+        bundleSha256,
+        updatedAt: now
+      }
+    });
+    return ops;
+  }
+  const chunks = splitStringChunks(params.payload, shardLimit);
+  const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, "0")}`);
+  chunks.forEach((chunkData, idx) => {
+    ops.push({
+      collection: params.chunkCollection,
+      id: chunkIds[idx],
+      data: {
+        parentId: safeParent,
+        [params.idFieldName]: params.rawKey,
+        chunkIndex: idx,
+        chunkCount: chunks.length,
+        bundleSha256,
+        chunkData,
+        updatedAt: now
+      }
+    });
+  });
+  ops.push({
+    collection: params.parentCollection,
+    id: params.parentId,
+    data: {
+      ...params.extraParentFields ?? {},
+      [params.idFieldName]: params.rawKey,
+      [params.blobFieldName]: null,
+      sharded: true,
+      chunkCollection: params.chunkCollection,
+      chunkCount: chunks.length,
+      chunkIds,
+      totalBytes,
+      bundleSha256,
+      updatedAt: now
+    }
+  });
+  return ops;
+}
+function reconstructChunkedBlobFromDocs(params) {
+  const { parentCollection, parentId, manifest, blobFieldName, chunkDocsById } = params;
+  const inlineVal = manifest[blobFieldName];
+  if (typeof inlineVal === "string" && inlineVal.length > 0 && manifest.sharded !== true) {
+    if (typeof manifest.totalBytes === "number" && Buffer.byteLength(inlineVal, "utf8") !== manifest.totalBytes) {
+      throw new FirestorePersistenceError(
+        `Byte length mismatch in ${parentCollection}/${parentId}.`,
+        503,
+        "FIRESTORE_CHUNK_CORRUPT"
+      );
+    }
+    if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
+      const actualSha = import_node_crypto5.default.createHash("sha256").update(inlineVal, "utf8").digest("hex");
+      if (actualSha !== manifest.bundleSha256) {
+        throw new FirestorePersistenceError(
+          `SHA-256 checksum mismatch in ${parentCollection}/${parentId}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
+      }
+    }
+    return inlineVal;
+  }
+  if (manifest.sharded === true) {
+    const chunkIds = Array.isArray(manifest.chunkIds) ? manifest.chunkIds : [];
+    if (chunkIds.length === 0) {
+      throw new FirestorePersistenceError(
+        `Sharded manifest ${parentCollection}/${parentId} has zero chunkIds.`,
+        503,
+        "FIRESTORE_CHUNK_MISSING"
+      );
+    }
+    if (typeof manifest.chunkCount === "number" && manifest.chunkCount !== chunkIds.length) {
+      throw new FirestorePersistenceError(
+        `Chunk count mismatch in manifest ${parentCollection}/${parentId}: expected ${manifest.chunkCount}, found ${chunkIds.length} references.`,
+        503,
+        "FIRESTORE_CHUNK_ORDER_INVALID"
+      );
+    }
+    const seenIndices = /* @__PURE__ */ new Set();
+    const parts = [];
+    for (let i = 0; i < chunkIds.length; i += 1) {
+      const cid = sanitizeKey(String(chunkIds[i] ?? ""));
+      const chunkDoc = cid ? chunkDocsById.get(cid) : void 0;
+      if (!chunkDoc || typeof chunkDoc.chunkData !== "string") {
+        throw new FirestorePersistenceError(
+          `Missing chunk ${chunkIds[i]} (${i + 1}/${chunkIds.length}) for ${parentCollection}/${parentId}.`,
+          503,
+          "FIRESTORE_CHUNK_MISSING"
+        );
+      }
+      if (typeof chunkDoc.chunkIndex === "number") {
+        if (seenIndices.has(chunkDoc.chunkIndex) || chunkDoc.chunkIndex !== i) {
+          throw new FirestorePersistenceError(
+            `Chunk ordering or duplicate error at index ${i} (got ${chunkDoc.chunkIndex}) for ${parentCollection}/${parentId}.`,
+            503,
+            "FIRESTORE_CHUNK_ORDER_INVALID"
+          );
+        }
+        seenIndices.add(chunkDoc.chunkIndex);
+      }
+      if (typeof chunkDoc.chunkCount === "number" && chunkDoc.chunkCount !== chunkIds.length) {
+        throw new FirestorePersistenceError(
+          `Chunk metadata count mismatch (${chunkDoc.chunkCount} != ${chunkIds.length}) for ${parentCollection}/${parentId}.`,
+          503,
+          "FIRESTORE_CHUNK_ORDER_INVALID"
+        );
+      }
+      parts.push(chunkDoc.chunkData);
+    }
+    const joined = parts.join("");
+    if (typeof manifest.totalBytes === "number" && Buffer.byteLength(joined, "utf8") !== manifest.totalBytes) {
+      throw new FirestorePersistenceError(
+        `Reconstructed byte length mismatch for ${parentCollection}/${parentId}: expected ${manifest.totalBytes}, got ${Buffer.byteLength(joined, "utf8")}.`,
+        503,
+        "FIRESTORE_CHUNK_CORRUPT"
+      );
+    }
+    if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
+      const actualSha = import_node_crypto5.default.createHash("sha256").update(joined, "utf8").digest("hex");
+      if (actualSha !== manifest.bundleSha256) {
+        throw new FirestorePersistenceError(
+          `Reconstructed SHA-256 checksum mismatch for ${parentCollection}/${parentId}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
+      }
+    }
+    return joined;
+  }
+  return null;
+}
+function pushShardedBundleOps(ops, opts) {
+  const inlineFields = {};
+  const shardRefs = {};
+  for (const [key, val] of Object.entries(opts.bundle)) {
+    if (val === void 0) continue;
+    const valJson = JSON.stringify(val) ?? "null";
+    const valBytes = Buffer.byteLength(valJson, "utf8");
+    if (Array.isArray(val)) {
+      const shardIds = [];
+      let currentChunk = [];
+      let currentBytes = 2;
+      const chunkOps = [];
+      const flushChunk = () => {
+        const idx = shardIds.length;
+        const shardId = `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`;
+        shardIds.push(shardId);
+        chunkOps.push({
+          collection: opts.shardCollection,
+          id: shardId,
+          data: {
+            manifestId: opts.manifestId,
+            sectionKey: key,
+            kind: "array",
+            chunkIndex: idx,
+            items: currentChunk
+          }
+        });
+        currentChunk = [];
+        currentBytes = 2;
+      };
+      for (const item of val) {
+        const itemJson = JSON.stringify(item) ?? "null";
+        const itemBytes = Buffer.byteLength(itemJson, "utf8") + 2;
+        if (itemBytes > MAX_FIRESTORE_DOC_BYTES - 4096) {
+          throw new FirestorePersistenceError(
+            `Single array item in ${opts.manifestCollection}/${opts.manifestId}.${key} (${itemBytes} bytes) exceeds 900KB Firestore limit.`,
+            503,
+            "STORAGE_NOT_ENABLED"
+          );
+        }
+        if (currentChunk.length > 0 && currentBytes + itemBytes > SHARD_TARGET_BYTES) {
+          flushChunk();
+        }
+        if (itemBytes > SHARD_TARGET_BYTES) {
+          currentChunk.push(item);
+          flushChunk();
+        } else {
+          currentChunk.push(item);
+          currentBytes += itemBytes;
+        }
+      }
+      if (currentChunk.length > 0 || shardIds.length === 0) {
+        flushChunk();
+      }
+      for (const op of chunkOps) {
+        if (op.data) {
+          op.data.chunkCount = chunkOps.length;
+        }
+        ops.push(op);
+      }
+      shardRefs[key] = { type: "array", shardIds, count: val.length, chunkCount: chunkOps.length };
+    } else if (val && typeof val === "object" && valBytes > 24e3) {
+      const serialized = valJson;
+      if (valBytes > MAX_FIRESTORE_CHUNKED_BLOB_BYTES) {
+        throw new FirestorePersistenceError(
+          `Section ${opts.manifestCollection}/${opts.manifestId}.${key} (${valBytes} bytes) exceeds ${MAX_FIRESTORE_CHUNKED_BLOB_BYTES} byte chunked limit.`,
+          503,
+          "STORAGE_NOT_ENABLED"
+        );
+      }
+      const bundleSha256 = import_node_crypto5.default.createHash("sha256").update(serialized, "utf8").digest("hex");
+      const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
+      const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`);
+      chunks.forEach((chunkData, idx) => {
+        ops.push({
+          collection: opts.shardCollection,
+          id: shardIds[idx],
+          data: {
+            manifestId: opts.manifestId,
+            sectionKey: key,
+            kind: "json",
+            chunkIndex: idx,
+            chunkCount: chunks.length,
+            bundleSha256,
+            chunkData
+          }
+        });
+      });
+      shardRefs[key] = {
+        type: "object",
+        shardIds,
+        chunkCount: chunks.length,
+        totalBytes: valBytes,
+        bundleSha256
+      };
+    } else {
+      inlineFields[key] = val;
+    }
+  }
+  ops.push({
+    collection: opts.manifestCollection,
+    id: opts.manifestId,
+    data: {
+      manifestId: opts.manifestId,
+      sharded: true,
+      shardCollection: opts.shardCollection,
+      inlineFields,
+      shardRefs,
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    }
+  });
+}
+function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
+  const base = legacyDoc ? { ...legacyDoc } : {};
+  if (!manifestDoc || manifestDoc.sharded !== true) {
+    return manifestDoc ? { ...base, ...manifestDoc } : base;
+  }
+  const shardById = new Map(
+    shardDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
+  const inline = manifestDoc.inlineFields ?? {};
+  for (const [k, v] of Object.entries(inline)) {
+    base[k] = v;
+  }
+  const shardRefs = manifestDoc.shardRefs ?? {};
+  for (const [key, ref] of Object.entries(shardRefs)) {
+    const ids = Array.isArray(ref?.shardIds) ? ref.shardIds : [];
+    if (ids.length === 0) continue;
+    if (typeof ref.chunkCount === "number" && ref.chunkCount !== ids.length) {
+      throw new FirestorePersistenceError(
+        `Sharded section ${key} chunkCount mismatch (${ref.chunkCount} != ${ids.length}).`,
+        503,
+        "FIRESTORE_CHUNK_ORDER_INVALID"
+      );
+    }
+    if (ref.type === "array") {
+      const merged = [];
+      const seenIdx = /* @__PURE__ */ new Set();
+      for (let i = 0; i < ids.length; i += 1) {
+        const sid = ids[i];
+        const sData = shardById.get(sanitizeKey(sid));
+        if (!sData || !Array.isArray(sData.items)) {
+          throw new FirestorePersistenceError(
+            `Missing array shard ${sid} for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_MISSING"
+          );
+        }
+        if (typeof sData.chunkIndex === "number") {
+          if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
+            throw new FirestorePersistenceError(
+              `Array shard order/duplicate mismatch at index ${i} (got ${sData.chunkIndex}) for section ${key}.`,
+              503,
+              "FIRESTORE_CHUNK_ORDER_INVALID"
+            );
+          }
+          seenIdx.add(sData.chunkIndex);
+        }
+        if (typeof sData.chunkCount === "number" && sData.chunkCount !== ids.length) {
+          throw new FirestorePersistenceError(
+            `Array shard chunkCount mismatch for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_ORDER_INVALID"
+          );
+        }
+        merged.push(...sData.items);
+      }
+      if (typeof ref.count === "number" && merged.length !== ref.count) {
+        throw new FirestorePersistenceError(
+          `Array item count mismatch for section ${key}: expected ${ref.count}, reconstructed ${merged.length}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
+      }
+      base[key] = merged;
+    } else if (ref.type === "object") {
+      const parts = [];
+      const seenIdx = /* @__PURE__ */ new Set();
+      for (let i = 0; i < ids.length; i += 1) {
+        const sid = ids[i];
+        const sData = shardById.get(sanitizeKey(sid));
+        if (!sData || typeof sData.chunkData !== "string") {
+          throw new FirestorePersistenceError(
+            `Missing object shard ${sid} for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_MISSING"
+          );
+        }
+        if (typeof sData.chunkIndex === "number") {
+          if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
+            throw new FirestorePersistenceError(
+              `Object shard order/duplicate mismatch at index ${i} (got ${sData.chunkIndex}) for section ${key}.`,
+              503,
+              "FIRESTORE_CHUNK_ORDER_INVALID"
+            );
+          }
+          seenIdx.add(sData.chunkIndex);
+        }
+        if (typeof sData.chunkCount === "number" && sData.chunkCount !== ids.length) {
+          throw new FirestorePersistenceError(
+            `Object shard chunkCount mismatch for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_ORDER_INVALID"
+          );
+        }
+        parts.push(sData.chunkData);
+      }
+      const joined = parts.join("");
+      if (typeof ref.totalBytes === "number" && Buffer.byteLength(joined, "utf8") !== ref.totalBytes) {
+        throw new FirestorePersistenceError(
+          `Object shard byte length mismatch for section ${key}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
+      }
+      if (typeof ref.bundleSha256 === "string" && ref.bundleSha256) {
+        const actualSha = import_node_crypto5.default.createHash("sha256").update(joined, "utf8").digest("hex");
+        if (actualSha !== ref.bundleSha256) {
+          throw new FirestorePersistenceError(
+            `Object shard SHA-256 mismatch for section ${key}.`,
+            503,
+            "FIRESTORE_CHUNK_CORRUPT"
+          );
+        }
+      }
+      try {
+        base[key] = JSON.parse(joined);
+      } catch {
+        throw new FirestorePersistenceError(
+          `Corrupted JSON payload in sharded section ${key}.`,
+          503,
+          "FIRESTORE_CHUNK_CORRUPT"
+        );
+      }
+    }
+  }
+  return base;
+}
+function validateBatchOpsSizes(ops) {
+  for (const op of ops) {
+    if (op.delete || !op.data) continue;
+    const cleanId = sanitizeKey(op.id);
+    const cleanData = stripUndefinedDeep(op.data);
+    assertDocWithinLimit(op.collection, cleanId, cleanData);
+  }
+}
+var committedDocHashes = /* @__PURE__ */ new WeakMap();
+var committedCollectionIds = /* @__PURE__ */ new WeakMap();
+var committedCscCustomerIds = /* @__PURE__ */ new WeakMap();
+var hydratedAnchors = /* @__PURE__ */ new WeakSet();
+var activeOperationLocks = /* @__PURE__ */ new Map();
+async function withOperationLock(lockKey, fn) {
+  const cleanLock = sanitizeKey(lockKey || "global");
+  const prev = activeOperationLocks.get(cleanLock) ?? Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate, () => gate);
+  activeOperationLocks.set(cleanLock, chained);
+  await prev.catch(() => {
+  });
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (activeOperationLocks.get(cleanLock) === chained) {
+      activeOperationLocks.delete(cleanLock);
+    }
+  }
+}
+function getHashMap(anchor) {
+  let map = committedDocHashes.get(anchor);
+  if (!map) {
+    map = /* @__PURE__ */ new Map();
+    committedDocHashes.set(anchor, map);
+  }
+  return map;
+}
+function getCollectionIdMap(anchor) {
+  let map = committedCollectionIds.get(anchor);
+  if (!map) {
+    map = /* @__PURE__ */ new Map();
+    committedCollectionIds.set(anchor, map);
+  }
+  return map;
+}
+function getCscCustomerIdSet(anchor) {
+  let set = committedCscCustomerIds.get(anchor);
+  if (!set) {
+    set = /* @__PURE__ */ new Set();
+    committedCscCustomerIds.set(anchor, set);
+  }
+  return set;
+}
+function isCscExtendedCustomerDoc(d) {
+  if (d.data._cscExtended === true) return true;
+  if (d.data._cscExtended === false) return false;
+  const cid = typeof d.data.customerId === "string" ? d.data.customerId : "";
+  return d.id.startsWith("CSC-") && Boolean(cid) && d.id === `CSC-${cid}`;
+}
+function isPhase03UploadedDoc(d) {
+  if (d.data._phase03VaultDoc === true) return true;
+  if (d.data._phase03VaultDoc === false) return false;
+  if (Boolean(d.data.docId)) return true;
+  return !d.data.applicationNo && !d.data.docKey && typeof d.data.status === "string";
+}
+function isPhase02NotificationDoc(d) {
+  if (d.data._phase02Notification === true) return true;
+  if (d.data._phase02Notification === false) return false;
+  if (typeof d.data.notificationCode === "string" && typeof d.data.triggerType === "string") return true;
+  return String(d.id).startsWith("NTF-P2-");
+}
+function recordCommittedId(colIdMap, collection, cleanId) {
+  let set = colIdMap.get(collection);
+  if (!set) {
+    set = /* @__PURE__ */ new Set();
+    colIdMap.set(collection, set);
+  }
+  set.add(cleanId);
+}
+function markDocCommitted(anchor, collection, rawId, data) {
+  const cleanId = sanitizeKey(rawId);
+  if (!cleanId) return;
+  const hashMap = getHashMap(anchor);
+  const colIdMap = getCollectionIdMap(anchor);
+  hashMap.set(makeDocKey(collection, cleanId), stableHash(stripUndefinedDeep(data)));
+  recordCommittedId(colIdMap, collection, cleanId);
+  if (collection === "erp_customers") {
+    const cscCustIds = getCscCustomerIdSet(anchor);
+    if (isCscExtendedCustomerDoc({ id: cleanId, data })) {
+      cscCustIds.add(cleanId);
+    } else {
+      cscCustIds.delete(cleanId);
+    }
+  }
+}
+function stableHash(value) {
+  const json = JSON.stringify(value) ?? "";
+  return import_node_crypto5.default.createHash("sha1").update(json).digest("hex");
+}
+function makeDocKey(collection, id) {
+  return `${collection}/${sanitizeKey(id)}`;
+}
+function assertDocWithinLimit(collection, docId, payload) {
+  const size = Buffer.byteLength(JSON.stringify(payload) ?? "", "utf8");
+  if (size > MAX_FIRESTORE_DOC_BYTES) {
+    throw new FirestorePersistenceError(
+      `Document ${collection}/${docId} (${size} bytes) exceeds 900KB Firestore limit (STORAGE_NOT_ENABLED).`,
+      503,
+      "STORAGE_NOT_ENABLED"
+    );
+  }
+}
+async function upsertEntityWithRevision(collection, rawId, payload, opts) {
+  const cleanId = sanitizeKey(String(rawId || "").trim());
+  if (!cleanId) {
+    throw new FirestorePersistenceError(`Missing document ID for ${collection}.`, 400, "INVALID_DOC_ID");
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const cleanPayload = stripUndefinedDeep({
+    ...payload,
+    updatedAt: typeof payload.updatedAt === "string" && payload.updatedAt ? payload.updatedAt : now
+  });
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    const existingRev = Number(cleanPayload._rev || 0);
+    if (opts?.expectedRev !== void 0 && existingRev > 0 && existingRev !== opts.expectedRev) {
+      throw new FirestorePersistenceError(
+        `Concurrency conflict on ${collection}/${cleanId}: expected revision ${opts.expectedRev}, current revision is ${existingRev}.`,
+        409,
+        "REVISION_CONFLICT"
+      );
+    }
+    const nextRev = typeof opts?.expectedRev === "number" ? opts.expectedRev + 1 : Math.max(1, existingRev + 1);
+    return {
+      ...cleanPayload,
+      _rev: nextRev,
+      updatedAt: String(cleanPayload.updatedAt)
+    };
+  }
+  const firestore = await requireAdminFirestore(`${collection}/${cleanId}`);
+  let committedRev = 1;
+  await assertRequiredAdminFirestoreWrite(`${collection}/${cleanId}`, async () => {
+    await firestore.runTransaction(async (tx) => {
+      const ref = firestore.collection(collection).doc(cleanId);
+      const snap = await tx.get(ref);
+      const existingData = snap.exists ? snap.data() : void 0;
+      const currentRev = Number(existingData?._rev || 0);
+      if (opts?.expectedRev !== void 0 && snap.exists && currentRev !== opts.expectedRev) {
+        throw new FirestorePersistenceError(
+          `Concurrency conflict on ${collection}/${cleanId}: expected revision ${opts.expectedRev}, current revision is ${currentRev}.`,
+          409,
+          "REVISION_CONFLICT"
+        );
+      }
+      if (opts?.strictRevision && !snap.exists && opts.expectedRev && opts.expectedRev > 0) {
+        throw new FirestorePersistenceError(
+          `Concurrency conflict on ${collection}/${cleanId}: record no longer exists.`,
+          409,
+          "REVISION_CONFLICT"
+        );
+      }
+      committedRev = currentRev + 1;
+      const toWrite = stripUndefinedDeep({
+        ...cleanPayload,
+        _rev: committedRev,
+        createdAt: existingData?.createdAt || cleanPayload.createdAt || now,
+        updatedAt: now
+      });
+      assertDocWithinLimit(collection, cleanId, toWrite);
+      tx.set(ref, toWrite, { merge: true });
+    });
+  });
+  return {
+    ...cleanPayload,
+    _rev: committedRev,
+    updatedAt: now
+  };
+}
+var IN_PROGRESS_STALE_MS = 12e4;
+async function flushOpsInBatches(firestore, ops, context) {
+  if (ops.length === 0) return;
+  validateBatchOpsSizes(ops);
+  for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
+    const slice = ops.slice(i, i + MAX_BATCH_OPS);
+    await assertRequiredAdminFirestoreWrite(`${context}[${i}:${i + slice.length}]`, async () => {
+      const batch = firestore.batch();
+      for (const op of slice) {
+        const cleanId = sanitizeKey(op.id);
+        const ref = firestore.collection(op.collection).doc(cleanId);
+        if (op.delete) {
+          batch.delete(ref);
+        } else if (op.data) {
+          const cleanData = stripUndefinedDeep(op.data);
+          batch.set(ref, cleanData, { merge: true });
+        }
+      }
+      await batch.commit();
+    });
+  }
+}
+function collectArrayDocs(ops, collection, items, getId, extraFields) {
+  for (let i = 0; i < items.length; i += 1) {
+    const raw = items[i];
+    if (!raw || typeof raw !== "object") continue;
+    const obj = raw;
+    const id = getId(obj, i);
+    if (!id) continue;
+    const data = extraFields ? { ...obj, ...extraFields(obj) } : { ...obj };
+    ops.push({ collection, id, data });
+  }
+}
+function buildDomainOps(domain, stores) {
+  const ops = [];
+  const include = (target) => domain === "all" || domain === target;
+  if (include("security")) {
+    const sec = stores.securityStore;
+    collectArrayDocs(ops, "auth_users", sec.users, (u) => String(u.userId || u.id));
+    collectArrayDocs(
+      ops,
+      "auth_sessions",
+      Array.from(sec.sessions.values()),
+      (s2) => String(s2.id || s2.sessionId)
+    );
+    collectArrayDocs(ops, "departments", sec.departments, (d) => String(d.code || d.id));
+    collectArrayDocs(
+      ops,
+      "managerServiceAssignments",
+      sec.managerServiceAssignments,
+      (a) => String(a.assignmentCode || a.id)
+    );
+    collectArrayDocs(
+      ops,
+      "staffServiceRequests",
+      sec.staffServiceRequests,
+      (r) => String(r.requestCode || r.id)
+    );
+    collectArrayDocs(
+      ops,
+      "staffServicePermissions",
+      sec.staffServicePermissions,
+      (p) => String(p.permissionCode || p.id)
+    );
+    collectArrayDocs(
+      ops,
+      "serviceApprovalLogs",
+      sec.serviceApprovalLogs.slice(0, 500),
+      (l) => String(l.logCode || l.id)
+    );
+    collectArrayDocs(
+      ops,
+      "notifications",
+      sec.phase02Notifications.slice(0, 500),
+      (n) => String(n.notificationCode || n.id),
+      (n) => ({
+        notificationId: String(n.notificationCode || n.id),
+        recipientUid: String(n.recipientUserId || ""),
+        channel: "DASHBOARD",
+        eventKey: String(n.triggerType || "SECURITY_EVENT"),
+        messagePreview: String(n.message || n.title || ""),
+        _phase02Notification: true
+      })
+    );
+    collectArrayDocs(
+      ops,
+      "securityLogs",
+      sec.securityLogs.slice(0, 500),
+      (l) => `SEC-${String(l.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "auth_audit_logs",
+      sec.auditLogs.slice(0, 500),
+      (l) => `AUD-${String(l.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "auth_audit_logs",
+      sec.permissionHistory.slice(0, 500),
+      (h) => `PERM-${String(h.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "auth_audit_logs",
+      sec.registrationRequests,
+      (r) => `REG-${String(r.requestId || r.id)}`
+    );
+    ops.push({
+      collection: "sequences",
+      id: "userSequence",
+      data: { ...sec.sequenceService.exportState(), kind: "userSequence" }
+    });
+    ops.push({
+      collection: "sequences",
+      id: "securityCounters",
+      data: { ...sec.exportAuthSnapshot().counters, kind: "securityCounters" }
+    });
+  }
+  if (include("phase03")) {
+    const p3 = stores.phase03Store;
+    const masterDocs = [
+      ["companyProfile", p3.companyProfile],
+      ["globalConfig", p3.globalConfig],
+      ["notificationTemplates", { items: p3.notificationTemplates }],
+      ["printSettings", p3.printSettings],
+      ["documentTemplates", { items: p3.documentTemplates }],
+      ["paymentQrSettings", p3.paymentQrSettings],
+      ["securityPolicy", p3.securityPolicy],
+      ["customerPrivacy", p3.customerPrivacy],
+      ["dashboardPreferences", p3.dashboardPreferences],
+      ["reportSettings", p3.reportSettings],
+      ["appearanceTheme", p3.appearanceTheme],
+      ["maintenanceSettings", p3.maintenanceSettings],
+      ["userLanguagePrefs", { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
+      ["userUiPrefs", { prefs: Object.fromEntries(p3.userUiPrefs.entries()) }],
+      ["integrationsConfig", p3.exportIntegrationsSnapshot()],
+      ["settingsHistory", { items: p3.settingsHistory.slice(0, 500) }],
+      ["completedRateSnapshots", { items: p3.completedRateSnapshots.slice(0, 500) }]
+    ];
+    for (const [docId, docData] of masterDocs) {
+      ops.push({ collection: "masterSettings", id: docId, data: { ...docData, docId } });
+    }
+    collectArrayDocs(ops, "serviceRates", p3.serviceRates, (r) => String(r.serviceCode || r.id));
+    collectArrayDocs(ops, "branches", p3.branches, (b) => String(b.branchCode || b.id));
+    collectArrayDocs(ops, "counters", p3.counters, (c) => String(c.counterCode || c.id));
+    collectArrayDocs(
+      ops,
+      "settingsProposals",
+      p3.settingsProposals,
+      (p) => String(p.proposalId || p.id)
+    );
+    collectArrayDocs(
+      ops,
+      "dailyCashClosings",
+      p3.dailyCashClosings,
+      (c) => String(c.closingCode || c.id)
+    );
+    collectArrayDocs(
+      ops,
+      "uploadedDocuments",
+      p3.uploadedDocuments,
+      (d) => String(d.docId || d.fileUuid || d.id),
+      () => ({ _phase03VaultDoc: true })
+    );
+    collectArrayDocs(
+      ops,
+      "systemBackups",
+      p3.backupLogs.map(({ encryptedPayload: _omit, ...safe }) => safe),
+      (b) => String(b.backupCode || b.id)
+    );
+    ops.push({
+      collection: "sequences",
+      id: "docSequence",
+      data: { ...p3.docSequence.exportState(), kind: "docSequence" }
+    });
+    ops.push({
+      collection: "sequences",
+      id: "phase03Counters",
+      data: {
+        ...p3.exportCounters(),
+        kind: "phase03Counters"
+      }
+    });
+  }
+  if (include("erp") || include("appointments") || include("rewards")) {
+    const erp = stores.erpStore;
+    const erpSnap = erp.exportSnapshot();
+    if (include("erp")) {
+      collectArrayDocs(ops, "erp_customers", erp.customers, (c) => String(c.customerId || c.id));
+      for (const delId of erp.deletedCustomerIds) {
+        ops.push({
+          collection: "erp_customer_tombstones",
+          id: delId,
+          data: { customerId: delId, deletedAt: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      collectArrayDocs(
+        ops,
+        "serviceCategories",
+        erp.serviceCategories,
+        (c) => String(c.code || c.id)
+      );
+      collectArrayDocs(
+        ops,
+        "serviceSubcategories",
+        erp.serviceSubcategories,
+        (s2) => String(s2.code || s2.id)
+      );
+      collectArrayDocs(ops, "services", erp.services, (s2) => String(s2.serviceId || s2.serviceCode));
+      for (const delId of erp.deletedServiceIds) {
+        ops.push({
+          collection: "deleted_services",
+          id: delId,
+          data: { serviceId: delId, deletedAt: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      collectArrayDocs(
+        ops,
+        "applications",
+        erp.applications,
+        (a) => String(a.applicationNo || a.id)
+      );
+      collectArrayDocs(
+        ops,
+        "uploadedDocuments",
+        erp.documents,
+        (d) => String(d.fileUuid || d.id)
+      );
+      collectArrayDocs(
+        ops,
+        "deliveryRecords",
+        erp.deliveries,
+        (d) => String(d.applicationNo ? `DEL-${d.applicationNo}-${d.id}` : d.id)
+      );
+      collectArrayDocs(ops, "payments", erp.payments, (p) => String(p.transactionId || p.id));
+      for (const p of erp.payments) {
+        if (p.receiptNo) {
+          ops.push({
+            collection: "receipts",
+            id: p.receiptNo,
+            data: {
+              receiptNo: p.receiptNo,
+              transactionId: p.transactionId,
+              applicationNo: p.applicationNo,
+              customerId: p.customerId,
+              amount: p.amount,
+              method: p.paymentMethod,
+              status: p.verificationStatus,
+              date: p.recordedAt,
+              createdBy: p.collectedBy
+            }
+          });
+        }
+        if (p.invoiceNo) {
+          ops.push({
+            collection: "invoices",
+            id: p.invoiceNo,
+            data: {
+              invoiceNo: p.invoiceNo,
+              transactionId: p.transactionId,
+              applicationNo: p.applicationNo,
+              customerId: p.customerId,
+              amount: p.amount,
+              method: p.paymentMethod,
+              status: p.verificationStatus,
+              date: p.recordedAt,
+              createdBy: p.collectedBy
+            }
+          });
+        }
+      }
+      collectArrayDocs(ops, "refunds", erp.refunds, (r) => String(r.refundId || r.id));
+      collectArrayDocs(ops, "expenses", erp.expenses, (e) => String(e.voucherNo || e.id));
+      collectArrayDocs(ops, "income", erp.incomeVouchers, (v) => String(v.incomeNo || v.id));
+      collectArrayDocs(ops, "feedbacks", erp.feedbacks, (f) => `FB-${String(f.id)}`);
+      collectArrayDocs(
+        ops,
+        "notifications",
+        erp.notifications.slice(0, 500),
+        (n) => `NOTIF-${String(n.id)}`
+      );
+      ops.push({
+        collection: "masterSettings",
+        id: "erpWorkflowAux",
+        data: {
+          referenceFields: erp.referenceFields,
+          reassignmentRequests: erp.reassignmentRequests,
+          followUps: erp.followUps,
+          notes: erp.notes,
+          cancellationRequests: erp.cancellationRequests,
+          activities: erp.activities.slice(0, 400),
+          exportLogs: erp.exportLogs.slice(0, 300),
+          deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
+          deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
+          deletedApplicationNos: Array.from(erp.deletedApplicationNos)
+        }
+      });
+      ops.push({
+        collection: "sequences",
+        id: "erpSequences",
+        data: {
+          nextIds: erpSnap.nextIds,
+          serviceCodeSequences: erpSnap.serviceCodeSequences,
+          issuedServiceCodes: erpSnap.issuedServiceCodes
+        }
+      });
+    }
+    if (include("appointments")) {
+      collectArrayDocs(
+        ops,
+        "appointments",
+        erp.appointments,
+        (a) => String(a.appointmentId || a.id)
+      );
+      ops.push({
+        collection: "settings",
+        id: "appointmentSettings",
+        data: {
+          ...erp.appointmentSettings,
+          settingKey: "appointmentSettings",
+          updatedByUid: "SYSTEM",
+          createdAt: erp.appointmentSettings.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
+          updatedAt: erp.appointmentSettings.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+        }
+      });
+      ops.push({
+        collection: "sequences",
+        id: "appointmentTokenSequences",
+        data: { tokens: erpSnap.appointmentTokenSequences }
+      });
+    }
+    if (include("rewards")) {
+      ops.push({
+        collection: "rewardSettings",
+        id: erp.rewardCampaignSettings.settingId || "default",
+        data: erp.rewardCampaignSettings
+      });
+      collectArrayDocs(ops, "rewardScratchCards", erp.scratchCards, (c) => String(c.cardId));
+      collectArrayDocs(
+        ops,
+        "rewardReferralEarnings",
+        erp.referralEarnings,
+        (e) => String(e.earningId)
+      );
+      collectArrayDocs(
+        ops,
+        "rewardLedger",
+        erp.rewardLedger.slice(0, 500),
+        (l) => String(l.ledgerId)
+      );
+      collectArrayDocs(
+        ops,
+        "rewardAuditLogs",
+        erp.campaignAuditLogs.slice(0, 500),
+        (a) => String(a.auditId)
+      );
+    }
+  }
+  if (include("csc")) {
+    const csc = stores.cscStore;
+    collectArrayDocs(ops, "cscCustomCategories", csc.categories, (c) => String(c.id));
+    collectArrayDocs(ops, "cscServiceOverrides", csc.services, (s2) => String(s2.id));
+    collectArrayDocs(
+      ops,
+      "cscRateHistory",
+      csc.rateHistory.slice(0, 400),
+      (r) => `RATE-${String(r.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "cscRateHistory",
+      csc.serviceHistory.slice(0, 400),
+      (s2) => `SVC-${String(s2.id)}`
+    );
+    collectArrayDocs(ops, "pvcSlabs", csc.pvcSlabs, (s2) => String(s2.id));
+    collectArrayDocs(ops, "pvcSlabs", csc.pvcCardTypes, (t) => `CARDTYPE-${String(t.id)}`);
+    collectArrayDocs(
+      ops,
+      "pvcRateHistory",
+      csc.pvcRateHistory.slice(0, 400),
+      (r) => String(r.id)
+    );
+    collectArrayDocs(ops, "wholesaleShops", csc.wholesaleShops, (w) => String(w.id));
+    collectArrayDocs(
+      ops,
+      "pvcOrders",
+      csc.pvcOrders,
+      (o) => String(o.orderId || o.id || o.orderNumber)
+    );
+    collectArrayDocs(
+      ops,
+      "erp_customers",
+      csc.customers,
+      (c) => `CSC-${String(c.customerId || c.id || c.customerCode)}`,
+      () => ({ _cscExtended: true })
+    );
+    collectArrayDocs(
+      ops,
+      "cscOrders",
+      csc.orders,
+      (o) => String(o.orderId || o.id || o.orderNumber)
+    );
+    collectArrayDocs(
+      ops,
+      "cscGrievances",
+      csc.grievances,
+      (g) => String(g.trackingId || g.grievanceId || g.id)
+    );
+    collectArrayDocs(ops, "cscDocuments", csc.documents, (d) => String(d.docId || d.id));
+    ops.push({
+      collection: "masterSettings",
+      id: "cscPaymentMethods",
+      data: {
+        items: csc.paymentMethods,
+        deletedSlabIds: Array.from(csc.deletedSlabIds),
+        deletedCategoryIds: Array.from(csc.deletedCategoryIds),
+        deletedServiceIds: Array.from(csc.deletedServiceIds)
+      }
+    });
+    const cscSnap = csc.exportSnapshot();
+    ops.push({
+      collection: "sequences",
+      id: "cscSequences",
+      data: cscSnap.sequences
+    });
+  }
+  if (include("annapurna")) {
+    const ann = stores.annapurnaStore;
+    collectArrayDocs(ops, "annapurnaCases", ann.cases, (c) => String(c.caseId));
+    ops.push({
+      collection: "sequences",
+      id: "annapurnaSequences",
+      data: { caseCounter: ann.exportSnapshot().caseCounter }
+    });
+  }
+  if (include("finance")) {
+    const fin = stores.financeStore;
+    collectArrayDocs(ops, "financeAccounts", fin.chartOfAccounts, (a) => String(a.accountCode));
+    collectArrayDocs(ops, "financeVouchers", fin.vouchers, (v) => String(v.voucherNo || v.id));
+    collectArrayDocs(ops, "financePeriods", fin.fiscalPeriods, (p) => String(p.periodCode || p.id));
+    collectArrayDocs(
+      ops,
+      "pnbCspLedger",
+      fin.pnbCspLedger,
+      (p) => String(p.cspTxnId || p.entryCode || p.id)
+    );
+    collectArrayDocs(
+      ops,
+      "financeSuppliers",
+      fin.suppliers,
+      (s2) => String(s2.supplierId || s2.supplierCode || s2.id)
+    );
+    collectArrayDocs(
+      ops,
+      "financeSupplierBills",
+      fin.supplierBills,
+      (b) => String(b.billNo || b.id)
+    );
+    collectArrayDocs(
+      ops,
+      "financeBankStatements",
+      fin.bankStatements,
+      (s2) => String(s2.lineId || s2.lineCode || s2.id)
+    );
+    collectArrayDocs(
+      ops,
+      "financeAssetsLoans",
+      fin.fixedAssets,
+      (a) => `ASSET-${String(a.assetCode || a.assetId || a.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "financeAssetsLoans",
+      fin.loans,
+      (l) => `LOAN-${String(l.loanCode || l.loanId || l.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "financeAssetsLoans",
+      fin.investments,
+      (i) => `INV-${String(i.investmentCode || i.investmentId || i.id)}`
+    );
+    collectArrayDocs(
+      ops,
+      "financeVaultDocs",
+      fin.documentVault,
+      (d) => String(d.vaultId || d.vaultCode || d.id)
+    );
+    collectArrayDocs(ops, "financeTasks", fin.tasks, (t) => String(t.taskId || t.taskCode || t.id));
+    collectArrayDocs(
+      ops,
+      "financeFraudAlerts",
+      fin.fraudAlerts,
+      (a) => String(a.alertId || a.alertCode || a.id)
+    );
+    collectArrayDocs(
+      ops,
+      "employees",
+      fin.employees,
+      (e) => String(e.empId || e.employeeCode || e.id)
+    );
+    collectArrayDocs(
+      ops,
+      "attendance",
+      fin.attendanceRecords,
+      (a) => String(a.attendanceId || a.id)
+    );
+    collectArrayDocs(ops, "payrollRuns", fin.payrollRuns, (p) => String(p.runId || p.runCode || p.id));
+    collectArrayDocs(ops, "products", fin.products, (p) => String(p.sku || p.id));
+    pushShardedBundleOps(ops, {
+      manifestCollection: "financeConfig",
+      manifestId: "FIN_CONFIG_BUNDLE",
+      shardCollection: "financeConfigChunks",
+      bundle: {
+        entities: fin.entities,
+        fiscalYears: fin.fiscalYears,
+        cashCounters: fin.cashCounters,
+        cashTransfers: fin.cashTransfers,
+        paymentModes: fin.paymentModes,
+        customerCredits: fin.customerCredits,
+        bankAccounts: fin.bankAccounts,
+        cheques: fin.cheques,
+        taxEntries: fin.taxEntries,
+        budgets: fin.budgets,
+        recurringRules: fin.recurringRules,
+        inventoryMovements: fin.inventoryMovements.slice(0, 500),
+        partners: fin.partners,
+        franchises: fin.franchises,
+        subscriptions: fin.subscriptions,
+        currencyRates: fin.currencyRates,
+        approvalMatrix: fin.approvalMatrix,
+        compliancePolicies: fin.compliancePolicies,
+        importBatches: fin.importBatches,
+        auditObservations: fin.auditObservations,
+        whiteLabelSettings: fin.whiteLabelSettings,
+        workflowRules: fin.workflowRules,
+        notificationRules: fin.notificationRules,
+        latestAuditCertificate: fin.latestAuditCertificate,
+        aiQueryHistory: fin.aiQueryHistory.slice(0, 100)
+      }
+    });
+    const finSnap = fin.exportSnapshot();
+    ops.push({
+      collection: "sequences",
+      id: "financeSequences",
+      data: {
+        voucherCounter: finSnap.voucherCounter,
+        seqCounters: finSnap.seqCounters
+      }
+    });
+  }
+  if (include("reports")) {
+    const rep = stores.reportStore;
+    const repSnap = rep.exportSnapshot();
+    collectArrayDocs(ops, "reportTemplates", rep.templates, (t) => String(t.templateCode || t.id));
+    collectArrayDocs(ops, "reportArchives", rep.archives, (a) => String(a.archiveCode || a.id));
+    for (const [k, v] of Object.entries(repSnap.encryptedArchiveBlobs)) {
+      const blobOps = buildChunkedBlobOps({
+        parentCollection: "reportArchiveBlobs",
+        chunkCollection: "reportArchiveBlobChunks",
+        parentId: k,
+        idFieldName: "storageFileName",
+        blobFieldName: "encryptedBlob",
+        rawKey: k,
+        payload: v
+      });
+      ops.push(...blobOps);
+    }
+    collectArrayDocs(ops, "reportSchedules", rep.schedules, (s2) => String(s2.scheduleCode || s2.id));
+    collectArrayDocs(
+      ops,
+      "reportScheduleRuns",
+      rep.scheduleRuns.slice(0, 400),
+      (r) => String(r.runCode || r.id)
+    );
+    collectArrayDocs(
+      ops,
+      "reportAuditLogs",
+      rep.auditLogs.slice(0, 400),
+      (l) => String(l.auditCode || l.id)
+    );
+    ops.push({
+      collection: "sequences",
+      id: "reportSequences",
+      data: {
+        nextTemplateId: repSnap.nextTemplateId,
+        nextScheduleId: repSnap.nextScheduleId,
+        nextRunId: repSnap.nextRunId,
+        nextArchiveId: repSnap.nextArchiveId,
+        nextAuditId: repSnap.nextAuditId
+      }
+    });
+  }
+  if (include("phase08")) {
+    const p8 = stores.phase08Store;
+    const p8Snap = p8.exportSnapshot();
+    collectArrayDocs(
+      ops,
+      "auditLogs",
+      p8.tamperAuditLogs.slice(0, 500),
+      (a) => String(a.auditUuid || a.id)
+    );
+    collectArrayDocs(
+      ops,
+      "registeredDevices",
+      Array.from(p8.registeredDevices.values()),
+      (d) => `${String(d.userId)}_${String(d.deviceId)}`
+    );
+    collectArrayDocs(ops, "deletedRecords", p8.deletedRecords, (r) => String(r.deletionCode));
+    collectArrayDocs(ops, "securityAlerts", p8.securityAlerts, (a) => String(a.alertCode));
+    collectArrayDocs(
+      ops,
+      "securityIncidents",
+      p8.securityIncidents,
+      (i) => String(i.incidentCode)
+    );
+    collectArrayDocs(ops, "systemBackups", p8.backupHistory, (b) => String(b.backupCode));
+    collectArrayDocs(
+      ops,
+      "systemRestoreHistory",
+      p8.restoreHistory,
+      (r) => String(r.restoreCode)
+    );
+    for (const [k, v] of p8Snap.encryptedBackupPayloads) {
+      const blobOps = buildChunkedBlobOps({
+        parentCollection: "phase08_backup_bundles",
+        chunkCollection: "phase08_backup_bundle_chunks",
+        parentId: k,
+        idFieldName: "backupCode",
+        blobFieldName: "serializedBundle",
+        rawKey: k,
+        payload: v,
+        maxTotalBytes: 25e6
+      });
+      ops.push(...blobOps);
+    }
+    pushShardedBundleOps(ops, {
+      manifestCollection: "systemSecurityConfig",
+      manifestId: "phase08CoreConfig",
+      shardCollection: "systemSecurityChunks",
+      bundle: {
+        settings: p8Snap.settings,
+        keyRing: p8Snap.keyRing,
+        otpLogs: p8Snap.otpLogs.slice(0, 300),
+        customRoles: p8Snap.customRoles,
+        permissionGroups: p8Snap.permissionGroups,
+        temporaryPermissions: p8Snap.temporaryPermissions,
+        permissionChangeRequests: p8Snap.permissionChangeRequests,
+        lastAuditHash: p8Snap.lastAuditHash,
+        backupSchedules: p8Snap.backupSchedules,
+        storageLocations: p8Snap.storageLocations,
+        backupIntegrityLogs: p8Snap.backupIntegrityLogs.slice(0, 300),
+        dataRecoveryLogs: p8Snap.dataRecoveryLogs.slice(0, 300),
+        adminSecurityNotifications: p8Snap.adminSecurityNotifications.slice(0, 300),
+        cloudCredentialSealed: p8Snap.cloudCredentialSealed,
+        nextSeq: p8Snap.nextSeq,
+        backupVersionCounter: p8Snap.backupVersionCounter
+      }
+    });
+  }
+  if (include("qa")) {
+    const qa = stores.qaStore;
+    const qaSnap = qa.exportSnapshot();
+    collectArrayDocs(ops, "qaTestCases", qa.testCases, (c) => String(c.caseCode));
+    collectArrayDocs(
+      ops,
+      "qaExecutions",
+      qa.executions.slice(0, 200),
+      (e) => String(e.executionCode)
+    );
+    collectArrayDocs(ops, "qaBugs", qa.bugs, (b) => String(b.bugCode));
+    collectArrayDocs(
+      ops,
+      "qaReconciliations",
+      qa.financialReconciliations,
+      (r) => String(r.reconciliationCode)
+    );
+    collectArrayDocs(ops, "qaBackupDrills", qa.backupDrills, (d) => String(d.drillCode));
+    collectArrayDocs(ops, "qaUatSessions", qa.uatSessions, (u) => String(u.uatCode));
+    collectArrayDocs(ops, "qaReleases", qa.releaseHistory, (r) => String(r.releaseCode));
+    pushShardedBundleOps(ops, {
+      manifestCollection: "qaRegistryShards",
+      manifestId: "qaRegistryState",
+      shardCollection: "qaRegistryShards",
+      bundle: {
+        environments: qaSnap.environments,
+        suites: qaSnap.suites,
+        results: qaSnap.results.slice(0, 300),
+        securityFindings: qaSnap.securityFindings,
+        performanceResults: qaSnap.performanceResults,
+        regressionRuns: qaSnap.regressionRuns,
+        browserMatrix: qaSnap.browserMatrix,
+        attachments: qaSnap.attachments,
+        latestApproval: qaSnap.latestApproval,
+        bugNotifications: qaSnap.bugNotifications.slice(0, 200),
+        nextSeq: qaSnap.nextSeq
+      }
+    });
+  }
+  return ops;
+}
+var DOMAIN_SYNCED_COLLECTIONS = {
+  security: ["departments", "managerServiceAssignments", "staffServiceRequests", "staffServicePermissions"],
+  phase03: ["serviceRates", "branches", "counters", "settingsProposals", "dailyCashClosings"],
+  erp: [
+    "erp_customer_tombstones",
+    "deleted_services",
+    "serviceCategories",
+    "serviceSubcategories",
+    "services",
+    "applications",
+    "deliveryRecords",
+    "payments",
+    "receipts",
+    "invoices",
+    "refunds",
+    "expenses",
+    "income",
+    "feedbacks"
+  ],
+  appointments: ["appointments"],
+  rewards: ["rewardScratchCards", "rewardReferralEarnings"],
+  csc: ["cscCustomCategories", "cscServiceOverrides", "pvcOrders", "wholesaleShops", "cscOrders", "cscGrievances", "cscDocuments"],
+  annapurna: ["annapurnaCases"],
+  finance: [
+    "financeVouchers",
+    "financePeriods",
+    "pnbCspLedger",
+    "financeSuppliers",
+    "financeSupplierBills",
+    "financeBankStatements",
+    "financeVaultDocs",
+    "financeTasks",
+    "financeFraudAlerts",
+    "employees",
+    "attendance",
+    "payrollRuns",
+    "products"
+  ],
+  reports: ["reportTemplates", "reportArchives", "reportArchiveBlobs", "reportArchiveBlobChunks", "reportSchedules"],
+  phase08: ["registeredDevices", "deletedRecords", "securityAlerts", "securityIncidents", "systemBackups"],
+  qa: ["qaTestCases", "qaBugs", "qaReconciliations", "qaBackupDrills", "qaUatSessions", "qaReleases"]
+};
+async function commitDomainToFirestore(domain, stores, opts) {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return 0;
+  }
+  const firestore = await requireAdminFirestore(`commit/${domain}`);
+  const ops = buildDomainOps(domain, stores);
+  const hashMap = getHashMap(stores);
+  const colIdMap = getCollectionIdMap(stores);
+  const isHydrated = hydratedAnchors.has(stores);
+  const UNHYDRATED_SKIP_COLS = /* @__PURE__ */ new Set([
+    "departments",
+    "sequences",
+    "systemSecurityConfig",
+    "systemSecurityChunks",
+    "systemSecurity",
+    "managerServiceAssignments",
+    "staffServiceRequests",
+    "staffServicePermissions",
+    "deletedRecords",
+    "securityIncidents",
+    "systemBackups",
+    "systemRestoreHistory",
+    "phase08_backup_bundles",
+    "phase08_backup_bundle_chunks"
+  ]);
+  const changedOps = [];
+  const nextHashes = /* @__PURE__ */ new Map();
+  const currentIdsByCol = /* @__PURE__ */ new Map();
+  const curCscCustIds = /* @__PURE__ */ new Set();
+  for (const op of ops) {
+    if (!isHydrated && UNHYDRATED_SKIP_COLS.has(op.collection)) {
+      continue;
+    }
+    const cleanId = sanitizeKey(op.id);
+    if (!cleanId) continue;
+    recordCommittedId(currentIdsByCol, op.collection, cleanId);
+    if (op.collection === "erp_customers" && !op.delete && op.data?._cscExtended === true) {
+      curCscCustIds.add(cleanId);
+    }
+    const key = makeDocKey(op.collection, cleanId);
+    const cleanData = op.delete ? { __deleted: true } : stripUndefinedDeep(op.data ?? {});
+    const hash2 = stableHash(cleanData);
+    nextHashes.set(key, hash2);
+    if (opts?.forceFull || hashMap.get(key) !== hash2) {
+      changedOps.push(op.delete ? op : { ...op, data: cleanData });
+    }
+  }
+  const activeDomains = domain === "all" ? Object.keys(DOMAIN_SYNCED_COLLECTIONS) : [domain];
+  const deletedKeys = [];
+  if (isHydrated) {
+    for (const dom of activeDomains) {
+      for (const col of DOMAIN_SYNCED_COLLECTIONS[dom] ?? []) {
+        const prevSet = colIdMap.get(col);
+        if (!prevSet) continue;
+        const curSet = currentIdsByCol.get(col) ?? /* @__PURE__ */ new Set();
+        for (const prevId of prevSet) {
+          if (!curSet.has(prevId)) {
+            changedOps.push({ collection: col, id: prevId, delete: true });
+            deletedKeys.push({ col, id: prevId, key: makeDocKey(col, prevId) });
+          }
+        }
+      }
+    }
+  }
+  const cscCustIds = getCscCustomerIdSet(stores);
+  if (isHydrated && (domain === "all" || domain === "erp" || domain === "csc")) {
+    const prevCusts = colIdMap.get("erp_customers");
+    const curCusts = currentIdsByCol.get("erp_customers") ?? /* @__PURE__ */ new Set();
+    if (prevCusts) {
+      for (const prevId of prevCusts) {
+        const isCscCust = cscCustIds.has(prevId);
+        const matchesScope = domain === "all" || domain === "erp" && !isCscCust || domain === "csc" && isCscCust;
+        if (matchesScope && !curCusts.has(prevId)) {
+          changedOps.push({ collection: "erp_customers", id: prevId, delete: true });
+          deletedKeys.push({ col: "erp_customers", id: prevId, key: makeDocKey("erp_customers", prevId) });
+        }
+      }
+    }
+  }
+  if (isHydrated && domain === "all") {
+    for (const sharedCol of ["uploadedDocuments", "notifications"]) {
+      const prevDocs = colIdMap.get(sharedCol);
+      const curDocs = currentIdsByCol.get(sharedCol) ?? /* @__PURE__ */ new Set();
+      if (prevDocs) {
+        for (const prevId of prevDocs) {
+          if (!curDocs.has(prevId)) {
+            changedOps.push({ collection: sharedCol, id: prevId, delete: true });
+            deletedKeys.push({ col: sharedCol, id: prevId, key: makeDocKey(sharedCol, prevId) });
+          }
+        }
+      }
+    }
+  }
+  if (isHydrated && (domain === "all" || domain === "csc")) {
+    const prevSlabs = colIdMap.get("pvcSlabs");
+    const curSlabs = currentIdsByCol.get("pvcSlabs") ?? /* @__PURE__ */ new Set();
+    if (prevSlabs) {
+      for (const prevId of prevSlabs) {
+        if (!curSlabs.has(prevId)) {
+          changedOps.push({ collection: "pvcSlabs", id: prevId, delete: true });
+          deletedKeys.push({ col: "pvcSlabs", id: prevId, key: makeDocKey("pvcSlabs", prevId) });
+        }
+      }
+    }
+  }
+  if (isHydrated && (domain === "all" || domain === "finance")) {
+    const prevAccts = colIdMap.get("financeAccounts");
+    const curAccts = currentIdsByCol.get("financeAccounts") ?? /* @__PURE__ */ new Set();
+    if (prevAccts) {
+      for (const prevId of prevAccts) {
+        if (prevId !== "FIN_CONFIG_BUNDLE" && !curAccts.has(prevId)) {
+          changedOps.push({ collection: "financeAccounts", id: prevId, delete: true });
+          deletedKeys.push({ col: "financeAccounts", id: prevId, key: makeDocKey("financeAccounts", prevId) });
+        }
+      }
+    }
+  }
+  if (changedOps.length === 0) {
+    return 0;
+  }
+  await flushOpsInBatches(firestore, changedOps, `commitDomain(${domain})`);
+  for (const [k, h] of nextHashes.entries()) {
+    hashMap.set(k, h);
+  }
+  for (const [col, ids] of currentIdsByCol.entries()) {
+    if (col === "erp_customers") {
+      if (domain === "all") {
+        colIdMap.set(col, ids);
+        cscCustIds.clear();
+        for (const id of curCscCustIds) cscCustIds.add(id);
+      } else {
+        const existing = colIdMap.get("erp_customers") ?? /* @__PURE__ */ new Set();
+        for (const prevId of Array.from(existing)) {
+          const isCscCust = cscCustIds.has(prevId);
+          if (domain === "erp" && !isCscCust) existing.delete(prevId);
+          if (domain === "csc" && isCscCust) existing.delete(prevId);
+        }
+        for (const id of ids) existing.add(id);
+        colIdMap.set("erp_customers", existing);
+        if (domain === "csc") {
+          cscCustIds.clear();
+          for (const id of curCscCustIds) cscCustIds.add(id);
+        }
+      }
+    } else {
+      colIdMap.set(col, ids);
+    }
+  }
+  for (const d of deletedKeys) {
+    hashMap.delete(d.key);
+    colIdMap.get(d.col)?.delete(d.id);
+    if (d.col === "erp_customers") {
+      cscCustIds.delete(d.id);
+    }
+  }
+  return changedOps.length;
+}
+async function readCollectionDocs(firestore, collection) {
+  const snap = await firestore.collection(collection).get();
+  const list = [];
+  snap.forEach((d) => {
+    list.push({ id: d.id, data: d.data() || {} });
+  });
+  return list;
+}
+async function hydrateAllStoresFromFirestore(stores) {
+  if (isTestRuntimeWithoutEmulator()) return false;
+  await preloadFirebaseAdminModules();
+  if (!isFirebaseAdminActive()) return false;
+  const firestore = getFirebaseAdminFirestore();
+  if (!firestore) return false;
+  const hashMap = getHashMap(stores);
+  const colIdMap = getCollectionIdMap(stores);
+  const stagedHashes = /* @__PURE__ */ new Map();
+  const stagedColIds = /* @__PURE__ */ new Map();
+  let hydratedAny = false;
+  const failedCols = [];
+  const loadCol = async (col) => {
+    try {
+      const docs = await readCollectionDocs(firestore, col);
+      for (const d of docs) {
+        const cleanId = sanitizeKey(d.id);
+        stagedHashes.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
+        recordCommittedId(stagedColIds, col, cleanId);
+      }
+      if (docs.length > 0) hydratedAny = true;
+      return docs;
+    } catch (err) {
+      const formatted = formatAdminFirestoreError(col, err);
+      console.error(`[FirestoreRepo Hydrate Error] ${col}:`, formatted.message);
+      failedCols.push({ col, message: formatted.message });
+      return [];
+    }
+  };
+  const [
+    departments,
+    managerAssignments,
+    staffRequests,
+    staffPerms,
+    serviceApprovalLogs,
+    masterSettingsDocs,
+    serviceRates,
+    branches,
+    counters,
+    settingsProposals,
+    dailyCashClosings,
+    uploadedDocs,
+    sequencesDocs,
+    erpCustomers,
+    legacyCustomers,
+    custTombstones,
+    serviceCats,
+    serviceSubcats,
+    servicesDocs,
+    deletedServicesDocs,
+    applicationsDocs,
+    deliveriesDocs,
+    paymentsDocs,
+    refundsDocs,
+    expensesDocs,
+    incomeDocs,
+    feedbacksDocs,
+    notificationsDocs,
+    appointmentsDocs,
+    appSettingsDocs,
+    rewardSettingsDocs,
+    rewardCardsDocs,
+    rewardRefDocs,
+    rewardLedgerDocs,
+    rewardAuditDocs,
+    cscCatsDocs,
+    cscSvcsDocs,
+    cscRateHistDocs,
+    pvcSlabsDocs,
+    pvcRateHistDocs,
+    wholesaleDocs,
+    pvcOrdersDocs,
+    cscOrdersDocs,
+    cscGrievancesDocs,
+    cscDocsDocs,
+    annapurnaDocs,
+    finAcctsDocs,
+    finConfigDocs,
+    finConfigChunkDocs,
+    finVouchersDocs,
+    finPeriodsDocs,
+    pnbCspDocs,
+    finSuppliersDocs,
+    finBillsDocs,
+    finBankDocs,
+    finAssetsLoansDocs,
+    finVaultDocs,
+    finTasksDocs,
+    finFraudDocs,
+    employeesDocs,
+    attendanceDocs,
+    payrollDocs,
+    productsDocs,
+    repTemplatesDocs,
+    repArchivesDocs,
+    repBlobsDocs,
+    repBlobChunksDocs,
+    repSchedDocs,
+    repRunsDocs,
+    repAuditDocs,
+    auditLogsDocs,
+    regDevicesDocs,
+    deletedRecordsDocs,
+    secAlertsDocs,
+    secIncidentsDocs,
+    sysBackupsDocs,
+    sysRestoreDocs,
+    p8BundlesDocs,
+    p8BundleChunksDocs,
+    sysSecurityDocs,
+    sysSecurityConfigDocs,
+    sysSecurityChunkDocs,
+    qaCasesDocs,
+    qaExecDocs,
+    qaBugsDocs,
+    qaReconDocs,
+    qaDrillDocs,
+    qaUatDocs,
+    qaRelDocs,
+    qaRegDocs,
+    qaRegShardDocs
+  ] = await Promise.all([
+    loadCol("departments"),
+    loadCol("managerServiceAssignments"),
+    loadCol("staffServiceRequests"),
+    loadCol("staffServicePermissions"),
+    loadCol("serviceApprovalLogs"),
+    loadCol("masterSettings"),
+    loadCol("serviceRates"),
+    loadCol("branches"),
+    loadCol("counters"),
+    loadCol("settingsProposals"),
+    loadCol("dailyCashClosings"),
+    loadCol("uploadedDocuments"),
+    loadCol("sequences"),
+    loadCol("erp_customers"),
+    loadCol("customers"),
+    loadCol("erp_customer_tombstones"),
+    loadCol("serviceCategories"),
+    loadCol("serviceSubcategories"),
+    loadCol("services"),
+    loadCol("deleted_services"),
+    loadCol("applications"),
+    loadCol("deliveryRecords"),
+    loadCol("payments"),
+    loadCol("refunds"),
+    loadCol("expenses"),
+    loadCol("income"),
+    loadCol("feedbacks"),
+    loadCol("notifications"),
+    loadCol("appointments"),
+    loadCol("settings"),
+    loadCol("rewardSettings"),
+    loadCol("rewardScratchCards"),
+    loadCol("rewardReferralEarnings"),
+    loadCol("rewardLedger"),
+    loadCol("rewardAuditLogs"),
+    loadCol("cscCustomCategories"),
+    loadCol("cscServiceOverrides"),
+    loadCol("cscRateHistory"),
+    loadCol("pvcSlabs"),
+    loadCol("pvcRateHistory"),
+    loadCol("wholesaleShops"),
+    loadCol("pvcOrders"),
+    loadCol("cscOrders"),
+    loadCol("cscGrievances"),
+    loadCol("cscDocuments"),
+    loadCol("annapurnaCases"),
+    loadCol("financeAccounts"),
+    loadCol("financeConfig"),
+    loadCol("financeConfigChunks"),
+    loadCol("financeVouchers"),
+    loadCol("financePeriods"),
+    loadCol("pnbCspLedger"),
+    loadCol("financeSuppliers"),
+    loadCol("financeSupplierBills"),
+    loadCol("financeBankStatements"),
+    loadCol("financeAssetsLoans"),
+    loadCol("financeVaultDocs"),
+    loadCol("financeTasks"),
+    loadCol("financeFraudAlerts"),
+    loadCol("employees"),
+    loadCol("attendance"),
+    loadCol("payrollRuns"),
+    loadCol("products"),
+    loadCol("reportTemplates"),
+    loadCol("reportArchives"),
+    loadCol("reportArchiveBlobs"),
+    loadCol("reportArchiveBlobChunks"),
+    loadCol("reportSchedules"),
+    loadCol("reportScheduleRuns"),
+    loadCol("reportAuditLogs"),
+    loadCol("auditLogs"),
+    loadCol("registeredDevices"),
+    loadCol("deletedRecords"),
+    loadCol("securityAlerts"),
+    loadCol("securityIncidents"),
+    loadCol("systemBackups"),
+    loadCol("systemRestoreHistory"),
+    loadCol("phase08_backup_bundles"),
+    loadCol("phase08_backup_bundle_chunks"),
+    loadCol("systemSecurity"),
+    loadCol("systemSecurityConfig"),
+    loadCol("systemSecurityChunks"),
+    loadCol("qaTestCases"),
+    loadCol("qaExecutions"),
+    loadCol("qaBugs"),
+    loadCol("qaReconciliations"),
+    loadCol("qaBackupDrills"),
+    loadCol("qaUatSessions"),
+    loadCol("qaReleases"),
+    loadCol("qaRegistry"),
+    loadCol("qaRegistryShards")
+  ]);
+  if (failedCols.length > 0) {
+    throw new FirestorePersistenceError(
+      `Firestore cold-start hydration aborted due to read failures on ${failedCols.length} collection(s) (${failedCols.slice(0, 5).map((f) => f.col).join(", ")}): ${failedCols[0].message}`,
+      503,
+      "FIRESTORE_HYDRATION_FAILED"
+    );
+  }
+  for (const [k, h] of stagedHashes.entries()) {
+    hashMap.set(k, h);
+  }
+  for (const [col, ids] of stagedColIds.entries()) {
+    colIdMap.set(col, ids);
+  }
+  const cscCustIds = getCscCustomerIdSet(stores);
+  cscCustIds.clear();
+  for (const d of erpCustomers) {
+    if (isCscExtendedCustomerDoc(d)) {
+      cscCustIds.add(sanitizeKey(d.id));
+    }
+  }
+  hydratedAnchors.add(stores);
+  const masterMap = new Map(
+    masterSettingsDocs.map((d) => {
+      const { docId: _omitDocId, ...rest } = d.data || {};
+      return [d.id, rest];
+    })
+  );
+  const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
+  if (departments.length > 0) {
+    stores.securityStore.departments.splice(
+      0,
+      stores.securityStore.departments.length,
+      ...departments.map((d) => d.data)
+    );
+  }
+  if (managerAssignments.length > 0) {
+    stores.securityStore.managerServiceAssignments.splice(
+      0,
+      stores.securityStore.managerServiceAssignments.length,
+      ...managerAssignments.map((d) => d.data)
+    );
+  }
+  if (staffRequests.length > 0) {
+    stores.securityStore.staffServiceRequests.splice(
+      0,
+      stores.securityStore.staffServiceRequests.length,
+      ...staffRequests.map((d) => d.data)
+    );
+  }
+  if (staffPerms.length > 0) {
+    stores.securityStore.staffServicePermissions.splice(
+      0,
+      stores.securityStore.staffServicePermissions.length,
+      ...staffPerms.map((d) => d.data)
+    );
+  }
+  if (serviceApprovalLogs.length > 0) {
+    stores.securityStore.serviceApprovalLogs.splice(
+      0,
+      stores.securityStore.serviceApprovalLogs.length,
+      ...serviceApprovalLogs.map((d) => d.data)
+    );
+  }
+  await hydrateAuthStateFromFirebase(stores.securityStore);
+  const userSeq = seqMap.get("userSequence");
+  if (userSeq) {
+    stores.securityStore.sequenceService.hydrateState(userSeq);
+  }
+  const secCounters = seqMap.get("securityCounters");
+  const hydratedPhase02Notifs = notificationsDocs.filter((d) => isPhase02NotificationDoc(d)).map((d) => ({
+    id: Number(d.data.id ?? 0),
+    notificationCode: String(d.data.notificationCode || d.id),
+    triggerType: String(d.data.triggerType || ""),
+    recipientUserId: String(d.data.recipientUserId || ""),
+    title: String(d.data.title || ""),
+    message: String(d.data.message || ""),
+    severity: d.data.severity || "INFO",
+    isRead: Boolean(d.data.isRead),
+    ...d.data.readAt !== void 0 ? { readAt: d.data.readAt } : {},
+    createdAt: String(d.data.createdAt || "")
+  })).sort((a, b) => b.id - a.id);
+  if (secCounters || hydratedPhase02Notifs.length > 0) {
+    stores.securityStore.hydrateAuthSnapshot({
+      ...secCounters ? { counters: secCounters } : {},
+      ...hydratedPhase02Notifs.length > 0 ? { phase02Notifications: hydratedPhase02Notifs } : {}
+    });
+  }
+  const docSeq = seqMap.get("docSequence");
+  if (docSeq) {
+    stores.phase03Store.docSequence.hydrateState(docSeq);
+  }
+  const p3Counters = seqMap.get("phase03Counters");
+  const p3UploadedDocs = uploadedDocs.filter((d) => isPhase03UploadedDoc(d)).map((d) => {
+    const copy = { ...d.data };
+    delete copy._phase03VaultDoc;
+    return copy;
+  });
+  stores.phase03Store.hydrateSnapshot({
+    ...masterMap.get("companyProfile") ? { companyProfile: masterMap.get("companyProfile") } : {},
+    ...masterMap.get("globalConfig") ? { globalConfig: masterMap.get("globalConfig") } : {},
+    ...Array.isArray(masterMap.get("notificationTemplates")?.items) ? { notificationTemplates: masterMap.get("notificationTemplates").items } : {},
+    ...masterMap.get("printSettings") ? { printSettings: masterMap.get("printSettings") } : {},
+    ...Array.isArray(masterMap.get("documentTemplates")?.items) ? { documentTemplates: masterMap.get("documentTemplates").items } : {},
+    ...masterMap.get("paymentQrSettings") ? { paymentQrSettings: masterMap.get("paymentQrSettings") } : {},
+    ...masterMap.get("securityPolicy") ? { securityPolicy: masterMap.get("securityPolicy") } : {},
+    ...masterMap.get("customerPrivacy") ? { customerPrivacy: masterMap.get("customerPrivacy") } : {},
+    ...masterMap.get("dashboardPreferences") ? { dashboardPreferences: masterMap.get("dashboardPreferences") } : {},
+    ...masterMap.get("reportSettings") ? { reportSettings: masterMap.get("reportSettings") } : {},
+    ...masterMap.get("appearanceTheme") ? { appearanceTheme: masterMap.get("appearanceTheme") } : {},
+    ...masterMap.get("maintenanceSettings") ? { maintenanceSettings: masterMap.get("maintenanceSettings") } : {},
+    ...masterMap.get("userLanguagePrefs")?.prefs ? { userLanguagePrefs: masterMap.get("userLanguagePrefs").prefs } : {},
+    ...masterMap.get("userUiPrefs")?.prefs ? { userUiPrefs: masterMap.get("userUiPrefs").prefs } : {},
+    ...Array.isArray(masterMap.get("settingsHistory")?.items) ? { settingsHistory: masterMap.get("settingsHistory").items } : {},
+    ...Array.isArray(masterMap.get("completedRateSnapshots")?.items) ? { completedRateSnapshots: masterMap.get("completedRateSnapshots").items } : {},
+    ...serviceRates.length > 0 ? { serviceRates: serviceRates.map((d) => d.data) } : {},
+    ...branches.length > 0 ? { branches: branches.map((d) => d.data) } : {},
+    ...counters.length > 0 ? { counters: counters.map((d) => d.data) } : {},
+    ...settingsProposals.length > 0 ? { settingsProposals: settingsProposals.map((d) => d.data) } : {},
+    ...dailyCashClosings.length > 0 ? { dailyCashClosings: dailyCashClosings.map((d) => d.data) } : {},
+    ...p3UploadedDocs.length > 0 ? { uploadedDocuments: p3UploadedDocs } : {},
+    ...sysBackupsDocs.some((d) => typeof d.data.storageTarget === "string" && typeof d.data.versionNo !== "number") ? {
+      backupLogs: sysBackupsDocs.filter((d) => typeof d.data.storageTarget === "string" && typeof d.data.versionNo !== "number").map((d) => d.data)
+    } : {},
+    ...p3Counters ? {
+      ...typeof p3Counters.nextHistoryId === "number" ? { nextHistoryId: p3Counters.nextHistoryId } : {},
+      ...typeof p3Counters.nextProposalNum === "number" ? { nextProposalNum: p3Counters.nextProposalNum } : {},
+      ...typeof p3Counters.nextRateId === "number" ? { nextRateId: p3Counters.nextRateId } : {},
+      ...typeof p3Counters.nextBackupId === "number" ? { nextBackupId: p3Counters.nextBackupId } : {},
+      ...typeof p3Counters.nextClosingId === "number" ? { nextClosingId: p3Counters.nextClosingId } : {},
+      ...p3Counters.lastSuccessfulBackupAt !== void 0 ? { lastSuccessfulBackupAt: p3Counters.lastSuccessfulBackupAt } : {}
+    } : {}
+  });
+  if (masterMap.get("integrationsConfig")) {
+    stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get("integrationsConfig"));
+  }
+  const erpAux = masterMap.get("erpWorkflowAux") ?? {};
+  const erpSeq = seqMap.get("erpSequences") ?? {};
+  const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === "appointmentSettings")?.data;
+  const appSettingsDoc = rawAppSettingsDoc ? (({ settingKey: _sk, updatedByUid: _ub, createdAt: _ca, ...rest }) => rest)(rawAppSettingsDoc) : void 0;
+  const appTokenSeq = seqMap.get("appointmentTokenSequences")?.tokens;
+  const nonCscErpCustomers = [
+    ...legacyCustomers.map((d) => d.data),
+    ...erpCustomers.filter((d) => !isCscExtendedCustomerDoc(d)).map((d) => d.data)
+  ];
+  const dedupedErpCustomers = Array.from(
+    new Map(
+      nonCscErpCustomers.filter((c) => Boolean(c?.customerId)).map((c) => [c.customerId, c])
+    ).values()
+  );
+  const deletedServiceIds = new Set(Array.from(stores.erpStore.deletedServiceIds));
+  const deletedServiceCodes = new Set(Array.from(stores.erpStore.deletedServiceCodes));
+  for (const ds of deletedServicesDocs) {
+    if (typeof ds.data.serviceId === "string") deletedServiceIds.add(ds.data.serviceId);
+    if (typeof ds.data.serviceCode === "string") deletedServiceCodes.add(ds.data.serviceCode);
+    if (ds.id) deletedServiceIds.add(ds.id);
+  }
+  stores.erpStore.hydrateSnapshot({
+    ...dedupedErpCustomers.length > 0 ? { customers: dedupedErpCustomers } : {},
+    ...custTombstones.length > 0 ? { deletedCustomerIds: custTombstones.map((d) => String(d.data.customerId || d.id)) } : {},
+    ...serviceCats.length > 0 ? { serviceCategories: serviceCats.map((d) => d.data) } : {},
+    ...serviceSubcats.length > 0 ? { serviceSubcategories: serviceSubcats.map((d) => d.data) } : {},
+    ...servicesDocs.length > 0 ? { services: servicesDocs.map((d) => d.data) } : {},
+    deletedServiceIds: Array.from(deletedServiceIds),
+    deletedServiceCodes: Array.from(deletedServiceCodes),
+    ...applicationsDocs.length > 0 ? { applications: applicationsDocs.map((d) => d.data) } : {},
+    ...uploadedDocs.some((d) => Boolean(d.data.fileUuid) && !isPhase03UploadedDoc(d)) ? {
+      documents: uploadedDocs.filter((d) => Boolean(d.data.fileUuid) && !isPhase03UploadedDoc(d)).map((d) => d.data)
+    } : {},
+    ...deliveriesDocs.length > 0 ? { deliveries: deliveriesDocs.map((d) => d.data) } : {},
+    ...paymentsDocs.length > 0 ? { payments: paymentsDocs.map((d) => d.data) } : {},
+    ...refundsDocs.length > 0 ? { refunds: refundsDocs.map((d) => d.data) } : {},
+    ...expensesDocs.length > 0 ? { expenses: expensesDocs.map((d) => d.data) } : {},
+    ...incomeDocs.length > 0 ? { incomeVouchers: incomeDocs.map((d) => d.data) } : {},
+    ...feedbacksDocs.length > 0 ? { feedbacks: feedbacksDocs.map((d) => d.data) } : {},
+    ...notificationsDocs.some((d) => !isPhase02NotificationDoc(d) && typeof d.data.id === "number") ? {
+      notifications: notificationsDocs.filter((d) => !isPhase02NotificationDoc(d) && typeof d.data.id === "number").map((d) => d.data).sort((a, b) => b.id - a.id)
+    } : {},
+    ...appointmentsDocs.length > 0 ? { appointments: appointmentsDocs.map((d) => d.data) } : {},
+    ...appSettingsDoc ? { appointmentSettings: appSettingsDoc } : {},
+    ...appTokenSeq ? { appointmentTokenSequences: appTokenSeq } : {},
+    ...rewardSettingsDocs.length > 0 ? { rewardCampaignSettings: rewardSettingsDocs[0].data } : {},
+    ...rewardCardsDocs.length > 0 ? { scratchCards: rewardCardsDocs.map((d) => d.data) } : {},
+    ...rewardRefDocs.length > 0 ? { referralEarnings: rewardRefDocs.map((d) => d.data) } : {},
+    ...rewardLedgerDocs.length > 0 ? { rewardLedger: rewardLedgerDocs.map((d) => d.data) } : {},
+    ...rewardAuditDocs.length > 0 ? { campaignAuditLogs: rewardAuditDocs.map((d) => d.data) } : {},
+    ...Array.isArray(erpAux.referenceFields) ? { referenceFields: erpAux.referenceFields } : {},
+    ...Array.isArray(erpAux.reassignmentRequests) ? { reassignmentRequests: erpAux.reassignmentRequests } : {},
+    ...Array.isArray(erpAux.followUps) ? { followUps: erpAux.followUps } : {},
+    ...Array.isArray(erpAux.notes) ? { notes: erpAux.notes } : {},
+    ...Array.isArray(erpAux.cancellationRequests) ? { cancellationRequests: erpAux.cancellationRequests } : {},
+    ...Array.isArray(erpAux.activities) ? { activities: erpAux.activities } : {},
+    ...Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs } : {},
+    ...Array.isArray(erpAux.deletedCategoryCodes) ? { deletedCategoryCodes: erpAux.deletedCategoryCodes } : {},
+    ...Array.isArray(erpAux.deletedSubcategoryCodes) ? { deletedSubcategoryCodes: erpAux.deletedSubcategoryCodes } : {},
+    ...Array.isArray(erpAux.deletedApplicationNos) ? { deletedApplicationNos: erpAux.deletedApplicationNos } : {},
+    ...erpSeq.nextIds ? { nextIds: erpSeq.nextIds } : {},
+    ...erpSeq.serviceCodeSequences ? { serviceCodeSequences: erpSeq.serviceCodeSequences } : {},
+    ...Array.isArray(erpSeq.issuedServiceCodes) ? { issuedServiceCodes: erpSeq.issuedServiceCodes } : {}
+  });
+  const cscPayMethods = masterMap.get("cscPaymentMethods") ?? {};
+  const cscSeq = seqMap.get("cscSequences");
+  const cscCustomers = erpCustomers.filter((d) => isCscExtendedCustomerDoc(d)).map((d) => {
+    const copy = { ...d.data };
+    delete copy._cscExtended;
+    return copy;
+  });
+  stores.cscStore.hydrateSnapshot({
+    ...cscCatsDocs.length > 0 ? { categories: cscCatsDocs.map((d) => d.data) } : {},
+    ...cscSvcsDocs.length > 0 ? { services: cscSvcsDocs.map((d) => d.data) } : {},
+    ...cscRateHistDocs.some((d) => d.id.startsWith("RATE-")) ? {
+      rateHistory: cscRateHistDocs.filter((d) => d.id.startsWith("RATE-")).map((d) => d.data)
+    } : {},
+    ...cscRateHistDocs.some((d) => d.id.startsWith("SVC-")) ? {
+      serviceHistory: cscRateHistDocs.filter((d) => d.id.startsWith("SVC-")).map((d) => d.data)
+    } : {},
+    ...pvcSlabsDocs.some((d) => d.id.startsWith("CARDTYPE-")) ? {
+      pvcCardTypes: pvcSlabsDocs.filter((d) => d.id.startsWith("CARDTYPE-")).map((d) => d.data)
+    } : {},
+    ...pvcSlabsDocs.some((d) => !d.id.startsWith("CARDTYPE-")) ? {
+      pvcSlabs: pvcSlabsDocs.filter((d) => !d.id.startsWith("CARDTYPE-")).map((d) => d.data)
+    } : {},
+    ...pvcRateHistDocs.length > 0 ? { pvcRateHistory: pvcRateHistDocs.map((d) => d.data) } : {},
+    ...wholesaleDocs.length > 0 ? { wholesaleShops: wholesaleDocs.map((d) => d.data) } : {},
+    ...pvcOrdersDocs.length > 0 ? { pvcOrders: pvcOrdersDocs.map((d) => d.data) } : {},
+    ...cscCustomers.length > 0 ? { customers: cscCustomers } : {},
+    ...cscOrdersDocs.length > 0 ? { orders: cscOrdersDocs.map((d) => d.data) } : {},
+    ...cscGrievancesDocs.length > 0 ? { grievances: cscGrievancesDocs.map((d) => d.data) } : {},
+    ...cscDocsDocs.length > 0 ? { documents: cscDocsDocs.map((d) => d.data) } : {},
+    ...Array.isArray(cscPayMethods.items) ? { paymentMethods: cscPayMethods.items } : {},
+    ...Array.isArray(cscPayMethods.deletedSlabIds) ? { deletedSlabIds: cscPayMethods.deletedSlabIds } : {},
+    ...Array.isArray(cscPayMethods.deletedCategoryIds) ? { deletedCategoryIds: cscPayMethods.deletedCategoryIds } : {},
+    ...Array.isArray(cscPayMethods.deletedServiceIds) ? { deletedServiceIds: cscPayMethods.deletedServiceIds } : {},
+    ...cscSeq ? { sequences: cscSeq } : {}
+  });
+  const annSeq = seqMap.get("annapurnaSequences");
+  if (annapurnaDocs.length > 0) {
+    stores.annapurnaStore.hydrateSnapshot({
+      cases: annapurnaDocs.map((d) => d.data),
+      caseCounter: Number(annSeq?.caseCounter || annapurnaDocs.length)
+    });
+  }
+  const legacyFinConfig = finAcctsDocs.find((d) => d.id === "FIN_CONFIG_BUNDLE")?.data;
+  const finConfigManifest = finConfigDocs.find((d) => d.id === "FIN_CONFIG_BUNDLE")?.data;
+  const finConfig = reconstructShardedBundle(legacyFinConfig, finConfigManifest, finConfigChunkDocs);
+  const finCoaDocs = finAcctsDocs.filter((d) => d.id !== "FIN_CONFIG_BUNDLE");
+  const finSeq = seqMap.get("financeSequences") ?? {};
+  stores.financeStore.hydrateSnapshot({
+    ...finConfig,
+    ...finCoaDocs.length > 0 ? { chartOfAccounts: finCoaDocs.map((d) => d.data) } : {},
+    ...finVouchersDocs.length > 0 ? { vouchers: finVouchersDocs.map((d) => d.data) } : {},
+    ...finPeriodsDocs.length > 0 ? { fiscalPeriods: finPeriodsDocs.map((d) => d.data) } : {},
+    ...pnbCspDocs.length > 0 ? { pnbCspLedger: pnbCspDocs.map((d) => d.data) } : {},
+    ...finSuppliersDocs.length > 0 ? { suppliers: finSuppliersDocs.map((d) => d.data) } : {},
+    ...finBillsDocs.length > 0 ? { supplierBills: finBillsDocs.map((d) => d.data) } : {},
+    ...finBankDocs.length > 0 ? { bankStatements: finBankDocs.map((d) => d.data) } : {},
+    ...finAssetsLoansDocs.some((d) => d.id.startsWith("ASSET-")) ? {
+      fixedAssets: finAssetsLoansDocs.filter((d) => d.id.startsWith("ASSET-")).map((d) => d.data)
+    } : {},
+    ...finAssetsLoansDocs.some((d) => d.id.startsWith("LOAN-")) ? {
+      loans: finAssetsLoansDocs.filter((d) => d.id.startsWith("LOAN-")).map((d) => d.data)
+    } : {},
+    ...finAssetsLoansDocs.some((d) => d.id.startsWith("INV-")) ? {
+      investments: finAssetsLoansDocs.filter((d) => d.id.startsWith("INV-")).map((d) => d.data)
+    } : {},
+    ...finVaultDocs.length > 0 ? { documentVault: finVaultDocs.map((d) => d.data) } : {},
+    ...finTasksDocs.length > 0 ? { tasks: finTasksDocs.map((d) => d.data) } : {},
+    ...finFraudDocs.length > 0 ? { fraudAlerts: finFraudDocs.map((d) => d.data) } : {},
+    ...employeesDocs.length > 0 ? { employees: employeesDocs.map((d) => d.data) } : {},
+    ...attendanceDocs.length > 0 ? { attendanceRecords: attendanceDocs.map((d) => d.data) } : {},
+    ...payrollDocs.length > 0 ? { payrollRuns: payrollDocs.map((d) => d.data) } : {},
+    ...productsDocs.length > 0 ? { products: productsDocs.map((d) => d.data) } : {},
+    ...typeof finSeq.voucherCounter === "number" ? { voucherCounter: finSeq.voucherCounter } : {},
+    ...finSeq.seqCounters ? { seqCounters: finSeq.seqCounters } : {}
+  });
+  const repSeq = seqMap.get("reportSequences") ?? {};
+  const repBlobChunkMap = new Map(
+    repBlobChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
+  const repBlobMap = {};
+  for (const b of repBlobsDocs) {
+    const fname = String(b.data.storageFileName || b.id);
+    const reconstructed = reconstructChunkedBlobFromDocs({
+      parentCollection: "reportArchiveBlobs",
+      parentId: fname,
+      manifest: b.data,
+      blobFieldName: "encryptedBlob",
+      chunkDocsById: repBlobChunkMap
+    });
+    if (reconstructed) {
+      repBlobMap[fname] = reconstructed;
+    }
+  }
+  stores.reportStore.hydrateSnapshot({
+    ...repTemplatesDocs.length > 0 ? { templates: repTemplatesDocs.map((d) => d.data) } : {},
+    ...repArchivesDocs.length > 0 ? { archives: repArchivesDocs.map((d) => d.data) } : {},
+    ...Object.keys(repBlobMap).length > 0 ? { encryptedArchiveBlobs: repBlobMap } : {},
+    ...repSchedDocs.length > 0 ? { schedules: repSchedDocs.map((d) => d.data) } : {},
+    ...repRunsDocs.length > 0 ? { scheduleRuns: repRunsDocs.map((d) => d.data) } : {},
+    ...repAuditDocs.length > 0 ? { auditLogs: repAuditDocs.map((d) => d.data) } : {},
+    ...typeof repSeq === "object" && repSeq ? repSeq : {}
+  });
+  const legacyP8Core = sysSecurityDocs.find((d) => d.id === "phase08CoreConfig")?.data;
+  const p8CoreManifest = sysSecurityConfigDocs.find((d) => d.id === "phase08CoreConfig")?.data;
+  const p8Core = reconstructShardedBundle(legacyP8Core, p8CoreManifest, sysSecurityChunkDocs);
+  const p8ChunkMap = new Map(
+    p8BundleChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
+  );
+  const p8Payloads = [];
+  for (const d of p8BundlesDocs) {
+    const code = String(d.data.backupCode || d.id);
+    const reconstructed = reconstructChunkedBlobFromDocs({
+      parentCollection: "phase08_backup_bundles",
+      parentId: code,
+      manifest: d.data,
+      blobFieldName: "serializedBundle",
+      chunkDocsById: p8ChunkMap
+    });
+    if (reconstructed) {
+      p8Payloads.push([code, reconstructed]);
+    }
+  }
+  const isPhase08BackupDoc = (d) => String(d.id).startsWith("BAK-") || typeof d.data.versionNo === "number" && typeof d.data.financialYear === "string";
+  const hydratedPhase08Backups = sysBackupsDocs.filter(isPhase08BackupDoc);
+  stores.phase08Store.hydrateSnapshot({
+    ...p8Core,
+    ...auditLogsDocs.length > 0 ? { tamperAuditLogs: auditLogsDocs.map((d) => d.data) } : {},
+    ...regDevicesDocs.length > 0 ? {
+      registeredDevices: regDevicesDocs.map((d) => [
+        `${String(d.data.userId)}:${String(d.data.deviceId)}`,
+        d.data
+      ])
+    } : {},
+    ...deletedRecordsDocs.length > 0 ? { deletedRecords: deletedRecordsDocs.map((d) => d.data) } : {},
+    ...secAlertsDocs.length > 0 ? { securityAlerts: secAlertsDocs.map((d) => d.data) } : {},
+    ...secIncidentsDocs.length > 0 ? { securityIncidents: secIncidentsDocs.map((d) => d.data) } : {},
+    ...hydratedPhase08Backups.length > 0 ? { backupHistory: hydratedPhase08Backups.map((d) => d.data) } : {},
+    ...sysRestoreDocs.length > 0 ? { restoreHistory: sysRestoreDocs.map((d) => d.data) } : {},
+    ...p8Payloads.length > 0 ? { encryptedBackupPayloads: p8Payloads } : {}
+  });
+  const latestP8Success = stores.phase08Store.backupHistory.find((b) => b.status === "SUCCESS");
+  if (!stores.phase03Store.lastSuccessfulBackupAt && latestP8Success?.completedAt) {
+    stores.phase03Store.lastSuccessfulBackupAt = latestP8Success.completedAt;
+  }
+  const legacyQaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data;
+  const qaRegManifest = qaRegShardDocs.find((d) => d.id === "qaRegistryState")?.data;
+  const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
+  stores.qaStore.hydrateSnapshot({
+    ...qaReg,
+    ...qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data) } : {},
+    ...qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data) } : {},
+    ...qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data) } : {},
+    ...qaReconDocs.length > 0 ? { financialReconciliations: qaReconDocs.map((d) => d.data) } : {},
+    ...qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data) } : {},
+    ...qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data) } : {},
+    ...qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data) } : {}
+  });
+  return hydratedAny;
+}
+function captureDomainSnapshots(domains, stores) {
+  const has = (d) => domains.includes("all") || domains.includes(d);
+  const snap = {};
+  if (has("security")) {
+    snap.security = structuredClone(stores.securityStore.exportAuthSnapshot());
+  }
+  if (has("phase03")) {
+    snap.phase03 = structuredClone(stores.phase03Store.exportSnapshot());
+    snap.phase03Integrations = structuredClone(stores.phase03Store.exportIntegrationsSnapshot());
+    snap.phase03DocSequence = structuredClone(stores.phase03Store.docSequence.exportState());
+  }
+  if (has("erp") || has("appointments") || has("rewards")) {
+    snap.erp = structuredClone(stores.erpStore.exportSnapshot());
+  }
+  if (has("csc")) {
+    snap.csc = structuredClone(stores.cscStore.exportSnapshot());
+  }
+  if (has("annapurna")) {
+    snap.annapurna = structuredClone(stores.annapurnaStore.exportSnapshot());
+  }
+  if (has("finance")) {
+    snap.finance = structuredClone(stores.financeStore.exportSnapshot());
+  }
+  if (has("reports")) {
+    snap.reports = structuredClone(stores.reportStore.exportSnapshot());
+  }
+  if (has("phase08")) {
+    snap.phase08 = structuredClone(stores.phase08Store.exportSnapshot());
+  }
+  if (has("qa")) {
+    snap.qa = structuredClone(stores.qaStore.exportSnapshot());
+  }
+  return snap;
+}
+function restoreDomainSnapshots(stores, snap) {
+  if (!snap) return;
+  if (snap.security) stores.securityStore.restoreExactAuthSnapshot(snap.security);
+  if (snap.phase03) stores.phase03Store.hydrateSnapshot(snap.phase03, { exactRestore: true });
+  if (snap.phase03Integrations) {
+    stores.phase03Store.hydrateIntegrationsSnapshot(snap.phase03Integrations);
+  }
+  if (snap.phase03DocSequence) {
+    stores.phase03Store.docSequence.restoreState(snap.phase03DocSequence);
+  }
+  if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp, { exactRestore: true });
+  if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc, { exactRestore: true });
+  if (snap.annapurna) stores.annapurnaStore.hydrateSnapshot(snap.annapurna, { exactRestore: true });
+  if (snap.finance) stores.financeStore.hydrateSnapshot(snap.finance, { exactRestore: true });
+  if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports, { exactRestore: true });
+  if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08, { exactRestore: true });
+  if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa, { exactRestore: true });
+}
+var READ_ONLY_POST_PATHS = /* @__PURE__ */ new Set([
+  "/api/auth/login",
+  "/api/finance/customer-portal/lookup",
+  "/api/erp/applications/check-duplicate",
+  "/api/service-permissions/check",
+  "/api/service-permissions/execute",
+  "/api/system/runtime-status",
+  "/api/reports/preview",
+  "/api/v1/reports/preview",
+  "/api/reports/custom-builder/preview",
+  "/api/v1/security/restore/preview",
+  "/api/security/restore/preview",
+  "/api/phase08/restore/preview"
+]);
+function resolveDomainsForApiPath(method, reqPath) {
+  const upper = method.toUpperCase();
+  if (!["POST", "PUT", "PATCH", "DELETE"].includes(upper)) return [];
+  const clean = (reqPath || "").split("?")[0];
+  if (READ_ONLY_POST_PATHS.has(clean)) return [];
+  if (clean.startsWith("/api/system/") && clean !== "/api/system/runtime-snapshot/restore") return [];
+  if (clean === "/api/v1/security/purge-demo-data" || clean === "/api/v1/security/restore/execute" || clean === "/api/security/restore/execute" || clean === "/api/phase08/restore/execute") {
+    return ["all"];
+  }
+  if ([
+    "/api/users",
+    "/api/roles",
+    "/api/permissions",
+    "/api/registration-requests",
+    "/api/sessions",
+    "/api/departments",
+    "/api/service-permissions/",
+    "/api/notifications/security/"
+  ].some((p) => clean.startsWith(p))) {
+    return ["security", "phase08"];
+  }
+  if (clean.startsWith("/api/auth/")) {
+    if (clean === "/api/auth/logout" || clean === "/api/auth/refresh" || clean === "/api/auth/firebase-session" || clean === "/api/auth/login-credentials" || clean === "/api/auth/forgot-password" || clean === "/api/auth/reset-password" || clean === "/api/auth/sync-firebase-password-reset" || clean === "/api/auth/send-otp" || clean === "/api/auth/resend-otp" || clean === "/api/auth/reauthenticate" || clean.startsWith("/api/auth/mobile-otp") || clean.startsWith("/api/auth/sms/") || clean.startsWith("/api/auth/sessions") || clean.startsWith("/api/auth/totp") || clean.startsWith("/api/auth/verify-") || clean.startsWith("/api/auth/password-reset") || clean.startsWith("/api/auth/admin/")) {
+      return ["security", "phase08"];
+    }
+    return [];
+  }
+  if (clean.startsWith("/api/appointments") || clean.startsWith("/api/public/appointments")) {
+    return ["appointments", "phase08"];
+  }
+  if (clean.startsWith("/api/erp/rewards") || clean.startsWith("/api/rewards")) {
+    return ["rewards", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/erp/")) {
+    return ["erp", "phase08"];
+  }
+  if (clean.startsWith("/api/csc/reports/")) {
+    return ["reports", "csc", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/csc/")) {
+    return ["csc", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/annapurna/")) {
+    return ["annapurna", "csc", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/finance/") || clean.startsWith("/api/v1/employees") || clean.startsWith("/api/v1/attendance") || clean.startsWith("/api/v1/products") || clean.startsWith("/api/v1/inventory")) {
+    return ["finance", "erp", "phase08"];
+  }
+  if (clean.startsWith("/api/reports/") || clean.startsWith("/api/v1/reports/")) {
+    return ["reports", "phase08"];
+  }
+  if (clean.startsWith("/api/phase08/") || clean.startsWith("/api/security/") || clean.startsWith("/api/v1/security/") || clean.startsWith("/api/v1/backup")) {
+    return ["phase08", "security"];
+  }
+  if (clean.startsWith("/api/qa/") || clean.startsWith("/api/v1/qa/")) {
+    return ["qa", "phase08"];
+  }
+  if ([
+    "/api/master-settings",
+    "/api/service-rates",
+    "/api/daily-cash",
+    "/api/documents",
+    "/api/backups",
+    "/api/settings-proposals",
+    "/api/counters",
+    "/api/document-sequences",
+    "/api/integrations",
+    "/api/branches"
+  ].some((p) => clean.startsWith(p))) {
+    return ["phase03", "phase08"];
+  }
+  if (clean === "/api/system/runtime-snapshot/restore") {
+    return ["all"];
+  }
+  return [];
+}
+function resolveSseTopicsForDomains(domains) {
+  const topics = /* @__PURE__ */ new Set();
+  for (const d of domains) {
+    if (d === "all") {
+      return [
+        "security",
+        "users",
+        "master-settings",
+        "erp",
+        "appointments",
+        "rewards",
+        "csc",
+        "annapurna",
+        "finance",
+        "reports",
+        "phase08",
+        "qa"
+      ];
+    }
+    if (d === "security") topics.add("users").add("security");
+    else if (d === "phase03") topics.add("master-settings");
+    else topics.add(d);
+  }
+  return Array.from(topics);
+}
+var inMemIdempotencyCache = /* @__PURE__ */ new WeakMap();
+function extractIdempotencyKey(req) {
+  const raw = req.headers["idempotency-key"] ?? req.headers["x-idempotency-key"] ?? (req.body && typeof req.body === "object" ? req.body.idempotencyKey : void 0);
+  return typeof raw === "string" ? raw.trim() : "";
+}
+function extractExpectedRevision(req) {
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const raw = body.expectedRev ?? body._rev ?? req.headers["if-match"];
+  if (raw === void 0 || raw === null || raw === "") return void 0;
+  const cleaned = String(raw).replace(/^W\//i, "").replace(/["']/g, "").trim();
+  if (!cleaned) return void 0;
+  const num = Number(cleaned);
+  return Number.isFinite(num) && num >= 0 ? num : void 0;
+}
+async function commitRecordRevision(opts) {
+  const explicitRev = extractExpectedRevision(opts.req);
+  const recordRev = typeof opts.record._rev === "number" && Number.isFinite(opts.record._rev) && opts.record._rev > 0 ? opts.record._rev : void 0;
+  if (explicitRev !== void 0 && recordRev !== void 0 && explicitRev !== recordRev) {
+    throw new FirestorePersistenceError(
+      `Concurrency conflict on ${opts.collection}/${opts.docId}: expected revision ${explicitRev}, current revision is ${recordRev}.`,
+      409,
+      "REVISION_CONFLICT"
+    );
+  }
+  const expectedRev = explicitRev !== void 0 ? explicitRev : opts.requireExpectedIfExisting !== false ? recordRev : void 0;
+  const saved = await withOperationLock(
+    `rev:${opts.collection}:${opts.docId}`,
+    () => upsertEntityWithRevision(opts.collection, opts.docId, opts.record, {
+      expectedRev,
+      actorUserId: opts.actorUserId,
+      strictRevision: expectedRev !== void 0
+    })
+  );
+  Object.assign(opts.record, { _rev: saved._rev, updatedAt: saved.updatedAt });
+  const bundle = opts.req.app?.locals?.storeBundle;
+  if (bundle) {
+    markDocCommitted(bundle, opts.collection, opts.docId, opts.record);
+  }
+  return saved;
+}
+async function executeIdempotentMutation(opts) {
+  const rawKey2 = extractIdempotencyKey(opts.req) || (opts.fallbackIdempotencyKey ? opts.fallbackIdempotencyKey.trim() : "");
+  const executeUnlocked = async () => {
+    if (!rawKey2) {
+      const result2 = await opts.run();
+      return { duplicate: false, result: result2 };
+    }
+    const cleanKey = sanitizeKey(`${opts.scope}__${rawKey2}`);
+    if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+      const anchor = opts.req.app ?? opts.req;
+      let map = inMemIdempotencyCache.get(anchor);
+      if (!map) {
+        map = /* @__PURE__ */ new Map();
+        inMemIdempotencyCache.set(anchor, map);
+      }
+      const existing = map.get(cleanKey);
+      if (existing) {
+        if (existing.status === "COMMITTED" && existing.result !== void 0) {
+          return { duplicate: true, result: structuredClone(existing.result) };
+        }
+        if (existing.status === "IN_PROGRESS" && Date.now() - existing.updatedAtMs < IN_PROGRESS_STALE_MS) {
+          throw new FirestorePersistenceError(
+            `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
+            409,
+            "DUPLICATE_IDEMPOTENT_REQUEST"
+          );
+        }
+      }
+      map.set(cleanKey, { status: "IN_PROGRESS", updatedAtMs: Date.now() });
+      try {
+        const result2 = await opts.run();
+        map.set(cleanKey, {
+          status: "COMMITTED",
+          result: structuredClone(result2),
+          updatedAtMs: Date.now()
+        });
+        return { duplicate: false, result: result2 };
+      } catch (err) {
+        map.delete(cleanKey);
+        throw err;
+      }
+    }
+    const firestore = await requireAdminFirestore(`idempotencyKeys/${cleanKey}`);
+    const ref = firestore.collection("idempotencyKeys").doc(cleanKey);
+    let existingResult = null;
+    await assertRequiredAdminFirestoreWrite(`idempotencyKeys/check/${cleanKey}`, async () => {
+      await firestore.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists) {
+          const data = snap.data();
+          if (data?.status === "COMMITTED" && data.resultSnapshot !== void 0) {
+            existingResult = data.resultSnapshot;
+            return;
+          }
+          const updatedMs = data?.updatedAt ? Date.parse(data.updatedAt) : NaN;
+          const isStale = Number.isFinite(updatedMs) && Date.now() - updatedMs >= IN_PROGRESS_STALE_MS;
+          if (data?.status === "IN_PROGRESS" && !isStale) {
+            throw new FirestorePersistenceError(
+              `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
+              409,
+              "DUPLICATE_IDEMPOTENT_REQUEST"
+            );
+          }
+        }
+        tx.set(ref, {
+          key: cleanKey,
+          scope: opts.scope,
+          actorUserId: opts.actorUserId,
+          status: "IN_PROGRESS",
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      });
+    });
+    if (existingResult !== null) {
+      return { duplicate: true, result: existingResult };
+    }
+    let result;
+    try {
+      result = await opts.run();
+    } catch (err) {
+      await ref.delete().catch(() => {
+      });
+      throw err;
+    }
+    const commitHook = async () => {
+      await assertRequiredAdminFirestoreWrite(
+        `idempotencyKeys/commit/${cleanKey}`,
+        () => ref.set(
+          stripUndefinedDeep({
+            key: cleanKey,
+            scope: opts.scope,
+            actorUserId: opts.actorUserId,
+            status: "COMMITTED",
+            resultSnapshot: result,
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          }),
+          { merge: true }
+        )
+      );
+    };
+    const rollbackHook = async () => {
+      await ref.delete().catch(() => {
+      });
+    };
+    const locals = opts.res.locals;
+    locals.onFirestoreCommit = locals.onFirestoreCommit ?? [];
+    locals.onFirestoreCommit.push(commitHook);
+    locals.onFirestoreRollback = locals.onFirestoreRollback ?? [];
+    locals.onFirestoreRollback.push(rollbackHook);
+    return { duplicate: false, result };
+  };
+  if (opts.lockKey) {
+    return withOperationLock(opts.lockKey, executeUnlocked);
+  }
+  return executeUnlocked();
+}
+
+// server/phase08/phase08Crypto.ts
+var import_node_crypto6 = __toESM(require("node:crypto"), 1);
+function getBackupMasterMaterial() {
+  const configured = (process.env.BACKUP_MASTER_KEY || process.env.JWT_SECRET || process.env.SESSION_SECRET || "").trim();
+  if (configured) return configured;
+  const isProd = (process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production") && process.env.NODE_ENV !== "test" && !process.env.NODE_TEST_CONTEXT;
+  if (isProd) {
+    throw new Error(
+      "Production backup encryption secret is missing: configure BACKUP_MASTER_KEY (or SESSION_SECRET)."
+    );
+  }
+  return import_node_crypto6.default.createHash("sha256").update("mun-computer-phase08-backup-master-key-seed").digest("hex");
+}
 function deriveKeyMaterial(keyVersion) {
-  const encKey = import_node_crypto5.default.scryptSync(
-    `${BASE_MASTER_MATERIAL}:${keyVersion}`,
+  const masterMaterial = getBackupMasterMaterial();
+  const encKey = import_node_crypto6.default.scryptSync(
+    `${masterMaterial}:${keyVersion}`,
     `mun-aes-salt-${keyVersion}`,
     32,
     { N: 16384, r: 8, p: 1 }
   );
-  const hmacKey = import_node_crypto5.default.createHmac("sha256", BASE_MASTER_MATERIAL).update(`mun-sig-${keyVersion}`).digest();
+  const hmacKey = import_node_crypto6.default.createHmac("sha256", masterMaterial).update(`mun-sig-${keyVersion}`).digest();
   return { encKey, hmacKey };
 }
 var derivedKeyCache = /* @__PURE__ */ new Map();
@@ -43373,13 +45745,13 @@ function getKeysForVersion(keyVersion) {
 }
 function encryptBackupSnapshot(snapshotJson, keyVersion) {
   const { encKey, hmacKey } = getKeysForVersion(keyVersion);
-  const iv = import_node_crypto5.default.randomBytes(12);
-  const cipher = import_node_crypto5.default.createCipheriv("aes-256-gcm", encKey, iv);
+  const iv = import_node_crypto6.default.randomBytes(12);
+  const cipher = import_node_crypto6.default.createCipheriv("aes-256-gcm", encKey, iv);
   const encrypted = Buffer.concat([cipher.update(snapshotJson, "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   const ciphertextBase64 = encrypted.toString("base64");
-  const checksumSha256 = import_node_crypto5.default.createHash("sha256").update(ciphertextBase64, "utf8").digest("hex");
-  const signatureHmac = import_node_crypto5.default.createHmac("sha256", hmacKey).update(`${keyVersion}:${iv.toString("hex")}:${authTag.toString("hex")}:${checksumSha256}`).digest("hex");
+  const checksumSha256 = import_node_crypto6.default.createHash("sha256").update(ciphertextBase64, "utf8").digest("hex");
+  const signatureHmac = import_node_crypto6.default.createHmac("sha256", hmacKey).update(`${keyVersion}:${iv.toString("hex")}:${authTag.toString("hex")}:${checksumSha256}`).digest("hex");
   const envelope = {
     version: 1,
     keyVersion,
@@ -43408,20 +45780,20 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   if (!envelope || typeof envelope !== "object" || typeof envelope.ciphertextBase64 !== "string" || typeof envelope.keyVersion !== "string" || typeof envelope.ivHex !== "string" || typeof envelope.authTagHex !== "string" || typeof envelope.checksumSha256 !== "string") {
     throw new Error("Backup integrity verification failed: incomplete backup envelope metadata.");
   }
-  const computedSha = import_node_crypto5.default.createHash("sha256").update(String(envelope.ciphertextBase64 || ""), "utf8").digest("hex");
+  const computedSha = import_node_crypto6.default.createHash("sha256").update(String(envelope.ciphertextBase64 || ""), "utf8").digest("hex");
   const checksumMatch = computedSha === envelope.checksumSha256 && (!expectedChecksumSha256 || expectedChecksumSha256 === computedSha);
   const keyRegistered = knownKeys.some((k) => k.keyVersion === envelope.keyVersion);
   if (!keyRegistered) {
     throw new Error(`Encryption key version ${envelope.keyVersion} is not in active/retired key ring.`);
   }
   const { encKey, hmacKey } = getKeysForVersion(envelope.keyVersion);
-  const expectedSig = import_node_crypto5.default.createHmac("sha256", hmacKey).update(
+  const expectedSig = import_node_crypto6.default.createHmac("sha256", hmacKey).update(
     `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}`
   ).digest("hex");
   const expectedSigBuf = Buffer.from(expectedSig, "hex");
   const providedSigStr = typeof envelope.signatureHmac === "string" ? envelope.signatureHmac.trim() : "";
   const providedSigBuf = /^[a-f0-9]+$/i.test(providedSigStr) ? Buffer.from(providedSigStr, "hex") : Buffer.alloc(0);
-  const signatureMatch = providedSigBuf.length === expectedSigBuf.length && import_node_crypto5.default.timingSafeEqual(expectedSigBuf, providedSigBuf);
+  const signatureMatch = providedSigBuf.length === expectedSigBuf.length && import_node_crypto6.default.timingSafeEqual(expectedSigBuf, providedSigBuf);
   if (!checksumMatch) {
     throw new Error("Backup integrity verification failed: SHA-256 checksum mismatch.");
   }
@@ -43433,7 +45805,7 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   if (ivBuf.length !== 12 || authTagBuf.length !== 16) {
     throw new Error("Backup decryption failed: invalid AES-GCM IV or authentication tag length.");
   }
-  const decipher = import_node_crypto5.default.createDecipheriv("aes-256-gcm", encKey, ivBuf);
+  const decipher = import_node_crypto6.default.createDecipheriv("aes-256-gcm", encKey, ivBuf);
   decipher.setAuthTag(authTagBuf);
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(envelope.ciphertextBase64, "base64")),
@@ -43463,27 +45835,13 @@ function parsePrivacyDeviceMetadata(userAgent, clientDeviceLabel) {
   else if (/Linux/i.test(ua)) osInfo = "Linux";
   const cleanLabel = String(clientDeviceLabel || "").replace(/[<>]/g, "").trim().slice(0, 64);
   const deviceName = cleanLabel || `${browserInfo} on ${osInfo}`;
-  const deviceId = `DEV-${import_node_crypto5.default.createHash("sha256").update(`${osInfo}|${browserInfo}|${cleanLabel || ua.slice(0, 80)}`).digest("hex").slice(0, 12).toUpperCase()}`;
+  const deviceId = `DEV-${import_node_crypto6.default.createHash("sha256").update(`${osInfo}|${browserInfo}|${cleanLabel || ua.slice(0, 80)}`).digest("hex").slice(0, 12).toUpperCase()}`;
   return { deviceId, deviceName, browserInfo, osInfo };
 }
 
 // server/authRoutes.ts
 var CHALLENGE_TTL_MS = 15 * 6e4;
-var CORE_ADMIN_EMAIL = "sarminakhatun482@gmail.com";
-var CORE_MANAGER_EMAIL = "mamunreja482@gmail.com";
-var CORE_ROOT_ADMIN_UID = "Tdzhlv7hycUNYItrcI9G0nAWf112";
-var VALID_ROLES = /* @__PURE__ */ new Set([
-  "ADMIN",
-  "MANAGER",
-  "STAFF"
-]);
-function extractTenDigitIndianMobile(raw) {
-  if (!raw) return null;
-  const digits = String(raw).replace(/\D/g, "");
-  if (digits.length < 10) return null;
-  const ten = digits.slice(-10);
-  return /^[6-9]\d{9}$/.test(ten) ? ten : null;
-}
+var DUMMY_BCRYPT_HASH = hashPassword("MunDummyTimingGuard#2026!");
 function createTotpInstance(user, base32Secret) {
   return new TOTP({
     issuer: "MUN COMPUTER",
@@ -43517,6 +45875,7 @@ function registerAuthRoutes(deps) {
     requireAuth,
     resolveSessionFromRequest,
     requirePermission,
+    validateMutationOrigin,
     setSessionCookies,
     clearSessionCookies,
     getClientIp: getClientIp2,
@@ -43527,12 +45886,8 @@ function registerAuthRoutes(deps) {
     persistSecurityState,
     persistRuntimeState,
     getRuntimeMeta,
-    verifyFirebaseToken: customVerifyFirebaseToken,
-    fetchFirestoreUserDoc: customFetchFirestoreUserDoc,
     verifyRemoteSession: customVerifyRemoteSession
   } = deps;
-  const verifyFbToken = customVerifyFirebaseToken ?? verifyFirebaseIdToken;
-  const fetchFsUserDoc = customFetchFirestoreUserDoc ?? fetchFirestoreUserDocWithIdToken;
   const verifyRemoteSess = customVerifyRemoteSession ?? verifyActiveSessionInFirebase;
   const rateLimit = (scope) => authRateLimitFor ? authRateLimitFor(scope) : authRateLimiter;
   const respondWithAuthServerError = (req, res, context, fallbackMessage, err) => {
@@ -43561,7 +45916,7 @@ function registerAuthRoutes(deps) {
       apiError2(res, "Authentication challenge ID is required.", 422);
       return null;
     }
-    if (store.revokedTokenHashes.has(sha256(`ch2-used:${id}`)) || store.revokedTokenHashes.has(sha256(`ch3-used:${id}`))) {
+    if (store.revokedTokenHashes.has(sha256(`ch1-used:${id}`)) || store.revokedTokenHashes.has(sha256(`ch2-used:${id}`)) || store.revokedTokenHashes.has(sha256(`ch3-used:${id}`))) {
       apiError2(res, "Authentication challenge has already been verified or superseded. Restart login from Step 1.", 403);
       return null;
     }
@@ -43653,8 +46008,8 @@ function registerAuthRoutes(deps) {
     const captcha = getCaptchaConfig();
     const smsCfg = phase03Store.getSmsGatewayConfig();
     return apiSuccess2(res, {
-      authMode: "client-step1-totp-step2",
-      firebaseAuthRemoved: false,
+      authMode: "4-layer-sequential",
+      firebaseAuthRemoved: true,
       step1RouteRemoved: true,
       captchaProvider: captcha.provider,
       captchaSiteKey: captcha.siteKey,
@@ -43686,13 +46041,13 @@ function registerAuthRoutes(deps) {
   app.post("/api/auth/login", rateLimit("auth_login"), (_req, res) => {
     return apiError2(
       res,
-      "Legacy single-step login endpoint is disabled. Use client-side Step 1 & Step 2 authentication.",
+      "Legacy single-step login endpoint is disabled. Use sequential 4-layer authentication.",
       410
     );
   });
   app.post("/api/auth/login-credentials", rateLimit("auth_login_credentials"), async (req, res) => {
     try {
-      const { userId, password, rememberMe, firebaseIdToken, firebaseAuthRejected } = req.body ?? {};
+      const { userId, password, rememberMe } = req.body ?? {};
       const rawIdentifier = typeof userId === "string" ? sanitizeText(userId) : "";
       const cleanPassword = typeof password === "string" ? password.trim() : "";
       if (!rawIdentifier || !cleanPassword) {
@@ -43701,71 +46056,10 @@ function registerAuthRoutes(deps) {
           ...!cleanPassword ? { password: ["Password is required."] } : {}
         });
       }
-      const cleanFbToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
-      const decodedFb = cleanFbToken ? await verifyFbToken(cleanFbToken) : null;
-      const fsDoc = decodedFb ? await fetchFsUserDoc(decodedFb.uid, cleanFbToken) : null;
-      const nowSec = Math.floor(Date.now() / 1e3);
-      const isFreshFirebaseToken = Boolean(
-        decodedFb && typeof decodedFb.authTime === "number" && nowSec - decodedFb.authTime <= 600
-      );
-      let user = store.findUserByIdentifier(rawIdentifier);
-      if (!user && decodedFb) {
-        const fbEmailLower = (decodedFb.email || "").trim().toLowerCase();
-        const isCoreManagerFb = (fbEmailLower === CORE_MANAGER_EMAIL || decodedFb.uid === "fVhllWK74PaSS8Hr6ZzSltsx0Az2") && decodedFb.emailVerified === true;
-        const isCoreAdminFb = (fbEmailLower === CORE_ADMIN_EMAIL || decodedFb.uid === "Tdzhlv7hycUNYItrcI9G0nAWf112") && decodedFb.emailVerified === true;
-        user = (isCoreManagerFb ? store.findUserByUserId("MC2627110002") : void 0) || (isCoreAdminFb ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decodedFb.uid) || (decodedFb.uid === "Tdzhlv7hycUNYItrcI9G0nAWf112" ? store.findUserByUserId("MC2627110001") : void 0) || (decodedFb.uid === "fVhllWK74PaSS8Hr6ZzSltsx0Az2" ? store.findUserByUserId("MC2627110002") : void 0) || (fbEmailLower ? store.findUserByIdentifier(fbEmailLower) : void 0) || (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : void 0);
-      }
-      if (!user && isFreshFirebaseToken && decodedFb && fsDoc?.userId) {
-        const cleanIdUpper = rawIdentifier.trim().toUpperCase();
-        const fbEmailLower = (decodedFb.email || "").trim().toLowerCase();
-        const matchesIdentifier = fsDoc.userId.toUpperCase() === cleanIdUpper || fbEmailLower.length > 0 && fbEmailLower === rawIdentifier.trim().toLowerCase();
-        const roleVal = String(fsDoc.role || "").toUpperCase();
-        const statusVal = String(fsDoc.status || "PENDING").toUpperCase();
-        const hasValidProvisionedRole = VALID_ROLES.has(roleVal);
-        const allowAdminRoleRecovery = roleVal !== "ADMIN" || decodedFb.emailVerified === true && (decodedFb.uid === CORE_ROOT_ADMIN_UID || fbEmailLower === CORE_ADMIN_EMAIL || fsDoc.userId === "MC2627110001") && fbEmailLower !== CORE_MANAGER_EMAIL && fsDoc.userId !== "MC2627110002";
-        if (matchesIdentifier && hasValidProvisionedRole && allowAdminRoleRecovery) {
-          const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-          const normalizedStatus = ["PENDING", "ACTIVE", "SUSPENDED", "DEACTIVATED", "REJECTED"].includes(statusVal) ? statusVal : "PENDING";
-          const fsAlreadyChanged = fsDoc.passwordChanged === true && !fsDoc.mustChangePassword && !fsDoc.isFirstLogin;
-          const recoveredUser = {
-            id: store.users.length + 1,
-            userId: fsDoc.userId,
-            firebaseUid: decodedFb.uid,
-            isMasterAdmin: fbEmailLower === CORE_ADMIN_EMAIL && decodedFb.emailVerified === true || fsDoc.userId === "MC2627110001" && roleVal === "ADMIN" && fbEmailLower !== CORE_MANAGER_EMAIL,
-            fullName: fsDoc.fullName || decodedFb.email?.split("@")[0] || fsDoc.userId,
-            role: roleVal,
-            mobile: "",
-            email: decodedFb.email,
-            address: "",
-            designation: fsDoc.designation || "Operator",
-            departmentCode: "DEPT-CSC",
-            joiningDate: nowIso.slice(0, 10),
-            passwordHash: hashPassword(cleanPassword),
-            passwordAlgo: "bcrypt-12",
-            mustChangePassword: fsAlreadyChanged ? false : Boolean(fsDoc.mustChangePassword),
-            passwordMigrationRequired: false,
-            isFirstLogin: fsAlreadyChanged ? false : Boolean(fsDoc.isFirstLogin),
-            passwordChanged: fsAlreadyChanged ? true : fsDoc.passwordChanged !== false,
-            branch: fsDoc.branch || "Main Service Center",
-            status: normalizedStatus,
-            mobileVerified: false,
-            emailVerified: Boolean(decodedFb.emailVerified),
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            createdBy: "ADMIN_PROVISIONED",
-            createdAt: nowIso,
-            updatedAt: nowIso,
-            passwordChangedAt: fsDoc.passwordChangedAt || nowIso,
-            customPermissions: {}
-          };
-          store.users.push(recoveredUser);
-          phase08Store.pushPasswordHistory(recoveredUser.userId, recoveredUser.passwordHash);
-          persistSecurityState?.();
-          user = recoveredUser;
-        }
-      }
+      const user = store.findUserByIdentifier(rawIdentifier);
       store.pruneExpiredSecurityState();
       if (!user) {
+        verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
         store.addSecurityLog({
           actorUserId: rawIdentifier,
           eventType: "LOGIN_FAILED",
@@ -43826,16 +46120,8 @@ function registerAuthRoutes(deps) {
         );
       }
       const localPasswordMatches = verifyPassword(cleanPassword, user.passwordHash);
-      const isSeededLocal = isSeededDefaultPasswordHash(user.passwordHash);
-      const decodedMatchesUser = Boolean(
-        decodedFb && (user.firebaseUid && decodedFb.uid === user.firebaseUid || decodedFb.email && user.email && decodedFb.email.toLowerCase() === user.email.toLowerCase() || store.isMasterAdminUser(user) && (decodedFb.email && decodedFb.email.trim().toLowerCase() === CORE_ADMIN_EMAIL && decodedFb.emailVerified === true || fsDoc?.userId && fsDoc.userId.toUpperCase() === user.userId.toUpperCase()) || fsDoc?.userId && fsDoc.userId.toUpperCase() === user.userId.toUpperCase())
-      );
-      const firebaseFreshVerified = Boolean(isFreshFirebaseToken && decodedMatchesUser);
-      const staleDefaultRejectedByFirebase = Boolean(
-        isSeededLocal && firebaseAuthRejected === true && !firebaseFreshVerified
-      );
       const prevUserBeforeStep1 = structuredClone(user);
-      if (staleDefaultRejectedByFirebase || !localPasswordMatches && !firebaseFreshVerified) {
+      if (!localPasswordMatches) {
         const currentFailed = typeof user.failedLoginAttempts === "number" && Number.isFinite(user.failedLoginAttempts) ? user.failedLoginAttempts : 0;
         user.failedLoginAttempts = currentFailed + 1;
         const shouldLock = user.failedLoginAttempts >= store.maxFailedAttempts;
@@ -43899,37 +46185,7 @@ function registerAuthRoutes(deps) {
       const prevPwdHistory = [...phase08Store.passwordHistory.get(user.userId) ?? []];
       user.failedLoginAttempts = 0;
       user.lockedUntil = null;
-      if (firebaseFreshVerified && decodedFb) {
-        user.firebaseUid = decodedFb.uid;
-        if (decodedFb.email && (!user.email || user.email.endsWith(".local"))) {
-          user.email = decodedFb.email;
-          user.emailVerified = decodedFb.emailVerified;
-        }
-        if (!localPasswordMatches) {
-          const nextHash = hashPassword(cleanPassword);
-          user.passwordHash = nextHash;
-          user.passwordAlgo = "bcrypt-12";
-          phase08Store.pushPasswordHistory(user.userId, nextHash);
-          user.passwordChangedAt = fsDoc?.passwordChangedAt || (/* @__PURE__ */ new Date()).toISOString();
-          user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        }
-        if (fsDoc) {
-          const fsChanged = fsDoc.passwordChanged === true && !fsDoc.mustChangePassword && !fsDoc.isFirstLogin;
-          if (fsChanged) {
-            user.passwordChanged = true;
-            user.mustChangePassword = false;
-            user.isFirstLogin = false;
-            user.passwordMigrationRequired = false;
-            if (fsDoc.passwordChangedAt) user.passwordChangedAt = fsDoc.passwordChangedAt;
-          }
-        } else if (!localPasswordMatches && isSeededLocal) {
-          user.passwordChanged = true;
-          user.mustChangePassword = false;
-          user.isFirstLogin = false;
-          user.passwordMigrationRequired = false;
-          user.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
-        }
-      } else if (user.passwordHash.startsWith("scrypt$")) {
+      if (user.passwordHash.startsWith("scrypt$")) {
         try {
           user.passwordHash = hashPassword(cleanPassword);
           user.passwordAlgo = "bcrypt-12";
@@ -44160,15 +46416,24 @@ function registerAuthRoutes(deps) {
         ds: challenge.otpDeliveryStatus
       });
       const prevChallengeSnap = structuredClone(challenge);
+      const ch1UsedHash = sha256(`ch1-used:${prevChallengeSnap.id}`);
+      const prevHadCh1Used = store.revokedTokenHashes.has(ch1UsedHash);
       const nextChallenge = { ...challenge, id: ch2Id };
+      store.revokedTokenHashes.add(ch1UsedHash);
+      store.authChallenges.delete(prevChallengeSnap.id);
       store.authChallenges.set(ch2Id, nextChallenge);
       try {
         await assertRequiredAdminFirestoreWrite(
           `auth_challenges/${ch2Id}`,
-          () => syncAuthChallengeToFirebase(nextChallenge)
+          () => Promise.all([
+            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+            syncAuthChallengeToFirebase(nextChallenge)
+          ])
         );
       } catch (err) {
         store.authChallenges.delete(ch2Id);
+        store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
+        if (!prevHadCh1Used) store.revokedTokenHashes.delete(ch1UsedHash);
         Object.assign(challenge, prevChallengeSnap);
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiError2(
@@ -44829,8 +47094,9 @@ function registerAuthRoutes(deps) {
         req.headers["user-agent"],
         req.headers["x-device-name"]
       );
-      const { device, isNewDevice } = phase08Store.registerOrTouchDevice({
+      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } = phase08Store.registerOrTouchDevice({
         userId: user.userId,
+        userRole: user.role,
         deviceId: devMeta.deviceId,
         deviceName: devMeta.deviceName,
         browserInfo: devMeta.browserInfo,
@@ -44843,9 +47109,47 @@ function registerAuthRoutes(deps) {
         Object.assign(challenge, prevChallengeSnap);
         return apiError2(
           res,
-          `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Admin to restore device access.`,
+          `Device ${device.deviceId} is marked ${device.verificationStatus}. Contact Master Admin to restore device access.`,
           403
         );
+      }
+      if (device.verificationStatus === "PENDING_VERIFICATION") {
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
+        persistSecurityState?.();
+        const bundle = app.locals.storeBundle;
+        if (bundle && isFirebaseAdminActive()) {
+          await commitDomainToFirestore("phase08", bundle).catch((err) => {
+            logSafeFirestoreSyncError("verify-totp pending device phase08 sync", err);
+          });
+        }
+        store.addSecurityLog({
+          actorUserId: user.userId,
+          eventType: "UNAUTHORIZED_ACCESS",
+          result: "BLOCKED",
+          ipAddress: getClientIp2(req),
+          deviceInfo: getDeviceInfo2(req),
+          summary: `Blocked login on unapproved device ${device.deviceId} (${approvedDeviceCount}/${maxApprovedDevices} global approved devices used).`
+        });
+        return res.status(403).json({
+          success: false,
+          message: quotaExceeded ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.` : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
+          data: {
+            code: "DEVICE_APPROVAL_REQUIRED",
+            approvalRequired: true,
+            quotaExceeded,
+            approvedDeviceCount,
+            maxApprovedDevices,
+            device: {
+              deviceId: device.deviceId,
+              deviceName: device.deviceName,
+              browserInfo: device.browserInfo,
+              osInfo: device.osInfo,
+              verificationStatus: device.verificationStatus
+            }
+          },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
       }
       const prevSessionsSnap = new Map(
         Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
@@ -45547,142 +47851,12 @@ function registerAuthRoutes(deps) {
       );
     }
   });
-  app.post("/api/auth/sync-firebase-password-reset", rateLimit("auth_password_reset"), async (req, res) => {
-    try {
-      const { firebaseIdToken, newPassword } = req.body ?? {};
-      const cleanToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
-      const cleanNew = typeof newPassword === "string" ? newPassword.trim() : "";
-      if (!cleanToken || !cleanNew) {
-        return apiError2(res, "Verified Firebase token and new password are required.", 422);
-      }
-      const pwdErr = validateStrongPassword3(cleanNew);
-      if (pwdErr) {
-        return apiError2(res, pwdErr, 422);
-      }
-      if (isPredictableDefaultPasswordFormat(cleanNew)) {
-        return apiError2(
-          res,
-          "Temporary default password format (Mc#XXXX@XXXX#YY) cannot be used as a permanent password. Choose a unique personal password.",
-          422
-        );
-      }
-      const decoded = await verifyFbToken(cleanToken);
-      const nowSec = Math.floor(Date.now() / 1e3);
-      if (!decoded || typeof decoded.authTime !== "number" || nowSec - decoded.authTime > 600) {
-        return apiError2(res, "Verified recent Firebase authentication token is required.", 401);
-      }
-      if (!decoded.emailVerified) {
-        return apiError2(res, "Verified email Firebase token is required to sync password reset.", 403);
-      }
-      const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
-      const resetEmailLower = (decoded.email || "").trim().toLowerCase();
-      const user = (resetEmailLower === CORE_MANAGER_EMAIL && decoded.emailVerified ? store.findUserByUserId("MC2627110002") : void 0) || (resetEmailLower === CORE_ADMIN_EMAIL && decoded.emailVerified ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) || (resetEmailLower ? store.findUserByIdentifier(resetEmailLower) : void 0) || (fsDoc?.userId ? store.findUserByUserId(fsDoc.userId) : void 0);
-      if (!user) {
-        return apiSuccess2(res, { synced: false }, "Firebase password reset recorded.");
-      }
-      const prevUserSnap = structuredClone(user);
-      const prevHistory = [...phase08Store.passwordHistory.get(user.userId) ?? []];
-      const prevRevoked = new Set(store.revokedTokenHashes);
-      const prevSessionsSnap = new Map(
-        Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
-      );
-      const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
-      const nextHash = hashPassword(cleanNew);
-      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-      user.passwordHash = nextHash;
-      user.passwordAlgo = "bcrypt-12";
-      user.firebaseUid = decoded.uid;
-      if (decoded.email && (!user.email || user.email.endsWith(".local"))) {
-        user.email = decoded.email;
-        user.emailVerified = decoded.emailVerified;
-      }
-      user.mustChangePassword = false;
-      user.passwordMigrationRequired = false;
-      user.isFirstLogin = false;
-      user.passwordChanged = true;
-      user.failedLoginAttempts = 0;
-      user.lockedUntil = null;
-      user.passwordChangedAt = nowIso;
-      user.updatedAt = nowIso;
-      phase08Store.pushPasswordHistory(user.userId, nextHash);
-      store.otpStep1Cooldowns.delete(user.userId);
-      const revokedSessionsToSync = [];
-      for (const [tokenHashKey, session] of store.sessions.entries()) {
-        if (session.userId === user.userId && session.status === "ACTIVE") {
-          session.status = "REVOKED";
-          store.revokedTokenHashes.add(tokenHashKey);
-          if (session.tokenHash) store.revokedTokenHashes.add(session.tokenHash);
-          revokedSessionsToSync.push(session);
-        }
-      }
-      try {
-        await assertRequiredAdminFirestoreWrite(
-          `sync-firebase-password-reset ${user.userId}`,
-          () => Promise.all([
-            syncUserRecordToFirebase(user),
-            ...revokedSessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
-          ])
-        );
-      } catch (err) {
-        Object.assign(user, prevUserSnap);
-        phase08Store.passwordHistory.set(user.userId, prevHistory);
-        store.revokedTokenHashes.clear();
-        prevRevoked.forEach((h) => store.revokedTokenHashes.add(h));
-        store.sessions.clear();
-        prevSessionsSnap.forEach((s2, k) => store.sessions.set(k, s2));
-        if (prevCooldown !== void 0) store.otpStep1Cooldowns.set(user.userId, prevCooldown);
-        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-        return apiError2(
-          res,
-          err instanceof Error ? err.message : "Unable to persist Firebase password reset sync to Cloud Firestore.",
-          status
-        );
-      }
-      store.addSecurityLog({
-        actorUserId: user.userId,
-        eventType: "PASSWORD_RESET",
-        result: "SUCCESS",
-        ipAddress: getClientIp2(req),
-        deviceInfo: getDeviceInfo2(req),
-        summary: "Password reset via Firebase email link synced permanently."
-      });
-      store.addPhase02Notification({
-        triggerType: "PASSWORD_CHANGED",
-        recipientUserId: user.userId,
-        title: "Password Reset Completed",
-        message: "Your MUN COMPUTER password was reset via Firebase link and previous sessions were revoked.",
-        severity: "INFO"
-      });
-      persistSecurityState?.();
-      persistRuntimeState?.();
-      if (user.mobile) {
-        void sendFast2SmsTemplateMessage({
-          mobile: user.mobile,
-          purpose: "PASSWORD_CHANGED",
-          variables: [user.userId],
-          fallbackText: `MUN COMPUTER: Password changed for User ID ${user.userId}. If this was not you, contact Admin immediately.`,
-          runtimeConfig: phase03Store.getSmsGatewayConfig()
-        }).catch((err) => {
-          console.warn(
-            "[Auth Firebase Password Change SMS Warning]",
-            err instanceof Error ? err.message : String(err)
-          );
-        });
-      }
-      return apiSuccess2(
-        res,
-        { synced: true, userId: user.userId, fullName: user.fullName, role: user.role },
-        "Password reset synchronized."
-      );
-    } catch (err) {
-      return respondWithAuthServerError(
-        req,
-        res,
-        "Auth Firebase Password Sync Error",
-        "Server error while syncing password reset. Please retry",
-        err
-      );
-    }
+  app.post("/api/auth/sync-firebase-password-reset", rateLimit("auth_password_reset"), (_req, res) => {
+    return apiError2(
+      res,
+      "Firebase email password reset sync is disabled. Use OTP + Authenticator password reset (/api/auth/forgot-password & /api/auth/reset-password).",
+      410
+    );
   });
   app.get("/api/auth/totp/status", requireAuth, (req, res) => {
     const actor = req.authUser;
@@ -46252,335 +48426,105 @@ function registerAuthRoutes(deps) {
       return respondWithAuthServerError(req, res, "session-status", "Failed to retrieve session status", err);
     }
   });
-  app.post("/api/auth/firebase-session", rateLimit("auth_firebase_session"), async (req, res) => {
+  app.post("/api/auth/refresh", rateLimit("auth_login"), async (req, res) => {
     try {
-      const { firebaseIdToken, rememberMe } = req.body ?? {};
-      const cleanToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
-      if (!cleanToken) {
-        return apiError2(res, "Firebase ID token is required.", 422);
-      }
-      const decoded = await verifyFbToken(cleanToken);
-      if (!decoded || !decoded.uid) {
-        return apiError2(res, "Firebase ID token verification unavailable or invalid.", 401);
-      }
-      const decodedEmail = typeof decoded.email === "string" ? decoded.email.trim().toLowerCase() : "";
-      const isCoreManagerEmail = decodedEmail === CORE_MANAGER_EMAIL;
-      const isCoreAdminEmail = decodedEmail === CORE_ADMIN_EMAIL;
-      let foundUser = (isCoreManagerEmail ? store.findUserByUserId("MC2627110002") : void 0) || (isCoreAdminEmail ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) || (decodedEmail ? store.users.find((u) => u.email && u.email.toLowerCase() === decodedEmail) : void 0);
-      if ((foundUser && (foundUser.role === "ADMIN" || foundUser.role === "MANAGER") || isCoreAdminEmail || isCoreManagerEmail) && decoded.emailVerified !== true) {
-        const actorId = foundUser?.userId || (isCoreAdminEmail ? "MC2627110001" : "MC2627110002");
-        store.addSecurityLog({
-          actorUserId: actorId,
-          eventType: "UNAUTHORIZED_ACCESS",
-          result: "BLOCKED",
-          ipAddress: getClientIp2(req),
-          deviceInfo: getDeviceInfo2(req),
-          summary: `Blocked firebase-session for ${foundUser?.role || (isCoreAdminEmail ? "ADMIN" : "MANAGER")} ${actorId}: email_verified is false.`
-        });
-        return apiError2(res, "Verified email is required for ADMIN and MANAGER session synchronization.", 403);
-      }
-      let user;
-      if (!foundUser) {
-        if (isCoreAdminEmail || isCoreManagerEmail) {
-          const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
-          const role = isCoreAdminEmail ? "ADMIN" : "MANAGER";
-          const coreUserId = isCoreAdminEmail ? "MC2627110001" : "MC2627110002";
-          user = {
-            id: store.users.reduce((maxId, u) => Math.max(maxId, u.id), 0) + 1,
-            userId: coreUserId,
-            firebaseUid: decoded.uid,
-            isMasterAdmin: isCoreAdminEmail,
-            fullName: isCoreManagerEmail ? "MAMUN REJA" : "SARMINA KHATUN",
-            role,
-            mobile: isCoreManagerEmail ? "+918101352105" : "+919735407045",
-            address: "Vill Mamudpur, PO Juginda, PS Domkal, Dist Murshidabad, State West Bengal, Pin Code 742406",
-            branch: "Main Branch",
-            status: "ACTIVE",
-            mobileVerified: true,
-            emailVerified: Boolean(decoded.emailVerified),
-            passwordHash: hashPassword(generateToken(24)),
-            passwordAlgo: "bcrypt-12",
-            mustChangePassword: false,
-            passwordMigrationRequired: false,
-            isFirstLogin: false,
-            passwordChanged: true,
-            passwordChangedAt: nowIso2,
-            totpEnabled: true,
-            customPermissions: {},
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            createdBy: isCoreAdminEmail ? null : "MC2627110001",
-            createdAt: nowIso2,
-            updatedAt: nowIso2
-          };
-          store.users.push(user);
-          store.ensureCoreUsersIntegrity();
-        } else {
-          const fsDoc = await fetchFsUserDoc(decoded.uid, cleanToken);
-          const roleVal = String(fsDoc?.role || "").toUpperCase();
-          const statusVal = String(fsDoc?.status || "").toUpperCase();
-          if (!fsDoc || !fsDoc.userId || !VALID_ROLES.has(roleVal)) {
-            store.addSecurityLog({
-              actorUserId: decodedEmail || decoded.uid,
-              eventType: "UNAUTHORIZED_ACCESS",
-              result: "BLOCKED",
-              ipAddress: getClientIp2(req),
-              deviceInfo: getDeviceInfo2(req),
-              summary: `Blocked unprovisioned Firebase account ${decodedEmail || decoded.uid} from self-bootstrapping via firebase-session.`
-            });
-            return apiError2(res, "Account has not been provisioned by an Administrator yet.", 403);
-          }
-          if (statusVal !== "ACTIVE") {
-            return apiError2(res, "User account is not active.", 403);
-          }
-          if (roleVal === "ADMIN" && (decoded.emailVerified !== true || decoded.uid !== CORE_ROOT_ADMIN_UID && decodedEmail !== CORE_ADMIN_EMAIL && fsDoc.userId !== "MC2627110001" || decodedEmail === CORE_MANAGER_EMAIL || fsDoc.userId === "MC2627110002") || roleVal === "MANAGER" && decoded.emailVerified !== true) {
-            return apiError2(
-              res,
-              "ADMIN and MANAGER accounts require a verified email and valid Root Admin provisioning.",
-              403
-            );
-          }
-          const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
-          user = {
-            id: store.users.reduce((maxId, u) => Math.max(maxId, u.id), 0) + 1,
-            userId: fsDoc.userId,
-            firebaseUid: decoded.uid,
-            isMasterAdmin: roleVal === "ADMIN" && fsDoc.userId === "MC2627110001" && decodedEmail !== CORE_MANAGER_EMAIL,
-            fullName: fsDoc.fullName || (decodedEmail ? decodedEmail.split("@")[0] : fsDoc.userId),
-            role: roleVal,
-            mobile: "",
-            email: decodedEmail || `${decoded.uid}@muncomputer.local`,
-            address: "",
-            branch: fsDoc.branch || "Main Branch",
-            designation: fsDoc.designation,
-            status: "ACTIVE",
-            mobileVerified: false,
-            emailVerified: Boolean(decoded.emailVerified),
-            passwordHash: hashPassword(generateToken(24)),
-            passwordAlgo: "bcrypt-12",
-            mustChangePassword: Boolean(fsDoc.mustChangePassword),
-            passwordMigrationRequired: false,
-            isFirstLogin: Boolean(fsDoc.isFirstLogin),
-            passwordChanged: fsDoc.passwordChanged !== false,
-            passwordChangedAt: fsDoc.passwordChangedAt || nowIso2,
-            totpEnabled: true,
-            customPermissions: {},
-            failedLoginAttempts: 0,
-            lockedUntil: null,
-            createdBy: "ADMIN_PROVISIONED",
-            createdAt: nowIso2,
-            updatedAt: nowIso2
-          };
-          store.users.push(user);
+      const resolved = resolveSessionFromRequest(req);
+      if (!resolved.ok) {
+        if (resolved.hasCookieToken) {
+          clearSessionCookies(res);
         }
-      } else {
-        foundUser.firebaseUid = decoded.uid;
-        foundUser.emailVerified = Boolean(decoded.emailVerified);
-        store.ensureCoreUsersIntegrity();
-        user = foundUser;
+        return apiError2(res, resolved.message, resolved.status);
       }
-      if (user.status !== "ACTIVE") {
-        return apiError2(res, "User account is not active.", 403);
+      const { user, session, rawToken, source, cookies } = resolved;
+      if (source === "cookie") {
+        const originErr = validateMutationOrigin?.(req);
+        if (originErr) {
+          return apiError2(res, originErr, 403);
+        }
+        const csrfCookie = cookies["mun_csrf"];
+        const csrfHeader = req.headers["x-csrf-token"];
+        if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+          return apiError2(res, "Invalid or missing CSRF token for session refresh.", 403);
+        }
       }
-      const devMeta = parsePrivacyDeviceMetadata(
-        req.headers["user-agent"],
-        req.headers["x-device-name"]
-      );
-      const { device } = phase08Store.registerOrTouchDevice({
-        userId: user.userId,
-        deviceId: devMeta.deviceId,
-        deviceName: devMeta.deviceName,
-        browserInfo: devMeta.browserInfo,
-        osInfo: devMeta.osInfo,
-        ipAddress: getClientIp2(req),
-        trustIfFirst: true
-      });
-      const sessionId = generateToken(12);
-      const csrfToken = generateToken(24);
-      const ttl = rememberMe ? Math.min(store.rememberMeTtlMs, MAX_REMEMBER_ME_MS) : store.sessionTtlMs;
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      const expiresAt = nowMs + ttl;
-      const reauthenticatedUntil = nowMs + 10 * 6e4;
-      const rawToken = sealChallengeToken("sess1", {
-        r: generateToken(6),
-        sid: sessionId,
-        u: user.userId,
-        role: user.role,
-        rm: Boolean(rememberMe),
-        di: device.deviceId,
-        ca: nowIso,
-        ea: expiresAt,
-        mea: expiresAt,
-        ra: reauthenticatedUntil,
-        mcp: Boolean(user.mustChangePassword || user.passwordMigrationRequired),
-        pca: user.passwordChangedAt
-      }).replace(/^ch3\.|^ch2\.|^ch1\./, "sess1.");
-      const session = {
-        id: sessionId,
-        tokenHash: sha256(rawToken),
-        userId: user.userId,
-        role: user.role,
-        ipAddress: getClientIp2(req),
-        deviceInfo: getDeviceInfo2(req),
-        deviceId: device.deviceId,
-        lastActiveAt: nowIso,
-        rememberMe: Boolean(rememberMe),
-        maxAllowedExpiresAt: expiresAt,
-        reauthenticatedUntil,
-        status: "ACTIVE",
-        createdAt: nowIso,
-        expiresAt
-      };
-      store.sessions.set(session.tokenHash, session);
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `auth_sessions/${session.id}`,
-          () => Promise.all([
-            syncUserRecordToFirebase(user),
-            syncSessionRecordToFirebase(session)
-          ])
-        );
+        const remote = await verifyRemoteSess(session.tokenHash, user.userId);
+        if (remote.checked && !remote.valid) {
+          session.status = "REVOKED";
+          store.revokedTokenHashes.add(session.tokenHash);
+          store.revokedTokenHashes.add(sha256(rawToken));
+          clearSessionCookies(res);
+          return apiError2(res, remote.reason || "Session has been invalidated.", 401);
+        }
       } catch (err) {
-        store.sessions.delete(session.tokenHash);
-        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-        return apiError2(
-          res,
-          err instanceof Error ? err.message : "Unable to persist Firebase bridge session to Cloud Firestore.",
-          status
-        );
+        logSafeFirestoreSyncError("auth refresh remote check", err);
+        return apiError2(res, "Unable to verify active session state with Firestore.", 503);
       }
+      if (session.deviceId) {
+        const devRec = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
+        if (devRec && devRec.verificationStatus !== "TRUSTED") {
+          session.status = "REVOKED";
+          store.revokedTokenHashes.add(session.tokenHash);
+          store.revokedTokenHashes.add(sha256(rawToken));
+          clearSessionCookies(res);
+          return apiError2(
+            res,
+            `Device ${devRec.deviceId} is ${devRec.verificationStatus}; session terminated.`,
+            401
+          );
+        }
+      }
+      const nowMs = Date.now();
+      const ttl = session.rememberMe ? Math.min(store.rememberMeTtlMs, MAX_REMEMBER_ME_MS) : store.sessionTtlMs;
+      const nextExpiresAt = Math.min(nowMs + ttl, session.maxAllowedExpiresAt);
+      if (nextExpiresAt <= nowMs) {
+        session.status = "EXPIRED";
+        clearSessionCookies(res);
+        return apiError2(res, "Maximum session lifetime reached. Please sign in again.", 401);
+      }
+      session.lastActiveAt = new Date(nowMs).toISOString();
+      session.expiresAt = nextExpiresAt;
+      const remainingMs = Math.max(1e3, nextExpiresAt - nowMs);
+      const nextCsrf = (cookies["mun_csrf"] ? decodeURIComponent(cookies["mun_csrf"]) : "") || generateToken(24);
+      setSessionCookies(res, rawToken, nextCsrf, remainingMs);
       persistSecurityState?.();
-      setSessionCookies(res, rawToken, csrfToken, ttl);
       return apiSuccess2(
         res,
         {
+          refreshed: true,
           user: store.sanitizePublicUser(user, true),
           permissions: store.getEffectivePermissions(user),
-          csrfToken,
-          accessToken: rawToken,
+          csrfToken: nextCsrf,
           session: {
             id: session.id,
             expiresAt: new Date(session.expiresAt).toISOString(),
             maxAllowedExpiresAt: new Date(session.maxAllowedExpiresAt).toISOString(),
             rememberMe: session.rememberMe,
             rememberMeMaxMinutes: 240,
-            reauthenticated: true
+            reauthenticated: Boolean(
+              session.reauthenticatedUntil && session.reauthenticatedUntil > nowMs
+            )
           }
         },
-        "Backend session synchronized."
+        "Session refreshed."
       );
     } catch (err) {
-      respondWithAuthServerError(
-        req,
-        res,
-        "Firebase Session Bridge Error",
-        "Could not synchronize backend session",
-        err
-      );
+      return respondWithAuthServerError(req, res, "auth-refresh", "Failed to refresh session", err);
     }
   });
-  app.post("/api/sms/send-login-otp", rateLimit("auth_otp_send"), async (req, res) => {
-    try {
-      const authHeader = String(req.headers.authorization || "").trim();
-      const bearerToken = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
-      if (!bearerToken) {
-        return apiError2(res, "Bearer Firebase ID token is required.", 401);
-      }
-      const decoded = await verifyFbToken(bearerToken);
-      if (!decoded || !decoded.uid) {
-        return apiError2(res, "Invalid or expired Firebase authentication token.", 401);
-      }
-      const decodedEmail = typeof decoded.email === "string" ? decoded.email.trim().toLowerCase() : "";
-      const isCoreManagerEmail = decodedEmail === CORE_MANAGER_EMAIL && decoded.emailVerified === true;
-      const isCoreAdminEmail = decodedEmail === CORE_ADMIN_EMAIL && decoded.emailVerified === true;
-      let matchedUser = (isCoreManagerEmail ? store.findUserByUserId("MC2627110002") : void 0) || (isCoreAdminEmail ? store.findUserByUserId("MC2627110001") : void 0) || store.users.find((u) => u.firebaseUid && u.firebaseUid === decoded.uid) || (decodedEmail ? store.users.find((u) => u.email && u.email.toLowerCase() === decodedEmail) : void 0);
-      let provisionedRole = matchedUser?.role ?? null;
-      let provisionedStatus = matchedUser?.status ?? null;
-      if (!matchedUser && !isCoreAdminEmail && !isCoreManagerEmail) {
-        const fsDoc = await fetchFsUserDoc(decoded.uid, bearerToken);
-        const roleVal = String(fsDoc?.role || "").toUpperCase();
-        const allowAdminRecovery = roleVal !== "ADMIN" || decoded.emailVerified === true && (decoded.uid === CORE_ROOT_ADMIN_UID || decodedEmail === CORE_ADMIN_EMAIL || fsDoc?.userId === "MC2627110001") && decodedEmail !== CORE_MANAGER_EMAIL && fsDoc?.userId !== "MC2627110002";
-        if (fsDoc && VALID_ROLES.has(roleVal) && allowAdminRecovery) {
-          provisionedRole = roleVal;
-          provisionedStatus = String(fsDoc.status || "PENDING").toUpperCase();
-        }
-      } else if (!matchedUser && (isCoreAdminEmail || isCoreManagerEmail)) {
-        provisionedRole = isCoreAdminEmail ? "ADMIN" : "MANAGER";
-        provisionedStatus = "ACTIVE";
-      }
-      if (!provisionedRole || provisionedStatus !== "ACTIVE") {
-        store.addSecurityLog({
-          actorUserId: matchedUser?.userId || decodedEmail || decoded.uid,
-          eventType: "UNAUTHORIZED_ACCESS",
-          result: "BLOCKED",
-          ipAddress: getClientIp2(req),
-          deviceInfo: getDeviceInfo2(req),
-          summary: `Blocked SMS OTP relay for unprovisioned or inactive account (${decodedEmail || decoded.uid}).`
-        });
-        return apiError2(res, "Active provisioned account is required for OTP SMS delivery.", 403);
-      }
-      const { mobile, otp, purpose } = req.body ?? {};
-      const cleanMobile = extractTenDigitIndianMobile(typeof mobile === "string" ? mobile : "");
-      const cleanOtp = typeof otp === "string" ? otp.trim() : "";
-      const normalizedPurpose = purpose === "PORTAL_LOGIN_OTP" ? "PORTAL_LOGIN_OTP" : purpose === "LOGIN_OTP" ? "LOGIN_OTP" : null;
-      if (!cleanMobile) {
-        return apiError2(res, "Valid 10-digit Indian mobile number is required.", 422);
-      }
-      if (!/^\d{6}$/.test(cleanOtp)) {
-        return apiError2(res, "Valid 6-digit OTP is required.", 422);
-      }
-      if (!normalizedPurpose) {
-        return apiError2(res, "Unsupported OTP purpose.", 422);
-      }
-      const storedMobile = extractTenDigitIndianMobile(matchedUser?.mobile);
-      if (storedMobile && storedMobile !== cleanMobile) {
-        store.addSecurityLog({
-          actorUserId: matchedUser?.userId || decoded.uid,
-          eventType: "UNAUTHORIZED_ACCESS",
-          result: "BLOCKED",
-          ipAddress: getClientIp2(req),
-          deviceInfo: getDeviceInfo2(req),
-          summary: `Blocked OTP SMS request to mismatched mobile suffix ${cleanMobile.slice(-4)}.`
-        });
-        return apiError2(res, "Requested mobile number does not match the registered user profile.", 403);
-      }
-      const smsCfg = phase03Store.getSmsGatewayConfig();
-      const smsResult = await sendFast2SmsOtp({
-        mobile: cleanMobile,
-        otp: cleanOtp,
-        purpose: normalizedPurpose,
-        runtimeConfig: smsCfg
-      });
-      const delivered = Boolean(smsResult.sent && !smsResult.sandboxMode);
-      store.addSecurityLog({
-        actorUserId: matchedUser?.userId || decoded.uid,
-        eventType: "OTP_SENT",
-        result: delivered ? "SUCCESS" : "FAILURE",
-        ipAddress: getClientIp2(req),
-        deviceInfo: getDeviceInfo2(req),
-        summary: `Protected SMS OTP relay (${normalizedPurpose}) ${delivered ? "delivered" : "fallback"} for mobile suffix ${cleanMobile.slice(-4)}.`
-      });
-      persistSecurityState?.();
-      return apiSuccess2(
-        res,
-        {
-          delivered,
-          deliveryStatus: delivered ? "DELIVERED" : "FALLBACK",
-          senderId: smsCfg.senderId || "MUNCMP",
-          detail: smsResult.detail
-        },
-        delivered ? "OTP dispatched via protected SMS backend relay." : "SMS gateway fallback reported cleanly."
-      );
-    } catch (err) {
-      respondWithAuthServerError(
-        req,
-        res,
-        "SMS OTP Relay Error",
-        "Unable to relay OTP SMS via protected backend",
-        err
-      );
-    }
+  app.post("/api/auth/firebase-session", rateLimit("auth_firebase_session"), (_req, res) => {
+    return apiError2(
+      res,
+      "Firebase email/password session bridge is disabled. Use sequential 4-layer authentication (/api/auth/login-credentials -> /verify-captcha -> /verify-sms-otp -> /verify-totp).",
+      410
+    );
+  });
+  app.post("/api/sms/send-login-otp", rateLimit("auth_otp_send"), (_req, res) => {
+    return apiError2(
+      res,
+      "Client-relayed SMS OTP is disabled; OTP is generated and dispatched server-side after CAPTCHA verification (/api/auth/verify-captcha).",
+      410
+    );
   });
   app.get("/api/auth/me", requireAuth, (req, res) => {
     const user = req.authUser;
@@ -46688,2273 +48632,21 @@ function registerAuthRoutes(deps) {
   );
 }
 
-// server/firestoreRepo.ts
-var import_node_crypto6 = __toESM(require("node:crypto"), 1);
-var MAX_FIRESTORE_DOC_BYTES = 9e5;
-var SHARD_TARGET_BYTES = 36e4;
-var BLOB_SHARD_LIMIT = 4e5;
-var MAX_FIRESTORE_CHUNKED_BLOB_BYTES = 45e5;
-var MAX_BATCH_OPS = 400;
-function splitStringChunks(serialized, maxBytes = BLOB_SHARD_LIMIT) {
-  if (!serialized) return [];
-  const effectiveMax = Math.max(16, Math.floor(maxBytes));
-  if (Buffer.byteLength(serialized, "utf8") <= effectiveMax) return [serialized];
-  const chunks = [];
-  let cursor = 0;
-  while (cursor < serialized.length) {
-    let end = Math.min(serialized.length, cursor + effectiveMax);
-    while (end > cursor + 1 && Buffer.byteLength(serialized.slice(cursor, end), "utf8") > effectiveMax) {
-      end -= Math.max(1, Math.floor((end - cursor) / 8));
-    }
-    if (end <= cursor) {
-      end = cursor + 1;
-    }
-    chunks.push(serialized.slice(cursor, end));
-    cursor = end;
-  }
-  return chunks;
-}
-function buildChunkedBlobOps(params) {
-  const maxAllowed = params.maxTotalBytes ?? MAX_FIRESTORE_CHUNKED_BLOB_BYTES;
-  const totalBytes = Buffer.byteLength(params.payload, "utf8");
-  if (totalBytes > maxAllowed) {
-    throw new FirestorePersistenceError(
-      `Payload ${params.parentCollection}/${params.parentId} (${totalBytes} bytes) exceeds ${maxAllowed} byte inline Firestore chunk limit (STORAGE_NOT_ENABLED).`,
-      503,
-      "STORAGE_NOT_ENABLED"
-    );
-  }
-  const shardLimit = params.shardBytes ?? BLOB_SHARD_LIMIT;
-  const bundleSha256 = import_node_crypto6.default.createHash("sha256").update(params.payload, "utf8").digest("hex");
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const safeParent = sanitizeKey(params.parentId);
-  const ops = [];
-  if (totalBytes <= shardLimit) {
-    ops.push({
-      collection: params.parentCollection,
-      id: params.parentId,
-      data: {
-        ...params.extraParentFields ?? {},
-        [params.idFieldName]: params.rawKey,
-        [params.blobFieldName]: params.payload,
-        sharded: false,
-        chunkCount: 0,
-        chunkIds: [],
-        totalBytes,
-        bundleSha256,
-        updatedAt: now
-      }
-    });
-    return ops;
-  }
-  const chunks = splitStringChunks(params.payload, shardLimit);
-  const chunkIds = chunks.map((_, idx) => `${safeParent}__chunk_${String(idx).padStart(4, "0")}`);
-  chunks.forEach((chunkData, idx) => {
-    ops.push({
-      collection: params.chunkCollection,
-      id: chunkIds[idx],
-      data: {
-        parentId: safeParent,
-        [params.idFieldName]: params.rawKey,
-        chunkIndex: idx,
-        chunkCount: chunks.length,
-        bundleSha256,
-        chunkData,
-        updatedAt: now
-      }
-    });
-  });
-  ops.push({
-    collection: params.parentCollection,
-    id: params.parentId,
-    data: {
-      ...params.extraParentFields ?? {},
-      [params.idFieldName]: params.rawKey,
-      [params.blobFieldName]: null,
-      sharded: true,
-      chunkCollection: params.chunkCollection,
-      chunkCount: chunks.length,
-      chunkIds,
-      totalBytes,
-      bundleSha256,
-      updatedAt: now
-    }
-  });
-  return ops;
-}
-function reconstructChunkedBlobFromDocs(params) {
-  const { parentCollection, parentId, manifest, blobFieldName, chunkDocsById } = params;
-  const inlineVal = manifest[blobFieldName];
-  if (typeof inlineVal === "string" && inlineVal.length > 0 && manifest.sharded !== true) {
-    if (typeof manifest.totalBytes === "number" && Buffer.byteLength(inlineVal, "utf8") !== manifest.totalBytes) {
-      throw new FirestorePersistenceError(
-        `Byte length mismatch in ${parentCollection}/${parentId}.`,
-        503,
-        "FIRESTORE_CHUNK_CORRUPT"
-      );
-    }
-    if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
-      const actualSha = import_node_crypto6.default.createHash("sha256").update(inlineVal, "utf8").digest("hex");
-      if (actualSha !== manifest.bundleSha256) {
-        throw new FirestorePersistenceError(
-          `SHA-256 checksum mismatch in ${parentCollection}/${parentId}.`,
-          503,
-          "FIRESTORE_CHUNK_CORRUPT"
-        );
-      }
-    }
-    return inlineVal;
-  }
-  if (manifest.sharded === true) {
-    const chunkIds = Array.isArray(manifest.chunkIds) ? manifest.chunkIds : [];
-    if (chunkIds.length === 0) {
-      throw new FirestorePersistenceError(
-        `Sharded manifest ${parentCollection}/${parentId} has zero chunkIds.`,
-        503,
-        "FIRESTORE_CHUNK_MISSING"
-      );
-    }
-    if (typeof manifest.chunkCount === "number" && manifest.chunkCount !== chunkIds.length) {
-      throw new FirestorePersistenceError(
-        `Chunk count mismatch in manifest ${parentCollection}/${parentId}: expected ${manifest.chunkCount}, found ${chunkIds.length} references.`,
-        503,
-        "FIRESTORE_CHUNK_ORDER_INVALID"
-      );
-    }
-    const seenIndices = /* @__PURE__ */ new Set();
-    const parts = [];
-    for (let i = 0; i < chunkIds.length; i += 1) {
-      const cid = sanitizeKey(String(chunkIds[i] ?? ""));
-      const chunkDoc = cid ? chunkDocsById.get(cid) : void 0;
-      if (!chunkDoc || typeof chunkDoc.chunkData !== "string") {
-        throw new FirestorePersistenceError(
-          `Missing chunk ${chunkIds[i]} (${i + 1}/${chunkIds.length}) for ${parentCollection}/${parentId}.`,
-          503,
-          "FIRESTORE_CHUNK_MISSING"
-        );
-      }
-      if (typeof chunkDoc.chunkIndex === "number") {
-        if (seenIndices.has(chunkDoc.chunkIndex) || chunkDoc.chunkIndex !== i) {
-          throw new FirestorePersistenceError(
-            `Chunk ordering or duplicate error at index ${i} (got ${chunkDoc.chunkIndex}) for ${parentCollection}/${parentId}.`,
-            503,
-            "FIRESTORE_CHUNK_ORDER_INVALID"
-          );
-        }
-        seenIndices.add(chunkDoc.chunkIndex);
-      }
-      if (typeof chunkDoc.chunkCount === "number" && chunkDoc.chunkCount !== chunkIds.length) {
-        throw new FirestorePersistenceError(
-          `Chunk metadata count mismatch (${chunkDoc.chunkCount} != ${chunkIds.length}) for ${parentCollection}/${parentId}.`,
-          503,
-          "FIRESTORE_CHUNK_ORDER_INVALID"
-        );
-      }
-      parts.push(chunkDoc.chunkData);
-    }
-    const joined = parts.join("");
-    if (typeof manifest.totalBytes === "number" && Buffer.byteLength(joined, "utf8") !== manifest.totalBytes) {
-      throw new FirestorePersistenceError(
-        `Reconstructed byte length mismatch for ${parentCollection}/${parentId}: expected ${manifest.totalBytes}, got ${Buffer.byteLength(joined, "utf8")}.`,
-        503,
-        "FIRESTORE_CHUNK_CORRUPT"
-      );
-    }
-    if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
-      const actualSha = import_node_crypto6.default.createHash("sha256").update(joined, "utf8").digest("hex");
-      if (actualSha !== manifest.bundleSha256) {
-        throw new FirestorePersistenceError(
-          `Reconstructed SHA-256 checksum mismatch for ${parentCollection}/${parentId}.`,
-          503,
-          "FIRESTORE_CHUNK_CORRUPT"
-        );
-      }
-    }
-    return joined;
-  }
-  return null;
-}
-function pushShardedBundleOps(ops, opts) {
-  const inlineFields = {};
-  const shardRefs = {};
-  for (const [key, val] of Object.entries(opts.bundle)) {
-    if (val === void 0) continue;
-    const valJson = JSON.stringify(val) ?? "null";
-    const valBytes = Buffer.byteLength(valJson, "utf8");
-    if (Array.isArray(val)) {
-      const shardIds = [];
-      let currentChunk = [];
-      let currentBytes = 2;
-      const chunkOps = [];
-      const flushChunk = () => {
-        const idx = shardIds.length;
-        const shardId = `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`;
-        shardIds.push(shardId);
-        chunkOps.push({
-          collection: opts.shardCollection,
-          id: shardId,
-          data: {
-            manifestId: opts.manifestId,
-            sectionKey: key,
-            kind: "array",
-            chunkIndex: idx,
-            items: currentChunk
-          }
-        });
-        currentChunk = [];
-        currentBytes = 2;
-      };
-      for (const item of val) {
-        const itemJson = JSON.stringify(item) ?? "null";
-        const itemBytes = Buffer.byteLength(itemJson, "utf8") + 2;
-        if (itemBytes > MAX_FIRESTORE_DOC_BYTES - 4096) {
-          throw new FirestorePersistenceError(
-            `Single array item in ${opts.manifestCollection}/${opts.manifestId}.${key} (${itemBytes} bytes) exceeds 900KB Firestore limit.`,
-            503,
-            "STORAGE_NOT_ENABLED"
-          );
-        }
-        if (currentChunk.length > 0 && currentBytes + itemBytes > SHARD_TARGET_BYTES) {
-          flushChunk();
-        }
-        if (itemBytes > SHARD_TARGET_BYTES) {
-          currentChunk.push(item);
-          flushChunk();
-        } else {
-          currentChunk.push(item);
-          currentBytes += itemBytes;
-        }
-      }
-      if (currentChunk.length > 0 || shardIds.length === 0) {
-        flushChunk();
-      }
-      for (const op of chunkOps) {
-        if (op.data) {
-          op.data.chunkCount = chunkOps.length;
-        }
-        ops.push(op);
-      }
-      shardRefs[key] = { type: "array", shardIds, count: val.length, chunkCount: chunkOps.length };
-    } else if (val && typeof val === "object" && valBytes > 24e3) {
-      const serialized = valJson;
-      if (valBytes > MAX_FIRESTORE_CHUNKED_BLOB_BYTES) {
-        throw new FirestorePersistenceError(
-          `Section ${opts.manifestCollection}/${opts.manifestId}.${key} (${valBytes} bytes) exceeds ${MAX_FIRESTORE_CHUNKED_BLOB_BYTES} byte chunked limit.`,
-          503,
-          "STORAGE_NOT_ENABLED"
-        );
-      }
-      const bundleSha256 = import_node_crypto6.default.createHash("sha256").update(serialized, "utf8").digest("hex");
-      const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
-      const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`);
-      chunks.forEach((chunkData, idx) => {
-        ops.push({
-          collection: opts.shardCollection,
-          id: shardIds[idx],
-          data: {
-            manifestId: opts.manifestId,
-            sectionKey: key,
-            kind: "json",
-            chunkIndex: idx,
-            chunkCount: chunks.length,
-            bundleSha256,
-            chunkData
-          }
-        });
-      });
-      shardRefs[key] = {
-        type: "object",
-        shardIds,
-        chunkCount: chunks.length,
-        totalBytes: valBytes,
-        bundleSha256
-      };
-    } else {
-      inlineFields[key] = val;
-    }
-  }
-  ops.push({
-    collection: opts.manifestCollection,
-    id: opts.manifestId,
-    data: {
-      manifestId: opts.manifestId,
-      sharded: true,
-      shardCollection: opts.shardCollection,
-      inlineFields,
-      shardRefs,
-      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-    }
-  });
-}
-function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
-  const base = legacyDoc ? { ...legacyDoc } : {};
-  if (!manifestDoc || manifestDoc.sharded !== true) {
-    return manifestDoc ? { ...base, ...manifestDoc } : base;
-  }
-  const shardById = new Map(
-    shardDocs.map((d) => [sanitizeKey(d.id), d.data])
-  );
-  const inline = manifestDoc.inlineFields ?? {};
-  for (const [k, v] of Object.entries(inline)) {
-    base[k] = v;
-  }
-  const shardRefs = manifestDoc.shardRefs ?? {};
-  for (const [key, ref] of Object.entries(shardRefs)) {
-    const ids = Array.isArray(ref?.shardIds) ? ref.shardIds : [];
-    if (ids.length === 0) continue;
-    if (typeof ref.chunkCount === "number" && ref.chunkCount !== ids.length) {
-      throw new FirestorePersistenceError(
-        `Sharded section ${key} chunkCount mismatch (${ref.chunkCount} != ${ids.length}).`,
-        503,
-        "FIRESTORE_CHUNK_ORDER_INVALID"
-      );
-    }
-    if (ref.type === "array") {
-      const merged = [];
-      const seenIdx = /* @__PURE__ */ new Set();
-      for (let i = 0; i < ids.length; i += 1) {
-        const sid = ids[i];
-        const sData = shardById.get(sanitizeKey(sid));
-        if (!sData || !Array.isArray(sData.items)) {
-          throw new FirestorePersistenceError(
-            `Missing array shard ${sid} for section ${key}.`,
-            503,
-            "FIRESTORE_CHUNK_MISSING"
-          );
-        }
-        if (typeof sData.chunkIndex === "number") {
-          if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
-            throw new FirestorePersistenceError(
-              `Array shard order/duplicate mismatch at index ${i} (got ${sData.chunkIndex}) for section ${key}.`,
-              503,
-              "FIRESTORE_CHUNK_ORDER_INVALID"
-            );
-          }
-          seenIdx.add(sData.chunkIndex);
-        }
-        if (typeof sData.chunkCount === "number" && sData.chunkCount !== ids.length) {
-          throw new FirestorePersistenceError(
-            `Array shard chunkCount mismatch for section ${key}.`,
-            503,
-            "FIRESTORE_CHUNK_ORDER_INVALID"
-          );
-        }
-        merged.push(...sData.items);
-      }
-      if (typeof ref.count === "number" && merged.length !== ref.count) {
-        throw new FirestorePersistenceError(
-          `Array item count mismatch for section ${key}: expected ${ref.count}, reconstructed ${merged.length}.`,
-          503,
-          "FIRESTORE_CHUNK_CORRUPT"
-        );
-      }
-      base[key] = merged;
-    } else if (ref.type === "object") {
-      const parts = [];
-      const seenIdx = /* @__PURE__ */ new Set();
-      for (let i = 0; i < ids.length; i += 1) {
-        const sid = ids[i];
-        const sData = shardById.get(sanitizeKey(sid));
-        if (!sData || typeof sData.chunkData !== "string") {
-          throw new FirestorePersistenceError(
-            `Missing object shard ${sid} for section ${key}.`,
-            503,
-            "FIRESTORE_CHUNK_MISSING"
-          );
-        }
-        if (typeof sData.chunkIndex === "number") {
-          if (seenIdx.has(sData.chunkIndex) || sData.chunkIndex !== i) {
-            throw new FirestorePersistenceError(
-              `Object shard order/duplicate mismatch at index ${i} (got ${sData.chunkIndex}) for section ${key}.`,
-              503,
-              "FIRESTORE_CHUNK_ORDER_INVALID"
-            );
-          }
-          seenIdx.add(sData.chunkIndex);
-        }
-        if (typeof sData.chunkCount === "number" && sData.chunkCount !== ids.length) {
-          throw new FirestorePersistenceError(
-            `Object shard chunkCount mismatch for section ${key}.`,
-            503,
-            "FIRESTORE_CHUNK_ORDER_INVALID"
-          );
-        }
-        parts.push(sData.chunkData);
-      }
-      const joined = parts.join("");
-      if (typeof ref.totalBytes === "number" && Buffer.byteLength(joined, "utf8") !== ref.totalBytes) {
-        throw new FirestorePersistenceError(
-          `Object shard byte length mismatch for section ${key}.`,
-          503,
-          "FIRESTORE_CHUNK_CORRUPT"
-        );
-      }
-      if (typeof ref.bundleSha256 === "string" && ref.bundleSha256) {
-        const actualSha = import_node_crypto6.default.createHash("sha256").update(joined, "utf8").digest("hex");
-        if (actualSha !== ref.bundleSha256) {
-          throw new FirestorePersistenceError(
-            `Object shard SHA-256 mismatch for section ${key}.`,
-            503,
-            "FIRESTORE_CHUNK_CORRUPT"
-          );
-        }
-      }
-      try {
-        base[key] = JSON.parse(joined);
-      } catch {
-        throw new FirestorePersistenceError(
-          `Corrupted JSON payload in sharded section ${key}.`,
-          503,
-          "FIRESTORE_CHUNK_CORRUPT"
-        );
-      }
-    }
-  }
-  return base;
-}
-function validateBatchOpsSizes(ops) {
-  for (const op of ops) {
-    if (op.delete || !op.data) continue;
-    const cleanId = sanitizeKey(op.id);
-    const cleanData = stripUndefinedDeep(op.data);
-    assertDocWithinLimit(op.collection, cleanId, cleanData);
-  }
-}
-var committedDocHashes = /* @__PURE__ */ new WeakMap();
-var committedCollectionIds = /* @__PURE__ */ new WeakMap();
-var hydratedAnchors = /* @__PURE__ */ new WeakSet();
-var activeOperationLocks = /* @__PURE__ */ new Map();
-async function withOperationLock(lockKey, fn) {
-  const cleanLock = sanitizeKey(lockKey || "global");
-  const prev = activeOperationLocks.get(cleanLock) ?? Promise.resolve();
-  let release;
-  const gate = new Promise((resolve) => {
-    release = resolve;
-  });
-  const chained = prev.then(() => gate, () => gate);
-  activeOperationLocks.set(cleanLock, chained);
-  await prev.catch(() => {
-  });
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (activeOperationLocks.get(cleanLock) === chained) {
-      activeOperationLocks.delete(cleanLock);
-    }
-  }
-}
-function getHashMap(anchor) {
-  let map = committedDocHashes.get(anchor);
-  if (!map) {
-    map = /* @__PURE__ */ new Map();
-    committedDocHashes.set(anchor, map);
-  }
-  return map;
-}
-function getCollectionIdMap(anchor) {
-  let map = committedCollectionIds.get(anchor);
-  if (!map) {
-    map = /* @__PURE__ */ new Map();
-    committedCollectionIds.set(anchor, map);
-  }
-  return map;
-}
-function recordCommittedId(colIdMap, collection, cleanId) {
-  let set = colIdMap.get(collection);
-  if (!set) {
-    set = /* @__PURE__ */ new Set();
-    colIdMap.set(collection, set);
-  }
-  set.add(cleanId);
-}
-function markDocCommitted(anchor, collection, rawId, data) {
-  const cleanId = sanitizeKey(rawId);
-  if (!cleanId) return;
-  const hashMap = getHashMap(anchor);
-  const colIdMap = getCollectionIdMap(anchor);
-  hashMap.set(makeDocKey(collection, cleanId), stableHash(stripUndefinedDeep(data)));
-  recordCommittedId(colIdMap, collection, cleanId);
-}
-function stableHash(value) {
-  const json = JSON.stringify(value) ?? "";
-  return import_node_crypto6.default.createHash("sha1").update(json).digest("hex");
-}
-function makeDocKey(collection, id) {
-  return `${collection}/${sanitizeKey(id)}`;
-}
-function assertDocWithinLimit(collection, docId, payload) {
-  const size = Buffer.byteLength(JSON.stringify(payload) ?? "", "utf8");
-  if (size > MAX_FIRESTORE_DOC_BYTES) {
-    throw new FirestorePersistenceError(
-      `Document ${collection}/${docId} (${size} bytes) exceeds 900KB Firestore limit (STORAGE_NOT_ENABLED).`,
-      503,
-      "STORAGE_NOT_ENABLED"
-    );
-  }
-}
-async function upsertEntityWithRevision(collection, rawId, payload, opts) {
-  const cleanId = sanitizeKey(String(rawId || "").trim());
-  if (!cleanId) {
-    throw new FirestorePersistenceError(`Missing document ID for ${collection}.`, 400, "INVALID_DOC_ID");
-  }
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const cleanPayload = stripUndefinedDeep({
-    ...payload,
-    updatedAt: typeof payload.updatedAt === "string" && payload.updatedAt ? payload.updatedAt : now
-  });
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
-    const existingRev = Number(cleanPayload._rev || 0);
-    if (opts?.expectedRev !== void 0 && existingRev > 0 && existingRev !== opts.expectedRev) {
-      throw new FirestorePersistenceError(
-        `Concurrency conflict on ${collection}/${cleanId}: expected revision ${opts.expectedRev}, current revision is ${existingRev}.`,
-        409,
-        "REVISION_CONFLICT"
-      );
-    }
-    const nextRev = typeof opts?.expectedRev === "number" ? opts.expectedRev + 1 : Math.max(1, existingRev + 1);
-    return {
-      ...cleanPayload,
-      _rev: nextRev,
-      updatedAt: String(cleanPayload.updatedAt)
-    };
-  }
-  const firestore = await requireAdminFirestore(`${collection}/${cleanId}`);
-  let committedRev = 1;
-  await assertRequiredAdminFirestoreWrite(`${collection}/${cleanId}`, async () => {
-    await firestore.runTransaction(async (tx) => {
-      const ref = firestore.collection(collection).doc(cleanId);
-      const snap = await tx.get(ref);
-      const existingData = snap.exists ? snap.data() : void 0;
-      const currentRev = Number(existingData?._rev || 0);
-      if (opts?.expectedRev !== void 0 && snap.exists && currentRev !== opts.expectedRev) {
-        throw new FirestorePersistenceError(
-          `Concurrency conflict on ${collection}/${cleanId}: expected revision ${opts.expectedRev}, current revision is ${currentRev}.`,
-          409,
-          "REVISION_CONFLICT"
-        );
-      }
-      if (opts?.strictRevision && !snap.exists && opts.expectedRev && opts.expectedRev > 0) {
-        throw new FirestorePersistenceError(
-          `Concurrency conflict on ${collection}/${cleanId}: record no longer exists.`,
-          409,
-          "REVISION_CONFLICT"
-        );
-      }
-      committedRev = currentRev + 1;
-      const toWrite = stripUndefinedDeep({
-        ...cleanPayload,
-        _rev: committedRev,
-        createdAt: existingData?.createdAt || cleanPayload.createdAt || now,
-        updatedAt: now,
-        ...opts?.actorUserId ? { updatedBy: opts.actorUserId } : {}
-      });
-      assertDocWithinLimit(collection, cleanId, toWrite);
-      tx.set(ref, toWrite, { merge: true });
-    });
-  });
-  return {
-    ...cleanPayload,
-    _rev: committedRev,
-    updatedAt: now
-  };
-}
-var IN_PROGRESS_STALE_MS = 12e4;
-async function flushOpsInBatches(firestore, ops, context) {
-  if (ops.length === 0) return;
-  validateBatchOpsSizes(ops);
-  for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
-    const slice = ops.slice(i, i + MAX_BATCH_OPS);
-    await assertRequiredAdminFirestoreWrite(`${context}[${i}:${i + slice.length}]`, async () => {
-      const batch = firestore.batch();
-      for (const op of slice) {
-        const cleanId = sanitizeKey(op.id);
-        const ref = firestore.collection(op.collection).doc(cleanId);
-        if (op.delete) {
-          batch.delete(ref);
-        } else if (op.data) {
-          const cleanData = stripUndefinedDeep(op.data);
-          batch.set(ref, cleanData, { merge: true });
-        }
-      }
-      await batch.commit();
-    });
-  }
-}
-function collectArrayDocs(ops, collection, items, getId, extraFields) {
-  for (let i = 0; i < items.length; i += 1) {
-    const raw = items[i];
-    if (!raw || typeof raw !== "object") continue;
-    const obj = raw;
-    const id = getId(obj, i);
-    if (!id) continue;
-    const data = extraFields ? { ...obj, ...extraFields(obj) } : { ...obj };
-    ops.push({ collection, id, data });
-  }
-}
-function buildDomainOps(domain, stores) {
-  const ops = [];
-  const include = (target) => domain === "all" || domain === target;
-  if (include("security")) {
-    const sec = stores.securityStore;
-    collectArrayDocs(ops, "auth_users", sec.users, (u) => String(u.userId || u.id));
-    collectArrayDocs(
-      ops,
-      "auth_sessions",
-      Array.from(sec.sessions.values()),
-      (s2) => String(s2.id || s2.sessionId)
-    );
-    collectArrayDocs(ops, "departments", sec.departments, (d) => String(d.code || d.id));
-    collectArrayDocs(
-      ops,
-      "managerServiceAssignments",
-      sec.managerServiceAssignments,
-      (a) => String(a.assignmentCode || a.id)
-    );
-    collectArrayDocs(
-      ops,
-      "staffServiceRequests",
-      sec.staffServiceRequests,
-      (r) => String(r.requestCode || r.id)
-    );
-    collectArrayDocs(
-      ops,
-      "staffServicePermissions",
-      sec.staffServicePermissions,
-      (p) => String(p.permissionCode || p.id)
-    );
-    collectArrayDocs(
-      ops,
-      "serviceApprovalLogs",
-      sec.serviceApprovalLogs.slice(0, 500),
-      (l) => String(l.logCode || l.id)
-    );
-    collectArrayDocs(
-      ops,
-      "notifications",
-      sec.phase02Notifications.slice(0, 500),
-      (n) => String(n.notificationCode || n.id),
-      (n) => ({
-        notificationId: String(n.notificationCode || n.id),
-        recipientUid: String(n.recipientUserId || ""),
-        channel: "DASHBOARD",
-        eventKey: String(n.triggerType || "SECURITY_EVENT"),
-        messagePreview: String(n.message || n.title || "")
-      })
-    );
-    collectArrayDocs(
-      ops,
-      "securityLogs",
-      sec.securityLogs.slice(0, 500),
-      (l) => `SEC-${String(l.id)}`
-    );
-    collectArrayDocs(
-      ops,
-      "auth_audit_logs",
-      sec.auditLogs.slice(0, 500),
-      (l) => `AUD-${String(l.id)}`
-    );
-    collectArrayDocs(
-      ops,
-      "auth_audit_logs",
-      sec.permissionHistory.slice(0, 500),
-      (h) => `PERM-${String(h.id)}`
-    );
-    collectArrayDocs(
-      ops,
-      "auth_audit_logs",
-      sec.registrationRequests,
-      (r) => `REG-${String(r.requestId || r.id)}`
-    );
-    ops.push({
-      collection: "sequences",
-      id: "userSequence",
-      data: { ...sec.sequenceService.exportState(), kind: "userSequence" }
-    });
-  }
-  if (include("phase03")) {
-    const p3 = stores.phase03Store;
-    const masterDocs = [
-      ["companyProfile", p3.companyProfile],
-      ["globalConfig", p3.globalConfig],
-      ["notificationTemplates", { items: p3.notificationTemplates }],
-      ["printSettings", p3.printSettings],
-      ["documentTemplates", { items: p3.documentTemplates }],
-      ["paymentQrSettings", p3.paymentQrSettings],
-      ["securityPolicy", p3.securityPolicy],
-      ["customerPrivacy", p3.customerPrivacy],
-      ["dashboardPreferences", p3.dashboardPreferences],
-      ["reportSettings", p3.reportSettings],
-      ["appearanceTheme", p3.appearanceTheme],
-      ["maintenanceSettings", p3.maintenanceSettings],
-      ["userLanguagePrefs", { prefs: Object.fromEntries(p3.userLanguagePrefs.entries()) }],
-      ["integrationsConfig", p3.exportIntegrationsSnapshot()],
-      ["settingsHistory", { items: p3.settingsHistory.slice(0, 500) }],
-      ["completedRateSnapshots", { items: p3.completedRateSnapshots.slice(0, 500) }]
-    ];
-    for (const [docId, docData] of masterDocs) {
-      ops.push({ collection: "masterSettings", id: docId, data: { ...docData, docId } });
-    }
-    collectArrayDocs(ops, "serviceRates", p3.serviceRates, (r) => String(r.serviceCode || r.id));
-    collectArrayDocs(ops, "branches", p3.branches, (b) => String(b.branchCode || b.id));
-    collectArrayDocs(ops, "counters", p3.counters, (c) => String(c.counterCode || c.id));
-    collectArrayDocs(
-      ops,
-      "settingsProposals",
-      p3.settingsProposals,
-      (p) => String(p.proposalId || p.id)
-    );
-    collectArrayDocs(
-      ops,
-      "dailyCashClosings",
-      p3.dailyCashClosings,
-      (c) => String(c.closingCode || c.id)
-    );
-    collectArrayDocs(
-      ops,
-      "uploadedDocuments",
-      p3.uploadedDocuments,
-      (d) => String(d.docId || d.id)
-    );
-    collectArrayDocs(
-      ops,
-      "systemBackups",
-      p3.backupLogs.map(({ encryptedPayload: _omit, ...safe }) => safe),
-      (b) => String(b.backupCode || b.id)
-    );
-    ops.push({
-      collection: "sequences",
-      id: "docSequence",
-      data: { ...p3.docSequence.exportState(), kind: "docSequence" }
-    });
-  }
-  if (include("erp") || include("appointments") || include("rewards")) {
-    const erp = stores.erpStore;
-    const erpSnap = erp.exportSnapshot();
-    if (include("erp")) {
-      collectArrayDocs(ops, "erp_customers", erp.customers, (c) => String(c.customerId || c.id));
-      for (const delId of erp.deletedCustomerIds) {
-        ops.push({
-          collection: "erp_customer_tombstones",
-          id: delId,
-          data: { customerId: delId, deletedAt: (/* @__PURE__ */ new Date()).toISOString() }
-        });
-      }
-      collectArrayDocs(
-        ops,
-        "serviceCategories",
-        erp.serviceCategories,
-        (c) => String(c.code || c.id)
-      );
-      collectArrayDocs(
-        ops,
-        "serviceSubcategories",
-        erp.serviceSubcategories,
-        (s2) => String(s2.code || s2.id)
-      );
-      collectArrayDocs(ops, "services", erp.services, (s2) => String(s2.serviceId || s2.serviceCode));
-      for (const delId of erp.deletedServiceIds) {
-        ops.push({
-          collection: "deleted_services",
-          id: delId,
-          data: { serviceId: delId, deletedAt: (/* @__PURE__ */ new Date()).toISOString() }
-        });
-      }
-      collectArrayDocs(
-        ops,
-        "applications",
-        erp.applications,
-        (a) => String(a.applicationNo || a.id)
-      );
-      collectArrayDocs(
-        ops,
-        "uploadedDocuments",
-        erp.documents,
-        (d) => String(d.fileUuid || d.id)
-      );
-      collectArrayDocs(
-        ops,
-        "deliveryRecords",
-        erp.deliveries,
-        (d) => String(d.applicationNo ? `DEL-${d.applicationNo}-${d.id}` : d.id)
-      );
-      collectArrayDocs(ops, "payments", erp.payments, (p) => String(p.transactionId || p.id));
-      for (const p of erp.payments) {
-        if (p.receiptNo) {
-          ops.push({
-            collection: "receipts",
-            id: p.receiptNo,
-            data: {
-              receiptNo: p.receiptNo,
-              transactionId: p.transactionId,
-              applicationNo: p.applicationNo,
-              customerId: p.customerId,
-              amount: p.amount,
-              method: p.paymentMethod,
-              status: p.verificationStatus,
-              date: p.recordedAt,
-              createdBy: p.collectedBy
-            }
-          });
-        }
-        if (p.invoiceNo) {
-          ops.push({
-            collection: "invoices",
-            id: p.invoiceNo,
-            data: {
-              invoiceNo: p.invoiceNo,
-              transactionId: p.transactionId,
-              applicationNo: p.applicationNo,
-              customerId: p.customerId,
-              amount: p.amount,
-              method: p.paymentMethod,
-              status: p.verificationStatus,
-              date: p.recordedAt,
-              createdBy: p.collectedBy
-            }
-          });
-        }
-      }
-      collectArrayDocs(ops, "refunds", erp.refunds, (r) => String(r.refundId || r.id));
-      collectArrayDocs(ops, "expenses", erp.expenses, (e) => String(e.voucherNo || e.id));
-      collectArrayDocs(ops, "income", erp.incomeVouchers, (v) => String(v.incomeNo || v.id));
-      collectArrayDocs(ops, "feedbacks", erp.feedbacks, (f) => `FB-${String(f.id)}`);
-      collectArrayDocs(
-        ops,
-        "notifications",
-        erp.notifications.slice(0, 500),
-        (n) => `NOTIF-${String(n.id)}`
-      );
-      ops.push({
-        collection: "masterSettings",
-        id: "erpWorkflowAux",
-        data: {
-          referenceFields: erp.referenceFields,
-          reassignmentRequests: erp.reassignmentRequests,
-          followUps: erp.followUps,
-          notes: erp.notes,
-          cancellationRequests: erp.cancellationRequests,
-          activities: erp.activities.slice(0, 400),
-          exportLogs: erp.exportLogs.slice(0, 300),
-          deletedCategoryCodes: Array.from(erp.deletedCategoryCodes),
-          deletedSubcategoryCodes: Array.from(erp.deletedSubcategoryCodes),
-          deletedApplicationNos: Array.from(erp.deletedApplicationNos)
-        }
-      });
-      ops.push({
-        collection: "sequences",
-        id: "erpSequences",
-        data: {
-          nextIds: erpSnap.nextIds,
-          serviceCodeSequences: erpSnap.serviceCodeSequences,
-          issuedServiceCodes: erpSnap.issuedServiceCodes
-        }
-      });
-    }
-    if (include("appointments")) {
-      collectArrayDocs(
-        ops,
-        "appointments",
-        erp.appointments,
-        (a) => String(a.appointmentId || a.id)
-      );
-      ops.push({
-        collection: "settings",
-        id: "appointmentSettings",
-        data: {
-          ...erp.appointmentSettings,
-          settingKey: "appointmentSettings",
-          updatedByUid: "SYSTEM",
-          createdAt: erp.appointmentSettings.updatedAt || (/* @__PURE__ */ new Date()).toISOString(),
-          updatedAt: erp.appointmentSettings.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
-        }
-      });
-      ops.push({
-        collection: "sequences",
-        id: "appointmentTokenSequences",
-        data: { tokens: erpSnap.appointmentTokenSequences }
-      });
-    }
-    if (include("rewards")) {
-      ops.push({
-        collection: "rewardSettings",
-        id: erp.rewardCampaignSettings.settingId || "default",
-        data: erp.rewardCampaignSettings
-      });
-      collectArrayDocs(ops, "rewardScratchCards", erp.scratchCards, (c) => String(c.cardId));
-      collectArrayDocs(
-        ops,
-        "rewardReferralEarnings",
-        erp.referralEarnings,
-        (e) => String(e.earningId)
-      );
-      collectArrayDocs(
-        ops,
-        "rewardLedger",
-        erp.rewardLedger.slice(0, 500),
-        (l) => String(l.ledgerId)
-      );
-      collectArrayDocs(
-        ops,
-        "rewardAuditLogs",
-        erp.campaignAuditLogs.slice(0, 500),
-        (a) => String(a.auditId)
-      );
-    }
-  }
-  if (include("csc")) {
-    const csc = stores.cscStore;
-    collectArrayDocs(ops, "cscCustomCategories", csc.categories, (c) => String(c.id));
-    collectArrayDocs(ops, "cscServiceOverrides", csc.services, (s2) => String(s2.id));
-    collectArrayDocs(
-      ops,
-      "cscRateHistory",
-      csc.rateHistory.slice(0, 400),
-      (r) => `RATE-${String(r.id)}`
-    );
-    collectArrayDocs(
-      ops,
-      "cscRateHistory",
-      csc.serviceHistory.slice(0, 400),
-      (s2) => `SVC-${String(s2.id)}`
-    );
-    collectArrayDocs(ops, "pvcSlabs", csc.pvcSlabs, (s2) => String(s2.id));
-    collectArrayDocs(ops, "pvcSlabs", csc.pvcCardTypes, (t) => `CARDTYPE-${String(t.id)}`);
-    collectArrayDocs(
-      ops,
-      "pvcRateHistory",
-      csc.pvcRateHistory.slice(0, 400),
-      (r) => String(r.id)
-    );
-    collectArrayDocs(ops, "wholesaleShops", csc.wholesaleShops, (w) => String(w.id));
-    collectArrayDocs(
-      ops,
-      "pvcOrders",
-      csc.pvcOrders,
-      (o) => String(o.orderId || o.id || o.orderNumber)
-    );
-    collectArrayDocs(
-      ops,
-      "erp_customers",
-      csc.customers,
-      (c) => `CSC-${String(c.customerId || c.id || c.customerCode)}`,
-      () => ({ _cscExtended: true })
-    );
-    collectArrayDocs(
-      ops,
-      "cscOrders",
-      csc.orders,
-      (o) => String(o.orderId || o.id || o.orderNumber)
-    );
-    collectArrayDocs(
-      ops,
-      "cscGrievances",
-      csc.grievances,
-      (g) => String(g.trackingId || g.grievanceId || g.id)
-    );
-    collectArrayDocs(ops, "cscDocuments", csc.documents, (d) => String(d.docId || d.id));
-    ops.push({
-      collection: "masterSettings",
-      id: "cscPaymentMethods",
-      data: {
-        items: csc.paymentMethods,
-        deletedSlabIds: Array.from(csc.deletedSlabIds),
-        deletedCategoryIds: Array.from(csc.deletedCategoryIds),
-        deletedServiceIds: Array.from(csc.deletedServiceIds)
-      }
-    });
-    const cscSnap = csc.exportSnapshot();
-    ops.push({
-      collection: "sequences",
-      id: "cscSequences",
-      data: cscSnap.sequences
-    });
-  }
-  if (include("annapurna")) {
-    const ann = stores.annapurnaStore;
-    collectArrayDocs(ops, "annapurnaCases", ann.cases, (c) => String(c.caseId));
-    ops.push({
-      collection: "sequences",
-      id: "annapurnaSequences",
-      data: { caseCounter: ann.exportSnapshot().caseCounter }
-    });
-  }
-  if (include("finance")) {
-    const fin = stores.financeStore;
-    collectArrayDocs(ops, "financeAccounts", fin.chartOfAccounts, (a) => String(a.accountCode));
-    collectArrayDocs(ops, "financeVouchers", fin.vouchers, (v) => String(v.voucherNo || v.id));
-    collectArrayDocs(ops, "financePeriods", fin.fiscalPeriods, (p) => String(p.periodCode || p.id));
-    collectArrayDocs(
-      ops,
-      "pnbCspLedger",
-      fin.pnbCspLedger,
-      (p) => String(p.cspTxnId || p.entryCode || p.id)
-    );
-    collectArrayDocs(
-      ops,
-      "financeSuppliers",
-      fin.suppliers,
-      (s2) => String(s2.supplierId || s2.supplierCode || s2.id)
-    );
-    collectArrayDocs(
-      ops,
-      "financeSupplierBills",
-      fin.supplierBills,
-      (b) => String(b.billNo || b.id)
-    );
-    collectArrayDocs(
-      ops,
-      "financeBankStatements",
-      fin.bankStatements,
-      (s2) => String(s2.lineId || s2.lineCode || s2.id)
-    );
-    collectArrayDocs(
-      ops,
-      "financeAssetsLoans",
-      fin.fixedAssets,
-      (a) => `ASSET-${String(a.assetCode || a.assetId || a.id)}`
-    );
-    collectArrayDocs(
-      ops,
-      "financeAssetsLoans",
-      fin.loans,
-      (l) => `LOAN-${String(l.loanCode || l.loanId || l.id)}`
-    );
-    collectArrayDocs(
-      ops,
-      "financeAssetsLoans",
-      fin.investments,
-      (i) => `INV-${String(i.investmentCode || i.investmentId || i.id)}`
-    );
-    collectArrayDocs(
-      ops,
-      "financeVaultDocs",
-      fin.documentVault,
-      (d) => String(d.vaultId || d.vaultCode || d.id)
-    );
-    collectArrayDocs(ops, "financeTasks", fin.tasks, (t) => String(t.taskId || t.taskCode || t.id));
-    collectArrayDocs(
-      ops,
-      "financeFraudAlerts",
-      fin.fraudAlerts,
-      (a) => String(a.alertId || a.alertCode || a.id)
-    );
-    collectArrayDocs(
-      ops,
-      "employees",
-      fin.employees,
-      (e) => String(e.empId || e.employeeCode || e.id)
-    );
-    collectArrayDocs(
-      ops,
-      "attendance",
-      fin.attendanceRecords,
-      (a) => String(a.attendanceId || a.id)
-    );
-    collectArrayDocs(ops, "payrollRuns", fin.payrollRuns, (p) => String(p.runId || p.runCode || p.id));
-    collectArrayDocs(ops, "products", fin.products, (p) => String(p.sku || p.id));
-    pushShardedBundleOps(ops, {
-      manifestCollection: "financeConfig",
-      manifestId: "FIN_CONFIG_BUNDLE",
-      shardCollection: "financeConfigChunks",
-      bundle: {
-        entities: fin.entities,
-        fiscalYears: fin.fiscalYears,
-        cashCounters: fin.cashCounters,
-        cashTransfers: fin.cashTransfers,
-        paymentModes: fin.paymentModes,
-        customerCredits: fin.customerCredits,
-        bankAccounts: fin.bankAccounts,
-        cheques: fin.cheques,
-        taxEntries: fin.taxEntries,
-        budgets: fin.budgets,
-        recurringRules: fin.recurringRules,
-        inventoryMovements: fin.inventoryMovements.slice(0, 500),
-        partners: fin.partners,
-        franchises: fin.franchises,
-        subscriptions: fin.subscriptions,
-        currencyRates: fin.currencyRates,
-        approvalMatrix: fin.approvalMatrix,
-        compliancePolicies: fin.compliancePolicies,
-        importBatches: fin.importBatches,
-        auditObservations: fin.auditObservations,
-        whiteLabelSettings: fin.whiteLabelSettings,
-        workflowRules: fin.workflowRules,
-        notificationRules: fin.notificationRules,
-        latestAuditCertificate: fin.latestAuditCertificate,
-        aiQueryHistory: fin.aiQueryHistory.slice(0, 100)
-      }
-    });
-    const finSnap = fin.exportSnapshot();
-    ops.push({
-      collection: "sequences",
-      id: "financeSequences",
-      data: {
-        voucherCounter: finSnap.voucherCounter,
-        seqCounters: finSnap.seqCounters
-      }
-    });
-  }
-  if (include("reports")) {
-    const rep = stores.reportStore;
-    const repSnap = rep.exportSnapshot();
-    collectArrayDocs(ops, "reportTemplates", rep.templates, (t) => String(t.templateCode || t.id));
-    collectArrayDocs(ops, "reportArchives", rep.archives, (a) => String(a.archiveCode || a.id));
-    for (const [k, v] of Object.entries(repSnap.encryptedArchiveBlobs)) {
-      const blobOps = buildChunkedBlobOps({
-        parentCollection: "reportArchiveBlobs",
-        chunkCollection: "reportArchiveBlobChunks",
-        parentId: k,
-        idFieldName: "storageFileName",
-        blobFieldName: "encryptedBlob",
-        rawKey: k,
-        payload: v
-      });
-      ops.push(...blobOps);
-    }
-    collectArrayDocs(ops, "reportSchedules", rep.schedules, (s2) => String(s2.scheduleCode || s2.id));
-    collectArrayDocs(
-      ops,
-      "reportScheduleRuns",
-      rep.scheduleRuns.slice(0, 400),
-      (r) => String(r.runCode || r.id)
-    );
-    collectArrayDocs(
-      ops,
-      "reportAuditLogs",
-      rep.auditLogs.slice(0, 400),
-      (l) => String(l.auditCode || l.id)
-    );
-    ops.push({
-      collection: "sequences",
-      id: "reportSequences",
-      data: {
-        nextTemplateId: repSnap.nextTemplateId,
-        nextScheduleId: repSnap.nextScheduleId,
-        nextRunId: repSnap.nextRunId,
-        nextArchiveId: repSnap.nextArchiveId,
-        nextAuditId: repSnap.nextAuditId
-      }
-    });
-  }
-  if (include("phase08")) {
-    const p8 = stores.phase08Store;
-    const p8Snap = p8.exportSnapshot();
-    collectArrayDocs(
-      ops,
-      "auditLogs",
-      p8.tamperAuditLogs.slice(0, 500),
-      (a) => String(a.auditUuid || a.id)
-    );
-    collectArrayDocs(
-      ops,
-      "registeredDevices",
-      Array.from(p8.registeredDevices.values()),
-      (d) => `${String(d.userId)}_${String(d.deviceId)}`
-    );
-    collectArrayDocs(ops, "deletedRecords", p8.deletedRecords, (r) => String(r.deletionCode));
-    collectArrayDocs(ops, "securityAlerts", p8.securityAlerts, (a) => String(a.alertCode));
-    collectArrayDocs(
-      ops,
-      "securityIncidents",
-      p8.securityIncidents,
-      (i) => String(i.incidentCode)
-    );
-    collectArrayDocs(ops, "systemBackups", p8.backupHistory, (b) => String(b.backupCode));
-    collectArrayDocs(
-      ops,
-      "systemRestoreHistory",
-      p8.restoreHistory,
-      (r) => String(r.restoreCode)
-    );
-    for (const [k, v] of p8Snap.encryptedBackupPayloads) {
-      const blobOps = buildChunkedBlobOps({
-        parentCollection: "phase08_backup_bundles",
-        chunkCollection: "phase08_backup_bundle_chunks",
-        parentId: k,
-        idFieldName: "backupCode",
-        blobFieldName: "serializedBundle",
-        rawKey: k,
-        payload: v
-      });
-      ops.push(...blobOps);
-    }
-    pushShardedBundleOps(ops, {
-      manifestCollection: "systemSecurityConfig",
-      manifestId: "phase08CoreConfig",
-      shardCollection: "systemSecurityChunks",
-      bundle: {
-        settings: p8Snap.settings,
-        keyRing: p8Snap.keyRing,
-        otpLogs: p8Snap.otpLogs.slice(0, 300),
-        customRoles: p8Snap.customRoles,
-        permissionGroups: p8Snap.permissionGroups,
-        temporaryPermissions: p8Snap.temporaryPermissions,
-        permissionChangeRequests: p8Snap.permissionChangeRequests,
-        lastAuditHash: p8Snap.lastAuditHash,
-        backupSchedules: p8Snap.backupSchedules,
-        storageLocations: p8Snap.storageLocations,
-        backupIntegrityLogs: p8Snap.backupIntegrityLogs.slice(0, 300),
-        dataRecoveryLogs: p8Snap.dataRecoveryLogs.slice(0, 300),
-        adminSecurityNotifications: p8Snap.adminSecurityNotifications.slice(0, 300),
-        cloudCredentialSealed: p8Snap.cloudCredentialSealed,
-        nextSeq: p8Snap.nextSeq,
-        backupVersionCounter: p8Snap.backupVersionCounter
-      }
-    });
-  }
-  if (include("qa")) {
-    const qa = stores.qaStore;
-    const qaSnap = qa.exportSnapshot();
-    collectArrayDocs(ops, "qaTestCases", qa.testCases, (c) => String(c.caseCode));
-    collectArrayDocs(
-      ops,
-      "qaExecutions",
-      qa.executions.slice(0, 200),
-      (e) => String(e.executionCode)
-    );
-    collectArrayDocs(ops, "qaBugs", qa.bugs, (b) => String(b.bugCode));
-    collectArrayDocs(
-      ops,
-      "qaReconciliations",
-      qa.financialReconciliations,
-      (r) => String(r.reconciliationCode)
-    );
-    collectArrayDocs(ops, "qaBackupDrills", qa.backupDrills, (d) => String(d.drillCode));
-    collectArrayDocs(ops, "qaUatSessions", qa.uatSessions, (u) => String(u.uatCode));
-    collectArrayDocs(ops, "qaReleases", qa.releaseHistory, (r) => String(r.releaseCode));
-    pushShardedBundleOps(ops, {
-      manifestCollection: "qaRegistryShards",
-      manifestId: "qaRegistryState",
-      shardCollection: "qaRegistryShards",
-      bundle: {
-        environments: qaSnap.environments,
-        suites: qaSnap.suites,
-        results: qaSnap.results.slice(0, 300),
-        securityFindings: qaSnap.securityFindings,
-        performanceResults: qaSnap.performanceResults,
-        regressionRuns: qaSnap.regressionRuns,
-        browserMatrix: qaSnap.browserMatrix,
-        attachments: qaSnap.attachments,
-        latestApproval: qaSnap.latestApproval,
-        bugNotifications: qaSnap.bugNotifications.slice(0, 200),
-        nextSeq: qaSnap.nextSeq
-      }
-    });
-  }
-  return ops;
-}
-var DOMAIN_SYNCED_COLLECTIONS = {
-  security: ["departments", "managerServiceAssignments", "staffServiceRequests", "staffServicePermissions"],
-  phase03: ["serviceRates", "branches", "counters", "settingsProposals", "dailyCashClosings"],
-  erp: [
-    "erp_customer_tombstones",
-    "deleted_services",
-    "serviceCategories",
-    "serviceSubcategories",
-    "services",
-    "applications",
-    "deliveryRecords",
-    "payments",
-    "receipts",
-    "invoices",
-    "refunds",
-    "expenses",
-    "income",
-    "feedbacks"
-  ],
-  appointments: ["appointments"],
-  rewards: ["rewardScratchCards", "rewardReferralEarnings"],
-  csc: ["cscCustomCategories", "cscServiceOverrides", "pvcOrders", "wholesaleShops", "cscOrders", "cscGrievances", "cscDocuments"],
-  annapurna: ["annapurnaCases"],
-  finance: [
-    "financeVouchers",
-    "financePeriods",
-    "pnbCspLedger",
-    "financeSuppliers",
-    "financeSupplierBills",
-    "financeBankStatements",
-    "financeVaultDocs",
-    "financeTasks",
-    "financeFraudAlerts",
-    "employees",
-    "attendance",
-    "payrollRuns",
-    "products"
-  ],
-  reports: ["reportTemplates", "reportArchives", "reportArchiveBlobs", "reportArchiveBlobChunks", "reportSchedules"],
-  phase08: ["registeredDevices", "deletedRecords", "securityAlerts", "securityIncidents", "systemBackups"],
-  qa: ["qaTestCases", "qaBugs", "qaReconciliations", "qaBackupDrills", "qaUatSessions", "qaReleases"]
-};
-async function commitDomainToFirestore(domain, stores, opts) {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
-    return 0;
-  }
-  const firestore = await requireAdminFirestore(`commit/${domain}`);
-  const ops = buildDomainOps(domain, stores);
-  const hashMap = getHashMap(stores);
-  const colIdMap = getCollectionIdMap(stores);
-  const changedOps = [];
-  const nextHashes = /* @__PURE__ */ new Map();
-  const currentIdsByCol = /* @__PURE__ */ new Map();
-  for (const op of ops) {
-    const cleanId = sanitizeKey(op.id);
-    if (!cleanId) continue;
-    recordCommittedId(currentIdsByCol, op.collection, cleanId);
-    const key = makeDocKey(op.collection, cleanId);
-    const cleanData = op.delete ? { __deleted: true } : stripUndefinedDeep(op.data ?? {});
-    const hash2 = stableHash(cleanData);
-    nextHashes.set(key, hash2);
-    if (opts?.forceFull || hashMap.get(key) !== hash2) {
-      changedOps.push(op.delete ? op : { ...op, data: cleanData });
-    }
-  }
-  const isHydrated = hydratedAnchors.has(stores);
-  const activeDomains = domain === "all" ? Object.keys(DOMAIN_SYNCED_COLLECTIONS) : [domain];
-  const deletedKeys = [];
-  if (isHydrated) {
-    for (const dom of activeDomains) {
-      for (const col of DOMAIN_SYNCED_COLLECTIONS[dom] ?? []) {
-        const prevSet = colIdMap.get(col);
-        if (!prevSet) continue;
-        const curSet = currentIdsByCol.get(col) ?? /* @__PURE__ */ new Set();
-        for (const prevId of prevSet) {
-          if (!curSet.has(prevId)) {
-            changedOps.push({ collection: col, id: prevId, delete: true });
-            deletedKeys.push({ col, id: prevId, key: makeDocKey(col, prevId) });
-          }
-        }
-      }
-    }
-  }
-  if (isHydrated && (domain === "all" || domain === "erp" || domain === "csc")) {
-    const prevCusts = colIdMap.get("erp_customers");
-    const curCusts = currentIdsByCol.get("erp_customers") ?? /* @__PURE__ */ new Set();
-    if (prevCusts) {
-      for (const prevId of prevCusts) {
-        const matchesScope = domain === "all" || domain === "erp" && !prevId.startsWith("CSC-") || domain === "csc" && prevId.startsWith("CSC-");
-        if (matchesScope && !curCusts.has(prevId)) {
-          changedOps.push({ collection: "erp_customers", id: prevId, delete: true });
-          deletedKeys.push({ col: "erp_customers", id: prevId, key: makeDocKey("erp_customers", prevId) });
-        }
-      }
-    }
-  }
-  if (isHydrated && domain === "all") {
-    const prevDocs = colIdMap.get("uploadedDocuments");
-    const curDocs = currentIdsByCol.get("uploadedDocuments") ?? /* @__PURE__ */ new Set();
-    if (prevDocs) {
-      for (const prevId of prevDocs) {
-        if (!curDocs.has(prevId)) {
-          changedOps.push({ collection: "uploadedDocuments", id: prevId, delete: true });
-          deletedKeys.push({ col: "uploadedDocuments", id: prevId, key: makeDocKey("uploadedDocuments", prevId) });
-        }
-      }
-    }
-  }
-  if (isHydrated && (domain === "all" || domain === "csc")) {
-    const prevSlabs = colIdMap.get("pvcSlabs");
-    const curSlabs = currentIdsByCol.get("pvcSlabs") ?? /* @__PURE__ */ new Set();
-    if (prevSlabs) {
-      for (const prevId of prevSlabs) {
-        if (!curSlabs.has(prevId)) {
-          changedOps.push({ collection: "pvcSlabs", id: prevId, delete: true });
-          deletedKeys.push({ col: "pvcSlabs", id: prevId, key: makeDocKey("pvcSlabs", prevId) });
-        }
-      }
-    }
-  }
-  if (isHydrated && (domain === "all" || domain === "finance")) {
-    const prevAccts = colIdMap.get("financeAccounts");
-    const curAccts = currentIdsByCol.get("financeAccounts") ?? /* @__PURE__ */ new Set();
-    if (prevAccts) {
-      for (const prevId of prevAccts) {
-        if (prevId !== "FIN_CONFIG_BUNDLE" && !curAccts.has(prevId)) {
-          changedOps.push({ collection: "financeAccounts", id: prevId, delete: true });
-          deletedKeys.push({ col: "financeAccounts", id: prevId, key: makeDocKey("financeAccounts", prevId) });
-        }
-      }
-    }
-  }
-  if (changedOps.length === 0) {
-    return 0;
-  }
-  await flushOpsInBatches(firestore, changedOps, `commitDomain(${domain})`);
-  for (const [k, h] of nextHashes.entries()) {
-    hashMap.set(k, h);
-  }
-  for (const [col, ids] of currentIdsByCol.entries()) {
-    if (col === "erp_customers" && domain !== "all") {
-      const existing = colIdMap.get("erp_customers") ?? /* @__PURE__ */ new Set();
-      for (const prevId of Array.from(existing)) {
-        if (domain === "erp" && !prevId.startsWith("CSC-")) existing.delete(prevId);
-        if (domain === "csc" && prevId.startsWith("CSC-")) existing.delete(prevId);
-      }
-      for (const id of ids) existing.add(id);
-      colIdMap.set("erp_customers", existing);
-    } else {
-      colIdMap.set(col, ids);
-    }
-  }
-  for (const d of deletedKeys) {
-    hashMap.delete(d.key);
-    colIdMap.get(d.col)?.delete(d.id);
-  }
-  return changedOps.length;
-}
-async function readCollectionDocs(firestore, collection) {
-  const snap = await firestore.collection(collection).get();
-  const list = [];
-  snap.forEach((d) => {
-    list.push({ id: d.id, data: d.data() || {} });
-  });
-  return list;
-}
-async function hydrateAllStoresFromFirestore(stores) {
-  if (isTestRuntimeWithoutEmulator()) return false;
-  await preloadFirebaseAdminModules();
-  if (!isFirebaseAdminActive()) return false;
-  const firestore = getFirebaseAdminFirestore();
-  if (!firestore) return false;
-  const hashMap = getHashMap(stores);
-  const colIdMap = getCollectionIdMap(stores);
-  const stagedHashes = /* @__PURE__ */ new Map();
-  const stagedColIds = /* @__PURE__ */ new Map();
-  let hydratedAny = false;
-  const failedCols = [];
-  const loadCol = async (col) => {
-    try {
-      const docs = await readCollectionDocs(firestore, col);
-      for (const d of docs) {
-        const cleanId = sanitizeKey(d.id);
-        stagedHashes.set(makeDocKey(col, cleanId), stableHash(stripUndefinedDeep(d.data)));
-        recordCommittedId(stagedColIds, col, cleanId);
-      }
-      if (docs.length > 0) hydratedAny = true;
-      return docs;
-    } catch (err) {
-      const formatted = formatAdminFirestoreError(col, err);
-      console.error(`[FirestoreRepo Hydrate Error] ${col}:`, formatted.message);
-      failedCols.push({ col, message: formatted.message });
-      return [];
-    }
-  };
-  const [
-    departments,
-    managerAssignments,
-    staffRequests,
-    staffPerms,
-    serviceApprovalLogs,
-    masterSettingsDocs,
-    serviceRates,
-    branches,
-    counters,
-    settingsProposals,
-    dailyCashClosings,
-    uploadedDocs,
-    sequencesDocs,
-    erpCustomers,
-    legacyCustomers,
-    custTombstones,
-    serviceCats,
-    serviceSubcats,
-    servicesDocs,
-    deletedServicesDocs,
-    applicationsDocs,
-    deliveriesDocs,
-    paymentsDocs,
-    refundsDocs,
-    expensesDocs,
-    incomeDocs,
-    feedbacksDocs,
-    appointmentsDocs,
-    appSettingsDocs,
-    rewardSettingsDocs,
-    rewardCardsDocs,
-    rewardRefDocs,
-    rewardLedgerDocs,
-    rewardAuditDocs,
-    cscCatsDocs,
-    cscSvcsDocs,
-    cscRateHistDocs,
-    pvcSlabsDocs,
-    pvcRateHistDocs,
-    wholesaleDocs,
-    pvcOrdersDocs,
-    cscOrdersDocs,
-    cscGrievancesDocs,
-    cscDocsDocs,
-    annapurnaDocs,
-    finAcctsDocs,
-    finConfigDocs,
-    finConfigChunkDocs,
-    finVouchersDocs,
-    finPeriodsDocs,
-    pnbCspDocs,
-    finSuppliersDocs,
-    finBillsDocs,
-    finBankDocs,
-    finAssetsLoansDocs,
-    finVaultDocs,
-    finTasksDocs,
-    finFraudDocs,
-    employeesDocs,
-    attendanceDocs,
-    payrollDocs,
-    productsDocs,
-    repTemplatesDocs,
-    repArchivesDocs,
-    repBlobsDocs,
-    repBlobChunksDocs,
-    repSchedDocs,
-    repRunsDocs,
-    repAuditDocs,
-    auditLogsDocs,
-    regDevicesDocs,
-    deletedRecordsDocs,
-    secAlertsDocs,
-    secIncidentsDocs,
-    sysBackupsDocs,
-    sysRestoreDocs,
-    p8BundlesDocs,
-    p8BundleChunksDocs,
-    sysSecurityDocs,
-    sysSecurityConfigDocs,
-    sysSecurityChunkDocs,
-    qaCasesDocs,
-    qaExecDocs,
-    qaBugsDocs,
-    qaReconDocs,
-    qaDrillDocs,
-    qaUatDocs,
-    qaRelDocs,
-    qaRegDocs,
-    qaRegShardDocs
-  ] = await Promise.all([
-    loadCol("departments"),
-    loadCol("managerServiceAssignments"),
-    loadCol("staffServiceRequests"),
-    loadCol("staffServicePermissions"),
-    loadCol("serviceApprovalLogs"),
-    loadCol("masterSettings"),
-    loadCol("serviceRates"),
-    loadCol("branches"),
-    loadCol("counters"),
-    loadCol("settingsProposals"),
-    loadCol("dailyCashClosings"),
-    loadCol("uploadedDocuments"),
-    loadCol("sequences"),
-    loadCol("erp_customers"),
-    loadCol("customers"),
-    loadCol("erp_customer_tombstones"),
-    loadCol("serviceCategories"),
-    loadCol("serviceSubcategories"),
-    loadCol("services"),
-    loadCol("deleted_services"),
-    loadCol("applications"),
-    loadCol("deliveryRecords"),
-    loadCol("payments"),
-    loadCol("refunds"),
-    loadCol("expenses"),
-    loadCol("income"),
-    loadCol("feedbacks"),
-    loadCol("appointments"),
-    loadCol("settings"),
-    loadCol("rewardSettings"),
-    loadCol("rewardScratchCards"),
-    loadCol("rewardReferralEarnings"),
-    loadCol("rewardLedger"),
-    loadCol("rewardAuditLogs"),
-    loadCol("cscCustomCategories"),
-    loadCol("cscServiceOverrides"),
-    loadCol("cscRateHistory"),
-    loadCol("pvcSlabs"),
-    loadCol("pvcRateHistory"),
-    loadCol("wholesaleShops"),
-    loadCol("pvcOrders"),
-    loadCol("cscOrders"),
-    loadCol("cscGrievances"),
-    loadCol("cscDocuments"),
-    loadCol("annapurnaCases"),
-    loadCol("financeAccounts"),
-    loadCol("financeConfig"),
-    loadCol("financeConfigChunks"),
-    loadCol("financeVouchers"),
-    loadCol("financePeriods"),
-    loadCol("pnbCspLedger"),
-    loadCol("financeSuppliers"),
-    loadCol("financeSupplierBills"),
-    loadCol("financeBankStatements"),
-    loadCol("financeAssetsLoans"),
-    loadCol("financeVaultDocs"),
-    loadCol("financeTasks"),
-    loadCol("financeFraudAlerts"),
-    loadCol("employees"),
-    loadCol("attendance"),
-    loadCol("payrollRuns"),
-    loadCol("products"),
-    loadCol("reportTemplates"),
-    loadCol("reportArchives"),
-    loadCol("reportArchiveBlobs"),
-    loadCol("reportArchiveBlobChunks"),
-    loadCol("reportSchedules"),
-    loadCol("reportScheduleRuns"),
-    loadCol("reportAuditLogs"),
-    loadCol("auditLogs"),
-    loadCol("registeredDevices"),
-    loadCol("deletedRecords"),
-    loadCol("securityAlerts"),
-    loadCol("securityIncidents"),
-    loadCol("systemBackups"),
-    loadCol("systemRestoreHistory"),
-    loadCol("phase08_backup_bundles"),
-    loadCol("phase08_backup_bundle_chunks"),
-    loadCol("systemSecurity"),
-    loadCol("systemSecurityConfig"),
-    loadCol("systemSecurityChunks"),
-    loadCol("qaTestCases"),
-    loadCol("qaExecutions"),
-    loadCol("qaBugs"),
-    loadCol("qaReconciliations"),
-    loadCol("qaBackupDrills"),
-    loadCol("qaUatSessions"),
-    loadCol("qaReleases"),
-    loadCol("qaRegistry"),
-    loadCol("qaRegistryShards")
-  ]);
-  if (failedCols.length > 0) {
-    throw new FirestorePersistenceError(
-      `Firestore cold-start hydration aborted due to read failures on ${failedCols.length} collection(s) (${failedCols.slice(0, 5).map((f) => f.col).join(", ")}): ${failedCols[0].message}`,
-      503,
-      "FIRESTORE_HYDRATION_FAILED"
-    );
-  }
-  for (const [k, h] of stagedHashes.entries()) {
-    hashMap.set(k, h);
-  }
-  for (const [col, ids] of stagedColIds.entries()) {
-    colIdMap.set(col, ids);
-  }
-  hydratedAnchors.add(stores);
-  const masterMap = new Map(masterSettingsDocs.map((d) => [d.id, d.data]));
-  const seqMap = new Map(sequencesDocs.map((d) => [d.id, d.data]));
-  if (departments.length > 0) {
-    stores.securityStore.departments.splice(
-      0,
-      stores.securityStore.departments.length,
-      ...departments.map((d) => d.data)
-    );
-  }
-  if (managerAssignments.length > 0) {
-    stores.securityStore.managerServiceAssignments.splice(
-      0,
-      stores.securityStore.managerServiceAssignments.length,
-      ...managerAssignments.map((d) => d.data)
-    );
-  }
-  if (staffRequests.length > 0) {
-    stores.securityStore.staffServiceRequests.splice(
-      0,
-      stores.securityStore.staffServiceRequests.length,
-      ...staffRequests.map((d) => d.data)
-    );
-  }
-  if (staffPerms.length > 0) {
-    stores.securityStore.staffServicePermissions.splice(
-      0,
-      stores.securityStore.staffServicePermissions.length,
-      ...staffPerms.map((d) => d.data)
-    );
-  }
-  if (serviceApprovalLogs.length > 0) {
-    stores.securityStore.serviceApprovalLogs.splice(
-      0,
-      stores.securityStore.serviceApprovalLogs.length,
-      ...serviceApprovalLogs.map((d) => d.data)
-    );
-  }
-  const userSeq = seqMap.get("userSequence");
-  if (userSeq) {
-    stores.securityStore.sequenceService.hydrateState(userSeq);
-  }
-  const docSeq = seqMap.get("docSequence");
-  if (docSeq) {
-    stores.phase03Store.docSequence.hydrateState(docSeq);
-  }
-  stores.phase03Store.hydrateSnapshot({
-    ...masterMap.get("companyProfile") ? { companyProfile: masterMap.get("companyProfile") } : {},
-    ...masterMap.get("globalConfig") ? { globalConfig: masterMap.get("globalConfig") } : {},
-    ...Array.isArray(masterMap.get("notificationTemplates")?.items) ? { notificationTemplates: masterMap.get("notificationTemplates").items } : {},
-    ...masterMap.get("printSettings") ? { printSettings: masterMap.get("printSettings") } : {},
-    ...Array.isArray(masterMap.get("documentTemplates")?.items) ? { documentTemplates: masterMap.get("documentTemplates").items } : {},
-    ...masterMap.get("paymentQrSettings") ? { paymentQrSettings: masterMap.get("paymentQrSettings") } : {},
-    ...masterMap.get("securityPolicy") ? { securityPolicy: masterMap.get("securityPolicy") } : {},
-    ...masterMap.get("customerPrivacy") ? { customerPrivacy: masterMap.get("customerPrivacy") } : {},
-    ...masterMap.get("dashboardPreferences") ? { dashboardPreferences: masterMap.get("dashboardPreferences") } : {},
-    ...masterMap.get("reportSettings") ? { reportSettings: masterMap.get("reportSettings") } : {},
-    ...masterMap.get("appearanceTheme") ? { appearanceTheme: masterMap.get("appearanceTheme") } : {},
-    ...masterMap.get("maintenanceSettings") ? { maintenanceSettings: masterMap.get("maintenanceSettings") } : {},
-    ...masterMap.get("userLanguagePrefs")?.prefs ? { userLanguagePrefs: masterMap.get("userLanguagePrefs").prefs } : {},
-    ...Array.isArray(masterMap.get("settingsHistory")?.items) ? { settingsHistory: masterMap.get("settingsHistory").items } : {},
-    ...Array.isArray(masterMap.get("completedRateSnapshots")?.items) ? { completedRateSnapshots: masterMap.get("completedRateSnapshots").items } : {},
-    ...serviceRates.length > 0 ? { serviceRates: serviceRates.map((d) => d.data) } : {},
-    ...branches.length > 0 ? { branches: branches.map((d) => d.data) } : {},
-    ...counters.length > 0 ? { counters: counters.map((d) => d.data) } : {},
-    ...settingsProposals.length > 0 ? { settingsProposals: settingsProposals.map((d) => d.data) } : {},
-    ...dailyCashClosings.length > 0 ? { dailyCashClosings: dailyCashClosings.map((d) => d.data) } : {},
-    ...uploadedDocs.some((d) => d.data.docId) ? {
-      uploadedDocuments: uploadedDocs.filter((d) => Boolean(d.data.docId)).map((d) => d.data)
-    } : {},
-    ...sysBackupsDocs.some((d) => typeof d.data.storageTarget === "string" && typeof d.data.versionNo !== "number") ? {
-      backupLogs: sysBackupsDocs.filter((d) => typeof d.data.storageTarget === "string" && typeof d.data.versionNo !== "number").map((d) => d.data)
-    } : {}
-  });
-  if (masterMap.get("integrationsConfig")) {
-    stores.phase03Store.hydrateIntegrationsSnapshot(masterMap.get("integrationsConfig"));
-  }
-  const erpAux = masterMap.get("erpWorkflowAux") ?? {};
-  const erpSeq = seqMap.get("erpSequences") ?? {};
-  const appSettingsDoc = appSettingsDocs.find((d) => d.id === "appointmentSettings")?.data;
-  const appTokenSeq = seqMap.get("appointmentTokenSequences")?.tokens;
-  const nonCscErpCustomers = [
-    ...legacyCustomers.map((d) => d.data),
-    ...erpCustomers.filter((d) => !d.data._cscExtended && !d.id.startsWith("CSC-")).map((d) => d.data)
-  ];
-  const dedupedErpCustomers = Array.from(
-    new Map(
-      nonCscErpCustomers.filter((c) => Boolean(c?.customerId)).map((c) => [c.customerId, c])
-    ).values()
-  );
-  const deletedServiceIds = new Set(Array.from(stores.erpStore.deletedServiceIds));
-  const deletedServiceCodes = new Set(Array.from(stores.erpStore.deletedServiceCodes));
-  for (const ds of deletedServicesDocs) {
-    if (typeof ds.data.serviceId === "string") deletedServiceIds.add(ds.data.serviceId);
-    if (typeof ds.data.serviceCode === "string") deletedServiceCodes.add(ds.data.serviceCode);
-    if (ds.id) deletedServiceIds.add(ds.id);
-  }
-  stores.erpStore.hydrateSnapshot({
-    ...dedupedErpCustomers.length > 0 ? { customers: dedupedErpCustomers } : {},
-    ...custTombstones.length > 0 ? { deletedCustomerIds: custTombstones.map((d) => String(d.data.customerId || d.id)) } : {},
-    ...serviceCats.length > 0 ? { serviceCategories: serviceCats.map((d) => d.data) } : {},
-    ...serviceSubcats.length > 0 ? { serviceSubcategories: serviceSubcats.map((d) => d.data) } : {},
-    ...servicesDocs.length > 0 ? { services: servicesDocs.map((d) => d.data) } : {},
-    deletedServiceIds: Array.from(deletedServiceIds),
-    deletedServiceCodes: Array.from(deletedServiceCodes),
-    ...applicationsDocs.length > 0 ? { applications: applicationsDocs.map((d) => d.data) } : {},
-    ...uploadedDocs.some((d) => d.data.fileUuid) ? {
-      documents: uploadedDocs.filter((d) => Boolean(d.data.fileUuid)).map((d) => d.data)
-    } : {},
-    ...deliveriesDocs.length > 0 ? { deliveries: deliveriesDocs.map((d) => d.data) } : {},
-    ...paymentsDocs.length > 0 ? { payments: paymentsDocs.map((d) => d.data) } : {},
-    ...refundsDocs.length > 0 ? { refunds: refundsDocs.map((d) => d.data) } : {},
-    ...expensesDocs.length > 0 ? { expenses: expensesDocs.map((d) => d.data) } : {},
-    ...incomeDocs.length > 0 ? { incomeVouchers: incomeDocs.map((d) => d.data) } : {},
-    ...feedbacksDocs.length > 0 ? { feedbacks: feedbacksDocs.map((d) => d.data) } : {},
-    ...appointmentsDocs.length > 0 ? { appointments: appointmentsDocs.map((d) => d.data) } : {},
-    ...appSettingsDoc ? { appointmentSettings: appSettingsDoc } : {},
-    ...appTokenSeq ? { appointmentTokenSequences: appTokenSeq } : {},
-    ...rewardSettingsDocs.length > 0 ? { rewardCampaignSettings: rewardSettingsDocs[0].data } : {},
-    ...rewardCardsDocs.length > 0 ? { scratchCards: rewardCardsDocs.map((d) => d.data) } : {},
-    ...rewardRefDocs.length > 0 ? { referralEarnings: rewardRefDocs.map((d) => d.data) } : {},
-    ...rewardLedgerDocs.length > 0 ? { rewardLedger: rewardLedgerDocs.map((d) => d.data) } : {},
-    ...rewardAuditDocs.length > 0 ? { campaignAuditLogs: rewardAuditDocs.map((d) => d.data) } : {},
-    ...Array.isArray(erpAux.referenceFields) ? { referenceFields: erpAux.referenceFields } : {},
-    ...Array.isArray(erpAux.reassignmentRequests) ? { reassignmentRequests: erpAux.reassignmentRequests } : {},
-    ...Array.isArray(erpAux.followUps) ? { followUps: erpAux.followUps } : {},
-    ...Array.isArray(erpAux.notes) ? { notes: erpAux.notes } : {},
-    ...Array.isArray(erpAux.cancellationRequests) ? { cancellationRequests: erpAux.cancellationRequests } : {},
-    ...Array.isArray(erpAux.activities) ? { activities: erpAux.activities } : {},
-    ...Array.isArray(erpAux.exportLogs) ? { exportLogs: erpAux.exportLogs } : {},
-    ...Array.isArray(erpAux.deletedCategoryCodes) ? { deletedCategoryCodes: erpAux.deletedCategoryCodes } : {},
-    ...Array.isArray(erpAux.deletedSubcategoryCodes) ? { deletedSubcategoryCodes: erpAux.deletedSubcategoryCodes } : {},
-    ...Array.isArray(erpAux.deletedApplicationNos) ? { deletedApplicationNos: erpAux.deletedApplicationNos } : {},
-    ...erpSeq.nextIds ? { nextIds: erpSeq.nextIds } : {},
-    ...erpSeq.serviceCodeSequences ? { serviceCodeSequences: erpSeq.serviceCodeSequences } : {},
-    ...Array.isArray(erpSeq.issuedServiceCodes) ? { issuedServiceCodes: erpSeq.issuedServiceCodes } : {}
-  });
-  const cscPayMethods = masterMap.get("cscPaymentMethods") ?? {};
-  const cscSeq = seqMap.get("cscSequences");
-  const cscCustomers = erpCustomers.filter((d) => Boolean(d.data._cscExtended) || d.id.startsWith("CSC-")).map((d) => {
-    const copy = { ...d.data };
-    delete copy._cscExtended;
-    return copy;
-  });
-  stores.cscStore.hydrateSnapshot({
-    ...cscCatsDocs.length > 0 ? { categories: cscCatsDocs.map((d) => d.data) } : {},
-    ...cscSvcsDocs.length > 0 ? { services: cscSvcsDocs.map((d) => d.data) } : {},
-    ...cscRateHistDocs.some((d) => d.id.startsWith("RATE-")) ? {
-      rateHistory: cscRateHistDocs.filter((d) => d.id.startsWith("RATE-")).map((d) => d.data)
-    } : {},
-    ...cscRateHistDocs.some((d) => d.id.startsWith("SVC-")) ? {
-      serviceHistory: cscRateHistDocs.filter((d) => d.id.startsWith("SVC-")).map((d) => d.data)
-    } : {},
-    ...pvcSlabsDocs.some((d) => d.id.startsWith("CARDTYPE-")) ? {
-      pvcCardTypes: pvcSlabsDocs.filter((d) => d.id.startsWith("CARDTYPE-")).map((d) => d.data)
-    } : {},
-    ...pvcSlabsDocs.some((d) => !d.id.startsWith("CARDTYPE-")) ? {
-      pvcSlabs: pvcSlabsDocs.filter((d) => !d.id.startsWith("CARDTYPE-")).map((d) => d.data)
-    } : {},
-    ...pvcRateHistDocs.length > 0 ? { pvcRateHistory: pvcRateHistDocs.map((d) => d.data) } : {},
-    ...wholesaleDocs.length > 0 ? { wholesaleShops: wholesaleDocs.map((d) => d.data) } : {},
-    ...pvcOrdersDocs.length > 0 ? { pvcOrders: pvcOrdersDocs.map((d) => d.data) } : {},
-    ...cscCustomers.length > 0 ? { customers: cscCustomers } : {},
-    ...cscOrdersDocs.length > 0 ? { orders: cscOrdersDocs.map((d) => d.data) } : {},
-    ...cscGrievancesDocs.length > 0 ? { grievances: cscGrievancesDocs.map((d) => d.data) } : {},
-    ...cscDocsDocs.length > 0 ? { documents: cscDocsDocs.map((d) => d.data) } : {},
-    ...Array.isArray(cscPayMethods.items) ? { paymentMethods: cscPayMethods.items } : {},
-    ...Array.isArray(cscPayMethods.deletedSlabIds) ? { deletedSlabIds: cscPayMethods.deletedSlabIds } : {},
-    ...Array.isArray(cscPayMethods.deletedCategoryIds) ? { deletedCategoryIds: cscPayMethods.deletedCategoryIds } : {},
-    ...Array.isArray(cscPayMethods.deletedServiceIds) ? { deletedServiceIds: cscPayMethods.deletedServiceIds } : {},
-    ...cscSeq ? { sequences: cscSeq } : {}
-  });
-  const annSeq = seqMap.get("annapurnaSequences");
-  if (annapurnaDocs.length > 0) {
-    stores.annapurnaStore.hydrateSnapshot({
-      cases: annapurnaDocs.map((d) => d.data),
-      caseCounter: Number(annSeq?.caseCounter || annapurnaDocs.length)
-    });
-  }
-  const legacyFinConfig = finAcctsDocs.find((d) => d.id === "FIN_CONFIG_BUNDLE")?.data;
-  const finConfigManifest = finConfigDocs.find((d) => d.id === "FIN_CONFIG_BUNDLE")?.data;
-  const finConfig = reconstructShardedBundle(legacyFinConfig, finConfigManifest, finConfigChunkDocs);
-  const finCoaDocs = finAcctsDocs.filter((d) => d.id !== "FIN_CONFIG_BUNDLE");
-  const finSeq = seqMap.get("financeSequences") ?? {};
-  stores.financeStore.hydrateSnapshot({
-    ...finConfig,
-    ...finCoaDocs.length > 0 ? { chartOfAccounts: finCoaDocs.map((d) => d.data) } : {},
-    ...finVouchersDocs.length > 0 ? { vouchers: finVouchersDocs.map((d) => d.data) } : {},
-    ...finPeriodsDocs.length > 0 ? { fiscalPeriods: finPeriodsDocs.map((d) => d.data) } : {},
-    ...pnbCspDocs.length > 0 ? { pnbCspLedger: pnbCspDocs.map((d) => d.data) } : {},
-    ...finSuppliersDocs.length > 0 ? { suppliers: finSuppliersDocs.map((d) => d.data) } : {},
-    ...finBillsDocs.length > 0 ? { supplierBills: finBillsDocs.map((d) => d.data) } : {},
-    ...finBankDocs.length > 0 ? { bankStatements: finBankDocs.map((d) => d.data) } : {},
-    ...finAssetsLoansDocs.some((d) => d.id.startsWith("ASSET-")) ? {
-      fixedAssets: finAssetsLoansDocs.filter((d) => d.id.startsWith("ASSET-")).map((d) => d.data)
-    } : {},
-    ...finAssetsLoansDocs.some((d) => d.id.startsWith("LOAN-")) ? {
-      loans: finAssetsLoansDocs.filter((d) => d.id.startsWith("LOAN-")).map((d) => d.data)
-    } : {},
-    ...finAssetsLoansDocs.some((d) => d.id.startsWith("INV-")) ? {
-      investments: finAssetsLoansDocs.filter((d) => d.id.startsWith("INV-")).map((d) => d.data)
-    } : {},
-    ...finVaultDocs.length > 0 ? { documentVault: finVaultDocs.map((d) => d.data) } : {},
-    ...finTasksDocs.length > 0 ? { tasks: finTasksDocs.map((d) => d.data) } : {},
-    ...finFraudDocs.length > 0 ? { fraudAlerts: finFraudDocs.map((d) => d.data) } : {},
-    ...employeesDocs.length > 0 ? { employees: employeesDocs.map((d) => d.data) } : {},
-    ...attendanceDocs.length > 0 ? { attendanceRecords: attendanceDocs.map((d) => d.data) } : {},
-    ...payrollDocs.length > 0 ? { payrollRuns: payrollDocs.map((d) => d.data) } : {},
-    ...productsDocs.length > 0 ? { products: productsDocs.map((d) => d.data) } : {},
-    ...typeof finSeq.voucherCounter === "number" ? { voucherCounter: finSeq.voucherCounter } : {},
-    ...finSeq.seqCounters ? { seqCounters: finSeq.seqCounters } : {}
-  });
-  const repSeq = seqMap.get("reportSequences") ?? {};
-  const repBlobChunkMap = new Map(
-    repBlobChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
-  );
-  const repBlobMap = {};
-  for (const b of repBlobsDocs) {
-    const fname = String(b.data.storageFileName || b.id);
-    const reconstructed = reconstructChunkedBlobFromDocs({
-      parentCollection: "reportArchiveBlobs",
-      parentId: fname,
-      manifest: b.data,
-      blobFieldName: "encryptedBlob",
-      chunkDocsById: repBlobChunkMap
-    });
-    if (reconstructed) {
-      repBlobMap[fname] = reconstructed;
-    }
-  }
-  stores.reportStore.hydrateSnapshot({
-    ...repTemplatesDocs.length > 0 ? { templates: repTemplatesDocs.map((d) => d.data) } : {},
-    ...repArchivesDocs.length > 0 ? { archives: repArchivesDocs.map((d) => d.data) } : {},
-    ...Object.keys(repBlobMap).length > 0 ? { encryptedArchiveBlobs: repBlobMap } : {},
-    ...repSchedDocs.length > 0 ? { schedules: repSchedDocs.map((d) => d.data) } : {},
-    ...repRunsDocs.length > 0 ? { scheduleRuns: repRunsDocs.map((d) => d.data) } : {},
-    ...repAuditDocs.length > 0 ? { auditLogs: repAuditDocs.map((d) => d.data) } : {},
-    ...typeof repSeq === "object" && repSeq ? repSeq : {}
-  });
-  const legacyP8Core = sysSecurityDocs.find((d) => d.id === "phase08CoreConfig")?.data;
-  const p8CoreManifest = sysSecurityConfigDocs.find((d) => d.id === "phase08CoreConfig")?.data;
-  const p8Core = reconstructShardedBundle(legacyP8Core, p8CoreManifest, sysSecurityChunkDocs);
-  const p8ChunkMap = new Map(
-    p8BundleChunksDocs.map((d) => [sanitizeKey(d.id), d.data])
-  );
-  const p8Payloads = [];
-  for (const d of p8BundlesDocs) {
-    const code = String(d.data.backupCode || d.id);
-    const reconstructed = reconstructChunkedBlobFromDocs({
-      parentCollection: "phase08_backup_bundles",
-      parentId: code,
-      manifest: d.data,
-      blobFieldName: "serializedBundle",
-      chunkDocsById: p8ChunkMap
-    });
-    if (reconstructed) {
-      p8Payloads.push([code, reconstructed]);
-    }
-  }
-  const isPhase08BackupDoc = (d) => String(d.id).startsWith("BAK-") || typeof d.data.versionNo === "number" && typeof d.data.financialYear === "string";
-  const hydratedPhase08Backups = sysBackupsDocs.filter(isPhase08BackupDoc);
-  stores.phase08Store.hydrateSnapshot({
-    ...p8Core,
-    ...auditLogsDocs.length > 0 ? { tamperAuditLogs: auditLogsDocs.map((d) => d.data) } : {},
-    ...regDevicesDocs.length > 0 ? {
-      registeredDevices: regDevicesDocs.map((d) => [
-        `${String(d.data.userId)}:${String(d.data.deviceId)}`,
-        d.data
-      ])
-    } : {},
-    ...deletedRecordsDocs.length > 0 ? { deletedRecords: deletedRecordsDocs.map((d) => d.data) } : {},
-    ...secAlertsDocs.length > 0 ? { securityAlerts: secAlertsDocs.map((d) => d.data) } : {},
-    ...secIncidentsDocs.length > 0 ? { securityIncidents: secIncidentsDocs.map((d) => d.data) } : {},
-    ...hydratedPhase08Backups.length > 0 ? { backupHistory: hydratedPhase08Backups.map((d) => d.data) } : {},
-    ...sysRestoreDocs.length > 0 ? { restoreHistory: sysRestoreDocs.map((d) => d.data) } : {},
-    ...p8Payloads.length > 0 ? { encryptedBackupPayloads: p8Payloads } : {}
-  });
-  const latestP8Success = stores.phase08Store.backupHistory.find((b) => b.status === "SUCCESS");
-  if (!stores.phase03Store.lastSuccessfulBackupAt && latestP8Success?.completedAt) {
-    stores.phase03Store.lastSuccessfulBackupAt = latestP8Success.completedAt;
-  }
-  const legacyQaReg = qaRegDocs.find((d) => d.id === "qaRegistryState")?.data;
-  const qaRegManifest = qaRegShardDocs.find((d) => d.id === "qaRegistryState")?.data;
-  const qaReg = reconstructShardedBundle(legacyQaReg, qaRegManifest, qaRegShardDocs);
-  stores.qaStore.hydrateSnapshot({
-    ...qaReg,
-    ...qaCasesDocs.length > 0 ? { testCases: qaCasesDocs.map((d) => d.data) } : {},
-    ...qaExecDocs.length > 0 ? { executions: qaExecDocs.map((d) => d.data) } : {},
-    ...qaBugsDocs.length > 0 ? { bugs: qaBugsDocs.map((d) => d.data) } : {},
-    ...qaReconDocs.length > 0 ? { financialReconciliations: qaReconDocs.map((d) => d.data) } : {},
-    ...qaDrillDocs.length > 0 ? { backupDrills: qaDrillDocs.map((d) => d.data) } : {},
-    ...qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data) } : {},
-    ...qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data) } : {}
-  });
-  return hydratedAny;
-}
-function captureDomainSnapshots(domains, stores) {
-  const has = (d) => domains.includes("all") || domains.includes(d);
-  const snap = {};
-  if (has("security")) {
-    snap.security = structuredClone(stores.securityStore.exportAuthSnapshot());
-  }
-  if (has("phase03")) {
-    snap.phase03 = structuredClone(stores.phase03Store.exportSnapshot());
-    snap.phase03Integrations = structuredClone(stores.phase03Store.exportIntegrationsSnapshot());
-    snap.phase03DocSequence = structuredClone(stores.phase03Store.docSequence.exportState());
-  }
-  if (has("erp") || has("appointments") || has("rewards")) {
-    snap.erp = structuredClone(stores.erpStore.exportSnapshot());
-  }
-  if (has("csc")) {
-    snap.csc = structuredClone(stores.cscStore.exportSnapshot());
-  }
-  if (has("annapurna")) {
-    snap.annapurna = structuredClone(stores.annapurnaStore.exportSnapshot());
-  }
-  if (has("finance")) {
-    snap.finance = structuredClone(stores.financeStore.exportSnapshot());
-  }
-  if (has("reports")) {
-    snap.reports = structuredClone(stores.reportStore.exportSnapshot());
-  }
-  if (has("phase08")) {
-    snap.phase08 = structuredClone(stores.phase08Store.exportSnapshot());
-  }
-  if (has("qa")) {
-    snap.qa = structuredClone(stores.qaStore.exportSnapshot());
-  }
-  return snap;
-}
-function restoreDomainSnapshots(stores, snap) {
-  if (!snap) return;
-  if (snap.security) stores.securityStore.restoreExactAuthSnapshot(snap.security);
-  if (snap.phase03) stores.phase03Store.hydrateSnapshot(snap.phase03, { exactRestore: true });
-  if (snap.phase03Integrations) {
-    stores.phase03Store.hydrateIntegrationsSnapshot(snap.phase03Integrations);
-  }
-  if (snap.phase03DocSequence) {
-    stores.phase03Store.docSequence.restoreState(snap.phase03DocSequence);
-  }
-  if (snap.erp) stores.erpStore.hydrateSnapshot(snap.erp, { exactRestore: true });
-  if (snap.csc) stores.cscStore.hydrateSnapshot(snap.csc, { exactRestore: true });
-  if (snap.annapurna) stores.annapurnaStore.hydrateSnapshot(snap.annapurna, { exactRestore: true });
-  if (snap.finance) stores.financeStore.hydrateSnapshot(snap.finance, { exactRestore: true });
-  if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports, { exactRestore: true });
-  if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08, { exactRestore: true });
-  if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa, { exactRestore: true });
-}
-var READ_ONLY_POST_PATHS = /* @__PURE__ */ new Set([
-  "/api/auth/login",
-  "/api/finance/customer-portal/lookup",
-  "/api/erp/applications/check-duplicate",
-  "/api/service-permissions/check",
-  "/api/service-permissions/execute",
-  "/api/system/runtime-status",
-  "/api/reports/preview",
-  "/api/v1/reports/preview",
-  "/api/reports/custom-builder/preview"
-]);
-function resolveDomainsForApiPath(method, reqPath) {
-  const upper = method.toUpperCase();
-  if (!["POST", "PUT", "PATCH", "DELETE"].includes(upper)) return [];
-  const clean = (reqPath || "").split("?")[0];
-  if (READ_ONLY_POST_PATHS.has(clean)) return [];
-  if (clean.startsWith("/api/system/") && clean !== "/api/system/runtime-snapshot/restore") return [];
-  if (clean === "/api/v1/security/purge-demo-data" || clean === "/api/v1/security/restore/execute" || clean === "/api/security/restore/execute" || clean === "/api/phase08/restore/execute") {
-    return ["all"];
-  }
-  if ([
-    "/api/users",
-    "/api/roles",
-    "/api/permissions",
-    "/api/registration-requests",
-    "/api/sessions",
-    "/api/departments",
-    "/api/service-permissions/",
-    "/api/notifications/security/"
-  ].some((p) => clean.startsWith(p))) {
-    return ["security", "phase08"];
-  }
-  if (clean.startsWith("/api/auth/")) {
-    if (clean === "/api/auth/logout" || clean === "/api/auth/firebase-session" || clean === "/api/auth/login-credentials" || clean === "/api/auth/forgot-password" || clean === "/api/auth/reset-password" || clean === "/api/auth/sync-firebase-password-reset" || clean === "/api/auth/send-otp" || clean === "/api/auth/resend-otp" || clean === "/api/auth/reauthenticate" || clean.startsWith("/api/auth/mobile-otp") || clean.startsWith("/api/auth/sms/") || clean.startsWith("/api/auth/sessions") || clean.startsWith("/api/auth/totp") || clean.startsWith("/api/auth/verify-") || clean.startsWith("/api/auth/password-reset")) {
-      return ["security", "phase08"];
-    }
-    return [];
-  }
-  if (clean.startsWith("/api/appointments") || clean.startsWith("/api/public/appointments")) {
-    return ["appointments", "phase08"];
-  }
-  if (clean.startsWith("/api/erp/rewards") || clean.startsWith("/api/rewards")) {
-    return ["rewards", "erp", "phase08"];
-  }
-  if (clean.startsWith("/api/erp/")) {
-    return ["erp", "phase08"];
-  }
-  if (clean.startsWith("/api/csc/reports/")) {
-    return ["reports", "csc", "erp", "phase08"];
-  }
-  if (clean.startsWith("/api/csc/")) {
-    return ["csc", "erp", "phase08"];
-  }
-  if (clean.startsWith("/api/annapurna/")) {
-    return ["annapurna", "csc", "erp", "phase08"];
-  }
-  if (clean.startsWith("/api/finance/") || clean.startsWith("/api/v1/employees") || clean.startsWith("/api/v1/attendance") || clean.startsWith("/api/v1/products") || clean.startsWith("/api/v1/inventory")) {
-    return ["finance", "erp", "phase08"];
-  }
-  if (clean.startsWith("/api/reports/") || clean.startsWith("/api/v1/reports/")) {
-    return ["reports", "phase08"];
-  }
-  if (clean.startsWith("/api/phase08/") || clean.startsWith("/api/security/") || clean.startsWith("/api/v1/security/") || clean.startsWith("/api/v1/backup")) {
-    return ["phase08", "security"];
-  }
-  if (clean.startsWith("/api/qa/") || clean.startsWith("/api/v1/qa/")) {
-    return ["qa", "phase08"];
-  }
-  if ([
-    "/api/master-settings",
-    "/api/service-rates",
-    "/api/daily-cash",
-    "/api/documents",
-    "/api/backups",
-    "/api/settings-proposals",
-    "/api/counters",
-    "/api/document-sequences",
-    "/api/integrations",
-    "/api/branches"
-  ].some((p) => clean.startsWith(p))) {
-    return ["phase03", "phase08"];
-  }
-  if (clean === "/api/system/runtime-snapshot/restore") {
-    return ["all"];
-  }
-  return [];
-}
-function resolveSseTopicsForDomains(domains) {
-  const topics = /* @__PURE__ */ new Set();
-  for (const d of domains) {
-    if (d === "all") {
-      return [
-        "security",
-        "users",
-        "master-settings",
-        "erp",
-        "appointments",
-        "rewards",
-        "csc",
-        "annapurna",
-        "finance",
-        "reports",
-        "phase08",
-        "qa"
-      ];
-    }
-    if (d === "security") topics.add("users").add("security");
-    else if (d === "phase03") topics.add("master-settings");
-    else topics.add(d);
-  }
-  return Array.from(topics);
-}
-var inMemIdempotencyCache = /* @__PURE__ */ new WeakMap();
-function extractIdempotencyKey(req) {
-  const raw = req.headers["idempotency-key"] ?? req.headers["x-idempotency-key"] ?? (req.body && typeof req.body === "object" ? req.body.idempotencyKey : void 0);
-  return typeof raw === "string" ? raw.trim() : "";
-}
-function extractExpectedRevision(req) {
-  const body = req.body && typeof req.body === "object" ? req.body : {};
-  const raw = body.expectedRev ?? body._rev ?? req.headers["if-match"];
-  if (raw === void 0 || raw === null || raw === "") return void 0;
-  const cleaned = String(raw).replace(/^W\//i, "").replace(/["']/g, "").trim();
-  if (!cleaned) return void 0;
-  const num = Number(cleaned);
-  return Number.isFinite(num) && num >= 0 ? num : void 0;
-}
-async function commitRecordRevision(opts) {
-  const explicitRev = extractExpectedRevision(opts.req);
-  const recordRev = typeof opts.record._rev === "number" && Number.isFinite(opts.record._rev) && opts.record._rev > 0 ? opts.record._rev : void 0;
-  if (explicitRev !== void 0 && recordRev !== void 0 && explicitRev !== recordRev) {
-    throw new FirestorePersistenceError(
-      `Concurrency conflict on ${opts.collection}/${opts.docId}: expected revision ${explicitRev}, current revision is ${recordRev}.`,
-      409,
-      "REVISION_CONFLICT"
-    );
-  }
-  const expectedRev = explicitRev !== void 0 ? explicitRev : opts.requireExpectedIfExisting !== false ? recordRev : void 0;
-  const saved = await withOperationLock(
-    `rev:${opts.collection}:${opts.docId}`,
-    () => upsertEntityWithRevision(opts.collection, opts.docId, opts.record, {
-      expectedRev,
-      actorUserId: opts.actorUserId,
-      strictRevision: expectedRev !== void 0
-    })
-  );
-  Object.assign(opts.record, { _rev: saved._rev, updatedAt: saved.updatedAt });
-  const bundle = opts.req.app?.locals?.storeBundle;
-  if (bundle) {
-    markDocCommitted(bundle, opts.collection, opts.docId, opts.record);
-  }
-  return saved;
-}
-async function executeIdempotentMutation(opts) {
-  const rawKey2 = extractIdempotencyKey(opts.req) || (opts.fallbackIdempotencyKey ? opts.fallbackIdempotencyKey.trim() : "");
-  const executeUnlocked = async () => {
-    if (!rawKey2) {
-      const result2 = await opts.run();
-      return { duplicate: false, result: result2 };
-    }
-    const cleanKey = sanitizeKey(`${opts.scope}__${rawKey2}`);
-    if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
-      const anchor = opts.req.app ?? opts.req;
-      let map = inMemIdempotencyCache.get(anchor);
-      if (!map) {
-        map = /* @__PURE__ */ new Map();
-        inMemIdempotencyCache.set(anchor, map);
-      }
-      const existing = map.get(cleanKey);
-      if (existing) {
-        if (existing.status === "COMMITTED" && existing.result !== void 0) {
-          return { duplicate: true, result: structuredClone(existing.result) };
-        }
-        if (existing.status === "IN_PROGRESS" && Date.now() - existing.updatedAtMs < IN_PROGRESS_STALE_MS) {
-          throw new FirestorePersistenceError(
-            `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
-            409,
-            "DUPLICATE_IDEMPOTENT_REQUEST"
-          );
-        }
-      }
-      map.set(cleanKey, { status: "IN_PROGRESS", updatedAtMs: Date.now() });
-      try {
-        const result2 = await opts.run();
-        map.set(cleanKey, {
-          status: "COMMITTED",
-          result: structuredClone(result2),
-          updatedAtMs: Date.now()
-        });
-        return { duplicate: false, result: result2 };
-      } catch (err) {
-        map.delete(cleanKey);
-        throw err;
-      }
-    }
-    const firestore = await requireAdminFirestore(`idempotencyKeys/${cleanKey}`);
-    const ref = firestore.collection("idempotencyKeys").doc(cleanKey);
-    let existingResult = null;
-    await assertRequiredAdminFirestoreWrite(`idempotencyKeys/check/${cleanKey}`, async () => {
-      await firestore.runTransaction(async (tx) => {
-        const snap = await tx.get(ref);
-        if (snap.exists) {
-          const data = snap.data();
-          if (data?.status === "COMMITTED" && data.resultSnapshot !== void 0) {
-            existingResult = data.resultSnapshot;
-            return;
-          }
-          const updatedMs = data?.updatedAt ? Date.parse(data.updatedAt) : NaN;
-          const isStale = Number.isFinite(updatedMs) && Date.now() - updatedMs >= IN_PROGRESS_STALE_MS;
-          if (data?.status === "IN_PROGRESS" && !isStale) {
-            throw new FirestorePersistenceError(
-              `Duplicate concurrent request detected for idempotency key (${opts.scope}).`,
-              409,
-              "DUPLICATE_IDEMPOTENT_REQUEST"
-            );
-          }
-        }
-        tx.set(ref, {
-          key: cleanKey,
-          scope: opts.scope,
-          actorUserId: opts.actorUserId,
-          status: "IN_PROGRESS",
-          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-        });
-      });
-    });
-    if (existingResult !== null) {
-      return { duplicate: true, result: existingResult };
-    }
-    let result;
-    try {
-      result = await opts.run();
-    } catch (err) {
-      await ref.delete().catch(() => {
-      });
-      throw err;
-    }
-    const commitHook = async () => {
-      await assertRequiredAdminFirestoreWrite(
-        `idempotencyKeys/commit/${cleanKey}`,
-        () => ref.set(
-          stripUndefinedDeep({
-            key: cleanKey,
-            scope: opts.scope,
-            actorUserId: opts.actorUserId,
-            status: "COMMITTED",
-            resultSnapshot: result,
-            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-          }),
-          { merge: true }
-        )
-      );
-    };
-    const rollbackHook = async () => {
-      await ref.delete().catch(() => {
-      });
-    };
-    const locals = opts.res.locals;
-    locals.onFirestoreCommit = locals.onFirestoreCommit ?? [];
-    locals.onFirestoreCommit.push(commitHook);
-    locals.onFirestoreRollback = locals.onFirestoreRollback ?? [];
-    locals.onFirestoreRollback.push(rollbackHook);
-    return { duplicate: false, result };
-  };
-  if (opts.lockKey) {
-    return withOperationLock(opts.lockKey, executeUnlocked);
-  }
-  return executeUnlocked();
-}
-
 // server/phase03Store.ts
 var import_node_crypto7 = __toESM(require("node:crypto"), 1);
+
+// server/smsDefaults.ts
+var FAST2SMS_TEMPLATE_PURPOSES = [
+  { key: "SERVICE_REQUEST", label: "Service Request Registration" },
+  { key: "LOGIN_OTP", label: "Login OTP Verification" },
+  { key: "ACCOUNT_REGISTRATION", label: "Account Registration / User ID" },
+  { key: "PASSWORD_CHANGED", label: "Password Change Notification" },
+  { key: "TASK_COMPLETED", label: "Task Completion Notice" },
+  { key: "PAYMENT_RECEIVED", label: "Payment Received Confirmation" },
+  { key: "PORTAL_LOGIN_OTP", label: "Portal Login OTP" }
+];
+
+// server/phase03Store.ts
 var DocumentSequenceGenerator = class {
   constructor() {
     this.counters = /* @__PURE__ */ new Map();
@@ -49418,30 +49110,30 @@ var Phase03Store = class {
         channel: "SMS",
         providerName: "Fast2SMS API Gateway",
         endpointOrHost: "https://www.fast2sms.com/dev/bulkV2",
-        senderOrFrom: process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || process.env.VITE_FAST2SMS_SENDER_ID || getDefaultFast2SmsGatewayConfig()?.senderId || "MUNCMP",
+        senderOrFrom: process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP",
         smsRoute: ["dlt", "dlt_manual", "otp", "q"].includes(
-          (process.env.FAST2SMS_ROUTE || process.env.VITE_FAST2SMS_ROUTE || getDefaultFast2SmsGatewayConfig()?.route || "").trim().toLowerCase()
-        ) ? (process.env.FAST2SMS_ROUTE || process.env.VITE_FAST2SMS_ROUTE || getDefaultFast2SmsGatewayConfig()?.route || "").trim().toLowerCase() : "dlt",
-        dltTemplateId: (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || process.env.VITE_FAST2SMS_TEMPLATE_ID || process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP || getDefaultFast2SmsGatewayConfig()?.templateId || getDefaultFast2SmsGatewayConfig()?.templates?.LOGIN_OTP || "").trim(),
+          (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase()
+        ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : "dlt",
+        dltTemplateId: (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "").trim(),
         dltTemplates: Object.fromEntries(
           FAST2SMS_TEMPLATE_PURPOSES.map(({ key }) => [
             key,
-            (process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || process.env[`VITE_FAST2SMS_TEMPLATE_ID_${key}`] || getDefaultFast2SmsGatewayConfig()?.templates?.[key] || "").trim()
+            (process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || "").trim()
           ]).filter(([, val]) => Boolean(val))
         ),
         isConfigured: Boolean(
           cleanFast2SmsApiKey(
-            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || process.env.VITE_FAST2SMS_API_KEY || getDefaultFast2SmsGatewayConfig()?.apiKey
+            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
           )
         ),
         hasSecret: Boolean(
           cleanFast2SmsApiKey(
-            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || process.env.VITE_FAST2SMS_API_KEY || getDefaultFast2SmsGatewayConfig()?.apiKey
+            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
           )
         ),
         lastTestedAt: null,
         lastTestStatus: cleanFast2SmsApiKey(
-          process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || process.env.VITE_FAST2SMS_API_KEY || getDefaultFast2SmsGatewayConfig()?.apiKey
+          process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
         ) ? "Connected" : "Not Tested"
       },
       {
@@ -49514,6 +49206,7 @@ var Phase03Store = class {
     };
     this.appearanceTheme = "light";
     this.userLanguagePrefs = /* @__PURE__ */ new Map();
+    this.userUiPrefs = /* @__PURE__ */ new Map();
     this.maintenanceSettings = {
       maintenanceMode: false,
       maintenanceMessage: "MUN COMPUTER is undergoing scheduled maintenance.",
@@ -49620,13 +49313,13 @@ var Phase03Store = class {
             saved.dltTemplates
           );
           if (!target.dltTemplateId) {
-            target.dltTemplateId = (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || process.env.VITE_FAST2SMS_TEMPLATE_ID || process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP || target.dltTemplates?.LOGIN_OTP || getDefaultFast2SmsGatewayConfig()?.templateId || "").trim();
+            target.dltTemplateId = (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || target.dltTemplates?.LOGIN_OTP || "").trim();
           }
         }
         const hasDecryptedSecret = Boolean(this.getIntegrationCredential(target.channel));
         const hasEnvSecret = target.channel === "SMS" ? Boolean(
           cleanFast2SmsApiKey(
-            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || process.env.VITE_FAST2SMS_API_KEY || getDefaultFast2SmsGatewayConfig()?.apiKey
+            process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
           )
         ) : target.channel === "EMAIL_SMTP" ? Boolean(process.env.SMTP_PASS) : false;
         target.hasSecret = hasDecryptedSecret || hasEnvSecret;
@@ -49641,10 +49334,9 @@ var Phase03Store = class {
     }
   }
   buildMergedDltTemplates(overrides) {
-    const defaults = getDefaultFast2SmsGatewayConfig();
     const merged = {};
     for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
-      const val = (overrides?.[key] || process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || process.env[`VITE_FAST2SMS_TEMPLATE_ID_${key}`] || defaults?.templates?.[key] || (key === "PORTAL_LOGIN_OTP" ? overrides?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP || defaults?.templates?.LOGIN_OTP || "" : "")).trim();
+      const val = (overrides?.[key] || process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || (key === "PORTAL_LOGIN_OTP" ? overrides?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "" : "")).trim();
       if (val) {
         merged[key] = val;
       }
@@ -49654,15 +49346,15 @@ var Phase03Store = class {
   getSmsGatewayConfig() {
     const sms = this.apiIntegrations.find((i) => i.channel === "SMS");
     const savedSecret = this.getIntegrationCredential("SMS");
-    const defaults = getDefaultFast2SmsGatewayConfig();
     const dltTemplates = this.buildMergedDltTemplates(sms?.dltTemplates);
+    const resolvedApiKey = savedSecret || cleanFast2SmsApiKey(
+      process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || ""
+    );
     return {
-      apiKey: savedSecret || cleanFast2SmsApiKey(
-        process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || process.env.VITE_FAST2SMS_API_KEY || defaults?.apiKey || ""
-      ),
-      senderId: (sms?.senderOrFrom?.trim() || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || process.env.VITE_FAST2SMS_SENDER_ID || defaults?.senderId || "MUNCMP").trim(),
-      route: (sms?.smsRoute || process.env.FAST2SMS_ROUTE || process.env.VITE_FAST2SMS_ROUTE || defaults?.route || "dlt").trim().toLowerCase(),
-      dltTemplateId: (sms?.dltTemplateId?.trim() || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || process.env.VITE_FAST2SMS_TEMPLATE_ID || process.env.VITE_FAST2SMS_TEMPLATE_ID_LOGIN_OTP || dltTemplates.LOGIN_OTP || defaults?.templateId || "").trim(),
+      apiKey: resolvedApiKey || void 0,
+      senderId: (sms?.senderOrFrom?.trim() || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP").trim(),
+      route: (sms?.smsRoute || process.env.FAST2SMS_ROUTE || "dlt").trim().toLowerCase(),
+      dltTemplateId: (sms?.dltTemplateId?.trim() || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || dltTemplates.LOGIN_OTP || "").trim(),
       dltTemplates,
       endpoint: (sms?.endpointOrHost || "https://www.fast2sms.com/dev/bulkV2").trim()
     };
@@ -49701,6 +49393,16 @@ var Phase03Store = class {
     this.lastSuccessfulBackupAt = now;
     return record;
   }
+  exportCounters() {
+    return {
+      nextHistoryId: this.nextHistoryId,
+      nextProposalNum: this.nextProposalNum,
+      nextRateId: this.nextRateId,
+      nextBackupId: this.nextBackupId,
+      nextClosingId: this.nextClosingId,
+      lastSuccessfulBackupAt: this.lastSuccessfulBackupAt
+    };
+  }
   exportSnapshot() {
     return {
       companyProfile: this.companyProfile,
@@ -49723,6 +49425,7 @@ var Phase03Store = class {
       reportSettings: this.reportSettings,
       appearanceTheme: this.appearanceTheme,
       userLanguagePrefs: Object.fromEntries(this.userLanguagePrefs.entries()),
+      userUiPrefs: Object.fromEntries(this.userUiPrefs.entries()),
       maintenanceSettings: this.maintenanceSettings,
       backupLogs: this.backupLogs,
       lastSuccessfulBackupAt: this.lastSuccessfulBackupAt,
@@ -49776,6 +49479,17 @@ var Phase03Store = class {
       this.userLanguagePrefs.clear();
       for (const [k, v] of Object.entries(snapshot.userLanguagePrefs)) {
         if (v) this.userLanguagePrefs.set(k, v);
+      }
+    }
+    if (snapshot.userUiPrefs && typeof snapshot.userUiPrefs === "object") {
+      this.userUiPrefs.clear();
+      for (const [k, v] of Object.entries(snapshot.userUiPrefs)) {
+        if (v && typeof v === "object") {
+          this.userUiPrefs.set(k, {
+            ...typeof v.lang === "string" ? { lang: v.lang } : {},
+            ...v.theme === "dark" || v.theme === "light" ? { theme: v.theme } : {}
+          });
+        }
       }
     }
     if (snapshot.maintenanceSettings) this.maintenanceSettings = snapshot.maintenanceSettings;
@@ -50890,7 +50604,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           } else {
             item.hasSecret = Boolean(
               p3.getIntegrationCredential("SMS") || cleanFast2SmsApiKey(
-                process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || process.env.VITE_FAST2SMS_API_KEY || getDefaultFast2SmsGatewayConfig()?.apiKey
+                process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
               )
             );
           }
@@ -51078,10 +50792,9 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       return apiOk(res, p3.maintenanceSettings, "Maintenance settings saved.");
     }
   );
-  const uiPrefsByUser = /* @__PURE__ */ new Map();
   app.get("/api/master-settings/ui-prefs", requireAuth, (req, res) => {
     const user = req.authUser;
-    const prefs = uiPrefsByUser.get(user.userId) ?? {
+    const prefs = p3.userUiPrefs.get(user.userId) ?? {
       lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
       theme: p3.appearanceTheme
     };
@@ -51089,14 +50802,14 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
   });
   app.put("/api/master-settings/ui-prefs", requireAuth, (req, res) => {
     const user = req.authUser;
-    const existing = uiPrefsByUser.get(user.userId) ?? {
+    const existing = p3.userUiPrefs.get(user.userId) ?? {
       lang: p3.userLanguagePrefs.get(user.userId) ?? p3.globalConfig.defaultLanguage,
       theme: p3.appearanceTheme
     };
     const nextLang = ["en", "bn", "hi"].includes(String(req.body?.lang)) ? String(req.body.lang) : existing.lang;
     const nextTheme = req.body?.theme === "dark" || req.body?.theme === "light" ? req.body.theme : existing.theme;
     const updated = { lang: nextLang, theme: nextTheme };
-    uiPrefsByUser.set(user.userId, updated);
+    p3.userUiPrefs.set(user.userId, updated);
     if (nextLang && ["en", "bn", "hi"].includes(nextLang)) {
       p3.userLanguagePrefs.set(user.userId, nextLang);
     }
@@ -61853,7 +61566,7 @@ var CscStore = class _CscStore {
       const allUntouchedOldSample = indSlabs.length > 0 && indSlabs.every(
         (s2) => /^PVC-IND-SLAB-[1-6]$/.test(s2.id) && (s2.updatedBy === "SYSTEM_SAMPLE" || !s2.updatedBy)
       );
-      if (allUntouchedOldSample) {
+      if (!exact && allUntouchedOldSample && (indSlabs.some((s2) => s2.id === "PVC-IND-SLAB-6") || indSlabs.length !== 5)) {
         const wholesaleSlabs = hydratedSlabs.filter((s2) => s2.mode !== "INDIVIDUAL");
         this.pvcSlabs = [
           ...buildInitialIndividualPvcSlabs((/* @__PURE__ */ new Date()).toISOString()),
@@ -61882,7 +61595,9 @@ var CscStore = class _CscStore {
       if (typeof s2.shopSeq === "number") this.shopSeq = exact ? s2.shopSeq : Math.max(this.shopSeq, s2.shopSeq);
       if (typeof s2.custSeq === "number") this.custSeq = exact ? s2.custSeq : Math.max(this.custSeq, s2.custSeq);
     }
-    this.deduplicateServicesByName();
+    if (!exact) {
+      this.deduplicateServicesByName();
+    }
   }
   relinkCustomer(fromCustomerId, toCustomerId, survivingName) {
     let relinkedPvcOrders = 0;
@@ -67353,6 +67068,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     return ok3(
       res,
       {
+        appointmentId: record.appointmentId,
         appointment: sanitizeAppointmentForResponse(record),
         trackingToken,
         slip: buildConfirmationSlip(record, p3)
@@ -73364,7 +73080,7 @@ function getCurrentFinancialYear(date = /* @__PURE__ */ new Date()) {
   const startYear = month >= 4 ? year : year - 1;
   return `${startYear}-${String(startYear + 1).slice(-2)}`;
 }
-var Phase08Store = class {
+var Phase08Store = class _Phase08Store {
   constructor(securityStore, phase03Store, erpStore, financeStore, reportStore, options) {
     this.securityStore = securityStore;
     this.phase03Store = phase03Store;
@@ -73669,19 +73385,73 @@ var Phase08Store = class {
     this.otpLogs.unshift(rec);
     return rec;
   }
+  static {
+    this.MAX_GLOBAL_APPROVED_DEVICES = 3;
+  }
+  static {
+    this.OPERATIONAL_DEVICE_ROLES = /* @__PURE__ */ new Set(["ADMIN", "MANAGER", "STAFF"]);
+  }
+  isOperationalDeviceOwner(userId) {
+    const user = this.securityStore.findUserByUserId(userId);
+    if (!user) return true;
+    return _Phase08Store.OPERATIONAL_DEVICE_ROLES.has(user.role);
+  }
+  appendDeviceHistory(device, entry) {
+    if (!Array.isArray(device.history)) {
+      device.history = [];
+    }
+    device.history.unshift({
+      action: entry.action,
+      actorUserId: entry.actorUserId,
+      ...entry.reason ? { reason: sanitizeText(entry.reason) } : {},
+      timestamp: entry.timestamp || (/* @__PURE__ */ new Date()).toISOString()
+    });
+    if (device.history.length > 50) {
+      device.history.length = 50;
+    }
+  }
+  getGlobalApprovedDevicesSummary() {
+    const all = Array.from(this.registeredDevices.values());
+    const approvedDevices = all.filter(
+      (d) => d.verificationStatus === "TRUSTED" && this.isOperationalDeviceOwner(d.userId)
+    );
+    const approvedDeviceIds = Array.from(new Set(approvedDevices.map((d) => d.deviceId)));
+    return {
+      maxApprovedDevices: _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+      approvedDeviceCount: approvedDeviceIds.length,
+      approvedDeviceIds,
+      approvedDevices,
+      pendingDeviceCount: all.filter((d) => d.verificationStatus === "PENDING_VERIFICATION").length,
+      revokedDeviceCount: all.filter((d) => d.verificationStatus === "REVOKED").length,
+      suspiciousDeviceCount: all.filter((d) => d.verificationStatus === "SUSPICIOUS").length
+    };
+  }
   registerOrTouchDevice(params) {
     const mapKey = `${params.userId}:${params.deviceId}`;
     const existing = this.registeredDevices.get(mapKey);
     const now = (/* @__PURE__ */ new Date()).toISOString();
+    const summary = this.getGlobalApprovedDevicesSummary();
     if (existing) {
       existing.lastActiveAt = now;
       existing.lastIp = params.ipAddress;
-      return { device: existing, isNewDevice: false };
+      if (params.deviceName && !existing.deviceName) {
+        existing.deviceName = params.deviceName;
+      }
+      return {
+        device: existing,
+        isNewDevice: false,
+        quotaExceeded: existing.verificationStatus === "PENDING_VERIFICATION" && !summary.approvedDeviceIds.includes(existing.deviceId) && summary.approvedDeviceCount >= _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+        approvedDeviceCount: summary.approvedDeviceCount,
+        maxApprovedDevices: _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES
+      };
     }
     const userDevicesCount = Array.from(this.registeredDevices.values()).filter(
       (d) => d.userId === params.userId
     ).length;
-    const status = params.trustIfFirst && userDevicesCount === 0 ? "TRUSTED" : "PENDING_VERIFICATION";
+    const isOperational = params.userRole ? _Phase08Store.OPERATIONAL_DEVICE_ROLES.has(params.userRole) : this.isOperationalDeviceOwner(params.userId);
+    const alreadyGlobalTrustedId = summary.approvedDeviceIds.includes(params.deviceId);
+    const globalSlotAvailable = !isOperational || alreadyGlobalTrustedId || summary.approvedDeviceCount < _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES;
+    const status = params.trustIfFirst && userDevicesCount === 0 && globalSlotAvailable ? "TRUSTED" : "PENDING_VERIFICATION";
     const device = {
       deviceId: params.deviceId,
       userId: params.userId,
@@ -73693,19 +73463,152 @@ var Phase08Store = class {
       firstSeenAt: now,
       lastActiveAt: now,
       verifiedBy: status === "TRUSTED" ? "SYSTEM_INITIAL_DEVICE" : null,
-      verifiedAt: status === "TRUSTED" ? now : null
+      verifiedAt: status === "TRUSTED" ? now : null,
+      revokedBy: null,
+      revokedAt: null,
+      revocationReason: null,
+      recoveredBy: null,
+      recoveredAt: null,
+      recoveryReason: null,
+      history: []
     };
+    this.appendDeviceHistory(device, {
+      action: status === "TRUSTED" ? "TRUSTED" : "PENDING_APPROVAL",
+      actorUserId: status === "TRUSTED" ? "SYSTEM_INITIAL_DEVICE" : params.userId,
+      reason: status === "TRUSTED" ? `Approved initial device (${Math.min(
+        _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES,
+        summary.approvedDeviceCount + (alreadyGlobalTrustedId ? 0 : 1)
+      )}/${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES} slots used).` : !globalSlotAvailable ? `Global approved device limit (${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}/${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) reached; Master Admin approval required.` : "Additional unrecognized device requires Master Admin approval.",
+      timestamp: now
+    });
     this.registeredDevices.set(mapKey, device);
-    if (userDevicesCount > 0) {
+    const quotaExceeded = !globalSlotAvailable;
+    if (status === "PENDING_VERIFICATION") {
       this.raiseSecurityAlert({
         category: "NEW_DEVICE_LOGIN",
-        severity: "MEDIUM",
-        title: `New Device Sign-In: ${params.userId}`,
-        description: `User ${params.userId} signed in from unrecognized device ${params.deviceName} (${params.ipAddress}).`,
+        severity: quotaExceeded ? "HIGH" : "MEDIUM",
+        title: quotaExceeded ? `Blocked 4th/Excess Device Login: ${params.userId}` : `Unrecognized Device Pending Approval: ${params.userId}`,
+        description: quotaExceeded ? `Blocked sign-in from ${params.deviceName} (${params.deviceId}, ${params.ipAddress}) because global approved device quota (${summary.approvedDeviceCount}/${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}) is full.` : `User ${params.userId} attempted sign-in from unrecognized device ${params.deviceName} (${params.ipAddress}). Master Admin approval required.`,
         relatedUserId: params.userId
       });
     }
-    return { device, isNewDevice: true };
+    const updatedSummary = this.getGlobalApprovedDevicesSummary();
+    return {
+      device,
+      isNewDevice: true,
+      quotaExceeded,
+      approvedDeviceCount: updatedSummary.approvedDeviceCount,
+      maxApprovedDevices: _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES
+    };
+  }
+  revokePhysicalDevice(params) {
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const targetStatus = params.markSuspicious ? "SUSPICIOUS" : "REVOKED";
+    const matchingDevices = Array.from(this.registeredDevices.values()).filter(
+      (d) => d.deviceId === params.deviceId && (!params.userId || d.userId === params.userId)
+    );
+    const revokedSessions = [];
+    for (const dev of matchingDevices) {
+      dev.verificationStatus = targetStatus;
+      dev.revokedBy = params.actorUserId;
+      dev.revokedAt = now;
+      dev.revocationReason = sanitizeText(
+        params.reason || (params.markSuspicious ? "Flagged as suspicious by Administrator" : "Revoked by authorized user or Master Admin")
+      );
+      this.appendDeviceHistory(dev, {
+        action: params.markSuspicious ? "FLAGGED_SUSPICIOUS" : "REVOKED",
+        actorUserId: params.actorUserId,
+        reason: dev.revocationReason,
+        timestamp: now
+      });
+      for (const [tokenHashKey, s2] of this.securityStore.sessions.entries()) {
+        if (s2.userId === dev.userId && s2.deviceId === dev.deviceId && s2.status === "ACTIVE") {
+          s2.status = "REVOKED";
+          this.securityStore.revokedTokenHashes.add(tokenHashKey);
+          if (s2.tokenHash) this.securityStore.revokedTokenHashes.add(s2.tokenHash);
+          revokedSessions.push(s2);
+        }
+      }
+    }
+    return { updatedDevices: matchingDevices, revokedSessions };
+  }
+  approveOrRecoverDevice(params) {
+    const dev = params.device;
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (params.mode === "APPROVE" && (dev.verificationStatus === "REVOKED" || dev.verificationStatus === "SUSPICIOUS")) {
+      return {
+        ok: false,
+        status: 409,
+        code: "DEVICE_RECOVERY_REQUIRED",
+        message: `Device ${dev.deviceId} is ${dev.verificationStatus}. Use Master Admin Emergency Recovery with a documented reason to restore it.`,
+        summary: this.getGlobalApprovedDevicesSummary()
+      };
+    }
+    if (params.mode === "RECOVER" && dev.verificationStatus !== "REVOKED" && dev.verificationStatus !== "SUSPICIOUS") {
+      return {
+        ok: false,
+        status: 400,
+        code: "DEVICE_NOT_REVOKED",
+        message: `Device ${dev.deviceId} has status ${dev.verificationStatus} and does not require emergency recovery.`,
+        summary: this.getGlobalApprovedDevicesSummary()
+      };
+    }
+    const summary = this.getGlobalApprovedDevicesSummary();
+    const isOperational = this.isOperationalDeviceOwner(dev.userId);
+    const alreadyGlobalTrusted = summary.approvedDeviceIds.includes(dev.deviceId);
+    const needsNewSlot = isOperational && !alreadyGlobalTrusted && dev.verificationStatus !== "TRUSTED";
+    let replacedDeviceIds = [];
+    let revokedSessions = [];
+    if (needsNewSlot && summary.approvedDeviceCount >= _Phase08Store.MAX_GLOBAL_APPROVED_DEVICES) {
+      const replaceId = String(params.replaceDeviceId || "").trim();
+      if (!replaceId || replaceId === dev.deviceId || !summary.approvedDeviceIds.includes(replaceId)) {
+        return {
+          ok: false,
+          status: 409,
+          code: "DEVICE_QUOTA_EXCEEDED",
+          message: `Global approved device limit reached (${summary.approvedDeviceCount}/${_Phase08Store.MAX_GLOBAL_APPROVED_DEVICES}). Select an existing approved device (replaceDeviceId) to revoke first.`,
+          summary
+        };
+      }
+      const revokeRes = this.revokePhysicalDevice({
+        deviceId: replaceId,
+        actorUserId: params.actorUserId,
+        reason: `Replaced during Master Admin approval of device ${dev.deviceId}`
+      });
+      replacedDeviceIds = revokeRes.updatedDevices.map((d) => `${d.userId}:${d.deviceId}`);
+      revokedSessions = revokeRes.revokedSessions;
+    }
+    dev.verificationStatus = "TRUSTED";
+    dev.verifiedBy = params.actorUserId;
+    dev.verifiedAt = now;
+    if (params.mode === "RECOVER") {
+      dev.recoveredBy = params.actorUserId;
+      dev.recoveredAt = now;
+      dev.recoveryReason = sanitizeText(params.reason || "Emergency device recovery approved by Master Admin");
+      dev.revokedBy = null;
+      dev.revokedAt = null;
+      dev.revocationReason = null;
+      this.appendDeviceHistory(dev, {
+        action: "RECOVERED",
+        actorUserId: params.actorUserId,
+        reason: dev.recoveryReason,
+        timestamp: now
+      });
+    } else {
+      this.appendDeviceHistory(dev, {
+        action: "TRUSTED",
+        actorUserId: params.actorUserId,
+        reason: params.reason ? sanitizeText(params.reason) : "Approved by Master Admin",
+        timestamp: now
+      });
+    }
+    return {
+      ok: true,
+      device: dev,
+      replacedDeviceIds,
+      revokedSessions,
+      summary: this.getGlobalApprovedDevicesSummary()
+    };
   }
   recordBeforeAfterAudit(entry) {
     const createdAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -73908,6 +73811,7 @@ var Phase08Store = class {
         lastAuditHash: this.lastAuditHash,
         otpLogs: structuredClone(this.otpLogs),
         backupSchedules: structuredClone(this.backupSchedules),
+        storageLocations: structuredClone(this.storageLocations),
         deletedRecords: structuredClone(this.deletedRecords),
         dataRecoveryLogs: structuredClone(this.dataRecoveryLogs),
         securityAlerts: structuredClone(this.securityAlerts),
@@ -74293,6 +74197,7 @@ var Phase08Store = class {
         description: `Admin ${params.actor.userId} initiated verified restore operation.`,
         relatedUserId: params.actor.userId
       });
+      const rollbackStorageLocations = structuredClone(this.storageLocations);
       const safetyBackup = await this._createFullBackupSnapshotUnlocked({
         frequency: "PRE_RESTORE_SAFETY",
         triggeredBy: params.actor.userId
@@ -74379,6 +74284,9 @@ var Phase08Store = class {
           }
           if (Array.isArray(parsed.security?.backupSchedules)) {
             this.backupSchedules.splice(0, this.backupSchedules.length, ...structuredClone(parsed.security.backupSchedules));
+          }
+          if (Array.isArray(parsed.security?.storageLocations)) {
+            this.storageLocations.splice(0, this.storageLocations.length, ...structuredClone(parsed.security.storageLocations));
           }
           if (Array.isArray(parsed.security?.deletedRecords)) {
             this.deletedRecords.splice(0, this.deletedRecords.length, ...structuredClone(parsed.security.deletedRecords));
@@ -74569,6 +74477,7 @@ var Phase08Store = class {
           this.lastAuditHash = rollbackLastAuditHash;
           this.otpLogs.splice(0, this.otpLogs.length, ...rollbackOtpLogs);
           this.backupSchedules.splice(0, this.backupSchedules.length, ...rollbackBackupSchedules);
+          this.storageLocations.splice(0, this.storageLocations.length, ...rollbackStorageLocations);
           this.deletedRecords.splice(0, this.deletedRecords.length, ...rollbackDeletedRecords);
           this.dataRecoveryLogs.splice(0, this.dataRecoveryLogs.length, ...rollbackDataRecoveryLogs);
           this.securityAlerts.splice(0, this.securityAlerts.length, ...rollbackSecurityAlerts);
@@ -75666,21 +75575,61 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       visible.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
     );
   });
-  router.post("/devices/:deviceId/verify", requireAuth, (req, res) => {
+  router.get("/devices/quota", requireAuth, requireSecurityViewer, (_req, res) => {
+    const summary = p8.getGlobalApprovedDevicesSummary();
+    return apiOk2(res, summary);
+  });
+  const handleApproveDevice = async (req, res) => {
     const actor = req.authUser;
-    const canManageAll = securityStore.hasPermission(actor, "security_logs", "MANAGE");
-    const targetUserId = String(req.body?.userId || actor.userId);
-    if (!canManageAll && targetUserId !== actor.userId) {
-      return apiFail2(res, "Forbidden: cannot trust device for another user.", 403);
-    }
+    const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+    const replaceDeviceId = typeof req.body?.replaceDeviceId === "string" ? req.body.replaceDeviceId.trim() : "";
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (canManageAll ? d.userId === targetUserId || !req.body?.userId : d.userId === actor.userId)
+      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
     );
     if (!device) return apiFail2(res, "Registered device not found.", 404);
     const beforeStatus = device.verificationStatus;
-    device.verificationStatus = "TRUSTED";
-    device.verifiedBy = actor.userId;
-    device.verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)]);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+    );
+    const outcome = p8.approveOrRecoverDevice({
+      device,
+      actorUserId: actor.userId,
+      mode: "APPROVE",
+      reason: reason || void 0,
+      replaceDeviceId: replaceDeviceId || void 0
+    });
+    if (!outcome.ok) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+        data: { code: outcome.code, quota: outcome.summary },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    if (outcome.revokedSessions.length > 0) {
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `phase08 device approve/replace (${device.deviceId})`,
+          () => Promise.all(outcome.revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)))
+        );
+      } catch (err) {
+        p8.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
+        securityStore.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+        securityStore.sessions.clear();
+        prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist replaced device session revocation to Cloud Firestore.",
+          status
+        );
+      }
+    }
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
       userRole: actor.role,
@@ -75688,33 +75637,185 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       module: "device_monitoring",
       recordId: `${device.userId}:${device.deviceId}`,
       beforeValues: { verificationStatus: beforeStatus },
-      afterValues: { verificationStatus: "TRUSTED", verifiedBy: actor.userId },
+      afterValues: {
+        verificationStatus: "TRUSTED",
+        verifiedBy: actor.userId,
+        replacedDeviceIds: outcome.replacedDeviceIds,
+        revokedSessions: outcome.revokedSessions.length,
+        approvedDeviceCount: outcome.summary.approvedDeviceCount,
+        maxApprovedDevices: outcome.summary.maxApprovedDevices
+      },
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
-    return apiOk2(res, device, `Device ${device.deviceId} verified as TRUSTED.`);
-  });
-  router.post("/devices/:deviceId/suspicious", requireAuth, requireSecurityAdmin, (req, res) => {
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      targetUserId: device.userId,
+      eventType: "DEVICE_APPROVED",
+      result: "SUCCESS",
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+      summary: `Master Admin ${actor.userId} approved device ${device.deviceId} for ${device.userId}${outcome.replacedDeviceIds.length > 0 ? ` (replaced ${outcome.replacedDeviceIds.join(", ")})` : ""}.`
+    });
+    persistSecurityState?.();
+    return apiOk2(
+      res,
+      {
+        ...device,
+        quota: outcome.summary,
+        replacedDeviceIds: outcome.replacedDeviceIds
+      },
+      `Device ${device.deviceId} approved as TRUSTED (${outcome.summary.approvedDeviceCount}/${outcome.summary.maxApprovedDevices} slots used).`
+    );
+  };
+  router.post("/devices/:deviceId/verify", requireAuth, requireMasterAdmin, handleApproveDevice);
+  router.post("/devices/:deviceId/approve", requireAuth, requireMasterAdmin, handleApproveDevice);
+  router.post("/devices/:deviceId/recover", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
+    const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+    const replaceDeviceId = typeof req.body?.replaceDeviceId === "string" ? req.body.replaceDeviceId.trim() : "";
+    const reason = sanitizeText(String(req.body?.reason || "")).trim();
+    if (reason.length < 5) {
+      return apiFail2(res, "A documented recovery reason (minimum 5 characters) is required.", 422);
+    }
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId
+      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+    );
+    if (!device) return apiFail2(res, "Registered device not found.", 404);
+    const beforeStatus = device.verificationStatus;
+    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)]);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+    );
+    const outcome = p8.approveOrRecoverDevice({
+      device,
+      actorUserId: actor.userId,
+      mode: "RECOVER",
+      reason,
+      replaceDeviceId: replaceDeviceId || void 0
+    });
+    if (!outcome.ok) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+        data: { code: outcome.code, quota: outcome.summary },
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      });
+    }
+    if (outcome.revokedSessions.length > 0) {
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `phase08 device recover (${device.deviceId})`,
+          () => Promise.all(outcome.revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)))
+        );
+      } catch (err) {
+        p8.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
+        securityStore.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+        securityStore.sessions.clear();
+        prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist device recovery session changes to Cloud Firestore.",
+          status
+        );
+      }
+    }
+    p8.raiseSecurityAlert({
+      category: "SECURITY_INCIDENT",
+      severity: "MEDIUM",
+      title: `Emergency Device Recovery: ${device.deviceId}`,
+      description: `Master Admin ${actor.userId} recovered ${device.verificationStatus} device ${device.deviceId} for ${device.userId}: ${reason}`,
+      relatedUserId: device.userId
+    });
+    p8.recordBeforeAfterAudit({
+      userId: actor.userId,
+      userRole: actor.role,
+      actionType: "RECOVER_DEVICE",
+      module: "device_monitoring",
+      recordId: `${device.userId}:${device.deviceId}`,
+      beforeValues: { verificationStatus: beforeStatus },
+      afterValues: {
+        verificationStatus: "TRUSTED",
+        recoveredBy: actor.userId,
+        recoveryReason: reason,
+        replacedDeviceIds: outcome.replacedDeviceIds
+      },
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+      actionResult: "SUCCESS"
+    });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      targetUserId: device.userId,
+      eventType: "DEVICE_APPROVED",
+      result: "SUCCESS",
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+      summary: `Master Admin ${actor.userId} recovered device ${device.deviceId} for ${device.userId} (${beforeStatus} -> TRUSTED): ${reason}`
+    });
+    persistSecurityState?.();
+    return apiOk2(
+      res,
+      {
+        device,
+        quota: outcome.summary,
+        replacedDeviceIds: outcome.replacedDeviceIds
+      },
+      `Device ${device.deviceId} recovered to TRUSTED.`
+    );
+  });
+  router.post("/devices/:deviceId/suspicious", requireAuth, requireSecurityAdmin, async (req, res) => {
+    const actor = req.authUser;
+    const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+    const reason = sanitizeText(String(req.body?.reason || "Flagged suspicious by Security Admin"));
+    const device = Array.from(p8.registeredDevices.values()).find(
+      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
     );
     if (!device) return apiFail2(res, "Device not found.", 404);
     const beforeStatus = device.verificationStatus;
-    device.verificationStatus = "SUSPICIOUS";
-    let revokedCount = 0;
-    for (const [tokenHashKey, s2] of securityStore.sessions.entries()) {
-      if (s2.userId === device.userId && s2.deviceId === device.deviceId && s2.status === "ACTIVE") {
-        markSessionRevokedLocal(tokenHashKey, s2);
-        revokedCount += 1;
+    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)]);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+    );
+    const { revokedSessions } = p8.revokePhysicalDevice({
+      deviceId: device.deviceId,
+      userId: targetUserId || void 0,
+      actorUserId: actor.userId,
+      reason,
+      markSuspicious: true
+    });
+    if (revokedSessions.length > 0) {
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `phase08 suspicious device (${device.deviceId})`,
+          () => Promise.all(revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)))
+        );
+      } catch (err) {
+        p8.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
+        securityStore.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+        securityStore.sessions.clear();
+        prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist suspicious device session revocation to Cloud Firestore.",
+          status
+        );
       }
     }
     p8.raiseSecurityAlert({
       category: "NEW_DEVICE_LOGIN",
       severity: "HIGH",
       title: `Suspicious Device Flagged: ${device.deviceId}`,
-      description: `Admin ${actor.userId} flagged ${device.deviceName} for ${device.userId} as SUSPICIOUS (${revokedCount} session(s) revoked).`,
+      description: `Admin ${actor.userId} flagged ${device.deviceName} for ${device.userId} as SUSPICIOUS (${revokedSessions.length} session(s) revoked).`,
       relatedUserId: device.userId
     });
     p8.recordBeforeAfterAudit({
@@ -75724,27 +75825,59 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       module: "device_monitoring",
       recordId: `${device.userId}:${device.deviceId}`,
       beforeValues: { verificationStatus: beforeStatus },
-      afterValues: { verificationStatus: "SUSPICIOUS", revokedSessions: revokedCount },
+      afterValues: { verificationStatus: "SUSPICIOUS", revokedSessions: revokedSessions.length },
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
     persistSecurityState?.();
-    return apiOk2(res, { device, revokedSessions: revokedCount }, "Device flagged suspicious and sessions revoked.");
+    return apiOk2(
+      res,
+      { device, revokedSessions: revokedSessions.length },
+      "Device flagged suspicious and sessions revoked."
+    );
   });
-  router.post("/devices/:deviceId/revoke", requireAuth, (req, res) => {
+  router.post("/devices/:deviceId/revoke", requireAuth, async (req, res) => {
     const actor = req.authUser;
     const canManageAll = securityStore.hasPermission(actor, "security_logs", "MANAGE");
+    const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+    const reason = sanitizeText(String(req.body?.reason || "Revoked by authorized user or Administrator"));
     const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (canManageAll || d.userId === actor.userId)
+      (d) => d.deviceId === req.params.deviceId && (canManageAll ? !targetUserId || d.userId === targetUserId : d.userId === actor.userId)
     );
     if (!device) return apiFail2(res, "Device not found or access denied.", 404);
-    device.verificationStatus = "REVOKED";
-    let revokedSessions = 0;
-    for (const [tokenHashKey, s2] of securityStore.sessions.entries()) {
-      if (s2.userId === device.userId && s2.deviceId === device.deviceId && s2.status === "ACTIVE") {
-        markSessionRevokedLocal(tokenHashKey, s2);
-        revokedSessions += 1;
+    const beforeStatus = device.verificationStatus;
+    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)]);
+    const prevRevoked = new Set(securityStore.revokedTokenHashes);
+    const prevSessions = new Map(
+      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
+    );
+    const { revokedSessions } = p8.revokePhysicalDevice({
+      deviceId: device.deviceId,
+      userId: canManageAll ? targetUserId || void 0 : actor.userId,
+      actorUserId: actor.userId,
+      reason,
+      markSuspicious: false
+    });
+    if (revokedSessions.length > 0) {
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `phase08 revoke device (${device.deviceId})`,
+          () => Promise.all(revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)))
+        );
+      } catch (err) {
+        p8.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
+        securityStore.revokedTokenHashes.clear();
+        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+        securityStore.sessions.clear();
+        prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist device revocation to Cloud Firestore.",
+          status
+        );
       }
     }
     p8.recordBeforeAfterAudit({
@@ -75753,14 +75886,23 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       actionType: "REVOKE_DEVICE",
       module: "device_monitoring",
       recordId: `${device.userId}:${device.deviceId}`,
-      beforeValues: { verificationStatus: "ACTIVE" },
-      afterValues: { verificationStatus: "REVOKED", revokedSessions },
+      beforeValues: { verificationStatus: beforeStatus },
+      afterValues: { verificationStatus: "REVOKED", revokedSessions: revokedSessions.length, reason },
       ipAddress: getClientIp(req),
       deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
       actionResult: "SUCCESS"
     });
+    securityStore.addSecurityLog({
+      actorUserId: actor.userId,
+      targetUserId: device.userId,
+      eventType: "SESSION_REVOKED",
+      result: "SUCCESS",
+      ipAddress: getClientIp(req),
+      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
+      summary: `Revoked device ${device.deviceId} for ${device.userId} (${revokedSessions.length} active session(s) terminated).`
+    });
     persistSecurityState?.();
-    return apiOk2(res, { device, revokedSessions }, "Device revoked.");
+    return apiOk2(res, { device, revokedSessions: revokedSessions.length }, "Device revoked.");
   });
   router.post("/emergency/lock-user/:userId", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
@@ -82022,6 +82164,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         postOffice: "Local PO",
         policeStation: "Local PS",
         district: "Local District",
+        country: "India",
         pinCode: "700001",
         presentAddress: cscCust.address || "Local Address",
         permanentAddress: cscCust.address || "Local Address",
@@ -82053,6 +82196,7 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
         createdBy: actorUserId,
         createdAt: now,
         updatedAt: now,
+        isArchived: false,
         deletedAt: null
       };
       erpStore.customers.unshift(newCust);
@@ -84097,7 +84241,7 @@ function getDeviceInfo(req) {
 }
 function isSmsOrEmailConfigured() {
   return Boolean(
-    process.env.SMTP_HOST || process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || process.env.VITE_FAST2SMS_API_KEY || getDefaultFast2SmsGatewayConfig()?.apiKey
+    process.env.SMTP_HOST || process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY
   );
 }
 function apiSuccess(res, data, message2 = "OK", status = 200) {
@@ -84437,7 +84581,7 @@ function createApp(store = new SecurityStore(), options = {}) {
           const locals = res.locals;
           try {
             const commitDomains = domains.filter(
-              (dom) => dom === "security" || coldHydrationStatus === "ready"
+              (dom) => dom === "security" || dom === "phase08" || coldHydrationStatus === "ready"
             );
             await Promise.all(
               commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
@@ -84594,7 +84738,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   };
   const authRateLimiter = createRateLimiter();
   const authRateLimitFor = (scope) => createRateLimiter(scope);
-  const VALID_ROLES2 = ["ADMIN", "MANAGER", "STAFF"];
+  const VALID_ROLES = ["ADMIN", "MANAGER", "STAFF"];
   const evaluateSessionToken = (req, rawToken) => {
     const tokenHash = sha256(rawToken);
     if (store.revokedTokenHashes.has(tokenHash)) {
@@ -84611,7 +84755,7 @@ function createApp(store = new SecurityStore(), options = {}) {
         sealedPca = parsed.pca;
         if (!session) {
           const storeUser = parsed.u ? store.findUserByUserId(parsed.u) : void 0;
-          const resolvedRole = storeUser ? storeUser.role : parsed.role && VALID_ROLES2.includes(parsed.role) ? parsed.role : parsed.r && VALID_ROLES2.includes(parsed.r) ? parsed.r : void 0;
+          const resolvedRole = storeUser ? storeUser.role : parsed.role && VALID_ROLES.includes(parsed.role) ? parsed.role : parsed.r && VALID_ROLES.includes(parsed.r) ? parsed.r : void 0;
           const isAllowedColdStartRole = resolvedRole && (resolvedRole !== "ADMIN" || parsed.u === "MC2627110001");
           if (parsed.sid && parsed.u && isAllowedColdStartRole && parsed.ca && typeof parsed.ea === "number" && typeof parsed.mea === "number" && parsed.ea > Date.now() && parsed.mea > Date.now()) {
             session = {
@@ -84703,6 +84847,19 @@ function createApp(store = new SecurityStore(), options = {}) {
       store.revokedTokenHashes.add(session.tokenHash);
       return { ok: false, status: 401, message: "Session invalidated after password change." };
     }
+    if (session.deviceId) {
+      const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
+      if (regDevice && regDevice.verificationStatus !== "TRUSTED") {
+        session.status = "REVOKED";
+        store.revokedTokenHashes.add(tokenHash);
+        store.revokedTokenHashes.add(session.tokenHash);
+        return {
+          ok: false,
+          status: 401,
+          message: `Device ${regDevice.deviceId} is marked ${regDevice.verificationStatus}. Session terminated.`
+        };
+      }
+    }
     session.role = user.role;
     return { ok: true, user, session };
   };
@@ -84752,6 +84909,36 @@ function createApp(store = new SecurityStore(), options = {}) {
       hasBearerToken: Boolean(bearerToken)
     };
   };
+  const validateMutationOrigin = (req) => {
+    const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    if (!originHeader) return null;
+    const expectedHosts = /* @__PURE__ */ new Set();
+    const reqHost = typeof req.headers.host === "string" ? req.headers.host.trim().toLowerCase() : "";
+    if (reqHost) expectedHosts.add(reqHost);
+    const extraOrigins = (process.env.ALLOWED_ORIGINS || "").split(",").map((s2) => s2.trim()).filter(Boolean);
+    for (const rawUrl of [
+      process.env.FRONTEND_URL,
+      process.env.STAGING_URL,
+      process.env.VERCEL_URL,
+      ...extraOrigins
+    ]) {
+      if (!rawUrl) continue;
+      try {
+        const parsed = new URL(rawUrl.includes("://") ? rawUrl : `https://${rawUrl}`);
+        expectedHosts.add(parsed.host.toLowerCase());
+      } catch {
+      }
+    }
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (expectedHosts.size > 0 && !expectedHosts.has(originHost)) {
+        return "Cross-origin state mutation blocked by Origin policy.";
+      }
+    } catch {
+      return "Malformed Origin header.";
+    }
+    return null;
+  };
   const remoteSessionCheckAt = /* @__PURE__ */ new Map();
   const requireAuth = async (req, res, next) => {
     const resolved = resolveSessionFromRequest(req);
@@ -84799,7 +84986,24 @@ function createApp(store = new SecurityStore(), options = {}) {
         }
       }
     }
+    if (session.deviceId) {
+      const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
+      if (regDevice && regDevice.verificationStatus !== "TRUSTED") {
+        session.status = "REVOKED";
+        store.revokedTokenHashes.add(session.tokenHash);
+        store.revokedTokenHashes.add(sha256(rawToken));
+        return apiError(
+          res,
+          `Device ${regDevice.deviceId} is marked ${regDevice.verificationStatus}. Session terminated.`,
+          401
+        );
+      }
+    }
     if (source === "cookie" && ["POST", "PUT", "PATCH", "DELETE"].includes(req.method.toUpperCase())) {
+      const originErr = validateMutationOrigin(req);
+      if (originErr) {
+        return apiError(res, originErr, 403);
+      }
       const csrfCookie = cookies[CSRF_COOKIE];
       const csrfHeader = req.headers["x-csrf-token"];
       if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
@@ -84876,7 +85080,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   };
   const setSessionCookies = (res, rawToken, csrfToken, maxAgeMs) => {
     const isHttps = isHttpsResponse(res);
-    const sameSite = isHttps ? "SameSite=None; Secure" : "SameSite=Lax";
+    const sameSite = isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax";
     const maxAgeSec = Math.floor(maxAgeMs / 1e3);
     res.setHeader("Set-Cookie", [
       `${SESSION_COOKIE}=${encodeURIComponent(rawToken)}; HttpOnly; ${sameSite}; Path=/; Max-Age=${maxAgeSec}`,
@@ -84885,7 +85089,7 @@ function createApp(store = new SecurityStore(), options = {}) {
   };
   const clearSessionCookies = (res) => {
     const isHttps = isHttpsResponse(res);
-    const sameSite = isHttps ? "SameSite=None; Secure" : "SameSite=Lax";
+    const sameSite = isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax";
     res.setHeader("Set-Cookie", [
       `${SESSION_COOKIE}=; HttpOnly; ${sameSite}; Path=/; Max-Age=0`,
       `${CSRF_COOKIE}=; ${sameSite}; Path=/; Max-Age=0`
@@ -84955,7 +85159,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       appVersion: buildInfo.version,
       buildId: buildInfo.buildId,
       builtAt: buildInfo.builtAt,
-      firebaseAuthRemoved: false,
+      firebaseAuthRemoved: true,
       firebaseProjectId: fbHealth.projectId,
       firebaseDatabaseId: fbHealth.firestoreDatabaseId,
       firebaseStorageBucket: fbHealth.storageBucket,
@@ -85164,6 +85368,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     requireAuth,
     resolveSessionFromRequest,
     requirePermission,
+    validateMutationOrigin,
     setSessionCookies,
     clearSessionCookies,
     getClientIp,
@@ -87360,6 +87565,7 @@ async function handler(req, res) {
     normalizeVercelApiUrl(req);
     const reqPath = (req.url || "/api").split("?")[0];
     if ((req.method || "GET").toUpperCase() === "GET" && reqPath === "/api/auth/captcha") {
+      await preloadFirebaseAdminModules();
       const captchaPolicy = resolveRateLimitPolicies().captcha_fetch;
       const decision = await evaluateRequestRateLimit({
         req,
@@ -87386,7 +87592,22 @@ async function handler(req, res) {
         return;
       }
       const captchaCfg = getCaptchaConfig();
-      const svgChallenge = issueStatelessSvgCaptcha();
+      if (captchaCfg.misconfigured) {
+        res.statusCode = 503;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+        res.setHeader("Pragma", "no-cache");
+        res.end(
+          JSON.stringify({
+            success: false,
+            message: captchaCfg.configError || "CAPTCHA provider configuration is incomplete.",
+            data: null,
+            meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+          })
+        );
+        return;
+      }
+      const svgChallenge = captchaCfg.provider === "svg" ? issueStatelessSvgCaptcha() : null;
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
@@ -87398,9 +87619,9 @@ async function handler(req, res) {
           data: {
             provider: captchaCfg.provider,
             siteKey: captchaCfg.siteKey,
-            challengeId: svgChallenge.captchaId,
-            svg: svgChallenge.svg,
-            questionHint: svgChallenge.questionHint
+            challengeId: svgChallenge?.captchaId ?? null,
+            svg: svgChallenge?.svg ?? null,
+            questionHint: svgChallenge?.questionHint ?? (captchaCfg.provider === "turnstile" ? "Complete Cloudflare Turnstile verification" : "Complete Google reCAPTCHA verification")
           },
           meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
         })

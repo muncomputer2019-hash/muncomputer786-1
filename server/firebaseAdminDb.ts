@@ -1572,7 +1572,7 @@ export async function syncErpCustomerToFirebase(customer: ErpCustomer): Promise<
   if (!customer?.customerId || isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('erp customer write');
   const safeId = sanitizeKey(customer.customerId);
-  const payload = buildAdminCustomerRecord(customer);
+  const payload = stripUndefinedDeep({ ...customer }) as Record<string, unknown>;
   try {
     await firestore.collection('erp_customers').doc(safeId).set(payload, { merge: true });
   } catch (err) {
@@ -2500,16 +2500,7 @@ export async function syncRewardSettingsToFirebase(
     await firestore
       .collection('rewardSettings')
       .doc(safeId)
-      .set(
-        {
-          ...settings,
-          settingId: settings.settingId || 'default',
-          createdByUid: settings.updatedBy || 'SYSTEM',
-          createdAt: settings.updatedAt || new Date().toISOString(),
-          updatedAt: settings.updatedAt || new Date().toISOString(),
-        },
-        { merge: true }
-      );
+      .set(stripUndefinedDeep({ ...settings }) as Record<string, unknown>, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardSettings/${safeId}`, err);
   }
@@ -2523,15 +2514,7 @@ export async function syncScratchCardToFirebase(card: ScratchCardRecord): Promis
     await firestore
       .collection('rewardScratchCards')
       .doc(safeId)
-      .set(
-        {
-          ...card,
-          createdByUid: card.issuedBy || 'SYSTEM',
-          createdAt: card.createdAt || new Date().toISOString(),
-          updatedAt: card.updatedAt || card.createdAt || new Date().toISOString(),
-        },
-        { merge: true }
-      );
+      .set(stripUndefinedDeep({ ...card }) as Record<string, unknown>, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardScratchCards/${safeId}`, err);
   }
@@ -2547,15 +2530,7 @@ export async function syncReferralEarningToFirebase(
     await firestore
       .collection('rewardReferralEarnings')
       .doc(safeId)
-      .set(
-        {
-          ...earning,
-          createdByUid: earning.createdBy || 'SYSTEM',
-          createdAt: earning.createdAt || new Date().toISOString(),
-          updatedAt: earning.updatedAt || earning.createdAt || new Date().toISOString(),
-        },
-        { merge: true }
-      );
+      .set(stripUndefinedDeep({ ...earning }) as Record<string, unknown>, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardReferralEarnings/${safeId}`, err);
   }
@@ -2571,14 +2546,7 @@ export async function syncRewardLedgerEntryToFirebase(
     await firestore
       .collection('rewardLedger')
       .doc(safeId)
-      .set(
-        {
-          ...entry,
-          createdByUid: entry.actorUserId || 'SYSTEM',
-          createdAt: entry.createdAt || new Date().toISOString(),
-        },
-        { merge: true }
-      );
+      .set(stripUndefinedDeep({ ...entry }) as Record<string, unknown>, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardLedger/${safeId}`, err);
   }
@@ -2594,14 +2562,7 @@ export async function syncRewardAuditLogToFirebase(
     await firestore
       .collection('rewardAuditLogs')
       .doc(safeId)
-      .set(
-        {
-          ...audit,
-          createdByUid: audit.actorUserId || 'SYSTEM',
-          createdAt: audit.createdAt || new Date().toISOString(),
-        },
-        { merge: true }
-      );
+      .set(stripUndefinedDeep({ ...audit }) as Record<string, unknown>, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`rewardAuditLogs/${safeId}`, err);
   }
@@ -2746,14 +2707,7 @@ export async function syncAnnapurnaCaseToFirebase(record: AnnapurnaCaseRecord): 
     await firestore
       .collection('annapurnaCases')
       .doc(safeId)
-      .set(
-        stripUndefinedDeep({
-          ...record,
-          recordId: record.caseId,
-          updatedByUid: record.createdByUid,
-        }),
-        { merge: true }
-      );
+      .set(stripUndefinedDeep({ ...record }), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`annapurnaCases/${safeId}`, err);
   }
