@@ -37795,30 +37795,45 @@ var ErpStore = class {
   hydrateSnapshot(snapshot, opts) {
     if (!snapshot || typeof snapshot !== "object") return;
     const exact = Boolean(opts?.exactRestore);
-    this.deletedServiceIds = new Set(
-      Array.isArray(snapshot.deletedServiceIds) ? snapshot.deletedServiceIds.filter(Boolean) : []
-    );
-    this.deletedServiceCodes = new Set(
-      Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes.filter(Boolean) : []
-    );
-    this.deletedCategoryCodes = new Set(
-      Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes.filter(Boolean) : []
-    );
-    this.deletedSubcategoryCodes = new Set(
-      Array.isArray(snapshot.deletedSubcategoryCodes) ? snapshot.deletedSubcategoryCodes.filter(Boolean) : []
-    );
     if (exact) {
+      this.deletedServiceIds = new Set(
+        Array.isArray(snapshot.deletedServiceIds) ? snapshot.deletedServiceIds.filter(Boolean) : []
+      );
+      this.deletedServiceCodes = new Set(
+        Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes.filter(Boolean) : []
+      );
+      this.deletedCategoryCodes = new Set(
+        Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes.filter(Boolean) : []
+      );
+      this.deletedSubcategoryCodes = new Set(
+        Array.isArray(snapshot.deletedSubcategoryCodes) ? snapshot.deletedSubcategoryCodes.filter(Boolean) : []
+      );
       this.deletedCustomerIds = new Set(
         Array.isArray(snapshot.deletedCustomerIds) ? snapshot.deletedCustomerIds.filter(Boolean) : []
       );
-    } else if (Array.isArray(snapshot.deletedCustomerIds)) {
-      for (const id of snapshot.deletedCustomerIds) {
+      this.deletedApplicationNos = new Set(
+        Array.isArray(snapshot.deletedApplicationNos) ? snapshot.deletedApplicationNos.filter(Boolean) : []
+      );
+    } else {
+      for (const id of Array.isArray(snapshot.deletedServiceIds) ? snapshot.deletedServiceIds : []) {
+        if (id) this.deletedServiceIds.add(id);
+      }
+      for (const code of Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes : []) {
+        if (code) this.deletedServiceCodes.add(code);
+      }
+      for (const code of Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes : []) {
+        if (code) this.deletedCategoryCodes.add(code);
+      }
+      for (const code of Array.isArray(snapshot.deletedSubcategoryCodes) ? snapshot.deletedSubcategoryCodes : []) {
+        if (code) this.deletedSubcategoryCodes.add(code);
+      }
+      for (const id of Array.isArray(snapshot.deletedCustomerIds) ? snapshot.deletedCustomerIds : []) {
         if (id) this.deletedCustomerIds.add(id);
       }
+      for (const appNo of Array.isArray(snapshot.deletedApplicationNos) ? snapshot.deletedApplicationNos : []) {
+        if (appNo) this.deletedApplicationNos.add(appNo);
+      }
     }
-    this.deletedApplicationNos = new Set(
-      Array.isArray(snapshot.deletedApplicationNos) ? snapshot.deletedApplicationNos.filter(Boolean) : []
-    );
     if (Array.isArray(snapshot.customers)) {
       const normalizeNonExactCustomer = (c) => {
         const normalized = {
@@ -39293,17 +39308,118 @@ async function syncSessionRecordToFirebase(session) {
     throw formatAdminFirestoreError(`auth_sessions/${safeKey}`, err);
   }
 }
+async function getActiveSecurityChallengeFirestore() {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) return null;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  return enabled && firestore ? firestore : null;
+}
+async function consumeCaptchaNonceInFirebase(nonce, expiresAt) {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) return true;
+  const cleanNonce = String(nonce || "").trim();
+  if (!cleanNonce) return false;
+  const docId = sanitizeKey(
+    import_node_crypto3.default.createHash("sha256").update(cleanNonce, "utf8").digest("hex").slice(0, 48)
+  );
+  const ref = firestore.collection("auth_captcha_nonces").doc(docId);
+  const nowMs = Date.now();
+  const payload = {
+    nonceHash: docId,
+    expiresAt: Number.isFinite(expiresAt) ? expiresAt : nowMs + 10 * 6e4,
+    consumedAt: new Date(nowMs).toISOString()
+  };
+  if (typeof firestore.runTransaction === "function") {
+    let claimed = false;
+    await firestore.runTransaction(async (tx) => {
+      const snap2 = await tx.get(ref);
+      if (snap2.exists) {
+        claimed = false;
+        return;
+      }
+      tx.set(ref, payload);
+      claimed = true;
+    });
+    return claimed;
+  }
+  const snap = await ref.get();
+  if (snap.exists) return false;
+  await ref.set(payload);
+  return true;
+}
 async function syncAuthChallengeToFirebase(challenge) {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore("auth challenge write");
   const safeId = toFirestoreChallengeDocId("ac", challenge.id);
   const payload = Object.fromEntries(
-    Object.entries(challenge).filter(([, value]) => value !== void 0)
+    Object.entries({ consumed: false, status: "ACTIVE", ...challenge }).filter(
+      ([, value]) => value !== void 0
+    )
   );
   try {
     await firestore.collection("auth_challenges").doc(safeId).set(payload, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`auth_challenges/${safeId}`, err);
+  }
+}
+async function inspectAuthChallengeInFirebase(challengeId) {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) {
+    return { checked: false, exists: false, consumed: false };
+  }
+  const safeId = toFirestoreChallengeDocId("ac", challengeId);
+  const snap = await firestore.collection("auth_challenges").doc(safeId).get();
+  if (!snap.exists) {
+    return { checked: true, exists: false, consumed: false };
+  }
+  const data = snap.data() || {};
+  const consumed = data.consumed === true || data.status === "CONSUMED";
+  return {
+    checked: true,
+    exists: true,
+    consumed,
+    ...consumed ? {} : { challenge: data }
+  };
+}
+async function consumeAuthChallengeInFirebase(challengeId) {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) return;
+  const safeId = toFirestoreChallengeDocId("ac", challengeId);
+  const ref = firestore.collection("auth_challenges").doc(safeId);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const tombstone = {
+    id: challengeId,
+    status: "CONSUMED",
+    consumed: true,
+    consumedAt: nowIso,
+    otpHash: null
+  };
+  let alreadyConsumed = false;
+  if (typeof firestore.runTransaction === "function") {
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists ? snap.data() : void 0;
+      if (existing && (existing.consumed === true || existing.status === "CONSUMED")) {
+        alreadyConsumed = true;
+        return;
+      }
+      tx.set(ref, tombstone, { merge: true });
+    });
+  } else {
+    const snap = await ref.get();
+    const existing = snap.exists ? snap.data() : void 0;
+    if (existing && (existing.consumed === true || existing.status === "CONSUMED")) {
+      alreadyConsumed = true;
+    } else {
+      await ref.set(tombstone, { merge: true });
+    }
+  }
+  if (alreadyConsumed) {
+    throw new FirestorePersistenceError(
+      "Authentication challenge has already been verified or superseded. Restart login from Step 1.",
+      403,
+      "CHALLENGE_ALREADY_CONSUMED"
+    );
   }
 }
 async function removeAuthChallengeFromFirebase(challengeId) {
@@ -39321,7 +39437,9 @@ async function syncOtpChallengeToFirebase(challenge) {
   const firestore = await requireAdminFirestore("otp challenge write");
   const safeId = toFirestoreChallengeDocId("oc", challenge.id);
   const payload = Object.fromEntries(
-    Object.entries(challenge).filter(([, value]) => value !== void 0)
+    Object.entries({ consumed: false, status: "ACTIVE", ...challenge }).filter(
+      ([, value]) => value !== void 0
+    )
   );
   try {
     await firestore.collection("otp_challenges").doc(safeId).set(payload, { merge: true });
@@ -39329,14 +39447,64 @@ async function syncOtpChallengeToFirebase(challenge) {
     throw formatAdminFirestoreError(`otp_challenges/${safeId}`, err);
   }
 }
-async function removeOtpChallengeFromFirebase(challengeId) {
-  if (isTestRuntimeWithoutEmulator()) return;
-  const firestore = await requireAdminFirestore("otp challenge delete");
+async function inspectOtpChallengeInFirebase(challengeId) {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) {
+    return { checked: false, exists: false, consumed: false };
+  }
   const safeId = toFirestoreChallengeDocId("oc", challengeId);
-  try {
-    await firestore.collection("otp_challenges").doc(safeId).delete();
-  } catch (err) {
-    throw formatAdminFirestoreError(`otp_challenges delete ${safeId}`, err);
+  const snap = await firestore.collection("otp_challenges").doc(safeId).get();
+  if (!snap.exists) {
+    return { checked: true, exists: false, consumed: false };
+  }
+  const data = snap.data() || {};
+  const consumed = data.consumed === true || data.status === "CONSUMED";
+  return {
+    checked: true,
+    exists: true,
+    consumed,
+    ...consumed ? {} : { challenge: data }
+  };
+}
+async function consumeOtpChallengeInFirebase(challengeId, errorStatusCode = 400) {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) return;
+  const safeId = toFirestoreChallengeDocId("oc", challengeId);
+  const ref = firestore.collection("otp_challenges").doc(safeId);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const tombstone = {
+    id: challengeId,
+    status: "CONSUMED",
+    consumed: true,
+    consumedAt: nowIso,
+    otpHash: null
+  };
+  let alreadyConsumed = false;
+  if (typeof firestore.runTransaction === "function") {
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists ? snap.data() : void 0;
+      if (existing && (existing.consumed === true || existing.status === "CONSUMED")) {
+        alreadyConsumed = true;
+        return;
+      }
+      tx.set(ref, tombstone, { merge: true });
+    });
+  } else {
+    const snap = await ref.get();
+    const existing = snap.exists ? snap.data() : void 0;
+    if (existing && (existing.consumed === true || existing.status === "CONSUMED")) {
+      alreadyConsumed = true;
+    } else {
+      await ref.set(tombstone, { merge: true });
+    }
+  }
+  if (alreadyConsumed) {
+    throw new FirestorePersistenceError(
+      "Password reset OTP has already been used. Request a new OTP.",
+      errorStatusCode,
+      "OTP_CHALLENGE_CONSUMED"
+    );
   }
 }
 async function syncSecurityLogToFirebase(log) {
@@ -39575,14 +39743,25 @@ async function hydrateAuthStateFromFirebase(target, opts) {
         }
       }
       for (const ch of Object.values(rawChallenges)) {
-        if (ch?.id && Number(ch.expiresAt) > now) {
-          target.authChallenges.set(ch.id, ch);
+        const meta = ch;
+        if (!meta?.id) continue;
+        if (meta.consumed === true || meta.status === "CONSUMED") {
+          target.authChallenges.delete(meta.id);
+          continue;
+        }
+        if (Number(meta.expiresAt) > now) {
+          target.authChallenges.set(meta.id, meta);
         }
       }
       if (oSnap && target.otpChallenges) {
         oSnap.forEach((d) => {
           const ch = d.data();
-          if (ch?.id && Number(ch.expiresAt) > now) {
+          if (!ch?.id) return;
+          if (ch.consumed === true || ch.status === "CONSUMED") {
+            target.otpChallenges.delete(ch.id);
+            return;
+          }
+          if (Number(ch.expiresAt) > now) {
             target.otpChallenges.set(ch.id, ch);
           }
         });
@@ -43108,6 +43287,14 @@ async function verifyServerCaptcha(params) {
       if (oldest) params.store.usedCaptchaNonces.delete(oldest);
     }
     params.store.captchaChallenges.delete(captchaId);
+    try {
+      const claimedInCloud = await consumeCaptchaNonceInFirebase(nonce, expiresAt);
+      if (!claimedInCloud) {
+        return { valid: false, reason: "Invalid or expired CAPTCHA verification code." };
+      }
+    } catch {
+      return { valid: false, reason: "CAPTCHA verification store unavailable." };
+    }
     const candidateHash = hmacOtp(captchaAnswer, nonce);
     if (!verifyTimingSafeHex(candidateHash, answerHash)) {
       return { valid: false, reason: "CAPTCHA verification code did not match." };
@@ -43639,6 +43826,10 @@ var SHARD_TARGET_BYTES = 36e4;
 var BLOB_SHARD_LIMIT = 4e5;
 var MAX_FIRESTORE_CHUNKED_BLOB_BYTES = 45e5;
 var MAX_BATCH_OPS = 400;
+var JOURNAL_LEASE_TTL_MS = 12e4;
+var RESOLVED_JOURNAL_TTL_MS = 7 * 864e5;
+var MAX_RESOLVED_JOURNALS = 50;
+var PROCESS_WORKER_ID = `mbw_${process.pid}_${import_node_crypto5.default.randomUUID().slice(0, 8)}`;
 var MULTI_BATCH_JOURNAL_COLLECTION = "firestore_operation_journals";
 var MULTI_BATCH_JOURNAL_CHUNK_COLLECTION = "firestore_operation_journal_chunks";
 function splitStringChunks(serialized, maxBytes = BLOB_SHARD_LIMIT) {
@@ -44295,38 +44486,223 @@ async function capturePreImagesForOps(firestore, ops) {
   }
   return preImages;
 }
-function buildRollbackOpsFromPreImages(preImages, subsetOps) {
+function isPlainObjectRecord(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+function deepMergeObjects(base, patch) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    if (isPlainObjectRecord(v) && isPlainObjectRecord(out[k])) {
+      out[k] = deepMergeObjects(out[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+function sealJournalPayload(plainJson) {
+  return JSON.stringify({
+    v: 2,
+    sealed: encryptSensitiveField(plainJson)
+  });
+}
+function unsealJournalPayload(storedRaw) {
+  try {
+    const envelope = JSON.parse(storedRaw);
+    if (envelope && envelope.v === 2 && typeof envelope.sealed === "string") {
+      return decryptSensitiveField(envelope.sealed);
+    }
+  } catch {
+  }
+  return storedRaw;
+}
+function isJournalLeaseActiveForOtherWorker(j, currentWorker = PROCESS_WORKER_ID) {
+  if (!j.leaseOwner || j.leaseOwner === currentWorker) return false;
+  if (!j.leaseExpiresAt) return false;
+  const expiresMs = Date.parse(j.leaseExpiresAt);
+  return Number.isFinite(expiresMs) && expiresMs > Date.now();
+}
+async function acquireJournalLease(firestore, journalId, workerOwner = PROCESS_WORKER_ID, leaseTtlMs = JOURNAL_LEASE_TTL_MS) {
+  const cleanId = sanitizeKey(journalId);
+  if (!cleanId) return false;
+  const ref = firestore.collection(MULTI_BATCH_JOURNAL_COLLECTION).doc(cleanId);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const leaseExpiresAt = new Date(Date.now() + Math.max(5e3, leaseTtlMs)).toISOString();
+  const validateAndPatch = (existing2) => {
+    if (!existing2) return false;
+    if (existing2.status !== "IN_PROGRESS" && existing2.status !== "FAILED_PARTIAL") {
+      return false;
+    }
+    if (isJournalLeaseActiveForOtherWorker(existing2, workerOwner)) {
+      return false;
+    }
+    return true;
+  };
+  if (typeof firestore.runTransaction === "function") {
+    let acquired = false;
+    await firestore.runTransaction(async (tx) => {
+      const snap2 = await tx.get(ref);
+      if (!snap2.exists) {
+        acquired = false;
+        return;
+      }
+      const existing2 = snap2.data();
+      if (!validateAndPatch(existing2)) {
+        acquired = false;
+        return;
+      }
+      tx.set(
+        ref,
+        {
+          leaseOwner: workerOwner,
+          leaseExpiresAt,
+          updatedAt: nowIso
+        },
+        { merge: true }
+      );
+      acquired = true;
+    });
+    return acquired;
+  }
+  const snap = await ref.get();
+  if (!snap.exists) return false;
+  const existing = snap.data();
+  if (!validateAndPatch(existing)) return false;
+  await writeOpsSliceBatch(firestore, [
+    {
+      collection: MULTI_BATCH_JOURNAL_COLLECTION,
+      id: cleanId,
+      data: {
+        leaseOwner: workerOwner,
+        leaseExpiresAt,
+        updatedAt: nowIso
+      }
+    }
+  ]);
+  return true;
+}
+async function buildSafeRollbackOps(firestore, preImages, subsetOps) {
   const preMap = /* @__PURE__ */ new Map();
   for (const p of preImages) {
     preMap.set(makeDocKey(p.collection, p.id), p);
   }
-  const targetKeys = /* @__PURE__ */ new Set();
+  const expectedMap = /* @__PURE__ */ new Map();
+  for (const [k, pre] of preMap.entries()) {
+    expectedMap.set(k, {
+      existed: pre.existed,
+      ...pre.existed ? {
+        shallowData: stripUndefinedDeep(pre.data ?? {}),
+        deepData: stripUndefinedDeep(pre.data ?? {})
+      } : {}
+    });
+  }
+  const orderedTargetKeys = [];
+  const seenTargets = /* @__PURE__ */ new Set();
+  const sourceOps = subsetOps ?? [];
   if (subsetOps) {
-    for (const op of subsetOps) {
+    for (const op of sourceOps) {
       const cleanId = sanitizeKey(op.id);
-      if (cleanId) targetKeys.add(makeDocKey(op.collection, cleanId));
+      if (!cleanId) continue;
+      const key = makeDocKey(op.collection, cleanId);
+      if (!seenTargets.has(key)) {
+        seenTargets.add(key);
+        orderedTargetKeys.push(key);
+      }
+      const prevExpected = expectedMap.get(key) ?? { existed: false };
+      if (op.delete) {
+        expectedMap.set(key, { existed: false });
+      } else if (op.data) {
+        const cleanOpData = stripUndefinedDeep(op.data);
+        if (op.overwriteExact || !prevExpected.existed) {
+          expectedMap.set(key, {
+            existed: true,
+            shallowData: cleanOpData,
+            deepData: cleanOpData
+          });
+        } else {
+          expectedMap.set(key, {
+            existed: true,
+            shallowData: stripUndefinedDeep({
+              ...prevExpected.shallowData ?? {},
+              ...cleanOpData
+            }),
+            deepData: stripUndefinedDeep(
+              deepMergeObjects(prevExpected.deepData ?? {}, cleanOpData)
+            )
+          });
+        }
+      }
     }
   } else {
     for (const k of preMap.keys()) {
-      targetKeys.add(k);
+      orderedTargetKeys.push(k);
     }
   }
   const rollbackOps = [];
-  for (const key of targetKeys) {
-    const pre = preMap.get(key);
-    if (!pre) continue;
-    if (!pre.existed) {
-      rollbackOps.push({ collection: pre.collection, id: pre.id, delete: true });
-    } else {
-      rollbackOps.push({
-        collection: pre.collection,
-        id: pre.id,
-        data: pre.data ?? {},
-        overwriteExact: true
-      });
+  const skippedConflictDocs = [];
+  for (let i = 0; i < orderedTargetKeys.length; i += 50) {
+    const keyChunk = orderedTargetKeys.slice(i, i + 50);
+    const liveSnaps = await Promise.all(
+      keyChunk.map(async (key) => {
+        const pre = preMap.get(key);
+        if (!pre) return { key, pre: null, exists: false, data: void 0 };
+        const snap = await firestore.collection(pre.collection).doc(pre.id).get();
+        return {
+          key,
+          pre,
+          exists: Boolean(snap.exists),
+          data: snap.exists ? stripUndefinedDeep(snap.data() || {}) : void 0
+        };
+      })
+    );
+    for (const live of liveSnaps) {
+      const pre = live.pre;
+      if (!pre) continue;
+      const expected = expectedMap.get(live.key);
+      const docLabel = `${pre.collection}/${pre.id}`;
+      const preDataClean = pre.existed ? stripUndefinedDeep(pre.data ?? {}) : void 0;
+      const preHash = preDataClean ? stableHash(preDataClean) : "";
+      if (!live.exists) {
+        const wasDeletedByBatch = expected ? !expected.existed : false;
+        if (!pre.existed) {
+          continue;
+        }
+        if (wasDeletedByBatch) {
+          rollbackOps.push({
+            collection: pre.collection,
+            id: pre.id,
+            data: pre.data ?? {},
+            overwriteExact: true
+          });
+          continue;
+        }
+        skippedConflictDocs.push(`${docLabel} (deleted concurrently)`);
+        continue;
+      }
+      const liveHash = stableHash(live.data ?? {});
+      if (pre.existed && liveHash === preHash) {
+        continue;
+      }
+      const expectedMatchesLive = Boolean(
+        expected?.existed && (expected.shallowData && liveHash === stableHash(expected.shallowData) || expected.deepData && liveHash === stableHash(expected.deepData))
+      );
+      if (expectedMatchesLive) {
+        if (!pre.existed) {
+          rollbackOps.push({ collection: pre.collection, id: pre.id, delete: true });
+        } else {
+          rollbackOps.push({
+            collection: pre.collection,
+            id: pre.id,
+            data: pre.data ?? {},
+            overwriteExact: true
+          });
+        }
+      } else {
+        skippedConflictDocs.push(`${docLabel} (modified concurrently)`);
+      }
     }
   }
-  return rollbackOps;
+  return { rollbackOps, skippedConflictDocs };
 }
 async function deleteJournalChunks(firestore, chunkIds) {
   if (!chunkIds || chunkIds.length === 0) return;
@@ -44340,16 +44716,57 @@ async function deleteJournalChunks(firestore, chunkIds) {
     });
   }
 }
+async function pruneResolvedBatchJournals(firestore, opts) {
+  const ttlMs = Math.max(0, Number(opts?.ttlMs ?? RESOLVED_JOURNAL_TTL_MS));
+  const maxRetained = Math.max(1, Number(opts?.maxRetained ?? MAX_RESOLVED_JOURNALS));
+  const docs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_COLLECTION);
+  const resolved = docs.map((d) => ({
+    id: d.id,
+    record: d.data,
+    ts: Date.parse(
+      String(d.data?.resolvedAt || d.data?.completedAt || d.data?.updatedAt || d.data?.createdAt || "")
+    )
+  })).filter(
+    (x) => x.record && (x.record.status === "COMPLETED" || x.record.status === "ROLLED_BACK" || x.record.status === "FAILED")
+  ).sort((a, b) => (Number.isFinite(b.ts) ? b.ts : 0) - (Number.isFinite(a.ts) ? a.ts : 0));
+  const cutoff = Date.now() - ttlMs;
+  const toDelete = [];
+  resolved.forEach((item, idx) => {
+    const expired = Number.isFinite(item.ts) && item.ts < cutoff;
+    const overCap = idx >= maxRetained;
+    if (expired || overCap) {
+      toDelete.push({
+        id: item.id,
+        chunkIds: Array.isArray(item.record.chunkIds) ? item.record.chunkIds : []
+      });
+    }
+  });
+  if (toDelete.length === 0) return 0;
+  for (const item of toDelete) {
+    await deleteJournalChunks(firestore, item.chunkIds);
+  }
+  const deleteOps = toDelete.map((item) => ({
+    collection: MULTI_BATCH_JOURNAL_COLLECTION,
+    id: item.id,
+    delete: true
+  }));
+  for (let i = 0; i < deleteOps.length; i += MAX_BATCH_OPS) {
+    await writeOpsSliceBatch(firestore, deleteOps.slice(i, i + MAX_BATCH_OPS)).catch(() => {
+    });
+  }
+  return toDelete.length;
+}
 async function persistJournalChunksAndManifest(firestore, manifest, payloadJson) {
-  const totalBytes = Buffer.byteLength(payloadJson, "utf8");
-  const payloadSha256 = import_node_crypto5.default.createHash("sha256").update(payloadJson, "utf8").digest("hex");
+  const sealedEnvelope = sealJournalPayload(payloadJson);
+  const totalBytes = Buffer.byteLength(sealedEnvelope, "utf8");
+  const payloadSha256 = import_node_crypto5.default.createHash("sha256").update(sealedEnvelope, "utf8").digest("hex");
   manifest.totalBytes = totalBytes;
   manifest.payloadSha256 = payloadSha256;
   if (totalBytes <= SHARD_TARGET_BYTES) {
     manifest.sharded = false;
     manifest.chunkCount = 0;
     manifest.chunkIds = [];
-    manifest.payloadJson = payloadJson;
+    manifest.payloadJson = sealedEnvelope;
     await writeOpsSliceBatch(firestore, [
       {
         collection: MULTI_BATCH_JOURNAL_COLLECTION,
@@ -44360,7 +44777,7 @@ async function persistJournalChunksAndManifest(firestore, manifest, payloadJson)
     ]);
     return;
   }
-  const chunks = splitStringChunks(payloadJson, SHARD_TARGET_BYTES);
+  const chunks = splitStringChunks(sealedEnvelope, SHARD_TARGET_BYTES);
   const chunkIds = chunks.map(
     (_, idx) => `${manifest.journalId}__chunk_${String(idx).padStart(4, "0")}`
   );
@@ -44417,23 +44834,26 @@ async function reconstructJournalPayload(firestore, manifest) {
     if (actualSha !== manifest.payloadSha256) return null;
   }
   try {
-    const parsed = JSON.parse(rawJson);
+    const unsealed = unsealJournalPayload(rawJson);
+    const parsed = JSON.parse(unsealed);
     if (!parsed || !Array.isArray(parsed.ops) || !Array.isArray(parsed.preImages)) return null;
     return { ops: parsed.ops, preImages: parsed.preImages };
   } catch {
     return null;
   }
 }
-async function listInterruptedBatchJournals(firestore) {
+async function listInterruptedBatchJournals(firestore, opts) {
   const docs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_COLLECTION);
+  const worker = opts?.workerId || PROCESS_WORKER_ID;
   return docs.map((d) => d.data).filter(
-    (j) => j && typeof j.journalId === "string" && (j.status === "IN_PROGRESS" || j.status === "FAILED_PARTIAL") && !activeLocalJournals.has(j.journalId)
+    (j) => j && typeof j.journalId === "string" && (j.status === "IN_PROGRESS" || j.status === "FAILED_PARTIAL") && !activeLocalJournals.has(j.journalId) && (opts?.includeLeased || !isJournalLeaseActiveForOtherWorker(j, worker))
   );
 }
 async function recoverInterruptedBatchJournals(firestore, opts) {
   const mode = opts?.mode ?? "rollback";
+  const workerId = opts?.workerId || PROCESS_WORKER_ID;
   const filterSet = opts?.journalIds ? new Set(opts.journalIds) : null;
-  const interrupted = (await listInterruptedBatchJournals(firestore)).filter(
+  const interrupted = (await listInterruptedBatchJournals(firestore, { workerId })).filter(
     (j) => !filterSet || filterSet.has(j.journalId)
   );
   const report = {
@@ -44443,8 +44863,20 @@ async function recoverInterruptedBatchJournals(firestore, opts) {
   };
   if (interrupted.length === 0) return report;
   for (const journal of interrupted) {
+    const leaseAcquired = await acquireJournalLease(firestore, journal.journalId, workerId);
+    if (!leaseAcquired) {
+      continue;
+    }
     const payload = await reconstructJournalPayload(firestore, journal);
     if (!payload) {
+      await writeOpsSliceBatch(firestore, [
+        {
+          collection: MULTI_BATCH_JOURNAL_COLLECTION,
+          id: journal.journalId,
+          data: { leaseOwner: null, leaseExpiresAt: null, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
+        }
+      ]).catch(() => {
+      });
       throw new FirestorePersistenceError(
         `Interrupted multi-batch journal ${journal.journalId} has corrupted or missing payload chunks.`,
         503,
@@ -44472,6 +44904,8 @@ async function recoverInterruptedBatchJournals(firestore, opts) {
             committedBatches: journal.totalBatches,
             committedOpsCount: journal.totalOps,
             recoveryMode: "RESUMED_FORWARD",
+            leaseOwner: null,
+            leaseExpiresAt: null,
             sharded: false,
             chunkCount: 0,
             chunkIds: [],
@@ -44492,7 +44926,11 @@ async function recoverInterruptedBatchJournals(firestore, opts) {
     } else {
       const committedCount = journal.status === "IN_PROGRESS" ? payload.ops.length : Math.max(1, Number(journal.committedBatches || 1)) * MAX_BATCH_OPS;
       const subsetOps = payload.ops.slice(0, committedCount);
-      const rollbackOps = buildRollbackOpsFromPreImages(payload.preImages, subsetOps);
+      const { rollbackOps, skippedConflictDocs } = await buildSafeRollbackOps(
+        firestore,
+        payload.preImages,
+        subsetOps
+      );
       for (let i = 0; i < rollbackOps.length; i += MAX_BATCH_OPS) {
         const slice = rollbackOps.slice(i, i + MAX_BATCH_OPS);
         await assertRequiredAdminFirestoreWrite(
@@ -44508,6 +44946,9 @@ async function recoverInterruptedBatchJournals(firestore, opts) {
           data: {
             status: "ROLLED_BACK",
             recoveryMode: "INTERRUPTED_ROLLBACK",
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            skippedConflictDocs,
             sharded: false,
             chunkCount: 0,
             chunkIds: [],
@@ -44523,9 +44964,14 @@ async function recoverInterruptedBatchJournals(firestore, opts) {
         previousStatus: journal.status,
         newStatus: "ROLLED_BACK",
         mode: "rollback",
-        restoredOrAppliedOps: rollbackOps.length
+        restoredOrAppliedOps: rollbackOps.length,
+        ...skippedConflictDocs.length > 0 ? { skippedConflicts: skippedConflictDocs.length, skippedConflictDocs } : {}
       });
     }
+  }
+  if (report.recoveredCount > 0) {
+    await pruneResolvedBatchJournals(firestore).catch(() => {
+    });
   }
   return report;
 }
@@ -44543,6 +44989,7 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
   const preImages = await capturePreImagesForOps(firestore, ops);
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const journalId = `MBJ-${Date.now()}-${import_node_crypto5.default.randomBytes(4).toString("hex")}`;
+  const leaseExpiresAt = new Date(Date.now() + JOURNAL_LEASE_TTL_MS).toISOString();
   const sanitizedOps = ops.map((op) => ({
     collection: op.collection,
     id: sanitizeKey(op.id),
@@ -44560,6 +45007,8 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
     totalBatches,
     committedBatches: 0,
     committedOpsCount: 0,
+    leaseOwner: PROCESS_WORKER_ID,
+    leaseExpiresAt,
     sharded: false,
     chunkCount: 0,
     chunkIds: [],
@@ -44593,6 +45042,8 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
             data: {
               committedBatches,
               committedOpsCount,
+              leaseOwner: PROCESS_WORKER_ID,
+              leaseExpiresAt: new Date(Date.now() + JOURNAL_LEASE_TTL_MS).toISOString(),
               updatedAt: (/* @__PURE__ */ new Date()).toISOString()
             }
           }
@@ -44613,6 +45064,8 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
               committedOpsCount,
               failedBatchIndex: batchIndex,
               errorMessage: errMsg,
+              leaseOwner: null,
+              leaseExpiresAt: null,
               updatedAt: failIso,
               ...partial ? {} : { resolvedAt: failIso }
             }
@@ -44642,7 +45095,11 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
         if (!opts?.skipAutoCompensate) {
           try {
             const committedSliceOps = sanitizedOps.slice(0, committedBatches * MAX_BATCH_OPS);
-            const rollbackOps = buildRollbackOpsFromPreImages(preImages, committedSliceOps);
+            const { rollbackOps, skippedConflictDocs } = await buildSafeRollbackOps(
+              firestore,
+              preImages,
+              committedSliceOps
+            );
             for (let rb = 0; rb < rollbackOps.length; rb += MAX_BATCH_OPS) {
               await writeOpsSliceBatch(firestore, rollbackOps.slice(rb, rb + MAX_BATCH_OPS));
             }
@@ -44655,6 +45112,9 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
                 data: {
                   status: "ROLLED_BACK",
                   recoveryMode: "COMPENSATED_ROLLBACK",
+                  leaseOwner: null,
+                  leaseExpiresAt: null,
+                  skippedConflictDocs,
                   sharded: false,
                   chunkCount: 0,
                   chunkIds: [],
@@ -44667,10 +45127,13 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
             failureInfo.status = "ROLLED_BACK";
             failureInfo.compensatedRollback = true;
             failureInfo.recoveryMode = "COMPENSATED_ROLLBACK";
+            failureInfo.skippedConflictDocs = skippedConflictDocs;
             failureInfo.resolvedAt = resolvedAt;
             if (opts?.stores) {
               lastMultiBatchFailures.set(opts.stores, { ...failureInfo });
             }
+            await pruneResolvedBatchJournals(firestore).catch(() => {
+            });
           } catch (rbErr) {
             const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
             failureInfo.rollbackError = rbMsg;
@@ -44680,6 +45143,8 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
                 id: journalId,
                 data: {
                   rollbackError: rbMsg,
+                  leaseOwner: null,
+                  leaseExpiresAt: null,
                   updatedAt: (/* @__PURE__ */ new Date()).toISOString()
                 }
               }
@@ -44703,15 +45168,20 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
           status: "COMPLETED",
           committedBatches,
           committedOpsCount,
+          leaseOwner: null,
+          leaseExpiresAt: null,
           sharded: false,
           chunkCount: 0,
           chunkIds: [],
           payloadJson: null,
           completedAt: doneIso,
+          resolvedAt: doneIso,
           updatedAt: doneIso
         }
       }
     ]).catch(() => {
+    });
+    await pruneResolvedBatchJournals(firestore).catch(() => {
     });
   } finally {
     activeLocalJournals.delete(journalId);
@@ -46294,7 +46764,9 @@ async function hydrateAllStoresFromFirestore(stores) {
       category: "RESTORE_OPERATION",
       severity: "MEDIUM",
       title: `Recovered ${batchRecoveryReport.recoveredCount} Interrupted Multi-Batch Operation(s)`,
-      description: batchRecoveryReport.recoveredJournals.map((r) => `${r.journalId}: ${r.previousStatus} -> ${r.newStatus} (${r.mode}, ${r.restoredOrAppliedOps} ops)`).join(" | ")
+      description: batchRecoveryReport.recoveredJournals.map(
+        (r) => `${r.journalId}: ${r.previousStatus} -> ${r.newStatus} (${r.mode}, ${r.restoredOrAppliedOps} ops${r.skippedConflicts ? `, ${r.skippedConflicts} skipped conflicts` : ""})`
+      ).join(" | ")
     });
   }
   return hydratedAny;
@@ -46863,7 +47335,35 @@ function registerAuthRoutes(deps) {
       apiError2(res, "Authentication challenge has already been verified or superseded. Restart login from Step 1.", 403);
       return null;
     }
+    const cloudChallenge = await inspectAuthChallengeInFirebase(id);
+    if (cloudChallenge.checked && cloudChallenge.consumed) {
+      store.revokedTokenHashes.add(sha256(`ch1-used:${id}`));
+      store.revokedTokenHashes.add(sha256(`ch2-used:${id}`));
+      store.revokedTokenHashes.add(sha256(`ch3-used:${id}`));
+      store.authChallenges.delete(id);
+      apiError2(
+        res,
+        "Authentication challenge has already been verified or superseded. Restart login from Step 1.",
+        403
+      );
+      return null;
+    }
     let challenge = store.authChallenges.get(id);
+    if (cloudChallenge.checked && cloudChallenge.challenge) {
+      if (!challenge) {
+        challenge = { ...cloudChallenge.challenge };
+        store.authChallenges.set(id, challenge);
+      } else {
+        challenge.otpAttempts = Math.max(
+          challenge.otpAttempts,
+          Number(cloudChallenge.challenge.otpAttempts || 0)
+        );
+        challenge.totpAttempts = Math.max(
+          challenge.totpAttempts,
+          Number(cloudChallenge.challenge.totpAttempts || 0)
+        );
+      }
+    }
     if (!challenge && (id.startsWith("ch1.") || id.startsWith("ch2.") || id.startsWith("ch3."))) {
       try {
         const rawEnc = Buffer.from(id.slice(4), "base64url").toString("utf8");
@@ -47366,13 +47866,10 @@ function registerAuthRoutes(deps) {
       store.authChallenges.delete(prevChallengeSnap.id);
       store.authChallenges.set(ch2Id, nextChallenge);
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `auth_challenges/${ch2Id}`,
-          () => Promise.all([
-            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
-            syncAuthChallengeToFirebase(nextChallenge)
-          ])
-        );
+        await assertRequiredAdminFirestoreWrite(`auth_challenges/${ch2Id}`, async () => {
+          await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
+          await syncAuthChallengeToFirebase(nextChallenge);
+        });
       } catch (err) {
         store.authChallenges.delete(ch2Id);
         store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -47511,13 +48008,10 @@ function registerAuthRoutes(deps) {
         const updatedChallenge = { ...authChallenge, id: updatedCh2Id };
         store.authChallenges.set(updatedCh2Id, updatedChallenge);
         try {
-          await assertRequiredAdminFirestoreWrite(
-            `auth_challenges resend ${updatedCh2Id}`,
-            () => Promise.all([
-              removeAuthChallengeFromFirebase(prevChallengeSnap.id),
-              syncAuthChallengeToFirebase(updatedChallenge)
-            ])
-          );
+          await assertRequiredAdminFirestoreWrite(`auth_challenges resend ${updatedCh2Id}`, async () => {
+            await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
+            await syncAuthChallengeToFirebase(updatedChallenge);
+          });
         } catch (err) {
           store.authChallenges.delete(updatedCh2Id);
           store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -47558,7 +48052,17 @@ function registerAuthRoutes(deps) {
         );
       }
       const rawNonLoginId = String(challengeId ?? "").trim();
+      const cloudNonLoginOtp = await inspectOtpChallengeInFirebase(rawNonLoginId);
+      if (cloudNonLoginOtp.checked && cloudNonLoginOtp.consumed) {
+        store.revokedTokenHashes.add(sha256(`fp-used:${rawNonLoginId}`));
+        store.otpChallenges.delete(rawNonLoginId);
+        return apiError2(res, "Password reset challenge has already been used. Request a new OTP.", 400);
+      }
       let existing = store.otpChallenges.get(rawNonLoginId);
+      if (!existing && cloudNonLoginOtp.checked && cloudNonLoginOtp.challenge) {
+        existing = { ...cloudNonLoginOtp.challenge };
+        store.otpChallenges.set(rawNonLoginId, existing);
+      }
       if (!existing && rawNonLoginId.startsWith("fp1.")) {
         if (store.revokedTokenHashes.has(sha256(`fp-used:${rawNonLoginId}`))) {
           return apiError2(res, "Password reset challenge has already been used. Request a new OTP.", 400);
@@ -47653,13 +48157,10 @@ function registerAuthRoutes(deps) {
         store.otpChallenges.delete(existing.id);
         store.otpChallenges.set(nextChallengeId, rotatedRecord);
         try {
-          await assertRequiredAdminFirestoreWrite(
-            `otp_challenges resend ${nextChallengeId}`,
-            () => Promise.all([
-              removeOtpChallengeFromFirebase(prevExistingSnap.id),
-              syncOtpChallengeToFirebase(rotatedRecord)
-            ])
-          );
+          await assertRequiredAdminFirestoreWrite(`otp_challenges resend ${nextChallengeId}`, async () => {
+            await consumeOtpChallengeInFirebase(prevExistingSnap.id, 400);
+            await syncOtpChallengeToFirebase(rotatedRecord);
+          });
         } catch (err) {
           store.otpChallenges.delete(nextChallengeId);
           store.otpChallenges.set(prevExistingSnap.id, prevExistingSnap);
@@ -47845,14 +48346,13 @@ function registerAuthRoutes(deps) {
       const totpChallenge = { ...challenge, id: ch3Id };
       store.authChallenges.set(ch3Id, totpChallenge);
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `verify-sms-otp ${ch3Id}`,
-          () => Promise.all([
-            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+        await assertRequiredAdminFirestoreWrite(`verify-sms-otp ${ch3Id}`, async () => {
+          await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
+          await Promise.all([
             syncAuthChallengeToFirebase(totpChallenge),
             userSecretProvisioned ? syncUserRecordToFirebase(user) : Promise.resolve()
-          ])
-        );
+          ]);
+        });
       } catch (err) {
         store.authChallenges.delete(ch3Id);
         store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -48151,15 +48651,14 @@ function registerAuthRoutes(deps) {
       store.otpStep1Cooldowns.delete(user.userId);
       store.authChallenges.delete(challenge.id);
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `verify-totp session ${session.id}`,
-          () => Promise.all([
+        await assertRequiredAdminFirestoreWrite(`verify-totp session ${session.id}`, async () => {
+          await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
+          await Promise.all([
             syncUserRecordToFirebase(user),
             syncSessionRecordToFirebase(session),
-            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
             ...evictedSessions.map((s2) => syncSessionRecordToFirebase(s2))
-          ])
-        );
+          ]);
+        });
       } catch (err) {
         Object.assign(user, prevUserSnap);
         store.sessions.clear();
@@ -48330,8 +48829,8 @@ function registerAuthRoutes(deps) {
       store.otpChallenges.delete(challenge.id);
       try {
         await assertRequiredAdminFirestoreWrite(
-          `otp_challenges delete ${challenge.id}`,
-          () => removeOtpChallengeFromFirebase(challenge.id)
+          `otp_challenges consume ${challenge.id}`,
+          () => consumeOtpChallengeInFirebase(challenge.id, 400)
         );
       } catch (err) {
         store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -48566,7 +49065,24 @@ function registerAuthRoutes(deps) {
       if (store.revokedTokenHashes.has(sha256(`fp-used:${rawChallengeId}`))) {
         return apiError2(res, "Password reset OTP has already been used. Request a new OTP.", 400);
       }
+      const cloudResetOtp = await inspectOtpChallengeInFirebase(rawChallengeId);
+      if (cloudResetOtp.checked && cloudResetOtp.consumed) {
+        store.revokedTokenHashes.add(sha256(`fp-used:${rawChallengeId}`));
+        store.otpChallenges.delete(rawChallengeId);
+        return apiError2(res, "Password reset OTP has already been used. Request a new OTP.", 400);
+      }
       let challenge = store.otpChallenges.get(rawChallengeId);
+      if (cloudResetOtp.checked && cloudResetOtp.challenge) {
+        if (!challenge) {
+          challenge = { ...cloudResetOtp.challenge };
+          store.otpChallenges.set(rawChallengeId, challenge);
+        } else {
+          challenge.attempts = Math.max(
+            challenge.attempts,
+            Number(cloudResetOtp.challenge.attempts || 0)
+          );
+        }
+      }
       let otpVerifySalt = rawChallengeId;
       if (!challenge && rawChallengeId.startsWith("fp1.")) {
         try {
@@ -48579,7 +49095,7 @@ function registerAuthRoutes(deps) {
               target: parsed.t,
               purpose: "PASSWORD_RESET",
               otpHash: parsed.oh,
-              attempts: 0,
+              attempts: cloudResetOtp.challenge ? Number(cloudResetOtp.challenge.attempts || 0) : 0,
               maxAttempts: 5,
               resendAvailableAt: parsed.r ?? Date.now(),
               expiresAt: parsed.e,
@@ -48747,14 +49263,13 @@ function registerAuthRoutes(deps) {
         }
       }
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `reset-password ${user.userId}`,
-          () => Promise.all([
+        await assertRequiredAdminFirestoreWrite(`reset-password ${user.userId}`, async () => {
+          await consumeOtpChallengeInFirebase(prevChallengeSnap.id, 400);
+          await Promise.all([
             syncUserRecordToFirebase(user),
-            removeOtpChallengeFromFirebase(prevChallengeSnap.id),
             ...revokedSessionsToSync.map((s2) => syncSessionRecordToFirebase(s2))
-          ])
-        );
+          ]);
+        });
       } catch (err) {
         Object.assign(user, prevUserSnap);
         store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -74172,7 +74687,7 @@ var Phase08Store = class _Phase08Store {
     this.securityAlerts = [];
     this.securityIncidents = [];
     this.adminSecurityNotifications = [];
-    this.cloudCredentialEncrypted = process.env.CLOUD_BACKUP_TOKEN || null;
+    this.cloudCredentialEncrypted = process.env.CLOUD_BACKUP_TOKEN?.trim() ? encryptSensitiveField(process.env.CLOUD_BACKUP_TOKEN.trim()) : null;
     this.nextSeq = 1;
     this.backupVersionCounter = 1;
     this.backupOperationActive = false;
@@ -74781,7 +75296,7 @@ var Phase08Store = class _Phase08Store {
     cloud.providerName = sanitizeText(params.providerName || cloud.providerName);
     cloud.endpointOrPath = sanitizeText(params.endpointOrPath || "");
     if (params.credentialsSecret && params.credentialsSecret.trim()) {
-      this.cloudCredentialEncrypted = params.credentialsSecret.trim();
+      this.cloudCredentialEncrypted = encryptSensitiveField(params.credentialsSecret.trim());
       cloud.hasCredentials = true;
     }
     if (params.capacityLimitMb && params.capacityLimitMb > 0) {
@@ -74976,15 +75491,23 @@ var Phase08Store = class _Phase08Store {
       });
     } else {
       try {
+        const rawCloudToken = this.cloudCredentialEncrypted ? (() => {
+          try {
+            return decryptSensitiveField(this.cloudCredentialEncrypted);
+          } catch {
+            return "";
+          }
+        })() : "";
         const resp = await fetch(cloudLoc.endpointOrPath, {
           method: "PUT",
           headers: {
             "Content-Type": "application/json",
-            ...this.cloudCredentialEncrypted ? { Authorization: `Bearer ${this.cloudCredentialEncrypted}` } : {},
+            ...rawCloudToken ? { Authorization: `Bearer ${rawCloudToken}` } : {},
             "X-Backup-Code": backupCode,
             "X-Checksum-Sha256": envelope.checksumSha256
           },
-          body: serializedBundle
+          body: serializedBundle,
+          signal: AbortSignal.timeout(15e3)
         });
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status} from cloud endpoint`);
@@ -76053,7 +76576,7 @@ var Phase08Store = class _Phase08Store {
       securityIncidents: this.securityIncidents,
       adminSecurityNotifications: this.adminSecurityNotifications,
       encryptedBackupPayloads: Array.from(this.encryptedBackupPayloads.entries()),
-      cloudCredentialSealed: this.cloudCredentialEncrypted ? encryptSensitiveField(this.cloudCredentialEncrypted) : null,
+      cloudCredentialSealed: this.cloudCredentialEncrypted || null,
       nextSeq: this.nextSeq,
       backupVersionCounter: this.backupVersionCounter
     };
@@ -76160,7 +76683,15 @@ var Phase08Store = class _Phase08Store {
     }
     if (typeof snapshot.cloudCredentialSealed === "string" && snapshot.cloudCredentialSealed) {
       try {
-        this.cloudCredentialEncrypted = decryptSensitiveField(snapshot.cloudCredentialSealed);
+        const decrypted = decryptSensitiveField(snapshot.cloudCredentialSealed);
+        let isAlreadyCiphertext = false;
+        try {
+          decryptSensitiveField(decrypted);
+          isAlreadyCiphertext = true;
+        } catch {
+          isAlreadyCiphertext = false;
+        }
+        this.cloudCredentialEncrypted = isAlreadyCiphertext ? decrypted : encryptSensitiveField(decrypted);
       } catch {
       }
     }
@@ -79871,9 +80402,16 @@ async function tryForwardToCloudRun(subPath, method, body, actor) {
       "x-backup-service-token": serviceToken,
       ...actor ? { "x-erp-actor-id": actor.userId, "x-erp-actor-role": actor.role } : {}
     },
-    ...method !== "GET" && body !== void 0 ? { body: JSON.stringify(body) } : {}
+    ...method !== "GET" && body !== void 0 ? { body: JSON.stringify(body) } : {},
+    signal: AbortSignal.timeout(15e3)
   });
-  const payload = await resp.json();
+  const rawText = await resp.text();
+  let payload;
+  try {
+    payload = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    payload = { success: resp.ok, message: rawText || `Cloud Run HTTP ${resp.status}` };
+  }
   return { forwarded: true, status: resp.status, payload };
 }
 function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new BackupOrchestrator(), securityStore) {

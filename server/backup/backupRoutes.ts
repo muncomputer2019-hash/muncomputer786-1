@@ -79,8 +79,15 @@ async function tryForwardToCloudRun<T>(
       ...(actor ? { 'x-erp-actor-id': actor.userId, 'x-erp-actor-role': actor.role } : {}),
     },
     ...(method !== 'GET' && body !== undefined ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(15_000),
   });
-  const payload = (await resp.json()) as T;
+  const rawText = await resp.text();
+  let payload: T;
+  try {
+    payload = (rawText ? JSON.parse(rawText) : {}) as T;
+  } catch {
+    payload = { success: resp.ok, message: rawText || `Cloud Run HTTP ${resp.status}` } as unknown as T;
+  }
   return { forwarded: true, status: resp.status, payload };
 }
 

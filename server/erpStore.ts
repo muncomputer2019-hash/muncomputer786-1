@@ -820,34 +820,49 @@ export class ErpStore {
     if (!snapshot || typeof snapshot !== 'object') return;
     const exact = Boolean(opts?.exactRestore);
 
-    this.deletedServiceIds = new Set(
-      Array.isArray(snapshot.deletedServiceIds) ? snapshot.deletedServiceIds.filter(Boolean) : []
-    );
-    this.deletedServiceCodes = new Set(
-      Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes.filter(Boolean) : []
-    );
-    this.deletedCategoryCodes = new Set(
-      Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes.filter(Boolean) : []
-    );
-    this.deletedSubcategoryCodes = new Set(
-      Array.isArray(snapshot.deletedSubcategoryCodes)
-        ? snapshot.deletedSubcategoryCodes.filter(Boolean)
-        : []
-    );
     if (exact) {
+      this.deletedServiceIds = new Set(
+        Array.isArray(snapshot.deletedServiceIds) ? snapshot.deletedServiceIds.filter(Boolean) : []
+      );
+      this.deletedServiceCodes = new Set(
+        Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes.filter(Boolean) : []
+      );
+      this.deletedCategoryCodes = new Set(
+        Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes.filter(Boolean) : []
+      );
+      this.deletedSubcategoryCodes = new Set(
+        Array.isArray(snapshot.deletedSubcategoryCodes)
+          ? snapshot.deletedSubcategoryCodes.filter(Boolean)
+          : []
+      );
       this.deletedCustomerIds = new Set(
         Array.isArray(snapshot.deletedCustomerIds) ? snapshot.deletedCustomerIds.filter(Boolean) : []
       );
-    } else if (Array.isArray(snapshot.deletedCustomerIds)) {
-      for (const id of snapshot.deletedCustomerIds) {
+      this.deletedApplicationNos = new Set(
+        Array.isArray(snapshot.deletedApplicationNos)
+          ? snapshot.deletedApplicationNos.filter(Boolean)
+          : []
+      );
+    } else {
+      for (const id of Array.isArray(snapshot.deletedServiceIds) ? snapshot.deletedServiceIds : []) {
+        if (id) this.deletedServiceIds.add(id);
+      }
+      for (const code of Array.isArray(snapshot.deletedServiceCodes) ? snapshot.deletedServiceCodes : []) {
+        if (code) this.deletedServiceCodes.add(code);
+      }
+      for (const code of Array.isArray(snapshot.deletedCategoryCodes) ? snapshot.deletedCategoryCodes : []) {
+        if (code) this.deletedCategoryCodes.add(code);
+      }
+      for (const code of Array.isArray(snapshot.deletedSubcategoryCodes) ? snapshot.deletedSubcategoryCodes : []) {
+        if (code) this.deletedSubcategoryCodes.add(code);
+      }
+      for (const id of Array.isArray(snapshot.deletedCustomerIds) ? snapshot.deletedCustomerIds : []) {
         if (id) this.deletedCustomerIds.add(id);
       }
+      for (const appNo of Array.isArray(snapshot.deletedApplicationNos) ? snapshot.deletedApplicationNos : []) {
+        if (appNo) this.deletedApplicationNos.add(appNo);
+      }
     }
-    this.deletedApplicationNos = new Set(
-      Array.isArray(snapshot.deletedApplicationNos)
-        ? snapshot.deletedApplicationNos.filter(Boolean)
-        : []
-    );
 
     if (Array.isArray(snapshot.customers)) {
       const normalizeNonExactCustomer = (c: ErpCustomer): ErpCustomer => {

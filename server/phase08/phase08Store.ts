@@ -224,7 +224,9 @@ export class Phase08Store {
     createdAt: string;
   }> = [];
 
-  private cloudCredentialEncrypted: string | null = process.env.CLOUD_BACKUP_TOKEN || null;
+  private cloudCredentialEncrypted: string | null = process.env.CLOUD_BACKUP_TOKEN?.trim()
+    ? encryptSensitiveField(process.env.CLOUD_BACKUP_TOKEN.trim())
+    : null;
 
   private readonly primaryBackupDir: string | null;
   private readonly secondaryBackupDir: string | null;
@@ -1026,7 +1028,7 @@ export class Phase08Store {
     cloud.providerName = sanitizeText(params.providerName || cloud.providerName);
     cloud.endpointOrPath = sanitizeText(params.endpointOrPath || '');
     if (params.credentialsSecret && params.credentialsSecret.trim()) {
-      this.cloudCredentialEncrypted = params.credentialsSecret.trim();
+      this.cloudCredentialEncrypted = encryptSensitiveField(params.credentialsSecret.trim());
       cloud.hasCredentials = true;
     }
     if (params.capacityLimitMb && params.capacityLimitMb > 0) {
@@ -1245,15 +1247,25 @@ export class Phase08Store {
     } else {
       // Real HTTP upload attempt when an https:// URL is configured
       try {
+        const rawCloudToken = this.cloudCredentialEncrypted
+          ? (() => {
+              try {
+                return decryptSensitiveField(this.cloudCredentialEncrypted);
+              } catch {
+                return '';
+              }
+            })()
+          : '';
         const resp = await fetch(cloudLoc.endpointOrPath, {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
-            ...(this.cloudCredentialEncrypted ? { Authorization: `Bearer ${this.cloudCredentialEncrypted}` } : {}),
+            ...(rawCloudToken ? { Authorization: `Bearer ${rawCloudToken}` } : {}),
             'X-Backup-Code': backupCode,
             'X-Checksum-Sha256': envelope.checksumSha256,
           },
           body: serializedBundle,
+          signal: AbortSignal.timeout(15_000),
         });
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status} from cloud endpoint`);
@@ -2488,9 +2500,7 @@ export class Phase08Store {
       securityIncidents: this.securityIncidents,
       adminSecurityNotifications: this.adminSecurityNotifications,
       encryptedBackupPayloads: Array.from(this.encryptedBackupPayloads.entries()),
-      cloudCredentialSealed: this.cloudCredentialEncrypted
-        ? encryptSensitiveField(this.cloudCredentialEncrypted)
-        : null,
+      cloudCredentialSealed: this.cloudCredentialEncrypted || null,
       nextSeq: this.nextSeq,
       backupVersionCounter: this.backupVersionCounter,
     };
@@ -2601,7 +2611,18 @@ export class Phase08Store {
     }
     if (typeof snapshot.cloudCredentialSealed === 'string' && snapshot.cloudCredentialSealed) {
       try {
-        this.cloudCredentialEncrypted = decryptSensitiveField(snapshot.cloudCredentialSealed);
+        const decrypted = decryptSensitiveField(snapshot.cloudCredentialSealed);
+        // Handle both at-rest ciphertext (new format) and legacy double-encrypted snapshots cleanly.
+        let isAlreadyCiphertext = false;
+        try {
+          decryptSensitiveField(decrypted);
+          isAlreadyCiphertext = true;
+        } catch {
+          isAlreadyCiphertext = false;
+        }
+        this.cloudCredentialEncrypted = isAlreadyCiphertext
+          ? decrypted
+          : encryptSensitiveField(decrypted);
       } catch {
         // Ignore stale credential if master key changed
       }

@@ -26,11 +26,14 @@ import {
 } from './fast2smsService.js';
 import {
   assertRequiredAdminFirestoreWrite,
+  consumeAuthChallengeInFirebase,
+  consumeOtpChallengeInFirebase,
   FirestorePersistenceError,
+  inspectAuthChallengeInFirebase,
+  inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
   logSafeFirestoreSyncError,
   removeAuthChallengeFromFirebase,
-  removeOtpChallengeFromFirebase,
   syncAuthChallengeToFirebase,
   syncOtpChallengeToFirebase,
   syncSessionRecordToFirebase,
@@ -247,7 +250,36 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       apiError(res, 'Authentication challenge has already been verified or superseded. Restart login from Step 1.', 403);
       return null;
     }
+    const cloudChallenge = await inspectAuthChallengeInFirebase(id);
+    if (cloudChallenge.checked && cloudChallenge.consumed) {
+      store.revokedTokenHashes.add(sha256(`ch1-used:${id}`));
+      store.revokedTokenHashes.add(sha256(`ch2-used:${id}`));
+      store.revokedTokenHashes.add(sha256(`ch3-used:${id}`));
+      store.authChallenges.delete(id);
+      apiError(
+        res,
+        'Authentication challenge has already been verified or superseded. Restart login from Step 1.',
+        403
+      );
+      return null;
+    }
+
     let challenge = store.authChallenges.get(id);
+    if (cloudChallenge.checked && cloudChallenge.challenge) {
+      if (!challenge) {
+        challenge = { ...cloudChallenge.challenge };
+        store.authChallenges.set(id, challenge);
+      } else {
+        challenge.otpAttempts = Math.max(
+          challenge.otpAttempts,
+          Number(cloudChallenge.challenge.otpAttempts || 0)
+        );
+        challenge.totpAttempts = Math.max(
+          challenge.totpAttempts,
+          Number(cloudChallenge.challenge.totpAttempts || 0)
+        );
+      }
+    }
     if (!challenge && (id.startsWith('ch1.') || id.startsWith('ch2.') || id.startsWith('ch3.'))) {
       try {
         const rawEnc = Buffer.from(id.slice(4), 'base64url').toString('utf8');
@@ -822,12 +854,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       store.authChallenges.delete(prevChallengeSnap.id);
       store.authChallenges.set(ch2Id, nextChallenge);
       try {
-        await assertRequiredAdminFirestoreWrite(`auth_challenges/${ch2Id}`, () =>
-          Promise.all([
-            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
-            syncAuthChallengeToFirebase(nextChallenge),
-          ])
-        );
+        await assertRequiredAdminFirestoreWrite(`auth_challenges/${ch2Id}`, async () => {
+          await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
+          await syncAuthChallengeToFirebase(nextChallenge);
+        });
       } catch (err) {
         store.authChallenges.delete(ch2Id);
         store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -987,12 +1017,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         const updatedChallenge: AuthChallenge = { ...authChallenge, id: updatedCh2Id };
         store.authChallenges.set(updatedCh2Id, updatedChallenge);
         try {
-          await assertRequiredAdminFirestoreWrite(`auth_challenges resend ${updatedCh2Id}`, () =>
-            Promise.all([
-              removeAuthChallengeFromFirebase(prevChallengeSnap.id),
-              syncAuthChallengeToFirebase(updatedChallenge),
-            ])
-          );
+          await assertRequiredAdminFirestoreWrite(`auth_challenges resend ${updatedCh2Id}`, async () => {
+            await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
+            await syncAuthChallengeToFirebase(updatedChallenge);
+          });
         } catch (err) {
           store.authChallenges.delete(updatedCh2Id);
           store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -1039,7 +1067,17 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       // Support non-login OTP challenges (MOBILE_VERIFICATION / PASSWORD_RESET)
       const rawNonLoginId = String(challengeId ?? '').trim();
+      const cloudNonLoginOtp = await inspectOtpChallengeInFirebase(rawNonLoginId);
+      if (cloudNonLoginOtp.checked && cloudNonLoginOtp.consumed) {
+        store.revokedTokenHashes.add(sha256(`fp-used:${rawNonLoginId}`));
+        store.otpChallenges.delete(rawNonLoginId);
+        return apiError(res, 'Password reset challenge has already been used. Request a new OTP.', 400);
+      }
       let existing = store.otpChallenges.get(rawNonLoginId);
+      if (!existing && cloudNonLoginOtp.checked && cloudNonLoginOtp.challenge) {
+        existing = { ...cloudNonLoginOtp.challenge };
+        store.otpChallenges.set(rawNonLoginId, existing);
+      }
       if (!existing && rawNonLoginId.startsWith('fp1.')) {
         if (store.revokedTokenHashes.has(sha256(`fp-used:${rawNonLoginId}`))) {
           return apiError(res, 'Password reset challenge has already been used. Request a new OTP.', 400);
@@ -1146,12 +1184,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         store.otpChallenges.delete(existing.id);
         store.otpChallenges.set(nextChallengeId, rotatedRecord);
         try {
-          await assertRequiredAdminFirestoreWrite(`otp_challenges resend ${nextChallengeId}`, () =>
-            Promise.all([
-              removeOtpChallengeFromFirebase(prevExistingSnap.id),
-              syncOtpChallengeToFirebase(rotatedRecord),
-            ])
-          );
+          await assertRequiredAdminFirestoreWrite(`otp_challenges resend ${nextChallengeId}`, async () => {
+            await consumeOtpChallengeInFirebase(prevExistingSnap.id, 400);
+            await syncOtpChallengeToFirebase(rotatedRecord);
+          });
         } catch (err) {
           store.otpChallenges.delete(nextChallengeId);
           store.otpChallenges.set(prevExistingSnap.id, prevExistingSnap);
@@ -1355,13 +1391,13 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       store.authChallenges.set(ch3Id, totpChallenge);
 
       try {
-        await assertRequiredAdminFirestoreWrite(`verify-sms-otp ${ch3Id}`, () =>
-          Promise.all([
-            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
+        await assertRequiredAdminFirestoreWrite(`verify-sms-otp ${ch3Id}`, async () => {
+          await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
+          await Promise.all([
             syncAuthChallengeToFirebase(totpChallenge),
             userSecretProvisioned ? syncUserRecordToFirebase(user) : Promise.resolve(),
-          ])
-        );
+          ]);
+        });
       } catch (err) {
         store.authChallenges.delete(ch3Id);
         store.authChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -1702,14 +1738,14 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       store.authChallenges.delete(challenge.id);
 
       try {
-        await assertRequiredAdminFirestoreWrite(`verify-totp session ${session.id}`, () =>
-          Promise.all([
+        await assertRequiredAdminFirestoreWrite(`verify-totp session ${session.id}`, async () => {
+          await consumeAuthChallengeInFirebase(prevChallengeSnap.id);
+          await Promise.all([
             syncUserRecordToFirebase(user),
             syncSessionRecordToFirebase(session),
-            removeAuthChallengeFromFirebase(prevChallengeSnap.id),
             ...evictedSessions.map((s) => syncSessionRecordToFirebase(s)),
-          ])
-        );
+          ]);
+        });
       } catch (err) {
         Object.assign(user, prevUserSnap);
         store.sessions.clear();
@@ -1891,8 +1927,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     if (challenge.purpose === 'SENSITIVE_ACTION') {
       store.otpChallenges.delete(challenge.id);
       try {
-        await assertRequiredAdminFirestoreWrite(`otp_challenges delete ${challenge.id}`, () =>
-          removeOtpChallengeFromFirebase(challenge.id)
+        await assertRequiredAdminFirestoreWrite(`otp_challenges consume ${challenge.id}`, () =>
+          consumeOtpChallengeInFirebase(challenge.id, 400)
         );
       } catch (err) {
         store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);
@@ -2150,7 +2186,25 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, 'Password reset OTP has already been used. Request a new OTP.', 400);
       }
 
+      const cloudResetOtp = await inspectOtpChallengeInFirebase(rawChallengeId);
+      if (cloudResetOtp.checked && cloudResetOtp.consumed) {
+        store.revokedTokenHashes.add(sha256(`fp-used:${rawChallengeId}`));
+        store.otpChallenges.delete(rawChallengeId);
+        return apiError(res, 'Password reset OTP has already been used. Request a new OTP.', 400);
+      }
+
       let challenge = store.otpChallenges.get(rawChallengeId);
+      if (cloudResetOtp.checked && cloudResetOtp.challenge) {
+        if (!challenge) {
+          challenge = { ...cloudResetOtp.challenge };
+          store.otpChallenges.set(rawChallengeId, challenge);
+        } else {
+          challenge.attempts = Math.max(
+            challenge.attempts,
+            Number(cloudResetOtp.challenge.attempts || 0)
+          );
+        }
+      }
       let otpVerifySalt = rawChallengeId;
       if (!challenge && rawChallengeId.startsWith('fp1.')) {
         try {
@@ -2170,7 +2224,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
               target: parsed.t,
               purpose: 'PASSWORD_RESET',
               otpHash: parsed.oh,
-              attempts: 0,
+              attempts: cloudResetOtp.challenge ? Number(cloudResetOtp.challenge.attempts || 0) : 0,
               maxAttempts: 5,
               resendAvailableAt: parsed.r ?? Date.now(),
               expiresAt: parsed.e,
@@ -2357,13 +2411,13 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       try {
-        await assertRequiredAdminFirestoreWrite(`reset-password ${user.userId}`, () =>
-          Promise.all([
+        await assertRequiredAdminFirestoreWrite(`reset-password ${user.userId}`, async () => {
+          await consumeOtpChallengeInFirebase(prevChallengeSnap.id, 400);
+          await Promise.all([
             syncUserRecordToFirebase(user),
-            removeOtpChallengeFromFirebase(prevChallengeSnap.id),
             ...revokedSessionsToSync.map((s) => syncSessionRecordToFirebase(s)),
-          ])
-        );
+          ]);
+        });
       } catch (err) {
         Object.assign(user, prevUserSnap);
         store.otpChallenges.set(prevChallengeSnap.id, prevChallengeSnap);

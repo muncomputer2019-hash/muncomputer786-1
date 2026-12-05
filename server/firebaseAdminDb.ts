@@ -899,18 +899,139 @@ export async function syncSessionRecordToFirebase(session: ServerSession): Promi
   }
 }
 
+async function getActiveSecurityChallengeFirestore(): Promise<Firestore | null> {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) return null;
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  return enabled && firestore ? firestore : null;
+}
+
+export async function consumeCaptchaNonceInFirebase(
+  nonce: string,
+  expiresAt: number
+): Promise<boolean> {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) return true;
+  const cleanNonce = String(nonce || '').trim();
+  if (!cleanNonce) return false;
+  const docId = sanitizeKey(
+    crypto.createHash('sha256').update(cleanNonce, 'utf8').digest('hex').slice(0, 48)
+  );
+  const ref = firestore.collection('auth_captcha_nonces').doc(docId);
+  const nowMs = Date.now();
+  const payload = {
+    nonceHash: docId,
+    expiresAt: Number.isFinite(expiresAt) ? expiresAt : nowMs + 10 * 60_000,
+    consumedAt: new Date(nowMs).toISOString(),
+  };
+
+  if (typeof (firestore as unknown as { runTransaction?: unknown }).runTransaction === 'function') {
+    let claimed = false;
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists) {
+        claimed = false;
+        return;
+      }
+      tx.set(ref, payload);
+      claimed = true;
+    });
+    return claimed;
+  }
+
+  const snap = await ref.get();
+  if (snap.exists) return false;
+  await ref.set(payload);
+  return true;
+}
+
 export async function syncAuthChallengeToFirebase(challenge: AuthChallenge): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
   const firestore = await requireAdminFirestore('auth challenge write');
 
   const safeId = toFirestoreChallengeDocId('ac', challenge.id);
   const payload = Object.fromEntries(
-    Object.entries(challenge).filter(([, value]) => value !== undefined)
+    Object.entries({ consumed: false, status: 'ACTIVE', ...challenge }).filter(
+      ([, value]) => value !== undefined
+    )
   );
   try {
     await firestore.collection('auth_challenges').doc(safeId).set(payload, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`auth_challenges/${safeId}`, err);
+  }
+}
+
+export async function inspectAuthChallengeInFirebase(challengeId: string): Promise<{
+  checked: boolean;
+  exists: boolean;
+  consumed: boolean;
+  challenge?: AuthChallenge;
+}> {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) {
+    return { checked: false, exists: false, consumed: false };
+  }
+  const safeId = toFirestoreChallengeDocId('ac', challengeId);
+  const snap = await firestore.collection('auth_challenges').doc(safeId).get();
+  if (!snap.exists) {
+    return { checked: true, exists: false, consumed: false };
+  }
+  const data = (snap.data() || {}) as AuthChallenge & { consumed?: boolean; status?: string };
+  const consumed = data.consumed === true || data.status === 'CONSUMED';
+  return {
+    checked: true,
+    exists: true,
+    consumed,
+    ...(consumed ? {} : { challenge: data as AuthChallenge }),
+  };
+}
+
+export async function consumeAuthChallengeInFirebase(challengeId: string): Promise<void> {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) return;
+  const safeId = toFirestoreChallengeDocId('ac', challengeId);
+  const ref = firestore.collection('auth_challenges').doc(safeId);
+  const nowIso = new Date().toISOString();
+  const tombstone = {
+    id: challengeId,
+    status: 'CONSUMED',
+    consumed: true,
+    consumedAt: nowIso,
+    otpHash: null,
+  };
+
+  let alreadyConsumed = false;
+  if (typeof (firestore as unknown as { runTransaction?: unknown }).runTransaction === 'function') {
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists
+        ? (snap.data() as { consumed?: boolean; status?: string } | undefined)
+        : undefined;
+      if (existing && (existing.consumed === true || existing.status === 'CONSUMED')) {
+        alreadyConsumed = true;
+        return;
+      }
+      tx.set(ref, tombstone, { merge: true });
+    });
+  } else {
+    const snap = await ref.get();
+    const existing = snap.exists
+      ? (snap.data() as { consumed?: boolean; status?: string } | undefined)
+      : undefined;
+    if (existing && (existing.consumed === true || existing.status === 'CONSUMED')) {
+      alreadyConsumed = true;
+    } else {
+      await ref.set(tombstone, { merge: true });
+    }
+  }
+
+  if (alreadyConsumed) {
+    throw new FirestorePersistenceError(
+      'Authentication challenge has already been verified or superseded. Restart login from Step 1.',
+      403,
+      'CHALLENGE_ALREADY_CONSUMED'
+    );
   }
 }
 
@@ -930,12 +1051,90 @@ export async function syncOtpChallengeToFirebase(challenge: OtpChallenge): Promi
   const firestore = await requireAdminFirestore('otp challenge write');
   const safeId = toFirestoreChallengeDocId('oc', challenge.id);
   const payload = Object.fromEntries(
-    Object.entries(challenge).filter(([, value]) => value !== undefined)
+    Object.entries({ consumed: false, status: 'ACTIVE', ...challenge }).filter(
+      ([, value]) => value !== undefined
+    )
   );
   try {
     await firestore.collection('otp_challenges').doc(safeId).set(payload, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`otp_challenges/${safeId}`, err);
+  }
+}
+
+export async function inspectOtpChallengeInFirebase(challengeId: string): Promise<{
+  checked: boolean;
+  exists: boolean;
+  consumed: boolean;
+  challenge?: OtpChallenge;
+}> {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) {
+    return { checked: false, exists: false, consumed: false };
+  }
+  const safeId = toFirestoreChallengeDocId('oc', challengeId);
+  const snap = await firestore.collection('otp_challenges').doc(safeId).get();
+  if (!snap.exists) {
+    return { checked: true, exists: false, consumed: false };
+  }
+  const data = (snap.data() || {}) as OtpChallenge & { consumed?: boolean; status?: string };
+  const consumed = data.consumed === true || data.status === 'CONSUMED';
+  return {
+    checked: true,
+    exists: true,
+    consumed,
+    ...(consumed ? {} : { challenge: data as OtpChallenge }),
+  };
+}
+
+export async function consumeOtpChallengeInFirebase(
+  challengeId: string,
+  errorStatusCode = 400
+): Promise<void> {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) return;
+  const safeId = toFirestoreChallengeDocId('oc', challengeId);
+  const ref = firestore.collection('otp_challenges').doc(safeId);
+  const nowIso = new Date().toISOString();
+  const tombstone = {
+    id: challengeId,
+    status: 'CONSUMED',
+    consumed: true,
+    consumedAt: nowIso,
+    otpHash: null,
+  };
+
+  let alreadyConsumed = false;
+  if (typeof (firestore as unknown as { runTransaction?: unknown }).runTransaction === 'function') {
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists
+        ? (snap.data() as { consumed?: boolean; status?: string } | undefined)
+        : undefined;
+      if (existing && (existing.consumed === true || existing.status === 'CONSUMED')) {
+        alreadyConsumed = true;
+        return;
+      }
+      tx.set(ref, tombstone, { merge: true });
+    });
+  } else {
+    const snap = await ref.get();
+    const existing = snap.exists
+      ? (snap.data() as { consumed?: boolean; status?: string } | undefined)
+      : undefined;
+    if (existing && (existing.consumed === true || existing.status === 'CONSUMED')) {
+      alreadyConsumed = true;
+    } else {
+      await ref.set(tombstone, { merge: true });
+    }
+  }
+
+  if (alreadyConsumed) {
+    throw new FirestorePersistenceError(
+      'Password reset OTP has already been used. Request a new OTP.',
+      errorStatusCode,
+      'OTP_CHALLENGE_CONSUMED'
+    );
   }
 }
 
@@ -1305,15 +1504,26 @@ export async function hydrateAuthStateFromFirebase(
       }
 
       for (const ch of Object.values(rawChallenges)) {
-        if (ch?.id && Number(ch.expiresAt) > now) {
-          target.authChallenges.set(ch.id, ch);
+        const meta = ch as AuthChallenge & { consumed?: boolean; status?: string };
+        if (!meta?.id) continue;
+        if (meta.consumed === true || meta.status === 'CONSUMED') {
+          target.authChallenges.delete(meta.id);
+          continue;
+        }
+        if (Number(meta.expiresAt) > now) {
+          target.authChallenges.set(meta.id, meta);
         }
       }
 
       if (oSnap && target.otpChallenges) {
         oSnap.forEach((d) => {
-          const ch = d.data() as OtpChallenge;
-          if (ch?.id && Number(ch.expiresAt) > now) {
+          const ch = d.data() as OtpChallenge & { consumed?: boolean; status?: string };
+          if (!ch?.id) return;
+          if (ch.consumed === true || ch.status === 'CONSUMED') {
+            target.otpChallenges!.delete(ch.id);
+            return;
+          }
+          if (Number(ch.expiresAt) > now) {
             target.otpChallenges!.set(ch.id, ch);
           }
         });

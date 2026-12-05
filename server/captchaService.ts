@@ -1,4 +1,5 @@
 import { generateCaptchaChallenge, hmacOtp, verifyTimingSafeHex } from './captchaCrypto.js';
+import { consumeCaptchaNonceInFirebase } from './firebaseAdminDb.js';
 import { SecurityStore } from './securityStore.js';
 
 export type CaptchaProvider = 'turnstile' | 'recaptcha' | 'svg';
@@ -211,13 +212,22 @@ export async function verifyServerCaptcha(params: {
       return { valid: false, reason: 'Invalid or expired CAPTCHA verification code.' };
     }
 
-    // Burn single-use CAPTCHA nonce immediately
+    // Burn single-use CAPTCHA nonce immediately in RAM and Firestore (cross-instance replay guard)
     params.store.usedCaptchaNonces.add(nonce);
     if (params.store.usedCaptchaNonces.size > 5000) {
       const oldest = params.store.usedCaptchaNonces.values().next().value;
       if (oldest) params.store.usedCaptchaNonces.delete(oldest);
     }
     params.store.captchaChallenges.delete(captchaId);
+
+    try {
+      const claimedInCloud = await consumeCaptchaNonceInFirebase(nonce, expiresAt);
+      if (!claimedInCloud) {
+        return { valid: false, reason: 'Invalid or expired CAPTCHA verification code.' };
+      }
+    } catch {
+      return { valid: false, reason: 'CAPTCHA verification store unavailable.' };
+    }
 
     const candidateHash = hmacOtp(captchaAnswer, nonce);
     if (!verifyTimingSafeHex(candidateHash, answerHash)) {

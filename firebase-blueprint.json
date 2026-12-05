@@ -73,14 +73,6 @@
         "hasAadhaar": {
           "type": "boolean"
         },
-        "passwordHash": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "passwordAlgo": {
-          "type": "string",
-          "maxLength": 32
-        },
         "isMasterAdmin": {
           "type": "boolean"
         },
@@ -159,10 +151,6 @@
         },
         "totpEnabled": {
           "type": "boolean"
-        },
-        "totpSecret": {
-          "type": "string",
-          "maxLength": 128
         },
         "createdAt": {
           "type": "string",

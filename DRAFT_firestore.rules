@@ -581,5 +581,8 @@ service cloud.firestore {
     match /qaRegistryShards/{docId} { allow read, write: if false; }
     match /phase08_backup_bundle_chunks/{docId} { allow read, write: if false; }
     match /reportArchiveBlobChunks/{docId} { allow read, write: if false; }
+    match /firestore_operation_journals/{docId} { allow read, write: if false; }
+    match /firestore_operation_journal_chunks/{docId} { allow read, write: if false; }
+    match /auth_captcha_nonces/{docId} { allow read, write: if false; }
   }
 }
