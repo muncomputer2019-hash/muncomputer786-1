@@ -2203,9 +2203,23 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       if (challenge.attempts >= challenge.maxAttempts) {
         return apiError(res, 'Maximum OTP attempts exceeded.', 429);
       }
+      const prevChallengeForAttempt = structuredClone(challenge);
       challenge.attempts += 1;
 
       if (!verifyTimingSafeHex(hmacOtp(cleanOtp, otpVerifySalt), challenge.otpHash)) {
+        try {
+          await assertRequiredAdminFirestoreWrite(`otp_challenges/${challenge.id}`, () =>
+            syncOtpChallengeToFirebase(challenge)
+          );
+        } catch (err) {
+          Object.assign(challenge, prevChallengeForAttempt);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError(
+            res,
+            err instanceof Error ? err.message : 'Unable to persist OTP attempt state to Cloud Firestore.',
+            status
+          );
+        }
         return apiError(res, 'Invalid password reset OTP.', 401);
       }
 
@@ -2213,8 +2227,18 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       if (!user) {
         return apiError(res, 'User account not found.', 404);
       }
+      if (user.status !== 'ACTIVE') {
+        return apiError(
+          res,
+          `Account status is '${user.status}'. Contact Master Administrator before resetting password.`,
+          403
+        );
+      }
 
-      // Require Google Authenticator TOTP or single-use recovery code whenever TOTP is enrolled
+      // Require Google Authenticator TOTP or single-use recovery code whenever TOTP is enrolled.
+      // Validate credentials BEFORE mutating single-use recoveryCodeHashes or lastTotpStepUsed.
+      let pendingRecoveryMatchIdx = -1;
+      let pendingTotpStep: number | undefined;
       const cleanTotpOrRecovery = typeof totpCode === 'string' ? totpCode.trim() : '';
       if (user.totpEnabled && user.totpSecretEncrypted) {
         if (!cleanTotpOrRecovery) {
@@ -2243,7 +2267,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           const matchIdx = user.recoveryCodeHashes.findIndex((h) => verifyTimingSafeHex(candidateHash, h));
           if (matchIdx >= 0) {
             recoveryValid = true;
-            user.recoveryCodeHashes.splice(matchIdx, 1);
+            pendingRecoveryMatchIdx = matchIdx;
           }
         }
         if (!totpValid && !recoveryValid) {
@@ -2258,7 +2282,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
               401
             );
           }
-          user.lastTotpStepUsed = currentStep;
+          pendingTotpStep = currentStep;
         }
       }
 
@@ -2278,11 +2302,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           { newPassword: ['New password cannot match your current password.'] }
         );
       }
-      const existingHistory = phase08Store.passwordHistory.get(user.userId) ?? [];
-      if (user.passwordHash && !existingHistory.includes(user.passwordHash)) {
+      const prevHistory = [...(phase08Store.passwordHistory.get(user.userId) ?? [])];
+      if (user.passwordHash && !prevHistory.includes(user.passwordHash)) {
         phase08Store.pushPasswordHistory(user.userId, user.passwordHash);
       }
       if (phase08Store.checkPasswordAgainstHistory(user.userId, cleanNewPassword)) {
+        phase08Store.passwordHistory.set(user.userId, prevHistory);
         return apiError(
           res,
           `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -2293,7 +2318,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       const prevUserSnap = structuredClone(user);
       const prevChallengeSnap = structuredClone(challenge);
-      const prevHistory = [...(phase08Store.passwordHistory.get(user.userId) ?? [])];
+      if (pendingRecoveryMatchIdx >= 0 && Array.isArray(user.recoveryCodeHashes)) {
+        user.recoveryCodeHashes.splice(pendingRecoveryMatchIdx, 1);
+      }
+      if (pendingTotpStep !== undefined) {
+        user.lastTotpStepUsed = pendingTotpStep;
+      }
       const prevRevoked = new Set(store.revokedTokenHashes);
       const prevSessionsSnap = new Map(
         Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
@@ -2641,17 +2671,35 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     if (!actor.totpEnabled || !actor.totpSecretEncrypted) {
       return apiError(res, 'Enroll Google Authenticator before generating recovery codes.', 400);
     }
-    const { totpCode } = req.body ?? {};
-    if (totpCode) {
-      const secret = decryptTotpSecret(actor.totpSecretEncrypted);
-      const totp = createTotpInstance(actor, secret);
-      if (totp.validate({ token: String(totpCode).trim(), window: 1 }) === null) {
-        return apiError(res, 'Invalid 6-digit Google Authenticator code.', 401);
-      }
+    const cleanTotp = typeof req.body?.totpCode === 'string' ? req.body.totpCode.trim() : '';
+    if (!cleanTotp) {
+      return apiError(
+        res,
+        'Enter your current 6-digit Google Authenticator code to regenerate recovery codes.',
+        422,
+        { totpCode: ['Current 6-digit Google Authenticator code is required.'] }
+      );
+    }
+    const secret = decryptTotpSecret(actor.totpSecretEncrypted);
+    const totp = createTotpInstance(actor, secret);
+    const totpDelta = /^\d{6}$/.test(cleanTotp)
+      ? totp.validate({ token: cleanTotp, window: 1 })
+      : null;
+    if (totpDelta === null) {
+      return apiError(res, 'Invalid 6-digit Google Authenticator code.', 401);
+    }
+    const currentStep = Math.floor(Date.now() / 30_000) + totpDelta;
+    if (typeof actor.lastTotpStepUsed === 'number' && currentStep <= actor.lastTotpStepUsed) {
+      return apiError(
+        res,
+        'This Google Authenticator code has already been used. Wait for the next 30-second code.',
+        401
+      );
     }
 
     const prevActorSnap = structuredClone(actor);
     const recoveryCodes = generateRecoveryCodes(8);
+    actor.lastTotpStepUsed = currentStep;
     actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
     actor.updatedAt = new Date().toISOString();
     try {
@@ -3058,12 +3106,32 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       try {
         const remote = await verifyRemoteSess(session.tokenHash, user.userId);
-        if (remote.checked && !remote.valid) {
-          session.status = 'REVOKED';
-          store.revokedTokenHashes.add(session.tokenHash);
-          store.revokedTokenHashes.add(sha256(rawToken));
-          clearSessionCookies(res);
-          return apiError(res, remote.reason || 'Session has been invalidated.', 401);
+        if (remote.checked) {
+          let invalidated = !remote.valid;
+          let invalidReason = remote.reason || 'Session has been invalidated.';
+          if (!invalidated && remote.remotePasswordChangedAt) {
+            const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
+            const localPwdMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
+            const sessCreatedMs = Date.parse(session.createdAt || '');
+            if (Number.isFinite(remotePwdMs) && (!Number.isFinite(localPwdMs) || remotePwdMs > localPwdMs)) {
+              user.passwordChangedAt = remote.remotePasswordChangedAt;
+            }
+            if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1000) {
+              invalidated = true;
+              invalidReason = 'Session invalidated after password change.';
+            }
+          }
+          if (invalidated) {
+            session.status = 'REVOKED';
+            store.revokedTokenHashes.add(session.tokenHash);
+            store.revokedTokenHashes.add(sha256(rawToken));
+            clearSessionCookies(res);
+            return apiError(res, invalidReason, 401);
+          }
+          if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
+            user.role = remote.remoteRole;
+            session.role = remote.remoteRole;
+          }
         }
       } catch (err) {
         logSafeFirestoreSyncError('auth refresh remote check', err);

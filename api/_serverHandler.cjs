@@ -25045,8 +25045,7 @@ function decodeBase642(encoded, url = false) {
   return bytes;
 }
 async function digest(algorithm, data) {
-  const subtleDigest = `SHA-${algorithm.slice(-3)}`;
-  return new Uint8Array(await crypto.subtle.digest(subtleDigest, data));
+  return new Uint8Array(await crypto.subtle.digest(algorithm, data));
 }
 var encoder, decoder, strictDecoder, UINT32_RANGE, NON_ASCII;
 var init_buffer_utils = __esm({
@@ -25577,6 +25576,7 @@ function rsaes(bits) {
 function ecdh(mode) {
   return {
     kty: ["EC", "OKP"],
+    rawKeyFormats: ["raw"],
     mode,
     subtle: { name: "ECDH" },
     resolve: ({ kty, crv, asymmetricKeyType }) => {
@@ -25720,7 +25720,7 @@ function lengthAndInput(input) {
 async function concatKdf(Z, keyDataLength, OtherInfo) {
   const dkLen = keyDataLength >> 3, hashLen = 32, reps = Math.ceil(dkLen / hashLen), dk = new Uint8Array(reps * hashLen);
   for (let i = 1; i <= reps; i++) {
-    const hashResult = await digest("sha256", concat(uint32be(i), Z, OtherInfo));
+    const hashResult = await digest("SHA-256", concat(uint32be(i), Z, OtherInfo));
     dk.set(hashResult, (i - 1) * hashLen);
   }
   return dk.slice(0, dkLen);
@@ -26383,6 +26383,7 @@ function ecdsa(crv, bits) {
   return {
     kty: ["EC"],
     crv,
+    rawKeyFormats: ["raw"],
     subtle: { name: "ECDSA", namedCurve: crv },
     signing: { name: "ECDSA", hash: `SHA-${bits}` },
     usages: sig
@@ -26393,6 +26394,7 @@ function eddsa() {
   return {
     kty: ["OKP"],
     crv: "Ed25519",
+    rawKeyFormats: ["raw"],
     subtle,
     signing: subtle,
     usages: sig
@@ -26402,6 +26404,7 @@ function mldsa(parameterSet) {
   const subtle = { name: `ML-DSA-${parameterSet}` };
   return {
     kty: ["AKP"],
+    rawKeyFormats: ["raw-public", "raw-seed"],
     subtle,
     signing: subtle,
     usages: sig
@@ -27305,8 +27308,8 @@ async function calculateJwkThumbprint(key, digestAlgorithm) {
     jwk = snapshotJwk(await exportJWK(key));
   else
     throw new TypeError(invalidKeyInput(key, "CryptoKey", "KeyObject", "JSON Web Key"));
-  if (digestAlgorithm ??= "sha256", digestAlgorithm !== "sha256" && digestAlgorithm !== "sha384" && digestAlgorithm !== "sha512")
-    throw new TypeError('digestAlgorithm must one of "sha256", "sha384", or "sha512"');
+  if (digestAlgorithm ??= "sha256", typeof digestAlgorithm != "string" || !Object.hasOwn(digestNames, digestAlgorithm))
+    throw new TypeError('digestAlgorithm must be one of "sha256", "sha384", "sha512", "sha3-256", "sha3-384", or "sha3-512"');
   let requiredMembers;
   switch (jwk.kty) {
     case "AKP":
@@ -27330,14 +27333,14 @@ async function calculateJwkThumbprint(key, digestAlgorithm) {
       throw new JOSENotSupported('"kty" (Key Type) Parameter missing or unsupported');
   }
   const thumbprintInput = encode(JSON.stringify(requiredMembers));
-  return encode2(await digest(digestAlgorithm, thumbprintInput));
+  return encode2(await digest(digestNames[digestAlgorithm], thumbprintInput));
 }
 async function calculateJwkThumbprintUri(key, digestAlgorithm) {
   digestAlgorithm ??= "sha256";
   const thumbprint = await calculateJwkThumbprint(key, digestAlgorithm);
-  return `urn:ietf:params:oauth:jwk-thumbprint:sha-${digestAlgorithm.slice(-3)}:${thumbprint}`;
+  return `urn:ietf:params:oauth:jwk-thumbprint:${digestNames[digestAlgorithm].toLowerCase()}:${thumbprint}`;
 }
-var check;
+var digestNames, check;
 var init_thumbprint = __esm({
   "node_modules/jose/dist/webapi/jwk/thumbprint.js"() {
     init_buffer_utils();
@@ -27346,6 +27349,14 @@ var init_thumbprint = __esm({
     init_key();
     init_validate();
     init_export();
+    digestNames = {
+      sha256: "SHA-256",
+      sha384: "SHA-384",
+      sha512: "SHA-512",
+      "sha3-256": "SHA3-256",
+      "sha3-384": "SHA3-384",
+      "sha3-512": "SHA3-512"
+    };
     check = (value, description) => {
       if (typeof value != "string" || !value)
         throw new JWKInvalid(`${description} missing or invalid`);
@@ -27547,7 +27558,7 @@ var init_remote = __esm({
     init_errors();
     init_local();
     init_validate();
-    (typeof navigator > "u" || !navigator.userAgent?.startsWith?.("Mozilla/5.0 ")) && (USER_AGENT = "jose/v6.2.19");
+    (typeof navigator > "u" || !navigator.userAgent?.startsWith?.("Mozilla/5.0 ")) && (USER_AGENT = "jose/v6.3.0");
     customFetch = /* @__PURE__ */ Symbol();
     jwksCache = /* @__PURE__ */ Symbol();
   }
@@ -27592,6 +27603,27 @@ var init_unsecured = __esm({
 });
 
 // node_modules/jose/dist/webapi/key/import.js
+async function importRawKey(keyData, alg, isPublic, options) {
+  const extractable = validateExtractableOption(options?.extractable), entry = keyAlgorithm(alg, algArgument), keyIndex = isPublic ? 0 : 1, format = entry.rawKeyFormats?.[keyIndex];
+  format || unsupportedAlg(algArgument);
+  let algorithm = entry.subtle;
+  if (format === "raw") {
+    const crv = options?.crv;
+    if (entry.resolve) {
+      if (typeof crv != "string" || crv === "")
+        throw new TypeError(`The "crv" option must be a non-empty string for ${alg}`);
+      algorithm = entry.resolve({ crv });
+    } else if (entry.crv !== void 0 && crv !== void 0 && crv !== entry.crv)
+      throw new JOSENotSupported(`Invalid or unsupported crv option provided, the only supported value for ${alg} is ${entry.crv}`);
+  }
+  return crypto.subtle.importKey(format, keyData, algorithm, extractable ?? isPublic, entry.usages[keyIndex]);
+}
+async function importRawPublic(publicKey, alg, options) {
+  return assertUint8Array(publicKey, "publicKey"), importRawKey(publicKey, alg, true, options);
+}
+async function importRawSeed(seed, alg, options) {
+  return assertUint8Array(seed, "seed"), importRawKey(seed, alg, false, options);
+}
 async function importSPKI(spki, alg, options) {
   if (typeof spki != "string" || spki.indexOf("-----BEGIN PUBLIC KEY-----") !== 0)
     throw new TypeError('"spki" must be SPKI formatted string');
@@ -27815,6 +27847,8 @@ __export(webapi_exports, {
   generateSecret: () => generateSecret,
   importJWK: () => importJWK,
   importPKCS8: () => importPKCS8,
+  importRawPublic: () => importRawPublic,
+  importRawSeed: () => importRawSeed,
   importSPKI: () => importSPKI,
   importX509: () => importX509,
   jwksCache: () => jwksCache,
@@ -47662,14 +47696,38 @@ function registerAuthRoutes(deps) {
       if (challenge.attempts >= challenge.maxAttempts) {
         return apiError2(res, "Maximum OTP attempts exceeded.", 429);
       }
+      const prevChallengeForAttempt = structuredClone(challenge);
       challenge.attempts += 1;
       if (!verifyTimingSafeHex(hmacOtp(cleanOtp, otpVerifySalt), challenge.otpHash)) {
+        try {
+          await assertRequiredAdminFirestoreWrite(
+            `otp_challenges/${challenge.id}`,
+            () => syncOtpChallengeToFirebase(challenge)
+          );
+        } catch (err) {
+          Object.assign(challenge, prevChallengeForAttempt);
+          const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+          return apiError2(
+            res,
+            err instanceof Error ? err.message : "Unable to persist OTP attempt state to Cloud Firestore.",
+            status
+          );
+        }
         return apiError2(res, "Invalid password reset OTP.", 401);
       }
       const user = challenge.userId ? store.findUserByUserId(challenge.userId) : void 0;
       if (!user) {
         return apiError2(res, "User account not found.", 404);
       }
+      if (user.status !== "ACTIVE") {
+        return apiError2(
+          res,
+          `Account status is '${user.status}'. Contact Master Administrator before resetting password.`,
+          403
+        );
+      }
+      let pendingRecoveryMatchIdx = -1;
+      let pendingTotpStep;
       const cleanTotpOrRecovery = typeof totpCode === "string" ? totpCode.trim() : "";
       if (user.totpEnabled && user.totpSecretEncrypted) {
         if (!cleanTotpOrRecovery) {
@@ -47695,7 +47753,7 @@ function registerAuthRoutes(deps) {
           const matchIdx = user.recoveryCodeHashes.findIndex((h) => verifyTimingSafeHex(candidateHash, h));
           if (matchIdx >= 0) {
             recoveryValid = true;
-            user.recoveryCodeHashes.splice(matchIdx, 1);
+            pendingRecoveryMatchIdx = matchIdx;
           }
         }
         if (!totpValid && !recoveryValid) {
@@ -47710,7 +47768,7 @@ function registerAuthRoutes(deps) {
               401
             );
           }
-          user.lastTotpStepUsed = currentStep;
+          pendingTotpStep = currentStep;
         }
       }
       if (isPredictableDefaultPasswordFormat(cleanNewPassword, user.userId, user.mobile)) {
@@ -47729,11 +47787,12 @@ function registerAuthRoutes(deps) {
           { newPassword: ["New password cannot match your current password."] }
         );
       }
-      const existingHistory = phase08Store.passwordHistory.get(user.userId) ?? [];
-      if (user.passwordHash && !existingHistory.includes(user.passwordHash)) {
+      const prevHistory = [...phase08Store.passwordHistory.get(user.userId) ?? []];
+      if (user.passwordHash && !prevHistory.includes(user.passwordHash)) {
         phase08Store.pushPasswordHistory(user.userId, user.passwordHash);
       }
       if (phase08Store.checkPasswordAgainstHistory(user.userId, cleanNewPassword)) {
+        phase08Store.passwordHistory.set(user.userId, prevHistory);
         return apiError2(
           res,
           `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -47743,7 +47802,12 @@ function registerAuthRoutes(deps) {
       }
       const prevUserSnap = structuredClone(user);
       const prevChallengeSnap = structuredClone(challenge);
-      const prevHistory = [...phase08Store.passwordHistory.get(user.userId) ?? []];
+      if (pendingRecoveryMatchIdx >= 0 && Array.isArray(user.recoveryCodeHashes)) {
+        user.recoveryCodeHashes.splice(pendingRecoveryMatchIdx, 1);
+      }
+      if (pendingTotpStep !== void 0) {
+        user.lastTotpStepUsed = pendingTotpStep;
+      }
       const prevRevoked = new Set(store.revokedTokenHashes);
       const prevSessionsSnap = new Map(
         Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
@@ -48070,16 +48134,32 @@ function registerAuthRoutes(deps) {
     if (!actor.totpEnabled || !actor.totpSecretEncrypted) {
       return apiError2(res, "Enroll Google Authenticator before generating recovery codes.", 400);
     }
-    const { totpCode } = req.body ?? {};
-    if (totpCode) {
-      const secret = decryptTotpSecret(actor.totpSecretEncrypted);
-      const totp = createTotpInstance(actor, secret);
-      if (totp.validate({ token: String(totpCode).trim(), window: 1 }) === null) {
-        return apiError2(res, "Invalid 6-digit Google Authenticator code.", 401);
-      }
+    const cleanTotp = typeof req.body?.totpCode === "string" ? req.body.totpCode.trim() : "";
+    if (!cleanTotp) {
+      return apiError2(
+        res,
+        "Enter your current 6-digit Google Authenticator code to regenerate recovery codes.",
+        422,
+        { totpCode: ["Current 6-digit Google Authenticator code is required."] }
+      );
+    }
+    const secret = decryptTotpSecret(actor.totpSecretEncrypted);
+    const totp = createTotpInstance(actor, secret);
+    const totpDelta = /^\d{6}$/.test(cleanTotp) ? totp.validate({ token: cleanTotp, window: 1 }) : null;
+    if (totpDelta === null) {
+      return apiError2(res, "Invalid 6-digit Google Authenticator code.", 401);
+    }
+    const currentStep = Math.floor(Date.now() / 3e4) + totpDelta;
+    if (typeof actor.lastTotpStepUsed === "number" && currentStep <= actor.lastTotpStepUsed) {
+      return apiError2(
+        res,
+        "This Google Authenticator code has already been used. Wait for the next 30-second code.",
+        401
+      );
     }
     const prevActorSnap = structuredClone(actor);
     const recoveryCodes = generateRecoveryCodes(8);
+    actor.lastTotpStepUsed = currentStep;
     actor.recoveryCodeHashes = recoveryCodes.map((rc) => hashRecoveryCode(rc));
     actor.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     try {
@@ -48449,12 +48529,32 @@ function registerAuthRoutes(deps) {
       }
       try {
         const remote = await verifyRemoteSess(session.tokenHash, user.userId);
-        if (remote.checked && !remote.valid) {
-          session.status = "REVOKED";
-          store.revokedTokenHashes.add(session.tokenHash);
-          store.revokedTokenHashes.add(sha256(rawToken));
-          clearSessionCookies(res);
-          return apiError2(res, remote.reason || "Session has been invalidated.", 401);
+        if (remote.checked) {
+          let invalidated = !remote.valid;
+          let invalidReason = remote.reason || "Session has been invalidated.";
+          if (!invalidated && remote.remotePasswordChangedAt) {
+            const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
+            const localPwdMs = Date.parse(user.passwordChangedAt || "1970-01-01T00:00:00.000Z");
+            const sessCreatedMs = Date.parse(session.createdAt || "");
+            if (Number.isFinite(remotePwdMs) && (!Number.isFinite(localPwdMs) || remotePwdMs > localPwdMs)) {
+              user.passwordChangedAt = remote.remotePasswordChangedAt;
+            }
+            if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1e3) {
+              invalidated = true;
+              invalidReason = "Session invalidated after password change.";
+            }
+          }
+          if (invalidated) {
+            session.status = "REVOKED";
+            store.revokedTokenHashes.add(session.tokenHash);
+            store.revokedTokenHashes.add(sha256(rawToken));
+            clearSessionCookies(res);
+            return apiError2(res, invalidReason, 401);
+          }
+          if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
+            user.role = remote.remoteRole;
+            session.role = remote.remoteRole;
+          }
         }
       } catch (err) {
         logSafeFirestoreSyncError("auth refresh remote check", err);
