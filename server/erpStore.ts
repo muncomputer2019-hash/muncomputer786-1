@@ -34,6 +34,7 @@ import {
 import { encryptSensitiveField, maskAadhaar, sanitizeText } from './crypto.js';
 import { Phase03Store } from './phase03Store.js';
 import { SecurityStore } from './securityStore.js';
+import { compareCustomerFreshness } from './customerIntegrity.js';
 import {
   CATALOG_CATEGORIES_21,
   CATALOG_SERVICES_675,
@@ -833,9 +834,15 @@ export class ErpStore {
         ? snapshot.deletedSubcategoryCodes.filter(Boolean)
         : []
     );
-    this.deletedCustomerIds = new Set(
-      Array.isArray(snapshot.deletedCustomerIds) ? snapshot.deletedCustomerIds.filter(Boolean) : []
-    );
+    if (exact) {
+      this.deletedCustomerIds = new Set(
+        Array.isArray(snapshot.deletedCustomerIds) ? snapshot.deletedCustomerIds.filter(Boolean) : []
+      );
+    } else if (Array.isArray(snapshot.deletedCustomerIds)) {
+      for (const id of snapshot.deletedCustomerIds) {
+        if (id) this.deletedCustomerIds.add(id);
+      }
+    }
     this.deletedApplicationNos = new Set(
       Array.isArray(snapshot.deletedApplicationNos)
         ? snapshot.deletedApplicationNos.filter(Boolean)
@@ -843,24 +850,49 @@ export class ErpStore {
     );
 
     if (Array.isArray(snapshot.customers)) {
-      this.customers = snapshot.customers
-        .filter((c) => c && !this.deletedCustomerIds.has(c.customerId))
-        .map((c) => {
-          this.seedCustomerSequenceFromId(c.customerId);
-          if (exact) {
+      const normalizeNonExactCustomer = (c: ErpCustomer): ErpCustomer => {
+        const normalized: ErpCustomer = {
+          ...c,
+          country: String(c.country || 'India').trim() || 'India',
+          referenceNo:
+            c.referenceNo || (c.customerId ? `MCR-${c.customerId.replace(/^MCC-/, '')}` : undefined),
+          isArchived: Boolean(c.isArchived || c.deletedAt),
+        };
+        return isCustomerOtpConsentLocked(normalized)
+          ? applyPermanentOtpConsentLockToCustomer(normalized)
+          : normalized;
+      };
+
+      if (exact) {
+        this.customers = snapshot.customers
+          .filter((c) => c && !this.deletedCustomerIds.has(c.customerId))
+          .map((c) => {
+            this.seedCustomerSequenceFromId(c.customerId);
             return structuredClone(c);
+          });
+      } else {
+        const mergedById = new Map<string, ErpCustomer>();
+        for (const live of this.customers) {
+          if (!live || !live.customerId || this.deletedCustomerIds.has(live.customerId)) continue;
+          this.seedCustomerSequenceFromId(live.customerId);
+          mergedById.set(live.customerId, live);
+        }
+        for (const snapRaw of snapshot.customers) {
+          if (!snapRaw || !snapRaw.customerId || this.deletedCustomerIds.has(snapRaw.customerId)) continue;
+          this.seedCustomerSequenceFromId(snapRaw.customerId);
+          const normalizedSnap = normalizeNonExactCustomer(structuredClone(snapRaw));
+          const existingLive = mergedById.get(normalizedSnap.customerId);
+          if (!existingLive) {
+            mergedById.set(normalizedSnap.customerId, normalizedSnap);
+            continue;
           }
-          const normalized: ErpCustomer = {
-            ...c,
-            country: String(c.country || 'India').trim() || 'India',
-            referenceNo:
-              c.referenceNo || (c.customerId ? `MCR-${c.customerId.replace(/^MCC-/, '')}` : undefined),
-            isArchived: Boolean(c.isArchived || c.deletedAt),
-          };
-          return isCustomerOtpConsentLocked(normalized)
-            ? applyPermanentOtpConsentLockToCustomer(normalized)
-            : normalized;
-        });
+          const freshness = compareCustomerFreshness(normalizedSnap, existingLive, 1, 2);
+          if (freshness > 0) {
+            mergedById.set(normalizedSnap.customerId, normalizedSnap);
+          }
+        }
+        this.customers = Array.from(mergedById.values());
+      }
     }
     if (Array.isArray(snapshot.serviceCategories)) {
       this.serviceCategories = snapshot.serviceCategories.filter(

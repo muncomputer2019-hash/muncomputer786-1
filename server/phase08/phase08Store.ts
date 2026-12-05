@@ -1691,7 +1691,10 @@ export class Phase08Store {
           }
         } else {
           if (params.scope === 'CUSTOMERS' && Array.isArray(parsed.erp?.customers)) {
-            this.erpStore.customers.splice(0, this.erpStore.customers.length, ...structuredClone(parsed.erp.customers));
+            this.erpStore.hydrateSnapshot(
+              { customers: structuredClone(parsed.erp.customers) },
+              { exactRestore: false }
+            );
           }
           if (params.scope === 'APPLICATIONS') {
             if (Array.isArray(parsed.erp?.applications)) {

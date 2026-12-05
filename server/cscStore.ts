@@ -1,5 +1,6 @@
 import { round2 } from './finance/accountingEngine.js';
 import { sanitizeText } from './crypto.js';
+import { compareCustomerFreshness } from './customerIntegrity.js';
 import {
   ALL_CSC_APPLICATION_STATUSES,
   ALL_GRIEVANCE_STATUSES,
@@ -2695,7 +2696,27 @@ export class CscStore {
     if (Array.isArray(snapshot.pvcRateHistory)) this.pvcRateHistory = snapshot.pvcRateHistory;
     if (Array.isArray(snapshot.wholesaleShops)) this.wholesaleShops = snapshot.wholesaleShops;
     if (Array.isArray(snapshot.pvcOrders)) this.pvcOrders = snapshot.pvcOrders;
-    if (Array.isArray(snapshot.customers)) this.customers = snapshot.customers;
+    if (Array.isArray(snapshot.customers)) {
+      if (exact) {
+        this.customers = structuredClone(snapshot.customers);
+      } else {
+        const merged = new Map<string, CscCustomerExtended>();
+        for (const live of this.customers) {
+          if (live && live.customerId) {
+            merged.set(live.customerId, live);
+          }
+        }
+        for (const incoming of snapshot.customers) {
+          if (!incoming || !incoming.customerId) continue;
+          const cloned = structuredClone(incoming);
+          const existing = merged.get(cloned.customerId);
+          if (!existing || compareCustomerFreshness(cloned, existing, 1, 2) > 0) {
+            merged.set(cloned.customerId, cloned);
+          }
+        }
+        this.customers = Array.from(merged.values());
+      }
+    }
     if (Array.isArray(snapshot.orders)) this.orders = snapshot.orders;
     if (Array.isArray(snapshot.grievances)) this.grievances = snapshot.grievances;
     if (Array.isArray(snapshot.documents)) this.documents = snapshot.documents;

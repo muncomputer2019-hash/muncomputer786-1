@@ -17782,10 +17782,10 @@ var require_parse = __commonJS({
     var charsetSentinel = "utf8=%E2%9C%93";
     var parseValues = function parseQueryStringValues(str, options) {
       var obj = { __proto__: null };
-      var cleanStr = options.ignoreQueryPrefix ? str.replace(/^\?/, "") : str;
-      cleanStr = cleanStr.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
+      var cleanStr2 = options.ignoreQueryPrefix ? str.replace(/^\?/, "") : str;
+      cleanStr2 = cleanStr2.replace(/%5B/gi, "[").replace(/%5D/gi, "]");
       var limit = options.parameterLimit === Infinity ? void 0 : options.parameterLimit;
-      var parts = cleanStr.split(
+      var parts = cleanStr2.split(
         options.delimiter,
         options.throwOnLimitExceeded && typeof limit !== "undefined" ? limit + 1 : limit
       );
@@ -34717,6 +34717,275 @@ var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_module = require("node:module");
 var import_node_path = __toESM(require("node:path"), 1);
 
+// server/customerIntegrity.ts
+function parseValidTimestampMs(val) {
+  if (val === null || val === void 0 || typeof val === "boolean") return null;
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val > 0 ? val : null;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const asNum = Number(trimmed);
+      return Number.isFinite(asNum) && asNum > 0 ? asNum : null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof val === "object") {
+    const obj = val;
+    if (typeof obj.toMillis === "function") {
+      const ms = obj.toMillis();
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    if (typeof obj.toDate === "function") {
+      const d = obj.toDate();
+      const ms = d instanceof Date ? d.getTime() : NaN;
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    const secsRaw = obj.seconds ?? obj._seconds;
+    if (typeof secsRaw === "number" && Number.isFinite(secsRaw) && secsRaw > 0) {
+      const nanosRaw = obj.nanoseconds ?? obj._nanoseconds;
+      const nanos = typeof nanosRaw === "number" && Number.isFinite(nanosRaw) ? nanosRaw : 0;
+      const ms = secsRaw * 1e3 + Math.floor(nanos / 1e6);
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+  }
+  return null;
+}
+function extractCustomerTimestampMeta(rec) {
+  if (!rec || typeof rec !== "object") {
+    return { updatedAtMs: null, createdAtMs: null, rev: 0 };
+  }
+  const obj = rec;
+  const revNum = typeof obj._rev === "number" && Number.isFinite(obj._rev) ? obj._rev : 0;
+  return {
+    updatedAtMs: parseValidTimestampMs(obj.updatedAt),
+    createdAtMs: parseValidTimestampMs(obj.createdAt),
+    rev: revNum
+  };
+}
+function compareCustomerFreshness(candidate, existing, candidateSourceRank = 1, existingSourceRank = 1) {
+  const cMeta = extractCustomerTimestampMeta(candidate);
+  const eMeta = extractCustomerTimestampMeta(existing);
+  if (cMeta.updatedAtMs !== null && eMeta.updatedAtMs === null) return 1;
+  if (cMeta.updatedAtMs === null && eMeta.updatedAtMs !== null) return -1;
+  if (cMeta.updatedAtMs !== null && eMeta.updatedAtMs !== null) {
+    if (cMeta.updatedAtMs > eMeta.updatedAtMs) return 1;
+    if (cMeta.updatedAtMs < eMeta.updatedAtMs) return -1;
+  }
+  if (cMeta.createdAtMs !== null && eMeta.createdAtMs === null) return 1;
+  if (cMeta.createdAtMs === null && eMeta.createdAtMs !== null) return -1;
+  if (cMeta.createdAtMs !== null && eMeta.createdAtMs !== null) {
+    if (cMeta.createdAtMs > eMeta.createdAtMs) return 1;
+    if (cMeta.createdAtMs < eMeta.createdAtMs) return -1;
+  }
+  if (cMeta.rev !== eMeta.rev) {
+    return cMeta.rev > eMeta.rev ? 1 : -1;
+  }
+  if (candidateSourceRank !== existingSourceRank) {
+    return candidateSourceRank > existingSourceRank ? 1 : -1;
+  }
+  return 0;
+}
+function resolveDuplicateCustomerConflict(existing, incoming) {
+  const cmp = compareCustomerFreshness(
+    incoming.record,
+    existing.record,
+    incoming.sourceRank,
+    existing.sourceRank
+  );
+  return cmp > 0 ? incoming : existing;
+}
+function cleanStr(val) {
+  return typeof val === "string" ? val.trim() : "";
+}
+function extractCanonicalCustomerIdFromRef(ref) {
+  const s2 = ref.trim();
+  if (!s2) return "";
+  if (s2.startsWith("MCR-")) {
+    const suffix = s2.slice(4).trim();
+    if (/^\d{4}-\d{2}-\d+$/.test(suffix)) {
+      return `MCC-${suffix}`;
+    }
+  }
+  return "";
+}
+function classifyAndNormalizeCustomerDoc(doc, sourceCol) {
+  const raw = doc.data && typeof doc.data === "object" ? doc.data : {};
+  const docId = String(doc.id || "").trim();
+  const explicitCid = cleanStr(raw.customerId);
+  const codeCid = cleanStr(raw.customerCode);
+  const stringIdField = typeof raw.id === "string" ? raw.id.trim() : "";
+  const refDerivedCid = extractCanonicalCustomerIdFromRef(cleanStr(raw.referenceNo));
+  const fullName = cleanStr(raw.fullName) || cleanStr(raw.name);
+  const mobile = cleanStr(raw.mobile);
+  const hasBasicIdentity = Boolean(fullName || mobile);
+  const hasCscDocPrefix = docId.startsWith("CSC-");
+  const hasCscDoublePrefix = docId.startsWith("CSC-CSC-");
+  const cscPrefixMatchesExplicit = Boolean(explicitCid && docId === `CSC-${explicitCid}`);
+  const cscSignals = [];
+  if (raw._cscExtended === true) cscSignals.push("_cscExtended:true");
+  if (cscPrefixMatchesExplicit) cscSignals.push("docId:CSC-<customerId>");
+  if (hasCscDoublePrefix) cscSignals.push("docId:CSC-CSC-*");
+  if (cleanStr(raw.blockOrMunicipality)) cscSignals.push("blockOrMunicipality");
+  if (["Active", "Inactive", "Blocked"].includes(cleanStr(raw.accountStatus))) {
+    cscSignals.push("accountStatus");
+  }
+  if (cleanStr(raw.registrationDate)) cscSignals.push("registrationDate");
+  if (cleanStr(raw.aadhaarMasked) && !cleanStr(raw.aadhaarLast4)) cscSignals.push("aadhaarMasked");
+  if (cleanStr(raw.altMobile)) cscSignals.push("altMobile");
+  if (typeof raw.referralLocked === "boolean" && !Array.isArray(raw.consents)) {
+    cscSignals.push("referralLocked");
+  }
+  const erpSignals = [];
+  if (raw._cscExtended === false) erpSignals.push("_cscExtended:false");
+  if (Array.isArray(raw.consents)) erpSignals.push("consents");
+  if (cleanStr(raw.crmTag)) erpSignals.push("crmTag");
+  if (cleanStr(raw.segment)) erpSignals.push("segment");
+  if (cleanStr(raw.verificationStatus)) erpSignals.push("verificationStatus");
+  if (cleanStr(raw.fatherOrHusbandName)) erpSignals.push("fatherOrHusbandName");
+  if (cleanStr(raw.village)) erpSignals.push("village");
+  if (cleanStr(raw.postOffice)) erpSignals.push("postOffice");
+  if (cleanStr(raw.policeStation)) erpSignals.push("policeStation");
+  if (cleanStr(raw.presentAddress)) erpSignals.push("presentAddress");
+  if (cleanStr(raw.referenceNo)) erpSignals.push("referenceNo");
+  if (typeof raw.id === "number" && Number.isFinite(raw.id)) erpSignals.push("numericId");
+  if (["Active", "Inactive", "Blocked"].includes(cleanStr(raw.status))) erpSignals.push("status");
+  const detectedSignals = [...cscSignals, ...erpSignals];
+  if (raw._cscExtended === true) {
+    const resolvedId = explicitCid || codeCid || stringIdField || (hasCscDocPrefix ? docId.slice(4).trim() : docId);
+    if (!resolvedId) {
+      return {
+        kind: "QUARANTINE",
+        reason: "Explicit _cscExtended document is missing a usable customer identifier.",
+        candidateCustomerId: null,
+        detectedSignals
+      };
+    }
+    const copy = { ...raw, customerId: resolvedId };
+    delete copy._cscExtended;
+    return {
+      kind: "CSC",
+      customerId: resolvedId,
+      record: copy,
+      recoveredFromLegacyFields: !explicitCid
+    };
+  }
+  if (raw._cscExtended === false) {
+    const resolvedId = explicitCid || codeCid || stringIdField || refDerivedCid || docId;
+    if (!resolvedId) {
+      return {
+        kind: "QUARANTINE",
+        reason: "Explicit _cscExtended=false document is missing a usable customer identifier.",
+        candidateCustomerId: null,
+        detectedSignals
+      };
+    }
+    const copy = { ...raw, customerId: resolvedId };
+    return {
+      kind: "ERP",
+      customerId: resolvedId,
+      record: copy,
+      recoveredFromLegacyFields: !explicitCid
+    };
+  }
+  if (explicitCid) {
+    if (sourceCol === "erp_customers" && cscPrefixMatchesExplicit && erpSignals.length === 0) {
+      const copy = { ...raw, customerId: explicitCid };
+      delete copy._cscExtended;
+      return {
+        kind: "CSC",
+        customerId: explicitCid,
+        record: copy,
+        recoveredFromLegacyFields: false
+      };
+    }
+    if (sourceCol === "erp_customers" && cscPrefixMatchesExplicit && erpSignals.length > 0 && cscSignals.length > 1) {
+      const copy = { ...raw, customerId: explicitCid };
+      delete copy._cscExtended;
+      return {
+        kind: "CSC",
+        customerId: explicitCid,
+        record: copy,
+        recoveredFromLegacyFields: false
+      };
+    }
+    return {
+      kind: "ERP",
+      customerId: explicitCid,
+      record: { ...raw, customerId: explicitCid },
+      recoveredFromLegacyFields: false
+    };
+  }
+  const candidateId = codeCid || stringIdField || refDerivedCid || (hasCscDoublePrefix ? docId.slice(4).trim() : "") || (docId && !hasCscDocPrefix ? docId : "") || (hasCscDocPrefix ? docId.slice(4).trim() : "");
+  if (!hasBasicIdentity || !candidateId) {
+    return {
+      kind: "QUARANTINE",
+      reason: !candidateId ? "Legacy document lacks _cscExtended, customerId, and any recoverable identifier." : "Malformed legacy customer document lacks _cscExtended, customerId, and basic identity fields (fullName/name/mobile).",
+      candidateCustomerId: candidateId || null,
+      detectedSignals
+    };
+  }
+  const hasNonPrefixCscSignals = cscSignals.some((s2) => !s2.startsWith("docId:"));
+  const hasPureErpSignals = erpSignals.length > 0;
+  if (hasNonPrefixCscSignals && hasPureErpSignals) {
+    return {
+      kind: "QUARANTINE",
+      reason: "Ambiguous legacy customer document missing _cscExtended and customerId has conflicting CSC and ERP schema fields.",
+      candidateCustomerId: candidateId,
+      detectedSignals
+    };
+  }
+  if (sourceCol === "erp_customers" && (hasCscDoublePrefix || hasNonPrefixCscSignals && !hasPureErpSignals)) {
+    const recoveredCscId = codeCid || stringIdField || (hasCscDocPrefix ? docId.slice(4).trim() : docId);
+    if (!recoveredCscId) {
+      return {
+        kind: "QUARANTINE",
+        reason: "CSC-shaped legacy document has empty stripped customerId.",
+        candidateCustomerId: null,
+        detectedSignals
+      };
+    }
+    const copy = { ...raw, customerId: recoveredCscId };
+    delete copy._cscExtended;
+    return {
+      kind: "CSC",
+      customerId: recoveredCscId,
+      record: copy,
+      recoveredFromLegacyFields: true
+    };
+  }
+  if (hasCscDocPrefix && !hasNonPrefixCscSignals) {
+    return {
+      kind: "QUARANTINE",
+      reason: "Legacy CSC-prefixed document lacks _cscExtended, customerId, and decisive ownership fields (could be CSC-<id> or ERP CSC-* id).",
+      candidateCustomerId: candidateId,
+      detectedSignals
+    };
+  }
+  const hasCanonicalErpPrefix = candidateId.startsWith("MCC-") || sourceCol === "customers" && /^[A-Z]{2,8}-/.test(candidateId);
+  if (hasPureErpSignals && !hasNonPrefixCscSignals || hasCanonicalErpPrefix && !hasNonPrefixCscSignals) {
+    return {
+      kind: "ERP",
+      customerId: candidateId,
+      record: { ...raw, customerId: candidateId },
+      recoveredFromLegacyFields: true
+    };
+  }
+  return {
+    kind: "QUARANTINE",
+    reason: "Legacy customer document lacks _cscExtended and customerId and does not contain unambiguous ownership signals.",
+    candidateCustomerId: candidateId,
+    detectedSignals
+  };
+}
+
 // shared/cscCatalogSeed.ts
 function s(name, subGroup) {
   return { name, subGroup };
@@ -37538,18 +37807,20 @@ var ErpStore = class {
     this.deletedSubcategoryCodes = new Set(
       Array.isArray(snapshot.deletedSubcategoryCodes) ? snapshot.deletedSubcategoryCodes.filter(Boolean) : []
     );
-    this.deletedCustomerIds = new Set(
-      Array.isArray(snapshot.deletedCustomerIds) ? snapshot.deletedCustomerIds.filter(Boolean) : []
-    );
+    if (exact) {
+      this.deletedCustomerIds = new Set(
+        Array.isArray(snapshot.deletedCustomerIds) ? snapshot.deletedCustomerIds.filter(Boolean) : []
+      );
+    } else if (Array.isArray(snapshot.deletedCustomerIds)) {
+      for (const id of snapshot.deletedCustomerIds) {
+        if (id) this.deletedCustomerIds.add(id);
+      }
+    }
     this.deletedApplicationNos = new Set(
       Array.isArray(snapshot.deletedApplicationNos) ? snapshot.deletedApplicationNos.filter(Boolean) : []
     );
     if (Array.isArray(snapshot.customers)) {
-      this.customers = snapshot.customers.filter((c) => c && !this.deletedCustomerIds.has(c.customerId)).map((c) => {
-        this.seedCustomerSequenceFromId(c.customerId);
-        if (exact) {
-          return structuredClone(c);
-        }
+      const normalizeNonExactCustomer = (c) => {
         const normalized = {
           ...c,
           country: String(c.country || "India").trim() || "India",
@@ -37557,7 +37828,35 @@ var ErpStore = class {
           isArchived: Boolean(c.isArchived || c.deletedAt)
         };
         return isCustomerOtpConsentLocked(normalized) ? applyPermanentOtpConsentLockToCustomer(normalized) : normalized;
-      });
+      };
+      if (exact) {
+        this.customers = snapshot.customers.filter((c) => c && !this.deletedCustomerIds.has(c.customerId)).map((c) => {
+          this.seedCustomerSequenceFromId(c.customerId);
+          return structuredClone(c);
+        });
+      } else {
+        const mergedById = /* @__PURE__ */ new Map();
+        for (const live of this.customers) {
+          if (!live || !live.customerId || this.deletedCustomerIds.has(live.customerId)) continue;
+          this.seedCustomerSequenceFromId(live.customerId);
+          mergedById.set(live.customerId, live);
+        }
+        for (const snapRaw of snapshot.customers) {
+          if (!snapRaw || !snapRaw.customerId || this.deletedCustomerIds.has(snapRaw.customerId)) continue;
+          this.seedCustomerSequenceFromId(snapRaw.customerId);
+          const normalizedSnap = normalizeNonExactCustomer(structuredClone(snapRaw));
+          const existingLive = mergedById.get(normalizedSnap.customerId);
+          if (!existingLive) {
+            mergedById.set(normalizedSnap.customerId, normalizedSnap);
+            continue;
+          }
+          const freshness = compareCustomerFreshness(normalizedSnap, existingLive, 1, 2);
+          if (freshness > 0) {
+            mergedById.set(normalizedSnap.customerId, normalizedSnap);
+          }
+        }
+        this.customers = Array.from(mergedById.values());
+      }
     }
     if (Array.isArray(snapshot.serviceCategories)) {
       this.serviceCategories = snapshot.serviceCategories.filter(
@@ -43340,6 +43639,8 @@ var SHARD_TARGET_BYTES = 36e4;
 var BLOB_SHARD_LIMIT = 4e5;
 var MAX_FIRESTORE_CHUNKED_BLOB_BYTES = 45e5;
 var MAX_BATCH_OPS = 400;
+var MULTI_BATCH_JOURNAL_COLLECTION = "firestore_operation_journals";
+var MULTI_BATCH_JOURNAL_CHUNK_COLLECTION = "firestore_operation_journal_chunks";
 function splitStringChunks(serialized, maxBytes = BLOB_SHARD_LIMIT) {
   if (!serialized) return [];
   const effectiveMax = Math.max(16, Math.floor(maxBytes));
@@ -43768,8 +44069,12 @@ function validateBatchOpsSizes(ops) {
 var committedDocHashes = /* @__PURE__ */ new WeakMap();
 var committedCollectionIds = /* @__PURE__ */ new WeakMap();
 var committedCscCustomerIds = /* @__PURE__ */ new WeakMap();
+var quarantinedCustomerDocs = /* @__PURE__ */ new WeakMap();
+var quarantinedDocIdsByAnchor = /* @__PURE__ */ new WeakMap();
+var lastMultiBatchFailures = /* @__PURE__ */ new WeakMap();
 var hydratedAnchors = /* @__PURE__ */ new WeakSet();
 var activeOperationLocks = /* @__PURE__ */ new Map();
+var activeLocalJournals = /* @__PURE__ */ new Set();
 async function withOperationLock(lockKey, fn) {
   const cleanLock = sanitizeKey(lockKey || "global");
   const prev = activeOperationLocks.get(cleanLock) ?? Promise.resolve();
@@ -43789,6 +44094,13 @@ async function withOperationLock(lockKey, fn) {
       activeOperationLocks.delete(cleanLock);
     }
   }
+}
+function getLastMultiBatchFailure(anchor) {
+  const info = lastMultiBatchFailures.get(anchor);
+  return info ? structuredClone(info) : null;
+}
+function clearLastMultiBatchFailure(anchor) {
+  lastMultiBatchFailures.delete(anchor);
 }
 function getHashMap(anchor) {
   let map = committedDocHashes.get(anchor);
@@ -43815,10 +44127,7 @@ function getCscCustomerIdSet(anchor) {
   return set;
 }
 function isCscExtendedCustomerDoc(d) {
-  if (d.data._cscExtended === true) return true;
-  if (d.data._cscExtended === false) return false;
-  const cid = typeof d.data.customerId === "string" ? d.data.customerId : "";
-  return d.id.startsWith("CSC-") && Boolean(cid) && d.id === `CSC-${cid}`;
+  return classifyAndNormalizeCustomerDoc(d, "erp_customers").kind === "CSC";
 }
 function isPhase03UploadedDoc(d) {
   if (d.data._phase03VaultDoc === true) return true;
@@ -43939,25 +44248,473 @@ async function upsertEntityWithRevision(collection, rawId, payload, opts) {
   };
 }
 var IN_PROGRESS_STALE_MS = 12e4;
-async function flushOpsInBatches(firestore, ops, context) {
+async function writeOpsSliceBatch(firestore, slice) {
+  const batch = firestore.batch();
+  for (const op of slice) {
+    const cleanId = sanitizeKey(op.id);
+    const ref = firestore.collection(op.collection).doc(cleanId);
+    if (op.delete) {
+      batch.delete(ref);
+    } else if (op.data) {
+      const cleanData = stripUndefinedDeep(op.data);
+      if (op.overwriteExact) {
+        batch.set(ref, cleanData);
+      } else {
+        batch.set(ref, cleanData, { merge: true });
+      }
+    }
+  }
+  await batch.commit();
+}
+async function capturePreImagesForOps(firestore, ops) {
+  const seenKeys = /* @__PURE__ */ new Map();
+  for (const op of ops) {
+    const cleanId = sanitizeKey(op.id);
+    if (!cleanId) continue;
+    const key = makeDocKey(op.collection, cleanId);
+    if (!seenKeys.has(key)) {
+      seenKeys.set(key, { collection: op.collection, id: cleanId });
+    }
+  }
+  const targets = Array.from(seenKeys.values());
+  const preImages = [];
+  for (let i = 0; i < targets.length; i += 50) {
+    const chunk = targets.slice(i, i + 50);
+    const snaps = await Promise.all(
+      chunk.map(async (t) => {
+        const snap = await firestore.collection(t.collection).doc(t.id).get();
+        return {
+          collection: t.collection,
+          id: t.id,
+          existed: Boolean(snap.exists),
+          ...snap.exists ? { data: snap.data() || {} } : {}
+        };
+      })
+    );
+    preImages.push(...snaps);
+  }
+  return preImages;
+}
+function buildRollbackOpsFromPreImages(preImages, subsetOps) {
+  const preMap = /* @__PURE__ */ new Map();
+  for (const p of preImages) {
+    preMap.set(makeDocKey(p.collection, p.id), p);
+  }
+  const targetKeys = /* @__PURE__ */ new Set();
+  if (subsetOps) {
+    for (const op of subsetOps) {
+      const cleanId = sanitizeKey(op.id);
+      if (cleanId) targetKeys.add(makeDocKey(op.collection, cleanId));
+    }
+  } else {
+    for (const k of preMap.keys()) {
+      targetKeys.add(k);
+    }
+  }
+  const rollbackOps = [];
+  for (const key of targetKeys) {
+    const pre = preMap.get(key);
+    if (!pre) continue;
+    if (!pre.existed) {
+      rollbackOps.push({ collection: pre.collection, id: pre.id, delete: true });
+    } else {
+      rollbackOps.push({
+        collection: pre.collection,
+        id: pre.id,
+        data: pre.data ?? {},
+        overwriteExact: true
+      });
+    }
+  }
+  return rollbackOps;
+}
+async function deleteJournalChunks(firestore, chunkIds) {
+  if (!chunkIds || chunkIds.length === 0) return;
+  for (let i = 0; i < chunkIds.length; i += MAX_BATCH_OPS) {
+    const slice = chunkIds.slice(i, i + MAX_BATCH_OPS).map((cid) => ({
+      collection: MULTI_BATCH_JOURNAL_CHUNK_COLLECTION,
+      id: cid,
+      delete: true
+    }));
+    await writeOpsSliceBatch(firestore, slice).catch(() => {
+    });
+  }
+}
+async function persistJournalChunksAndManifest(firestore, manifest, payloadJson) {
+  const totalBytes = Buffer.byteLength(payloadJson, "utf8");
+  const payloadSha256 = import_node_crypto5.default.createHash("sha256").update(payloadJson, "utf8").digest("hex");
+  manifest.totalBytes = totalBytes;
+  manifest.payloadSha256 = payloadSha256;
+  if (totalBytes <= SHARD_TARGET_BYTES) {
+    manifest.sharded = false;
+    manifest.chunkCount = 0;
+    manifest.chunkIds = [];
+    manifest.payloadJson = payloadJson;
+    await writeOpsSliceBatch(firestore, [
+      {
+        collection: MULTI_BATCH_JOURNAL_COLLECTION,
+        id: manifest.journalId,
+        data: manifest,
+        overwriteExact: true
+      }
+    ]);
+    return;
+  }
+  const chunks = splitStringChunks(payloadJson, SHARD_TARGET_BYTES);
+  const chunkIds = chunks.map(
+    (_, idx) => `${manifest.journalId}__chunk_${String(idx).padStart(4, "0")}`
+  );
+  manifest.sharded = true;
+  manifest.chunkCount = chunks.length;
+  manifest.chunkIds = chunkIds;
+  manifest.payloadJson = null;
+  const chunkOps = chunks.map((chunkData, idx) => ({
+    collection: MULTI_BATCH_JOURNAL_CHUNK_COLLECTION,
+    id: chunkIds[idx],
+    data: {
+      journalId: manifest.journalId,
+      chunkIndex: idx,
+      chunkCount: chunks.length,
+      payloadSha256,
+      chunkData,
+      updatedAt: manifest.updatedAt
+    },
+    overwriteExact: true
+  }));
+  for (let i = 0; i < chunkOps.length; i += MAX_BATCH_OPS) {
+    await writeOpsSliceBatch(firestore, chunkOps.slice(i, i + MAX_BATCH_OPS));
+  }
+  await writeOpsSliceBatch(firestore, [
+    {
+      collection: MULTI_BATCH_JOURNAL_COLLECTION,
+      id: manifest.journalId,
+      data: manifest,
+      overwriteExact: true
+    }
+  ]);
+}
+async function reconstructJournalPayload(firestore, manifest) {
+  let rawJson = null;
+  if (!manifest.sharded && typeof manifest.payloadJson === "string" && manifest.payloadJson.length > 0) {
+    rawJson = manifest.payloadJson;
+  } else if (manifest.sharded && Array.isArray(manifest.chunkIds) && manifest.chunkIds.length > 0) {
+    const parts = [];
+    for (let i = 0; i < manifest.chunkIds.length; i += 1) {
+      const cid = sanitizeKey(String(manifest.chunkIds[i] ?? ""));
+      if (!cid) return null;
+      const snap = await firestore.collection(MULTI_BATCH_JOURNAL_CHUNK_COLLECTION).doc(cid).get();
+      if (!snap.exists) return null;
+      const data = snap.data();
+      if (!data || typeof data.chunkData !== "string") return null;
+      if (typeof data.chunkIndex === "number" && data.chunkIndex !== i) return null;
+      parts.push(data.chunkData);
+    }
+    rawJson = parts.join("");
+  }
+  if (!rawJson) return null;
+  if (manifest.payloadSha256) {
+    const actualSha = import_node_crypto5.default.createHash("sha256").update(rawJson, "utf8").digest("hex");
+    if (actualSha !== manifest.payloadSha256) return null;
+  }
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || !Array.isArray(parsed.ops) || !Array.isArray(parsed.preImages)) return null;
+    return { ops: parsed.ops, preImages: parsed.preImages };
+  } catch {
+    return null;
+  }
+}
+async function listInterruptedBatchJournals(firestore) {
+  const docs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_COLLECTION);
+  return docs.map((d) => d.data).filter(
+    (j) => j && typeof j.journalId === "string" && (j.status === "IN_PROGRESS" || j.status === "FAILED_PARTIAL") && !activeLocalJournals.has(j.journalId)
+  );
+}
+async function recoverInterruptedBatchJournals(firestore, opts) {
+  const mode = opts?.mode ?? "rollback";
+  const filterSet = opts?.journalIds ? new Set(opts.journalIds) : null;
+  const interrupted = (await listInterruptedBatchJournals(firestore)).filter(
+    (j) => !filterSet || filterSet.has(j.journalId)
+  );
+  const report = {
+    detectedCount: interrupted.length,
+    recoveredCount: 0,
+    recoveredJournals: []
+  };
+  if (interrupted.length === 0) return report;
+  for (const journal of interrupted) {
+    const payload = await reconstructJournalPayload(firestore, journal);
+    if (!payload) {
+      throw new FirestorePersistenceError(
+        `Interrupted multi-batch journal ${journal.journalId} has corrupted or missing payload chunks.`,
+        503,
+        "FIRESTORE_WRITE_FAILED"
+      );
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (mode === "resume") {
+      const startIndex = Math.max(0, Number(journal.committedBatches || 0)) * MAX_BATCH_OPS;
+      const remaining = payload.ops.slice(startIndex);
+      for (let i = 0; i < remaining.length; i += MAX_BATCH_OPS) {
+        const slice = remaining.slice(i, i + MAX_BATCH_OPS);
+        await assertRequiredAdminFirestoreWrite(
+          `recoverResume(${journal.journalId})[${startIndex + i}:${startIndex + i + slice.length}]`,
+          () => writeOpsSliceBatch(firestore, slice)
+        );
+      }
+      await deleteJournalChunks(firestore, journal.chunkIds);
+      await writeOpsSliceBatch(firestore, [
+        {
+          collection: MULTI_BATCH_JOURNAL_COLLECTION,
+          id: journal.journalId,
+          data: {
+            status: "COMPLETED",
+            committedBatches: journal.totalBatches,
+            committedOpsCount: journal.totalOps,
+            recoveryMode: "RESUMED_FORWARD",
+            sharded: false,
+            chunkCount: 0,
+            chunkIds: [],
+            payloadJson: null,
+            resolvedAt: now,
+            updatedAt: now
+          }
+        }
+      ]);
+      report.recoveredCount += 1;
+      report.recoveredJournals.push({
+        journalId: journal.journalId,
+        previousStatus: journal.status,
+        newStatus: "COMPLETED",
+        mode: "resume",
+        restoredOrAppliedOps: remaining.length
+      });
+    } else {
+      const committedCount = journal.status === "IN_PROGRESS" ? payload.ops.length : Math.max(1, Number(journal.committedBatches || 1)) * MAX_BATCH_OPS;
+      const subsetOps = payload.ops.slice(0, committedCount);
+      const rollbackOps = buildRollbackOpsFromPreImages(payload.preImages, subsetOps);
+      for (let i = 0; i < rollbackOps.length; i += MAX_BATCH_OPS) {
+        const slice = rollbackOps.slice(i, i + MAX_BATCH_OPS);
+        await assertRequiredAdminFirestoreWrite(
+          `recoverRollback(${journal.journalId})[${i}:${i + slice.length}]`,
+          () => writeOpsSliceBatch(firestore, slice)
+        );
+      }
+      await deleteJournalChunks(firestore, journal.chunkIds);
+      await writeOpsSliceBatch(firestore, [
+        {
+          collection: MULTI_BATCH_JOURNAL_COLLECTION,
+          id: journal.journalId,
+          data: {
+            status: "ROLLED_BACK",
+            recoveryMode: "INTERRUPTED_ROLLBACK",
+            sharded: false,
+            chunkCount: 0,
+            chunkIds: [],
+            payloadJson: null,
+            resolvedAt: now,
+            updatedAt: now
+          }
+        }
+      ]);
+      report.recoveredCount += 1;
+      report.recoveredJournals.push({
+        journalId: journal.journalId,
+        previousStatus: journal.status,
+        newStatus: "ROLLED_BACK",
+        mode: "rollback",
+        restoredOrAppliedOps: rollbackOps.length
+      });
+    }
+  }
+  return report;
+}
+async function flushOpsInBatches(firestore, ops, context, opts) {
   if (ops.length === 0) return;
   validateBatchOpsSizes(ops);
-  for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
-    const slice = ops.slice(i, i + MAX_BATCH_OPS);
-    await assertRequiredAdminFirestoreWrite(`${context}[${i}:${i + slice.length}]`, async () => {
-      const batch = firestore.batch();
-      for (const op of slice) {
-        const cleanId = sanitizeKey(op.id);
-        const ref = firestore.collection(op.collection).doc(cleanId);
-        if (op.delete) {
-          batch.delete(ref);
-        } else if (op.data) {
-          const cleanData = stripUndefinedDeep(op.data);
-          batch.set(ref, cleanData, { merge: true });
+  if (ops.length <= MAX_BATCH_OPS) {
+    await assertRequiredAdminFirestoreWrite(
+      `${context}[0:${ops.length}]`,
+      () => writeOpsSliceBatch(firestore, ops)
+    );
+    return;
+  }
+  const totalBatches = Math.ceil(ops.length / MAX_BATCH_OPS);
+  const preImages = await capturePreImagesForOps(firestore, ops);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const journalId = `MBJ-${Date.now()}-${import_node_crypto5.default.randomBytes(4).toString("hex")}`;
+  const sanitizedOps = ops.map((op) => ({
+    collection: op.collection,
+    id: sanitizeKey(op.id),
+    ...op.delete ? { delete: true } : {},
+    ...op.overwriteExact ? { overwriteExact: true } : {},
+    ...op.data ? { data: stripUndefinedDeep(op.data) } : {}
+  }));
+  const payloadJson = JSON.stringify({ ops: sanitizedOps, preImages });
+  const manifest = {
+    journalId,
+    context,
+    domain: opts?.domain ?? "all",
+    status: "IN_PROGRESS",
+    totalOps: ops.length,
+    totalBatches,
+    committedBatches: 0,
+    committedOpsCount: 0,
+    sharded: false,
+    chunkCount: 0,
+    chunkIds: [],
+    totalBytes: 0,
+    payloadSha256: "",
+    createdAt: now,
+    updatedAt: now
+  };
+  await assertRequiredAdminFirestoreWrite(
+    `${context}/journalInit(${journalId})`,
+    () => persistJournalChunksAndManifest(firestore, manifest, payloadJson)
+  );
+  activeLocalJournals.add(journalId);
+  let committedBatches = 0;
+  let committedOpsCount = 0;
+  try {
+    for (let batchIndex = 0; batchIndex < totalBatches; batchIndex += 1) {
+      const start = batchIndex * MAX_BATCH_OPS;
+      const slice = sanitizedOps.slice(start, start + MAX_BATCH_OPS);
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `${context}[${start}:${start + slice.length}]`,
+          () => writeOpsSliceBatch(firestore, slice)
+        );
+        committedBatches += 1;
+        committedOpsCount += slice.length;
+        await writeOpsSliceBatch(firestore, [
+          {
+            collection: MULTI_BATCH_JOURNAL_COLLECTION,
+            id: journalId,
+            data: {
+              committedBatches,
+              committedOpsCount,
+              updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+            }
+          }
+        ]).catch(() => {
+        });
+      } catch (batchErr) {
+        const failIso = (/* @__PURE__ */ new Date()).toISOString();
+        const errMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+        const partial = committedBatches > 0;
+        const failureStatus = partial ? "FAILED_PARTIAL" : "FAILED";
+        await writeOpsSliceBatch(firestore, [
+          {
+            collection: MULTI_BATCH_JOURNAL_COLLECTION,
+            id: journalId,
+            data: {
+              status: failureStatus,
+              committedBatches,
+              committedOpsCount,
+              failedBatchIndex: batchIndex,
+              errorMessage: errMsg,
+              updatedAt: failIso,
+              ...partial ? {} : { resolvedAt: failIso }
+            }
+          }
+        ]).catch(() => {
+        });
+        if (!partial) {
+          await deleteJournalChunks(firestore, manifest.chunkIds);
+          throw batchErr;
+        }
+        const failureInfo = {
+          journalId,
+          context,
+          domain: opts?.domain ?? "all",
+          totalOps: ops.length,
+          totalBatches,
+          committedBatches,
+          failedBatchIndex: batchIndex,
+          status: "FAILED_PARTIAL",
+          compensatedRollback: false,
+          errorMessage: errMsg,
+          detectedAt: failIso
+        };
+        if (opts?.stores) {
+          lastMultiBatchFailures.set(opts.stores, failureInfo);
+        }
+        if (!opts?.skipAutoCompensate) {
+          try {
+            const committedSliceOps = sanitizedOps.slice(0, committedBatches * MAX_BATCH_OPS);
+            const rollbackOps = buildRollbackOpsFromPreImages(preImages, committedSliceOps);
+            for (let rb = 0; rb < rollbackOps.length; rb += MAX_BATCH_OPS) {
+              await writeOpsSliceBatch(firestore, rollbackOps.slice(rb, rb + MAX_BATCH_OPS));
+            }
+            const resolvedAt = (/* @__PURE__ */ new Date()).toISOString();
+            await deleteJournalChunks(firestore, manifest.chunkIds);
+            await writeOpsSliceBatch(firestore, [
+              {
+                collection: MULTI_BATCH_JOURNAL_COLLECTION,
+                id: journalId,
+                data: {
+                  status: "ROLLED_BACK",
+                  recoveryMode: "COMPENSATED_ROLLBACK",
+                  sharded: false,
+                  chunkCount: 0,
+                  chunkIds: [],
+                  payloadJson: null,
+                  resolvedAt,
+                  updatedAt: resolvedAt
+                }
+              }
+            ]);
+            failureInfo.status = "ROLLED_BACK";
+            failureInfo.compensatedRollback = true;
+            failureInfo.recoveryMode = "COMPENSATED_ROLLBACK";
+            failureInfo.resolvedAt = resolvedAt;
+            if (opts?.stores) {
+              lastMultiBatchFailures.set(opts.stores, { ...failureInfo });
+            }
+          } catch (rbErr) {
+            const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+            failureInfo.rollbackError = rbMsg;
+            await writeOpsSliceBatch(firestore, [
+              {
+                collection: MULTI_BATCH_JOURNAL_COLLECTION,
+                id: journalId,
+                data: {
+                  rollbackError: rbMsg,
+                  updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+                }
+              }
+            ]).catch(() => {
+            });
+            if (opts?.stores) {
+              lastMultiBatchFailures.set(opts.stores, { ...failureInfo });
+            }
+          }
+        }
+        throw batchErr;
+      }
+    }
+    const doneIso = (/* @__PURE__ */ new Date()).toISOString();
+    await deleteJournalChunks(firestore, manifest.chunkIds);
+    await writeOpsSliceBatch(firestore, [
+      {
+        collection: MULTI_BATCH_JOURNAL_COLLECTION,
+        id: journalId,
+        data: {
+          status: "COMPLETED",
+          committedBatches,
+          committedOpsCount,
+          sharded: false,
+          chunkCount: 0,
+          chunkIds: [],
+          payloadJson: null,
+          completedAt: doneIso,
+          updatedAt: doneIso
         }
       }
-      await batch.commit();
+    ]).catch(() => {
     });
+  } finally {
+    activeLocalJournals.delete(journalId);
   }
 }
 function collectArrayDocs(ops, collection, items, getId, extraFields) {
@@ -44686,6 +45443,7 @@ async function commitDomainToFirestore(domain, stores, opts) {
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return 0;
   }
+  clearLastMultiBatchFailure(stores);
   const firestore = await requireAdminFirestore(`commit/${domain}`);
   const ops = buildDomainOps(domain, stores);
   const hashMap = getHashMap(stores);
@@ -44747,11 +45505,13 @@ async function commitDomainToFirestore(domain, stores, opts) {
     }
   }
   const cscCustIds = getCscCustomerIdSet(stores);
+  const quarantinedErpCustIds = quarantinedDocIdsByAnchor.get(stores)?.get("erp_customers") ?? /* @__PURE__ */ new Set();
   if (isHydrated && (domain === "all" || domain === "erp" || domain === "csc")) {
     const prevCusts = colIdMap.get("erp_customers");
     const curCusts = currentIdsByCol.get("erp_customers") ?? /* @__PURE__ */ new Set();
     if (prevCusts) {
       for (const prevId of prevCusts) {
+        if (quarantinedErpCustIds.has(prevId)) continue;
         const isCscCust = cscCustIds.has(prevId);
         const matchesScope = domain === "all" || domain === "erp" && !isCscCust || domain === "csc" && isCscCust;
         if (matchesScope && !curCusts.has(prevId)) {
@@ -44802,24 +45562,31 @@ async function commitDomainToFirestore(domain, stores, opts) {
   if (changedOps.length === 0) {
     return 0;
   }
-  await flushOpsInBatches(firestore, changedOps, `commitDomain(${domain})`);
+  await flushOpsInBatches(firestore, changedOps, `commitDomain(${domain})`, {
+    stores,
+    domain,
+    skipAutoCompensate: opts?.skipAutoCompensate
+  });
   for (const [k, h] of nextHashes.entries()) {
     hashMap.set(k, h);
   }
   for (const [col, ids] of currentIdsByCol.entries()) {
     if (col === "erp_customers") {
       if (domain === "all") {
+        for (const qId of quarantinedErpCustIds) ids.add(qId);
         colIdMap.set(col, ids);
         cscCustIds.clear();
         for (const id of curCscCustIds) cscCustIds.add(id);
       } else {
         const existing = colIdMap.get("erp_customers") ?? /* @__PURE__ */ new Set();
         for (const prevId of Array.from(existing)) {
+          if (quarantinedErpCustIds.has(prevId)) continue;
           const isCscCust = cscCustIds.has(prevId);
           if (domain === "erp" && !isCscCust) existing.delete(prevId);
           if (domain === "csc" && isCscCust) existing.delete(prevId);
         }
         for (const id of ids) existing.add(id);
+        for (const qId of quarantinedErpCustIds) existing.add(qId);
         colIdMap.set("erp_customers", existing);
         if (domain === "csc") {
           cscCustIds.clear();
@@ -44853,6 +45620,24 @@ async function hydrateAllStoresFromFirestore(stores) {
   if (!isFirebaseAdminActive()) return false;
   const firestore = getFirebaseAdminFirestore();
   if (!firestore) return false;
+  let batchRecoveryReport = {
+    detectedCount: 0,
+    recoveredCount: 0,
+    recoveredJournals: []
+  };
+  try {
+    batchRecoveryReport = await recoverInterruptedBatchJournals(firestore, {
+      mode: "rollback",
+      stores
+    });
+  } catch (err) {
+    const formatted = formatAdminFirestoreError(MULTI_BATCH_JOURNAL_COLLECTION, err);
+    throw new FirestorePersistenceError(
+      `Firestore cold-start hydration aborted while recovering interrupted multi-batch operations: ${formatted.message}`,
+      503,
+      "FIRESTORE_HYDRATION_FAILED"
+    );
+  }
   const hashMap = getHashMap(stores);
   const colIdMap = getCollectionIdMap(stores);
   const stagedHashes = /* @__PURE__ */ new Map();
@@ -45076,11 +45861,80 @@ async function hydrateAllStoresFromFirestore(stores) {
   }
   const cscCustIds = getCscCustomerIdSet(stores);
   cscCustIds.clear();
-  for (const d of erpCustomers) {
-    if (isCscExtendedCustomerDoc(d)) {
-      cscCustIds.add(sanitizeKey(d.id));
+  const erpCustomerConflicts = /* @__PURE__ */ new Map();
+  const cscCustomerConflicts = /* @__PURE__ */ new Map();
+  const quarantineList = [];
+  const quarantinedIdsMap = /* @__PURE__ */ new Map();
+  const processCustomerCollection = (docs, sourceCol, sourceRank) => {
+    for (const d of docs) {
+      const outcome = classifyAndNormalizeCustomerDoc(d, sourceCol);
+      if (outcome.kind === "QUARANTINE") {
+        const cleanDocId = sanitizeKey(d.id);
+        if (cleanDocId) {
+          let set = quarantinedIdsMap.get(sourceCol);
+          if (!set) {
+            set = /* @__PURE__ */ new Set();
+            quarantinedIdsMap.set(sourceCol, set);
+          }
+          set.add(cleanDocId);
+        }
+        quarantineList.push({
+          collection: sourceCol,
+          docId: d.id,
+          reason: outcome.reason,
+          candidateCustomerId: outcome.candidateCustomerId,
+          detectedSignals: outcome.detectedSignals,
+          rawData: structuredClone(d.data),
+          quarantinedAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        console.warn(
+          `[FirestoreRepo Customer Quarantine] ${sourceCol}/${d.id}: ${outcome.reason}`
+        );
+        continue;
+      }
+      if (outcome.kind === "CSC") {
+        if (sourceCol === "erp_customers") {
+          cscCustIds.add(sanitizeKey(d.id));
+        }
+        const existingCsc = cscCustomerConflicts.get(outcome.customerId);
+        if (!existingCsc) {
+          cscCustomerConflicts.set(outcome.customerId, {
+            record: outcome.record,
+            sourceRank
+          });
+        } else {
+          cscCustomerConflicts.set(
+            outcome.customerId,
+            resolveDuplicateCustomerConflict(existingCsc, {
+              record: outcome.record,
+              sourceRank
+            })
+          );
+        }
+        continue;
+      }
+      const erpCandidate = outcome.record;
+      const existingErp = erpCustomerConflicts.get(outcome.customerId);
+      if (!existingErp) {
+        erpCustomerConflicts.set(outcome.customerId, {
+          record: erpCandidate,
+          sourceRank
+        });
+      } else {
+        erpCustomerConflicts.set(
+          outcome.customerId,
+          resolveDuplicateCustomerConflict(existingErp, {
+            record: erpCandidate,
+            sourceRank
+          })
+        );
+      }
     }
-  }
+  };
+  processCustomerCollection(legacyCustomers, "customers", 1);
+  processCustomerCollection(erpCustomers, "erp_customers", 2);
+  quarantinedCustomerDocs.set(stores, quarantineList);
+  quarantinedDocIdsByAnchor.set(stores, quarantinedIdsMap);
   hydratedAnchors.add(stores);
   const masterMap = new Map(
     masterSettingsDocs.map((d) => {
@@ -45201,15 +46055,7 @@ async function hydrateAllStoresFromFirestore(stores) {
   const rawAppSettingsDoc = appSettingsDocs.find((d) => d.id === "appointmentSettings")?.data;
   const appSettingsDoc = rawAppSettingsDoc ? (({ settingKey: _sk, updatedByUid: _ub, createdAt: _ca, ...rest }) => rest)(rawAppSettingsDoc) : void 0;
   const appTokenSeq = seqMap.get("appointmentTokenSequences")?.tokens;
-  const nonCscErpCustomers = [
-    ...legacyCustomers.map((d) => d.data),
-    ...erpCustomers.filter((d) => !isCscExtendedCustomerDoc(d)).map((d) => d.data)
-  ];
-  const dedupedErpCustomers = Array.from(
-    new Map(
-      nonCscErpCustomers.filter((c) => Boolean(c?.customerId)).map((c) => [c.customerId, c])
-    ).values()
-  );
+  const dedupedErpCustomers = Array.from(erpCustomerConflicts.values()).map((entry) => entry.record);
   const deletedServiceIds = new Set(Array.from(stores.erpStore.deletedServiceIds));
   const deletedServiceCodes = new Set(Array.from(stores.erpStore.deletedServiceCodes));
   for (const ds of deletedServicesDocs) {
@@ -45262,11 +46108,9 @@ async function hydrateAllStoresFromFirestore(stores) {
   });
   const cscPayMethods = masterMap.get("cscPaymentMethods") ?? {};
   const cscSeq = seqMap.get("cscSequences");
-  const cscCustomers = erpCustomers.filter((d) => isCscExtendedCustomerDoc(d)).map((d) => {
-    const copy = { ...d.data };
-    delete copy._cscExtended;
-    return copy;
-  });
+  const cscCustomers = Array.from(cscCustomerConflicts.values()).map(
+    (entry) => entry.record
+  );
   stores.cscStore.hydrateSnapshot({
     ...cscCatsDocs.length > 0 ? { categories: cscCatsDocs.map((d) => d.data) } : {},
     ...cscSvcsDocs.length > 0 ? { services: cscSvcsDocs.map((d) => d.data) } : {},
@@ -45417,6 +46261,42 @@ async function hydrateAllStoresFromFirestore(stores) {
     ...qaUatDocs.length > 0 ? { uatSessions: qaUatDocs.map((d) => d.data) } : {},
     ...qaRelDocs.length > 0 ? { releaseHistory: qaRelDocs.map((d) => d.data) } : {}
   });
+  if (quarantineList.length > 0) {
+    const alertTitle = `Quarantined ${quarantineList.length} Unclassifiable Legacy Customer Document(s)`;
+    const alreadyOpen = stores.phase08Store.securityAlerts.some(
+      (a) => a.status === "OPEN" && a.title === alertTitle
+    );
+    if (!alreadyOpen) {
+      stores.phase08Store.raiseSecurityAlert({
+        category: "SECURITY_INCIDENT",
+        severity: "HIGH",
+        title: alertTitle,
+        description: quarantineList.slice(0, 10).map((q) => `${q.collection}/${q.docId}: ${q.reason}`).join(" | ")
+      });
+    }
+    for (const q of quarantineList) {
+      stores.phase08Store.recordBeforeAfterAudit({
+        userId: "SYSTEM",
+        userRole: "ADMIN",
+        actionType: "QUARANTINE_MALFORMED_CUSTOMER_DOC",
+        module: "customer_hydration",
+        recordId: `${q.collection}/${q.docId}`,
+        beforeValues: { candidateCustomerId: q.candidateCustomerId, signals: q.detectedSignals },
+        afterValues: { quarantined: true, reason: q.reason },
+        ipAddress: "127.0.0.1",
+        deviceInfo: "firestore_hydration",
+        actionResult: "SUCCESS"
+      });
+    }
+  }
+  if (batchRecoveryReport.recoveredCount > 0) {
+    stores.phase08Store.raiseSecurityAlert({
+      category: "RESTORE_OPERATION",
+      severity: "MEDIUM",
+      title: `Recovered ${batchRecoveryReport.recoveredCount} Interrupted Multi-Batch Operation(s)`,
+      description: batchRecoveryReport.recoveredJournals.map((r) => `${r.journalId}: ${r.previousStatus} -> ${r.newStatus} (${r.mode}, ${r.restoredOrAppliedOps} ops)`).join(" | ")
+    });
+  }
   return hydratedAny;
 }
 function captureDomainSnapshots(domains, stores) {
@@ -45470,6 +46350,35 @@ function restoreDomainSnapshots(stores, snap) {
   if (snap.reports) stores.reportStore.hydrateSnapshot(snap.reports, { exactRestore: true });
   if (snap.phase08) stores.phase08Store.hydrateSnapshot(snap.phase08, { exactRestore: true });
   if (snap.qa) stores.qaStore.hydrateSnapshot(snap.qa, { exactRestore: true });
+  const mbFailure = lastMultiBatchFailures.get(stores);
+  if (mbFailure) {
+    stores.phase08Store.raiseSecurityAlert({
+      category: "RESTORE_OPERATION",
+      severity: mbFailure.compensatedRollback ? "MEDIUM" : "CRITICAL",
+      title: mbFailure.compensatedRollback ? `Multi-Batch Commit Rolled Back: ${mbFailure.journalId}` : `CRITICAL: Interrupted Multi-Batch Commit Pending Recovery (${mbFailure.journalId})`,
+      description: `Context=${mbFailure.context}, committedBatches=${mbFailure.committedBatches}/${mbFailure.totalBatches}, failedBatch=${mbFailure.failedBatchIndex}, firestoreStatus=${mbFailure.status}. ${mbFailure.errorMessage}`
+    });
+    stores.phase08Store.recordBeforeAfterAudit({
+      userId: "SYSTEM",
+      userRole: "ADMIN",
+      actionType: "MULTI_BATCH_PARTIAL_FAILURE_ROLLBACK",
+      module: "firestore_sync",
+      recordId: mbFailure.journalId,
+      beforeValues: {
+        committedBatches: mbFailure.committedBatches,
+        totalBatches: mbFailure.totalBatches,
+        failedBatchIndex: mbFailure.failedBatchIndex
+      },
+      afterValues: {
+        ramRolledBack: true,
+        firestoreStatus: mbFailure.status,
+        compensatedRollback: mbFailure.compensatedRollback
+      },
+      ipAddress: "127.0.0.1",
+      deviceInfo: "firestore_multi_batch_guard",
+      actionResult: mbFailure.compensatedRollback ? "SUCCESS" : "FAILURE"
+    });
+  }
 }
 var READ_ONLY_POST_PATHS = /* @__PURE__ */ new Set([
   "/api/auth/login",
@@ -61679,7 +62588,27 @@ var CscStore = class _CscStore {
     if (Array.isArray(snapshot.pvcRateHistory)) this.pvcRateHistory = snapshot.pvcRateHistory;
     if (Array.isArray(snapshot.wholesaleShops)) this.wholesaleShops = snapshot.wholesaleShops;
     if (Array.isArray(snapshot.pvcOrders)) this.pvcOrders = snapshot.pvcOrders;
-    if (Array.isArray(snapshot.customers)) this.customers = snapshot.customers;
+    if (Array.isArray(snapshot.customers)) {
+      if (exact) {
+        this.customers = structuredClone(snapshot.customers);
+      } else {
+        const merged = /* @__PURE__ */ new Map();
+        for (const live of this.customers) {
+          if (live && live.customerId) {
+            merged.set(live.customerId, live);
+          }
+        }
+        for (const incoming of snapshot.customers) {
+          if (!incoming || !incoming.customerId) continue;
+          const cloned = structuredClone(incoming);
+          const existing = merged.get(cloned.customerId);
+          if (!existing || compareCustomerFreshness(cloned, existing, 1, 2) > 0) {
+            merged.set(cloned.customerId, cloned);
+          }
+        }
+        this.customers = Array.from(merged.values());
+      }
+    }
     if (Array.isArray(snapshot.orders)) this.orders = snapshot.orders;
     if (Array.isArray(snapshot.grievances)) this.grievances = snapshot.grievances;
     if (Array.isArray(snapshot.documents)) this.documents = snapshot.documents;
@@ -74439,7 +75368,10 @@ var Phase08Store = class _Phase08Store {
           }
         } else {
           if (params.scope === "CUSTOMERS" && Array.isArray(parsed.erp?.customers)) {
-            this.erpStore.customers.splice(0, this.erpStore.customers.length, ...structuredClone(parsed.erp.customers));
+            this.erpStore.hydrateSnapshot(
+              { customers: structuredClone(parsed.erp.customers) },
+              { exactRestore: false }
+            );
           }
           if (params.scope === "APPLICATIONS") {
             if (Array.isArray(parsed.erp?.applications)) {
@@ -84699,6 +85631,10 @@ function createApp(store = new SecurityStore(), options = {}) {
             sendFn();
           } catch (err) {
             restoreDomainSnapshots(storeBundle, preSnap);
+            const mbFailure = getLastMultiBatchFailure(storeBundle);
+            if (mbFailure) {
+              clearLastMultiBatchFailure(storeBundle);
+            }
             runtimeRevision = preRevision;
             runtimeWarm = preWarm;
             runtimeSavedAt = preSavedAt;
@@ -84718,7 +85654,15 @@ function createApp(store = new SecurityStore(), options = {}) {
               origJson({
                 success: false,
                 message: errMsg,
-                data: { code: errCode, rolledBack: true },
+                data: {
+                  code: errCode,
+                  rolledBack: true,
+                  ...mbFailure ? {
+                    partialBatchJournalId: mbFailure.journalId,
+                    firestoreRecoveryStatus: mbFailure.status,
+                    compensatedRollback: mbFailure.compensatedRollback
+                  } : {}
+                },
                 meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
               });
             }

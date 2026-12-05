@@ -60,7 +60,9 @@ import {
 } from './firebaseAdminDb.js';
 import {
   captureDomainSnapshots,
+  clearLastMultiBatchFailure,
   commitDomainToFirestore,
+  getLastMultiBatchFailure,
   hydrateAllStoresFromFirestore,
   resolveDomainsForApiPath,
   resolveSseTopicsForDomains,
@@ -581,6 +583,10 @@ export function createApp(
             sendFn();
           } catch (err) {
             restoreDomainSnapshots(storeBundle, preSnap);
+            const mbFailure = getLastMultiBatchFailure(storeBundle);
+            if (mbFailure) {
+              clearLastMultiBatchFailure(storeBundle);
+            }
             runtimeRevision = preRevision;
             runtimeWarm = preWarm;
             runtimeSavedAt = preSavedAt;
@@ -604,7 +610,17 @@ export function createApp(
               origJson({
                 success: false,
                 message: errMsg,
-                data: { code: errCode, rolledBack: true },
+                data: {
+                  code: errCode,
+                  rolledBack: true,
+                  ...(mbFailure
+                    ? {
+                        partialBatchJournalId: mbFailure.journalId,
+                        firestoreRecoveryStatus: mbFailure.status,
+                        compensatedRollback: mbFailure.compensatedRollback,
+                      }
+                    : {}),
+                },
                 meta: { timestamp: new Date().toISOString() },
               });
             }
