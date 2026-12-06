@@ -72,14 +72,6 @@ export const erpApi = {
       };
     }>(`/api/erp/customers/${encodeURIComponent(customerId)}`),
 
-  getCustomerVerificationToken: (customerId: string) =>
-    securityRequest<{
-      customerId: string;
-      token: string;
-      expiresAt: string;
-      verificationPath: string;
-    }>(`/api/erp/customers/${encodeURIComponent(customerId)}/verification-token`),
-
   reserveCustomerId: (payload?: Record<string, unknown>) =>
     securityRequest<{ customerId: string; referenceNo: string }>('/api/erp/customers/reserve-id', {
       method: 'POST',

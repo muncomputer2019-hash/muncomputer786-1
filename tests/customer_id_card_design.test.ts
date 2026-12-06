@@ -9,7 +9,6 @@ import { createApp } from '../server/app';
 import { ErpStore } from '../server/erpStore';
 import { Phase03Store } from '../server/phase03Store';
 import { SecurityStore } from '../server/securityStore';
-import { createCustomerVerificationToken } from '../server/customerVerificationToken';
 import { seedTestFixtures } from '../server/testFixtures';
 import {
   buildCustomerAddressDisplay,
@@ -156,15 +155,6 @@ test('Test D: QR verification URLs & public GET /api/public/customers/verify/:cu
     buildCustomerVerificationUrl('MCC-2026-27-000101', 'https://app.muncomputer.org'),
     'https://app.muncomputer.org/?verifyCustomer=MCC-2026-27-000101'
   );
-  const signedSampleUrl = buildCustomerVerificationUrl(
-    'MCC-2026-27-000101',
-    'https://app.muncomputer.org',
-    'custv1.sample.sig'
-  );
-  assert.equal(
-    signedSampleUrl,
-    'https://app.muncomputer.org/?verifyCustomer=MCC-2026-27-000101&sig=custv1.sample.sig'
-  );
   const qrPng = await QRCode.toDataURL(qr1, { width: 240, margin: 1, errorCorrectionLevel: 'H' });
   assert.ok(qrPng.startsWith('data:image/png;base64,'));
 
@@ -288,38 +278,8 @@ test('Test D: QR verification URLs & public GET /api/public/customers/verify/:cu
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    // 0. Unauthenticated requests without signed token MUST be rejected with 401 (no enumeration)
-    const unauthExisting = await fetch(`${baseUrl}/api/public/customers/verify/MCC-2026-27-000901`);
-    assert.equal(unauthExisting.status, 401);
-    const unauthMissing = await fetch(`${baseUrl}/api/public/customers/verify/MCC-NOT-FOUND-999`);
-    assert.equal(unauthMissing.status, 401);
-
-    // Invalid / expired / mismatched token MUST be rejected with 401
-    const resInvalidTok = await fetch(
-      `${baseUrl}/api/public/customers/verify/MCC-2026-27-000901?sig=custv1.invalid.sig`
-    );
-    assert.equal(resInvalidTok.status, 401);
-
-    const wrongIdTok = createCustomerVerificationToken('MCC-2026-27-000902').token;
-    const resMismatchTok = await fetch(
-      `${baseUrl}/api/public/customers/verify/MCC-2026-27-000901?sig=${encodeURIComponent(wrongIdTok)}`
-    );
-    assert.equal(resMismatchTok.status, 401);
-
-    const expiredTok = createCustomerVerificationToken('MCC-2026-27-000901', {
-      ttlSeconds: 60,
-      nowMs: Date.now() - 120_000,
-    }).token;
-    const resExpiredTok = await fetch(
-      `${baseUrl}/api/public/customers/verify/MCC-2026-27-000901?sig=${encodeURIComponent(expiredTok)}`
-    );
-    assert.equal(resExpiredTok.status, 401);
-
-    // 1. Verified customer with valid expiring signed token
-    const tok901 = createCustomerVerificationToken('MCC-2026-27-000901').token;
-    const resVerified = await fetch(
-      `${baseUrl}/api/public/customers/verify/MCC-2026-27-000901?sig=${encodeURIComponent(tok901)}`
-    );
+    // 1. Verified customer
+    const resVerified = await fetch(`${baseUrl}/api/public/customers/verify/MCC-2026-27-000901`);
     assert.equal(resVerified.status, 200);
     const bodyVerified = (await resVerified.json()) as {
       success: boolean;
@@ -342,28 +302,19 @@ test('Test D: QR verification URLs & public GET /api/public/customers/verify/:cu
     assert.equal('notesAndFollowUps' in bodyVerified.data, false);
 
     // 2. Consent Verified -> must strictly report 'Unverified' publicly
-    const tok902 = createCustomerVerificationToken('MCC-2026-27-000902').token;
-    const resUnverified = await fetch(
-      `${baseUrl}/api/public/customers/verify/MCC-2026-27-000902?sig=${encodeURIComponent(tok902)}`
-    );
+    const resUnverified = await fetch(`${baseUrl}/api/public/customers/verify/MCC-2026-27-000902`);
     assert.equal(resUnverified.status, 200);
     const bodyUnverified = (await resUnverified.json()) as { data: Record<string, unknown> };
     assert.equal(bodyUnverified.data.verificationBadge, 'Unverified');
 
     // 3. Pending Verification
-    const tok903 = createCustomerVerificationToken('MCC-2026-27-000903').token;
-    const resPending = await fetch(
-      `${baseUrl}/api/public/customers/verify/MCC-2026-27-000903?sig=${encodeURIComponent(tok903)}`
-    );
+    const resPending = await fetch(`${baseUrl}/api/public/customers/verify/MCC-2026-27-000903`);
     assert.equal(resPending.status, 200);
     const bodyPending = (await resPending.json()) as { data: Record<string, unknown> };
     assert.equal(bodyPending.data.verificationBadge, 'Pending Verification');
 
-    // 4. Not Found (only with valid signed token for nonexistent ID) & Bad Input
-    const tokMissing = createCustomerVerificationToken('MCC-NOT-FOUND-999').token;
-    const resMissing = await fetch(
-      `${baseUrl}/api/public/customers/verify/MCC-NOT-FOUND-999?sig=${encodeURIComponent(tokMissing)}`
-    );
+    // 4. Not Found & Bad Input
+    const resMissing = await fetch(`${baseUrl}/api/public/customers/verify/MCC-NOT-FOUND-999`);
     assert.equal(resMissing.status, 404);
 
     const resBad = await fetch(`${baseUrl}/api/public/customers/verify/bad%24id!`);

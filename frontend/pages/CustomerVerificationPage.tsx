@@ -70,36 +70,22 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
   const [record, setRecord] = useState<PublicVerifiedCustomerPayload | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [photoFailed, setPhotoFailed] = useState(false);
-  const [requiresOtpChallenge, setRequiresOtpChallenge] = useState(false);
-  const [sigTokenOverride, setSigTokenOverride] = useState('');
   const [mobileChallenge, setMobileChallenge] = useState('');
-  const [otpChallengeId, setOtpChallengeId] = useState('');
-  const [otpCode, setOtpCode] = useState('');
-  const [otpMaskedMobile, setOtpMaskedMobile] = useState('');
-  const [sandboxOtpHint, setSandboxOtpHint] = useState('');
-  const [sendingOtp, setSendingOtp] = useState(false);
-  const [verifyingOtp, setVerifyingOtp] = useState(false);
+  const [revealingMobile, setRevealingMobile] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
 
   useEffect(() => {
     setQueryId(customerId);
     setActiveId(customerId);
-    setSigTokenOverride('');
     setMobileChallenge('');
-    setOtpChallengeId('');
-    setOtpCode('');
-    setOtpMaskedMobile('');
-    setSandboxOtpHint('');
-    setRequiresOtpChallenge(false);
     setRevealError(null);
   }, [customerId]);
 
   const fetchVerification = useCallback(
-    async (targetId: string, opts?: { silent?: boolean; sigOverride?: string }) => {
+    async (targetId: string, opts?: { silent?: boolean; mobile?: string }) => {
       const cleanId = String(targetId || '').trim();
       if (!cleanId) {
         setRecord(null);
-        setRequiresOtpChallenge(false);
         setErrorMsg('Enter a valid Customer ID (e.g., MCC-2026-27-000105).');
         setLoading(false);
         return;
@@ -114,11 +100,12 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
       try {
         const searchParams =
           typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-        const sigParam =
-          opts?.sigOverride || sigTokenOverride || searchParams?.get('sig')?.trim() || '';
+        const sigParam = searchParams?.get('sig')?.trim() || '';
+        const queryMobile = String(opts?.mobile || searchParams?.get('mobile') || '').replace(/[^\d]/g, '').slice(-10);
 
         const q = new URLSearchParams();
         if (sigParam) q.set('sig', sigParam);
+        if (queryMobile.length === 10) q.set('mobile', queryMobile);
         const qs = q.toString();
 
         const authToken = getAuthToken();
@@ -146,37 +133,11 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
             body.data.mobileOtpVerifiedAt
           );
           setPhotoFailed(false);
-          setRequiresOtpChallenge(false);
           setErrorMsg(null);
           setRecord({
             ...body.data,
             verificationBadge: verifiedBadge,
           });
-          setLoading(false);
-          return;
-        }
-
-        if (res.status === 401) {
-          setRecord(null);
-          setRequiresOtpChallenge(true);
-          setErrorMsg(
-            sigParam
-              ? body?.message || 'Verification link has expired or is invalid. Verify with registered mobile OTP below.'
-              : null
-          );
-          setLoading(false);
-          return;
-        }
-
-        if (res.status === 403 || res.status === 429) {
-          setRecord(null);
-          setRequiresOtpChallenge(false);
-          setErrorMsg(
-            body?.message ||
-              (res.status === 429
-                ? 'Too many verification attempts. Please wait briefly before retrying.'
-                : 'You are not authorized to view this customer verification record.')
-          );
           setLoading(false);
           return;
         }
@@ -193,7 +154,6 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
               cached.mobileOtpVerifiedAt
             );
             setPhotoFailed(false);
-            setRequiresOtpChallenge(false);
             setErrorMsg(null);
             setRecord({
               customerId: cached.customerId,
@@ -224,34 +184,31 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
         }
 
         setRecord(null);
-        setRequiresOtpChallenge(false);
         setErrorMsg(body?.message || 'Customer ID record not found or archived.');
       } catch {
         if (!opts?.silent) {
           setRecord(null);
-          setRequiresOtpChallenge(false);
           setErrorMsg('Unable to reach MUN COMPUTER verification service. Please retry.');
         }
       } finally {
         setLoading(false);
       }
     },
-    [isAuthenticatedSession, sigTokenOverride]
+    [isAuthenticatedSession]
   );
 
-  const handleSendPublicOtp = async (e: React.FormEvent) => {
+  const handleRevealWithMobile = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanDigits = mobileChallenge.replace(/[^\d]/g, '').slice(-10);
     if (cleanDigits.length !== 10) {
       setRevealError('Enter the valid 10-digit registered mobile number.');
       return;
     }
-    setSendingOtp(true);
+    setRevealingMobile(true);
     setRevealError(null);
-    setSandboxOtpHint('');
     try {
       const res = await fetch(
-        resolveApiUrl(`/api/public/customers/verify/${encodeURIComponent(activeId)}/otp/send`),
+        resolveApiUrl(`/api/public/customers/verify/${encodeURIComponent(activeId)}/reveal`),
         {
           method: 'POST',
           headers: {
@@ -264,73 +221,16 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
       const body = (await res.json().catch(() => null)) as {
         success?: boolean;
         message?: string;
-        data?: {
-          challengeId?: string;
-          maskedMobile?: string;
-          sandboxOtpPreview?: string;
-        } | null;
-      } | null;
-      if (!res.ok || !body?.success || !body.data?.challengeId) {
-        setRevealError(
-          body?.message || 'Customer verification details did not match an active customer record.'
-        );
-        return;
-      }
-      setOtpChallengeId(body.data.challengeId);
-      setOtpMaskedMobile(body.data.maskedMobile || maskMobileClient(cleanDigits));
-      setOtpCode('');
-      if (body.data.sandboxOtpPreview) {
-        setSandboxOtpHint(body.data.sandboxOtpPreview);
-      }
-    } catch {
-      setRevealError('Unable to send verification OTP right now. Please try again.');
-    } finally {
-      setSendingOtp(false);
-    }
-  };
-
-  const handleVerifyPublicOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanOtp = otpCode.replace(/[^\d]/g, '').slice(0, 6);
-    if (!otpChallengeId || cleanOtp.length !== 6) {
-      setRevealError('Enter the 6-digit OTP sent to the registered mobile number.');
-      return;
-    }
-    setVerifyingOtp(true);
-    setRevealError(null);
-    try {
-      const res = await fetch(
-        resolveApiUrl(`/api/public/customers/verify/${encodeURIComponent(activeId)}/otp/verify`),
-        {
-          method: 'POST',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ challengeId: otpChallengeId, otp: cleanOtp }),
-        }
-      );
-      const body = (await res.json().catch(() => null)) as {
-        success?: boolean;
-        message?: string;
-        data?: (PublicVerifiedCustomerPayload & { verificationToken?: string }) | null;
+        data?: PublicVerifiedCustomerPayload | null;
       } | null;
       if (!res.ok || !body?.success || !body.data) {
-        setRevealError(body?.message || 'Invalid or expired OTP code.');
+        setRevealError(body?.message || 'Entered mobile number does not match this Customer ID.');
         return;
       }
       const verifiedBadge = resolveCustomerVerificationStatus(
         body.data.verificationStatus,
         body.data.mobileOtpVerifiedAt
       );
-      if (body.data.verificationToken) {
-        setSigTokenOverride(body.data.verificationToken);
-      }
-      setRequiresOtpChallenge(false);
-      setOtpChallengeId('');
-      setOtpCode('');
-      setSandboxOtpHint('');
-      setErrorMsg(null);
       setRecord({
         ...body.data,
         verificationBadge: verifiedBadge,
@@ -338,9 +238,9 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
       });
       setPhotoFailed(false);
     } catch {
-      setRevealError('Unable to verify OTP right now. Please try again.');
+      setRevealError('Unable to verify mobile number right now. Please try again.');
     } finally {
-      setVerifyingOtp(false);
+      setRevealingMobile(false);
     }
   };
 
@@ -383,11 +283,6 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
       const nextUrl = `${window.location.pathname}?verifyCustomer=${encodeURIComponent(clean)}`;
       window.history.replaceState({}, '', nextUrl);
     }
-    setSigTokenOverride('');
-    setOtpChallengeId('');
-    setOtpCode('');
-    setSandboxOtpHint('');
-    setRevealError(null);
     setActiveId(clean);
   };
 
@@ -527,106 +422,6 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
           </div>
         )}
 
-        {/* Two-Step OTP Verification Required State (Public ID Lookup without Signed QR Token) */}
-        {!loading && !record && requiresOtpChallenge && (
-          <div className="bg-white dark:bg-neutral-900 border border-sky-200 dark:border-neutral-800 rounded-xl p-5 sm:p-6 shadow-sm space-y-4">
-            <div className="flex items-start gap-3">
-              <ShieldCheck className="h-6 w-6 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
-              <div>
-                <h1 className="text-base font-bold text-neutral-950 dark:text-white">
-                  Customer OTP Verification Required
-                </h1>
-                <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-1">
-                  Public lookup by Customer ID (<span className="font-mono font-semibold">{activeId}</span>) requires either an official signed QR link or one-time OTP verification sent to your registered mobile number.
-                </p>
-                {errorMsg && (
-                  <p className="text-xs font-medium text-amber-700 dark:text-amber-300 mt-1.5">
-                    {errorMsg}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {!otpChallengeId ? (
-              <form
-                onSubmit={handleSendPublicOtp}
-                className="p-4 rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 space-y-3"
-              >
-                <label className="block text-xs font-semibold text-sky-950 dark:text-sky-100">
-                  Registered 10-Digit Mobile Number
-                </label>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="tel"
-                    maxLength={10}
-                    value={mobileChallenge}
-                    onChange={(e) =>
-                      setMobileChallenge(e.target.value.replace(/[^\d]/g, '').slice(0, 10))
-                    }
-                    placeholder="Enter registered 10-digit mobile number"
-                    className="flex-1 h-9 px-3 text-sm font-mono bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-sky-600"
-                  />
-                  <Button type="submit" variant="primary" size="sm" loading={sendingOtp}>
-                    Send Verification OTP
-                  </Button>
-                </div>
-                {revealError && (
-                  <div className="text-xs font-medium text-red-700 dark:text-red-300">
-                    {revealError}
-                  </div>
-                )}
-              </form>
-            ) : (
-              <form
-                onSubmit={handleVerifyPublicOtp}
-                className="p-4 rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 space-y-3"
-              >
-                <div className="text-xs text-sky-950 dark:text-sky-100">
-                  Enter the 6-digit OTP sent to{' '}
-                  <span className="font-mono font-bold">{otpMaskedMobile}</span>.
-                </div>
-                {sandboxOtpHint && (
-                  <div className="text-xs font-mono px-2.5 py-1.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200">
-                    Sandbox OTP Preview: {sandboxOtpHint}
-                  </div>
-                )}
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={otpCode}
-                    onChange={(e) => setOtpCode(e.target.value.replace(/[^\d]/g, '').slice(0, 6))}
-                    placeholder="Enter 6-digit OTP"
-                    className="flex-1 h-9 px-3 text-sm font-mono tracking-widest bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-sky-600"
-                  />
-                  <Button type="submit" variant="primary" size="sm" loading={verifyingOtp}>
-                    Verify OTP &amp; View Card
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setOtpChallengeId('');
-                      setOtpCode('');
-                      setSandboxOtpHint('');
-                      setRevealError(null);
-                    }}
-                  >
-                    Change Mobile
-                  </Button>
-                </div>
-                {revealError && (
-                  <div className="text-xs font-medium text-red-700 dark:text-red-300">
-                    {revealError}
-                  </div>
-                )}
-              </form>
-            )}
-          </div>
-        )}
-
         {/* Verified / Pending / Unverified Customer Profile Card */}
         {!loading && record && (
           <div className="bg-white dark:bg-neutral-900 border border-sky-200 dark:border-neutral-800 rounded-xl shadow-sm overflow-hidden">
@@ -647,6 +442,69 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
             </div>
 
             {/* Customer Verification Details */}
+            {record.requiresVerification ? (
+              <div className="p-5 sm:p-6 space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 rounded-lg bg-slate-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 text-xs">
+                  <div>
+                    <div className="font-bold uppercase tracking-wider text-sky-700 dark:text-sky-400">
+                      Customer ID
+                    </div>
+                    <div className="font-mono font-bold text-sm text-neutral-950 dark:text-white mt-0.5">
+                      {record.customerId}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-bold uppercase tracking-wider text-sky-700 dark:text-sky-400">
+                      Account Status
+                    </div>
+                    <div className="font-semibold text-sm text-neutral-900 dark:text-neutral-100 mt-0.5">
+                      {record.accountStatus || 'Active'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-bold uppercase tracking-wider text-sky-700 dark:text-sky-400">
+                      Issued Date
+                    </div>
+                    <div className="font-mono font-semibold text-sm text-neutral-900 dark:text-neutral-100 mt-0.5">
+                      {record.issuedDate ? formatDateIST(record.issuedDate.slice(0, 10)) : '—'}
+                    </div>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={handleRevealWithMobile}
+                  className="p-4 rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 space-y-3"
+                >
+                  <div className="flex items-start gap-2.5 text-xs text-sky-950 dark:text-sky-100">
+                    <ShieldCheck className="h-4 w-4 text-sky-700 dark:text-sky-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-bold">Privacy Protection Active</div>
+                      <p className="mt-0.5 text-sky-900/90 dark:text-sky-200/90">
+                        Customer identity records are private. Scan the official QR code on the ID card or enter the registered 10-digit mobile number to view full card details.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="tel"
+                      maxLength={10}
+                      value={mobileChallenge}
+                      onChange={(e) => setMobileChallenge(e.target.value.replace(/[^\d]/g, '').slice(0, 10))}
+                      placeholder="Enter registered 10-digit mobile number"
+                      className="flex-1 h-9 px-3 text-sm font-mono bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-sky-600"
+                    />
+                    <Button type="submit" variant="primary" size="sm" loading={revealingMobile}>
+                      Verify &amp; View Details
+                    </Button>
+                  </div>
+                  {revealError && (
+                    <div className="text-xs font-medium text-red-700 dark:text-red-300">
+                      {revealError}
+                    </div>
+                  )}
+                </form>
+              </div>
+            ) : (
             <div className="p-5 sm:p-6">
               <div className="flex flex-col sm:flex-row gap-5 items-start">
                 {/* Left: Portrait Photo */}
@@ -786,6 +644,7 @@ export const CustomerVerificationPage: React.FC<CustomerVerificationPageProps> =
                 </div>
               )}
             </div>
+            )}
           </div>
         )}
       </main>

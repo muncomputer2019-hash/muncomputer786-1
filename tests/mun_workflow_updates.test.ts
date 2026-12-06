@@ -785,19 +785,11 @@ test('Customer photo persists across unrelated edits, reflects live on verify en
     assert.equal(editOtherFields.body.data.photoNicVerified, true);
     assert.equal(editOtherFields.body.data.village, 'Mamudpur Updated');
 
-    // Public QR verification endpoint immediately returns latest details & photo when using signed verification token
-    const tokRes = await requestApi(
-      baseUrl,
-      'GET',
-      `/api/erp/customers/${encodeURIComponent(targetCustomer.customerId)}/verification-token`,
-      undefined,
-      adminCookies
-    );
-    assert.equal(tokRes.status, 200);
+    // Public QR verification endpoint immediately returns latest details & photo
     const verifyRes = await requestApi(
       baseUrl,
       'GET',
-      `/api/public/customers/verify/${encodeURIComponent(targetCustomer.customerId)}?sig=${encodeURIComponent(tokRes.body.data.token)}`
+      `/api/public/customers/verify/${encodeURIComponent(targetCustomer.customerId)}`
     );
     assert.equal(verifyRes.status, 200);
     assert.equal(verifyRes.body.data.fatherOrHusbandName, 'Late Abdul Karim');

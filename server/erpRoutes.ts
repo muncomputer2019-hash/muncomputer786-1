@@ -1,4 +1,4 @@
-import { Express, NextFunction, Request, Response } from 'express';
+import { Express, Request, Response } from 'express';
 import crypto from 'node:crypto';
 import { SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
@@ -27,22 +27,14 @@ import {
 import {
   decryptSensitiveField,
   encryptSensitiveField,
-  generateNumericOtp,
-  generateToken,
   hmacOtp,
   sanitizeText,
-  verifyTimingSafeHex,
 } from './crypto.js';
 import { ModuleKey, PermissionType, SecurityLogRecord, ServerUser } from './types.js';
 import type { FinanceStore } from './finance/financeStore.js';
 import type { CscStore } from './cscStore.js';
 import { calculateDiscountedBilling, DiscountType } from '../shared/billingDiscount.js';
-import { isSandboxOtpAllowed, sendFast2SmsOtp, sendFast2SmsTemplateMessage } from './fast2smsService.js';
-import {
-  createCustomerVerificationToken,
-  maskPanValue,
-  verifyCustomerVerificationToken,
-} from './customerVerificationToken.js';
+import { sendFast2SmsTemplateMessage } from './fast2smsService.js';
 import {
   assertRequiredAdminFirestoreWrite,
   consumeOtpChallengeInFirebase,
@@ -226,12 +218,6 @@ function resolveErpMutationTopics(method: string, path: string): string[] {
   return [];
 }
 
-export interface ErpRouteOptions {
-  publicCustomerVerifyRateLimit?: (req: Request, res: Response, next: NextFunction) => void;
-  publicCustomerOtpRateLimit?: (req: Request, res: Response, next: NextFunction) => void;
-  resolveOptionalActor?: (req: Request) => ServerUser | null;
-}
-
 export function registerErpRoutes(
   app: Express,
   securityStore: SecurityStore,
@@ -239,14 +225,9 @@ export function registerErpRoutes(
   erp: ErpStore,
   requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void,
   financeStore?: FinanceStore,
-  cscStore?: CscStore,
-  routeOptions?: ErpRouteOptions
+  cscStore?: CscStore
 ) {
   const reservedCustomerIds = new Set<string>();
-  const noopRateLimit = (_req: Request, _res: Response, next: NextFunction) => next();
-  const publicCustomerVerifyRateLimit = routeOptions?.publicCustomerVerifyRateLimit ?? noopRateLimit;
-  const publicCustomerOtpRateLimit = routeOptions?.publicCustomerOtpRateLimit ?? noopRateLimit;
-  const resolveOptionalActor = routeOptions?.resolveOptionalActor ?? (() => null);
 
   app.use('/api/erp', (req: Request, res: Response, next: () => void) => {
     const topics = resolveErpMutationTopics(req.method, req.path || '');
@@ -388,76 +369,22 @@ export function registerErpRoutes(
     return true;
   };
 
-  const isCustomerSupervisor = (actor: ServerUser): boolean => {
-    if (securityStore.isMasterAdminUser(actor)) return true;
-    if (actor.role === 'MANAGER') return true;
-    if (
-      securityStore.hasPermission(actor, 'customers', 'MANAGE') ||
-      securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
-      securityStore.hasPermission(actor, 'applications', 'ASSIGN')
-    ) {
-      return true;
-    }
-    return false;
-  };
-
-  const canAccessCustomer = (
-    actor: ServerUser,
-    customer: Pick<ErpCustomer, 'customerId' | 'createdBy' | 'mobile' | 'portalUid'>
-  ): boolean => {
-    if (actor.role === 'CUSTOMER') {
-      const ownCust = resolveCustomerRecordForActor(actor);
-      return Boolean(ownCust && ownCust.customerId === customer.customerId);
-    }
-    if (isCustomerSupervisor(actor) || actor.role === 'AUDITOR') {
-      return true;
-    }
-    // STAFF and legacy EMPLOYEE: strictly limited to customers they are authorized to handle
-    // (created by them, or linked to a non-archived application/follow-up/appointment assigned to or created by them).
-    // Intentionally NEVER grants customer PII access for unassigned intake queue applications.
-    if (customer.createdBy === actor.userId) return true;
-    const myCounters =
-      actor.role === 'EMPLOYEE' ? new Set<string>() : getStaffAssignedCounterCodes(actor.userId);
-    const hasAuthorizedApp = erp.applications.some(
-      (a) =>
-        !a.archivedAt &&
-        a.customerId === customer.customerId &&
-        (a.assignedStaffId === actor.userId ||
-          a.createdBy === actor.userId ||
-          (actor.role !== 'EMPLOYEE' &&
-            Boolean(a.assignedCounterCode && myCounters.has(a.assignedCounterCode))))
-    );
-    if (hasAuthorizedApp) return true;
-    if (actor.role !== 'EMPLOYEE') {
-      const hasAssignedFollowUp = erp.followUps.some((f) => {
-        if (f.assignedStaffId !== actor.userId) return false;
-        const appItem = erp.applications.find((a) => a.applicationNo === f.applicationNo);
-        return Boolean(appItem && !appItem.archivedAt && appItem.customerId === customer.customerId);
-      });
-      if (hasAssignedFollowUp) return true;
-      const hasAssignedAppointment = (erp.appointments ?? []).some(
-        (apt) => apt.existingCustomerId === customer.customerId && apt.assignedStaffId === actor.userId
-      );
-      if (hasAssignedAppointment) return true;
-    }
-    return false;
-  };
-
   const canAccessApplication = (actor: ServerUser, application: ErpApplication): boolean => {
     if (actor.role === 'CUSTOMER') {
       const ownCust = resolveCustomerRecordForActor(actor);
       return Boolean(ownCust && application.customerId === ownCust.customerId);
     }
-    if (isCustomerSupervisor(actor) || actor.role === 'AUDITOR') {
+    if (
+      securityStore.isMasterAdminUser(actor) ||
+      securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
+      securityStore.hasPermission(actor, 'applications', 'ASSIGN')
+    ) {
       return true;
     }
+    const myCounters = getStaffAssignedCounterCodes(actor.userId);
     if (application.assignedStaffId === actor.userId) return true;
     if (application.createdBy === actor.userId) return true;
-    if (actor.role === 'EMPLOYEE') {
-      return false;
-    }
-    const myCounters = getStaffAssignedCounterCodes(actor.userId);
-    if (!application.assignedStaffId) return true; // Unassigned intake queue (STAFF claim workflow)
+    if (!application.assignedStaffId) return true; // Unassigned intake queue (internal team only)
     if (application.assignedCounterCode && myCounters.has(application.assignedCounterCode)) {
       return true;
     }
@@ -679,17 +606,21 @@ export function registerErpRoutes(
     return pinCode && !base.includes(pinCode) ? `${base} - ${pinCode}` : base;
   };
 
-  const resolvePublicVerifyCustomerRecord = async (rawId: string): Promise<{
-    matched: Record<string, unknown> | null;
-    ramCustomer: ErpCustomer | null;
-    tombstoned: boolean;
-  }> => {
+  app.get('/api/public/customers/verify/:customerId', safeAsyncHandler<Request>(async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    let rawId = '';
+    try {
+      rawId = decodeURIComponent(String(req.params.customerId ?? '')).trim();
+    } catch {
+      return fail(res, 'Invalid customer ID format.', 400);
+    }
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
+      return fail(res, 'Invalid customer ID format.', 400);
+    }
+
     const lowerId = rawId.toLowerCase();
-    const ramCustomer =
-      erp.customers.find((c) => c.customerId.toLowerCase() === lowerId) ?? null;
-    const ramMatched: Record<string, unknown> | null = ramCustomer
-      ? (ramCustomer as unknown as Record<string, unknown>)
-      : null;
+    const ramMatched: Record<string, unknown> | null =
+      (erp.customers.find((c) => c.customerId.toLowerCase() === lowerId) as unknown as Record<string, unknown>) ?? null;
     let fsMatched: Record<string, unknown> | null = null;
     let isTombstonedInFs = erp.deletedCustomerIds.has(rawId);
 
@@ -765,15 +696,11 @@ export function registerErpRoutes(
       matched = fsMatched;
     }
 
-    const tombstoned = Boolean(isTombstonedInFs || !matched || matched.deletedAt || matched.isArchived);
-    return { matched, ramCustomer, tombstoned };
-  };
+    if (isTombstonedInFs || !matched || matched.deletedAt || matched.isArchived) {
+      return fail(res, 'Customer ID record not found or archived.', 404);
+    }
 
-  const buildMinimalPublicVerificationPayload = (
-    matched: Record<string, unknown>,
-    fallbackId: string
-  ) => {
-    const customerId = String(matched.customerId || fallbackId).trim();
+    const customerId = String(matched.customerId || rawId).trim();
     const rawPhoto = String(matched.photoDownloadURL ?? matched.photoUrl ?? '').trim();
     const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhoto) ? rawPhoto : null;
     const verificationStatus = String(matched.verificationStatus || 'Unverified').trim();
@@ -797,283 +724,32 @@ export function registerErpRoutes(
         ? String(matched.updatedAt || matched.createdAt || '').trim() || null
         : null;
 
-    return {
-      customerId,
-      referenceNo: String(
-        matched.referenceNo || `MCR-${customerId.replace(/^MCC-/, '')}`
-      ).trim(),
-      fullName: String(matched.fullName || matched.name || 'Customer').trim(),
-      fatherOrHusbandName: String(matched.fatherOrHusbandName || '').trim(),
-      maskedMobile: maskPublicMobile(matched.mobile ?? matched.phone),
-      village: String(matched.village || '').trim(),
-      district: String(matched.district || '').trim(),
-      pinCode: String(matched.pinCode || '').trim(),
-      addressDisplay: buildPublicAddressDisplay(matched),
-      issuedDate: String(matched.createdAt || '').trim(),
-      accountStatus: String(matched.status || 'Active').trim(),
-      verificationStatus,
-      verificationBadge,
-      mobileOtpVerifiedAt,
-      photoUrl: safePhotoUrl,
-      photoNicVerified,
-      photoNicVerifiedAt,
-    };
-  };
-
-  app.get(
-    '/api/public/customers/verify/:customerId',
-    publicCustomerVerifyRateLimit,
-    safeAsyncHandler<Request>(async (req: Request, res: Response) => {
-      res.setHeader('Cache-Control', 'no-store');
-      let rawId = '';
-      try {
-        rawId = decodeURIComponent(String(req.params.customerId ?? '')).trim();
-      } catch {
-        return fail(res, 'Invalid customer ID format.', 400);
-      }
-      if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
-        return fail(res, 'Invalid customer ID format.', 400);
-      }
-
-      const querySig = typeof req.query.sig === 'string' ? req.query.sig.trim() : '';
-      const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-      const headerToken =
-        typeof req.headers['x-verification-token'] === 'string'
-          ? req.headers['x-verification-token'].trim()
-          : '';
-      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-      const bearerRaw = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const suppliedToken =
-        querySig ||
-        queryToken ||
-        headerToken ||
-        (bearerRaw.startsWith('custv1.') ? bearerRaw : '');
-
-      const actor = resolveOptionalActor(req);
-      let authorizedViaToken = false;
-      if (suppliedToken) {
-        const tokenCheck = verifyCustomerVerificationToken(suppliedToken, rawId, {
-          allowedPurposes: ['customer_id_verify', 'customer_id_otp_reveal'],
-        });
-        if (!tokenCheck.valid) {
-          securityStore.addSecurityLog({
-            actorUserId: actor?.userId || 'PUBLIC_ANONYMOUS',
-            eventType: 'UNAUTHORIZED_ACCESS',
-            result: 'BLOCKED',
-            ipAddress: getIp(req),
-            deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-            summary: `Rejected invalid/expired public customer verification token for ${rawId}: ${tokenCheck.reason}`,
-          });
-          return fail(res, tokenCheck.reason || 'Invalid or expired verification token.', 401);
-        }
-        authorizedViaToken = true;
-      }
-
-      if (!authorizedViaToken && !actor) {
-        return fail(
-          res,
-          'Verification token or OTP verification is required to view customer verification details.',
-          401
-        );
-      }
-
-      const { matched, ramCustomer, tombstoned } = await resolvePublicVerifyCustomerRecord(rawId);
-
-      if (!authorizedViaToken && actor) {
-        if (!securityStore.hasPermission(actor, 'customers', 'VIEW') && actor.role !== 'CUSTOMER') {
-          return fail(res, `Forbidden: ${actor.role} lacks customers.VIEW permission.`, 403);
-        }
-        const scopeCandidate: Pick<ErpCustomer, 'customerId' | 'createdBy' | 'mobile' | 'portalUid'> =
-          ramCustomer ?? {
-            customerId: String(matched?.customerId || rawId),
-            createdBy: String(matched?.createdBy || ''),
-            mobile: String(matched?.mobile || matched?.phone || ''),
-            portalUid: typeof matched?.portalUid === 'string' ? matched.portalUid : undefined,
-          };
-        if (!canAccessCustomer(actor, scopeCandidate)) {
-          securityStore.addSecurityLog({
-            actorUserId: actor.userId,
-            eventType: 'UNAUTHORIZED_ACCESS',
-            result: 'BLOCKED',
-            ipAddress: getIp(req),
-            deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-            summary: `Blocked ${actor.role} ${actor.userId} accessing unrelated customer ${rawId} via verify endpoint.`,
-          });
-          return fail(res, 'Forbidden: you are not authorized to access this customer record.', 403);
-        }
-      }
-
-      if (tombstoned || !matched) {
-        return fail(res, 'Customer ID record not found or archived.', 404);
-      }
-
-      return ok(
-        res,
-        buildMinimalPublicVerificationPayload(matched, rawId),
-        'Customer verification record fetched.'
-      );
-    })
-  );
-
-  app.post(
-    '/api/public/customers/verify/:customerId/otp/send',
-    publicCustomerOtpRateLimit,
-    safeAsyncHandler<Request>(async (req: Request, res: Response) => {
-      res.setHeader('Cache-Control', 'no-store');
-      let rawId = '';
-      try {
-        rawId = decodeURIComponent(String(req.params.customerId ?? '')).trim();
-      } catch {
-        return fail(res, 'Invalid customer ID format.', 400);
-      }
-      if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
-        return fail(res, 'Invalid customer ID format.', 400);
-      }
-
-      const mobileNorm = normalizePhone(String(req.body?.mobile ?? ''));
-      if (!/^\d{10}$/.test(mobileNorm)) {
-        return fail(res, 'Enter a valid 10-digit registered mobile number.', 422);
-      }
-
-      const { matched, tombstoned } = await resolvePublicVerifyCustomerRecord(rawId);
-      const recordMobile = normalizePhone(String(matched?.mobile ?? matched?.phone ?? ''));
-
-      if (tombstoned || !matched || !recordMobile || recordMobile !== mobileNorm) {
-        securityStore.addSecurityLog({
-          actorUserId: 'PUBLIC_ANONYMOUS',
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: getIp(req),
-          deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-          summary: `Blocked mismatched/unknown public customer OTP verification attempt for ${rawId}.`,
-        });
-        return fail(
-          res,
-          'Customer verification details did not match an active customer record.',
-          403
-        );
-      }
-
-      const canonicalCustomerId = String(matched.customerId || rawId).trim();
-      const challengeId = generateToken(16);
-      const otp = generateNumericOtp(6);
-      const expiresInSeconds = 300;
-      securityStore.otpChallenges.set(challengeId, {
-        id: challengeId,
-        target: `public_cust_verify:${canonicalCustomerId}`,
-        purpose: 'MOBILE_VERIFICATION',
-        channel: 'SMS',
-        otpHash: hmacOtp(otp, challengeId),
-        attempts: 0,
-        maxAttempts: 5,
-        resendAvailableAt: Date.now() + 30_000,
-        expiresAt: Date.now() + expiresInSeconds * 1000,
-        verified: false,
-        userId: canonicalCustomerId,
-      });
-
-      const smsResult = await sendFast2SmsOtp({
-        mobile: recordMobile,
-        otp,
-        purpose: 'PORTAL_LOGIN_OTP',
-        runtimeConfig: erp.phase03Store.getSmsGatewayConfig(),
-      });
-
-      return ok(
-        res,
-        {
-          challengeId,
-          customerId: canonicalCustomerId,
-          maskedMobile: maskPublicMobile(recordMobile),
-          expiresInSeconds,
-          providerConfigured: smsResult.providerConfigured,
-          ...(smsResult.sandboxMode && isSandboxOtpAllowed()
-            ? { sandboxOtpPreview: smsResult.sandboxOtpPreview }
-            : {}),
-        },
-        'OTP sent to the registered mobile number.'
-      );
-    })
-  );
-
-  const handlePublicOtpVerifyAndReveal = safeAsyncHandler<Request>(async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    let rawId = '';
-    try {
-      rawId = decodeURIComponent(String(req.params.customerId ?? '')).trim();
-    } catch {
-      return fail(res, 'Invalid customer ID format.', 400);
-    }
-    if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
-      return fail(res, 'Invalid customer ID format.', 400);
-    }
-
-    const challengeId = String(req.body?.challengeId ?? '').trim();
-    const otp = String(req.body?.otp ?? '').trim();
-    if (!challengeId || !/^\d{6}$/.test(otp)) {
-      return fail(res, 'Valid OTP challengeId and 6-digit OTP code are required.', 401);
-    }
-
-    const challenge = securityStore.otpChallenges.get(challengeId);
-    if (
-      !challenge ||
-      challenge.purpose !== 'MOBILE_VERIFICATION' ||
-      challenge.target.toLowerCase() !== `public_cust_verify:${rawId.toLowerCase()}` ||
-      String(challenge.userId || '').toLowerCase() !== rawId.toLowerCase()
-    ) {
-      return fail(res, 'Invalid or expired customer verification OTP challenge.', 401);
-    }
-    if (challenge.expiresAt <= Date.now()) {
-      securityStore.otpChallenges.delete(challengeId);
-      return fail(res, 'Customer verification OTP has expired. Please request a new OTP.', 401);
-    }
-    const maxAttempts = challenge.maxAttempts || 5;
-    if (challenge.attempts >= maxAttempts) {
-      securityStore.otpChallenges.delete(challengeId);
-      return fail(res, 'Maximum OTP verification attempts exceeded. Request a new OTP.', 429);
-    }
-
-    const expectedHash = hmacOtp(otp, challengeId);
-    if (!verifyTimingSafeHex(challenge.otpHash, expectedHash)) {
-      challenge.attempts += 1;
-      if (challenge.attempts >= maxAttempts) {
-        securityStore.otpChallenges.delete(challengeId);
-      }
-      return fail(res, 'Invalid OTP code entered.', 401);
-    }
-
-    securityStore.otpChallenges.delete(challengeId);
-    const { matched, tombstoned } = await resolvePublicVerifyCustomerRecord(rawId);
-    if (tombstoned || !matched) {
-      return fail(res, 'Customer ID record not found or archived.', 404);
-    }
-
-    const canonicalId = String(matched.customerId || rawId).trim();
-    const issued = createCustomerVerificationToken(canonicalId, {
-      purpose: 'customer_id_otp_reveal',
-    });
-
     return ok(
       res,
       {
-        ...buildMinimalPublicVerificationPayload(matched, canonicalId),
-        verificationToken: issued.token,
-        expiresAt: issued.expiresAt,
+        customerId,
+        referenceNo: String(
+          matched.referenceNo || `MCR-${customerId.replace(/^MCC-/, '')}`
+        ).trim(),
+        fullName: String(matched.fullName || matched.name || 'Customer').trim(),
+        fatherOrHusbandName: String(matched.fatherOrHusbandName || '').trim(),
+        maskedMobile: maskPublicMobile(matched.mobile ?? matched.phone),
+        village: String(matched.village || '').trim(),
+        district: String(matched.district || '').trim(),
+        pinCode: String(matched.pinCode || '').trim(),
+        addressDisplay: buildPublicAddressDisplay(matched),
+        issuedDate: String(matched.createdAt || '').trim(),
+        accountStatus: String(matched.status || 'Active').trim(),
+        verificationStatus,
+        verificationBadge,
+        mobileOtpVerifiedAt,
+        photoUrl: safePhotoUrl,
+        photoNicVerified,
+        photoNicVerifiedAt,
       },
-      'Customer verification confirmed.'
+      'Customer verification record fetched.'
     );
-  });
-
-  app.post(
-    '/api/public/customers/verify/:customerId/otp/verify',
-    publicCustomerOtpRateLimit,
-    handlePublicOtpVerifyAndReveal
-  );
-  app.post(
-    '/api/public/customers/verify/:customerId/reveal',
-    publicCustomerOtpRateLimit,
-    handlePublicOtpVerifyAndReveal
-  );
+  }));
 
   app.get('/api/erp/customers', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'VIEW');
@@ -1083,16 +759,8 @@ export function registerErpRoutes(
     const status = String(req.query.status ?? '').trim();
     const segment = String(req.query.segment ?? '').trim();
     const includeDeleted = String(req.query.includeDeleted ?? '') === 'true';
-    const isSupervisor = isCustomerSupervisor(actor);
-    const canViewFinance =
-      actor.role !== 'EMPLOYEE' &&
-      (isSupervisor ||
-        actor.role === 'AUDITOR' ||
-        securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
-        securityStore.hasPermission(actor, 'receipts', 'VIEW'));
 
     const filtered = erp.customers.filter((c) => {
-      if (!canAccessCustomer(actor, c)) return false;
       const archived = Boolean(c.deletedAt || c.isArchived);
       if (!includeDeleted && archived) return false;
       if (status && c.status !== status) return false;
@@ -1105,8 +773,8 @@ export function registerErpRoutes(
           c.mobile,
           c.whatsapp,
           c.village,
-          ...(isSupervisor ? [c.email] : []),
-          maskPanValue(c.panNumber) ?? '',
+          c.email,
+          c.panNumber ?? '',
         ]
           .join(' ')
           .toLowerCase();
@@ -1116,34 +784,23 @@ export function registerErpRoutes(
     });
 
     const data = filtered.map((c) => {
-      const sanitized = erp.sanitizePublicCustomer(c, false, { minimal: !isSupervisor });
-      const custApps = erp.applications.filter((a) => {
-        if (a.customerId !== c.customerId || a.archivedAt) return false;
-        if (isSupervisor || actor.role === 'AUDITOR') return true;
-        return a.assignedStaffId === actor.userId || a.createdBy === actor.userId;
-      });
-      const accessibleAppNos = new Set(custApps.map((a) => a.applicationNo));
-      const custPayments = canViewFinance
-        ? erp.payments.filter((p) => {
-            if (p.customerId !== c.customerId || p.verificationStatus !== 'Confirmed') return false;
-            if (isSupervisor || actor.role === 'AUDITOR') return true;
-            return accessibleAppNos.has(p.applicationNo) || p.collectedBy === actor.userId;
-          })
-        : [];
-      const totalBilled = canViewFinance
-        ? round2(
-            custApps
-              .filter((a) => a.status !== 'Cancelled')
-              .reduce((acc, a) => {
-                const sub = a.subtotalAmount ?? a.serviceSnapshot.customerChargeSnapshot;
-                const disc = Math.min(sub, Math.max(0, Number(a.discountAmount ?? 0) || 0));
-                return acc + Math.max(0, sub - disc);
-              }, 0)
-          )
-        : 0;
-      const totalPaid = canViewFinance
-        ? round2(custPayments.reduce((acc, p) => acc + p.amount, 0))
-        : 0;
+      const sanitized = erp.sanitizePublicCustomer(c);
+      const custApps = erp.applications.filter(
+        (a) => a.customerId === c.customerId && !a.archivedAt
+      );
+      const custPayments = erp.payments.filter(
+        (p) => p.customerId === c.customerId && p.verificationStatus === 'Confirmed'
+      );
+      const totalBilled = round2(
+        custApps
+          .filter((a) => a.status !== 'Cancelled')
+          .reduce((acc, a) => {
+            const sub = a.subtotalAmount ?? a.serviceSnapshot.customerChargeSnapshot;
+            const disc = Math.min(sub, Math.max(0, Number(a.discountAmount ?? 0) || 0));
+            return acc + Math.max(0, sub - disc);
+          }, 0)
+      );
+      const totalPaid = round2(custPayments.reduce((acc, p) => acc + p.amount, 0));
       return {
         ...sanitized,
         name: sanitized.fullName,
@@ -1157,44 +814,12 @@ export function registerErpRoutes(
             (a) => !['Completed', 'Cancelled', 'Rejected'].includes(a.status)
           ).length,
           totalPaid,
-          pendingBalance: canViewFinance ? round2(Math.max(0, totalBilled - totalPaid)) : 0,
+          pendingBalance: round2(Math.max(0, totalBilled - totalPaid)),
         },
       };
     });
 
     return ok(res, data);
-  });
-
-  app.get('/api/erp/customers/:customerId/verification-token', requireAuth, (req: AuthedRequest, res) => {
-    const actor = checkPerm(req, res, 'customers', 'VIEW');
-    if (!actor) return;
-
-    const rawId = decodeURIComponent(String(req.params.customerId ?? '')).trim();
-    const customer = erp.customers.find(
-      (c) => c.customerId.toLowerCase() === rawId.toLowerCase() && !c.deletedAt && !c.isArchived
-    );
-    if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} requesting verification token for unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to access this customer record.', 403);
-    }
-
-    const issued = createCustomerVerificationToken(customer.customerId, {
-      purpose: 'customer_id_verify',
-    });
-    return ok(res, {
-      customerId: customer.customerId,
-      token: issued.token,
-      expiresAt: issued.expiresAt,
-      verificationPath: `/?verifyCustomer=${encodeURIComponent(customer.customerId)}&sig=${encodeURIComponent(issued.token)}`,
-    });
   });
 
   app.get('/api/erp/customers/:customerId', requireAuth, (req: AuthedRequest, res) => {
@@ -1203,93 +828,35 @@ export function registerErpRoutes(
 
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} direct-ID read on unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to access this customer record.', 403);
-    }
-
-    const isSupervisor = isCustomerSupervisor(actor);
-    const canViewPayments =
-      actor.role !== 'EMPLOYEE' &&
-      (isSupervisor ||
-        actor.role === 'AUDITOR' ||
-        securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
-        securityStore.hasPermission(actor, 'receipts', 'VIEW'));
-    const canViewRefunds =
-      actor.role !== 'EMPLOYEE' &&
-      (isSupervisor ||
-        actor.role === 'AUDITOR' ||
-        securityStore.hasPermission(actor, 'transactions', 'VIEW') ||
-        securityStore.hasPermission(actor, 'approvals', 'APPROVE'));
 
     const custApps = erp.applications
-      .filter((a) => {
-        if (a.customerId !== customer.customerId) return false;
-        if (isSupervisor || actor.role === 'AUDITOR') return true;
-        return a.assignedStaffId === actor.userId || a.createdBy === actor.userId;
-      })
-      .map((a) => enrichApplication(a, isSupervisor));
-    const accessibleAppNos = new Set(custApps.map((a) => a.applicationNo));
+      .filter((a) => a.customerId === customer.customerId && (canAccessApplication(actor, a)))
+      .map((a) => enrichApplication(a, true));
     const custDocs = erp.documents
-      .filter((d) => {
-        if (d.customerId !== customer.customerId || d.deletedAt) return false;
-        if (isSupervisor || actor.role === 'AUDITOR') return true;
-        return accessibleAppNos.has(d.applicationNo);
-      })
+      .filter((d) => d.customerId === customer.customerId && !d.deletedAt)
       .map((d) => erp.sanitizePublicDocument(d));
-    const custPayments = canViewPayments
-      ? erp.payments.filter((p) => {
-          if (p.customerId !== customer.customerId) return false;
-          if (isSupervisor || actor.role === 'AUDITOR') return true;
-          return accessibleAppNos.has(p.applicationNo) || p.collectedBy === actor.userId;
-        })
-      : [];
-    const custRefunds = canViewRefunds
-      ? erp.refunds.filter((r) => {
-          if (r.customerId !== customer.customerId) return false;
-          if (isSupervisor || actor.role === 'AUDITOR') return true;
-          return accessibleAppNos.has(r.applicationNo);
-        })
-      : [];
-    const custDeliveries = erp.deliveries.filter((d) => {
-      if (d.customerId !== customer.customerId) return false;
-      if (isSupervisor || actor.role === 'AUDITOR') return true;
-      return accessibleAppNos.has(d.applicationNo);
-    });
+    const custPayments = erp.payments.filter((p) => p.customerId === customer.customerId);
+    const custRefunds = erp.refunds.filter((r) => r.customerId === customer.customerId);
+    const custDeliveries = erp.deliveries.filter((d) => d.customerId === customer.customerId);
     const custFollowUps = erp.followUps.filter((f) =>
       custApps.some((a) => a.applicationNo === f.applicationNo)
     );
-    const custNotifs = erp.notifications.filter((n) => {
-      if (n.customerId !== customer.customerId) return false;
-      if (isSupervisor || actor.role === 'AUDITOR') return true;
-      return (n.applicationNo && accessibleAppNos.has(n.applicationNo)) || n.createdBy === actor.userId;
-    });
-    const totalBilled = canViewPayments
-      ? round2(
-          custApps.reduce((s, a) => s + Number(a.financialSummary?.netPayable ?? a.financialSummary?.serviceCharge ?? 0), 0)
-        )
-      : 0;
-    const totalPaid = canViewPayments
-      ? round2(
-          custPayments
-            .filter((p) => p.verificationStatus === 'Confirmed')
-            .reduce((s, p) => s + Number(p.amount || 0), 0)
-        )
-      : 0;
-    const balanceDue = canViewPayments ? round2(Math.max(0, totalBilled - totalPaid)) : 0;
+    const custNotifs = erp.notifications.filter((n) => n.customerId === customer.customerId);
+    const totalBilled = round2(
+      custApps.reduce((s, a) => s + Number(a.financialSummary?.netPayable ?? a.financialSummary?.serviceCharge ?? 0), 0)
+    );
+    const totalPaid = round2(
+      custPayments
+        .filter((p) => p.verificationStatus === 'Confirmed')
+        .reduce((s, p) => s + Number(p.amount || 0), 0)
+    );
+    const balanceDue = round2(Math.max(0, totalBilled - totalPaid));
     const uniqueVisitDates = new Set(
       custApps.map((a) => String(a.submissionDate || a.createdAt || '').slice(0, 10)).filter(Boolean)
     );
 
     return ok(res, {
-      customer: erp.sanitizePublicCustomer(customer, false, { minimal: !isSupervisor }),
+      customer: erp.sanitizePublicCustomer(customer),
       applications: custApps,
       documents: custDocs,
       payments: custPayments,
@@ -1684,17 +1251,6 @@ export function registerErpRoutes(
 
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from updating unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to update this customer record.', 403);
-    }
 
     const b = req.body ?? {};
     // Enforce permanent referral immutability once registered/locked
@@ -1732,11 +1288,9 @@ export function registerErpRoutes(
     if (typeof b.whatsapp === 'string' && b.whatsapp.trim() && !/^\d{10}$/.test(b.whatsapp.trim())) {
       errors.whatsapp = ['WhatsApp number must be exactly 10 digits.'];
     }
-    const existingMaskedPan = maskPanValue(customer.panNumber) || '';
     if (typeof b.panNumber === 'string' || typeof b.pan === 'string') {
       const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? '').toUpperCase());
-      const isUnchangedMasked = Boolean(existingMaskedPan && nextPan === existingMaskedPan);
-      if (nextPan && !isUnchangedMasked && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(nextPan)) {
+      if (nextPan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(nextPan)) {
         errors.panNumber = ['PAN must follow standard format AAAAA9999A.'];
       }
     }
@@ -1813,9 +1367,7 @@ export function registerErpRoutes(
       }
       if (typeof b.panNumber === 'string' || typeof b.pan === 'string') {
         const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? '').toUpperCase());
-        if (!existingMaskedPan || nextPan !== existingMaskedPan) {
-          customer.panNumber = nextPan || undefined;
-        }
+        customer.panNumber = nextPan || undefined;
       }
       if (typeof b.photoStoragePath === 'string') {
         const rawNextPath = b.photoStoragePath.trim();
@@ -1904,11 +1456,7 @@ export function registerErpRoutes(
         ipAddress: getIp(req),
       });
 
-      return ok(
-        res,
-        erp.sanitizePublicCustomer(customer, false, { minimal: !isCustomerSupervisor(actor) }),
-        'Customer profile updated.'
-      );
+      return ok(res, erp.sanitizePublicCustomer(customer), 'Customer profile updated.');
     });
   }));
 
@@ -1919,17 +1467,6 @@ export function registerErpRoutes(
 
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from verifying mobile on unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to access this customer record.', 403);
-    }
 
     const { newMobile, newWhatsapp, verificationToken, adminOverrideReason } = req.body ?? {};
 
@@ -2053,11 +1590,7 @@ export function registerErpRoutes(
       ipAddress: getIp(req),
     });
 
-    return ok(
-      res,
-      erp.sanitizePublicCustomer(customer, false, { minimal: !isCustomerSupervisor(actor) }),
-      'Customer contact verification recorded.'
-    );
+    return ok(res, erp.sanitizePublicCustomer(customer), 'Customer contact verification recorded.');
   }));
 
   // 7 Separate Customer Consent Categories Update
@@ -2067,17 +1600,6 @@ export function registerErpRoutes(
 
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from updating consents on unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to access this customer record.', 403);
-    }
 
     if (isCustomerOtpConsentLocked(customer)) {
       const locked = applyPermanentOtpConsentLockToCustomer(customer, {
@@ -2186,11 +1708,7 @@ export function registerErpRoutes(
       ipAddress: getIp(req),
     });
 
-    return ok(
-      res,
-      erp.sanitizePublicCustomer(customer, false, { minimal: !isCustomerSupervisor(actor) }),
-      'Customer consent preferences saved.'
-    );
+    return ok(res, erp.sanitizePublicCustomer(customer), 'Customer consent preferences saved.');
   }));
 
   app.post('/api/erp/customers/:customerId/notes', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
@@ -2199,17 +1717,6 @@ export function registerErpRoutes(
 
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from adding CRM notes to unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to access this customer record.', 403);
-    }
 
     const { type, text, followUpDate, status } = req.body ?? {};
     if (!text || String(text).trim().length < 2) {
@@ -2244,12 +1751,7 @@ export function registerErpRoutes(
       throw err;
     }
 
-    return ok(
-      res,
-      erp.sanitizePublicCustomer(customer, false, { minimal: !isCustomerSupervisor(actor) }),
-      'Customer CRM note added.',
-      201
-    );
+    return ok(res, erp.sanitizePublicCustomer(customer), 'Customer CRM note added.', 201);
   }));
 
   app.get('/api/erp/customers/:customerId/aadhaar', requireAuth, (req: AuthedRequest, res) => {
@@ -2284,17 +1786,6 @@ export function registerErpRoutes(
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from archiving unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to archive this customer record.', 403);
-    }
     const prevCustomerSnap = structuredClone(customer);
     customer.isArchived = true;
     customer.deletedAt = new Date().toISOString();
@@ -2331,17 +1822,6 @@ export function registerErpRoutes(
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from restoring unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to restore this customer record.', 403);
-    }
     const prevCustomerSnap = structuredClone(customer);
     customer.isArchived = false;
     customer.deletedAt = null;
@@ -2718,7 +2198,7 @@ export function registerErpRoutes(
         erp.customers.unshift(restoredCustomer);
         erp.seedCustomerSequenceFromId(customerId);
         syncedRecords.push(restoredCustomer);
-      } else if (canEditExisting && canAccessCustomer(actor, existing)) {
+      } else if (canEditExisting) {
         const incomingTime = Date.parse(String(raw.updatedAt || raw.createdAt || '')) || 0;
         const existingTime = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
         const existingLocked = isCustomerOtpConsentLocked(existing);
@@ -2816,13 +2296,12 @@ export function registerErpRoutes(
       });
     }
 
-    const isSupervisor = isCustomerSupervisor(actor);
     return ok(
       res,
       {
         syncedCount: syncedRecords.length,
         skippedTombstonedIds,
-        customers: syncedRecords.map((c) => erp.sanitizePublicCustomer(c, false, { minimal: !isSupervisor })),
+        customers: syncedRecords.map((c) => erp.sanitizePublicCustomer(c)),
       },
       `Synchronized ${syncedRecords.length} customer record(s).`
     );
@@ -2834,19 +2313,10 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'customers', 'VIEW');
     if (!actor) return;
     if (
-      !isCustomerSupervisor(actor) ||
-      (!securityStore.isMasterAdminUser(actor) &&
-        !securityStore.hasPermission(actor, 'customers', 'EDIT'))
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'customers', 'EDIT')
     ) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from bulk verified-customer recovery.`,
-      });
-      return fail(res, 'Forbidden: Missing Admin/Manager customers.EDIT permission to recover verified customer records.', 403);
+      return fail(res, 'Forbidden: Missing customers.EDIT permission to recover verified customer records.', 403);
     }
 
     return withOperationLock('erp:customers:recover-verified', async () => {
@@ -2996,17 +2466,6 @@ export function registerErpRoutes(
   app.post('/api/erp/customers/merge', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'customers', 'EDIT');
     if (!actor) return;
-    if (!isCustomerSupervisor(actor)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from merging customer records.`,
-      });
-      return fail(res, 'Forbidden: Customer merge is restricted to Admin or Manager.', 403);
-    }
     const {
       primaryCustomerId,
       duplicateCustomerId,
@@ -4816,13 +4275,8 @@ export function registerErpRoutes(
     ) {
       return fail(res, 'Forbidden: Missing dashboard.VIEW permission.', 403);
     }
-    const isSupervisor = isCustomerSupervisor(actor);
     const visibleApps = erp.applications.filter(
       (a) => !a.archivedAt && canAccessApplication(actor, a)
-    );
-    const visibleAppNos = new Set(visibleApps.map((a) => a.applicationNo));
-    const visibleCustomers = erp.customers.filter(
-      (c) => !c.deletedAt && c.isArchived !== true && canAccessCustomer(actor, c)
     );
     const pendingFollowUps = erp.followUps.filter((f) => {
       if (f.status !== 'Pending') return false;
@@ -4836,45 +4290,18 @@ export function registerErpRoutes(
     const unassignedApps = visibleApps.filter((a) => !a.assignedStaffId);
     const overdueApps = visibleApps.filter((a) => erp.computeSlaStatus(a).label === 'Overdue');
 
-    const canSeeAllFinance =
-      isSupervisor ||
-      actor.role === 'AUDITOR' ||
-      securityStore.hasPermission(actor, 'transactions', 'VIEW');
-    const canSeeScopedPayments =
-      canSeeAllFinance || securityStore.hasPermission(actor, 'receipts', 'VIEW');
-    const visiblePayments = canSeeScopedPayments
-      ? erp.payments.filter((p) => {
-          if (canSeeAllFinance) return true;
-          return visibleAppNos.has(p.applicationNo) || p.collectedBy === actor.userId;
-        })
-      : [];
-
     const todayStr = new Date().toISOString().slice(0, 10);
-    const todayPayments = visiblePayments.filter(
+    const todayPayments = erp.payments.filter(
       (p) => p.verificationStatus === 'Confirmed' && p.recordedAt.startsWith(todayStr)
     );
-    const allConfirmedPayments = visiblePayments.filter((p) => p.verificationStatus === 'Confirmed');
+    const allConfirmedPayments = erp.payments.filter((p) => p.verificationStatus === 'Confirmed');
     const totalRevenue = allConfirmedPayments.reduce((s, p) => s + p.amount, 0);
     const todayRevenue = todayPayments.reduce((s, p) => s + p.amount, 0);
-    const canSeeExpenses =
-      isSupervisor ||
-      actor.role === 'AUDITOR' ||
-      securityStore.hasPermission(actor, 'expenses', 'VIEW');
-    const totalExpenses = canSeeExpenses ? erp.expenses.reduce((s, e) => s + e.amount, 0) : 0;
-
-    const visibleNotifications = erp.notifications.filter((n) => {
-      if (isSupervisor || actor.role === 'AUDITOR') return true;
-      const cust = erp.customers.find((c) => c.customerId === n.customerId);
-      return Boolean(
-        (cust && canAccessCustomer(actor, cust)) ||
-          (n.applicationNo && visibleAppNos.has(n.applicationNo)) ||
-          n.createdBy === actor.userId
-      );
-    });
+    const totalExpenses = erp.expenses.reduce((s, e) => s + e.amount, 0);
 
     return ok(res, {
       kpis: {
-        totalCustomers: visibleCustomers.length,
+        totalCustomers: erp.customers.filter((c) => !c.deletedAt && c.isArchived !== true).length,
         totalApplications: visibleApps.length,
         activeApplications: visibleApps.filter(
           (a) => !['Completed', 'Cancelled', 'Rejected'].includes(a.status)
@@ -4894,16 +4321,12 @@ export function registerErpRoutes(
         missingOrPendingDocs: pendingDocApps.length,
         unassignedApplications: unassignedApps.length,
         overdueSlaApplications: overdueApps.length,
-        pendingReassignments: erp.reassignmentRequests.filter(
-          (r) => r.status === 'Pending' && (isSupervisor || visibleAppNos.has(r.applicationNo))
-        ).length,
-        pendingCancellations: erp.cancellationRequests.filter(
-          (c) => c.status === 'Pending' && (isSupervisor || visibleAppNos.has(c.applicationNo))
-        ).length,
+        pendingReassignments: erp.reassignmentRequests.filter((r) => r.status === 'Pending').length,
+        pendingCancellations: erp.cancellationRequests.filter((c) => c.status === 'Pending').length,
       },
-      recentApplications: visibleApps.slice(0, 8).map((a) => enrichApplication(a, isSupervisor)),
-      recentPayments: visiblePayments.slice(0, 8),
-      recentNotifications: visibleNotifications.slice(0, 8),
+      recentApplications: visibleApps.slice(0, 8).map((a) => enrichApplication(a, true)),
+      recentPayments: erp.payments.slice(0, 8),
+      recentNotifications: erp.notifications.slice(0, 8),
       applicationStatusBreakdown: visibleApps.reduce<Record<string, number>>((acc, a) => {
         acc[a.status] = (acc[a.status] || 0) + 1;
         return acc;
@@ -4915,22 +4338,6 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'applications', 'ADD');
     if (!actor) return;
     const { customerId, serviceId, serviceIds } = req.body ?? {};
-    const targetCustomer = customerId
-      ? erp.customers.find((c) => c.customerId === String(customerId).trim())
-      : undefined;
-    if (!isCustomerSupervisor(actor)) {
-      if (!targetCustomer || !canAccessCustomer(actor, targetCustomer)) {
-        securityStore.addSecurityLog({
-          actorUserId: actor.userId,
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: getIp(req),
-          deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-          summary: `Blocked ${actor.role} ${actor.userId} duplicate-application check on unauthorized customer ${String(customerId ?? '')}.`,
-        });
-        return fail(res, 'Forbidden: you are not authorized to inspect applications for this customer.', 403);
-      }
-    }
     const targetIds = new Set<string>(
       Array.isArray(serviceIds)
         ? serviceIds.map((id) => String(id)).filter(Boolean)
@@ -5013,10 +4420,9 @@ export function registerErpRoutes(
       return true;
     });
 
-    const isSupervisor = isCustomerSupervisor(actor);
     return ok(
       res,
-      list.map((a) => enrichApplication(a, isSupervisor))
+      list.map((a) => enrichApplication(a, true))
     );
   });
 
@@ -5038,14 +4444,10 @@ export function registerErpRoutes(
       return fail(res, 'Forbidden: you are not assigned to this application.', 403);
     }
 
-    const isSupervisor = isCustomerSupervisor(actor);
     const customer = erp.customers.find((c) => c.customerId === application.customerId) || null;
-    const canSeeCustomer = Boolean(customer && canAccessCustomer(actor, customer));
     return ok(res, {
-      application: enrichApplication(application, isSupervisor),
-      customer: canSeeCustomer && customer
-        ? erp.sanitizePublicCustomer(customer, false, { minimal: !isSupervisor })
-        : null,
+      application: enrichApplication(application, true),
+      customer: customer ? erp.sanitizePublicCustomer(customer) : null,
     });
   });
 
@@ -6945,12 +6347,9 @@ export function registerErpRoutes(
       );
       return ok(res, erp.deliveries.filter((d) => custIds.has(d.customerId)));
     }
-    const isSupervisor = isCustomerSupervisor(actor);
     const items = erp.deliveries.filter((d) => {
-      if (isSupervisor || actor.role === 'AUDITOR') return true;
       const appItem = erp.applications.find((a) => a.applicationNo === d.applicationNo);
-      if (!appItem) return false;
-      return appItem.assignedStaffId === actor.userId || appItem.createdBy === actor.userId;
+      return appItem ? canAccessApplication(actor, appItem) : true;
     });
     return ok(res, items);
   });
@@ -6958,7 +6357,6 @@ export function registerErpRoutes(
   app.get('/api/erp/invoices', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'invoices', 'VIEW');
     if (!actor) return;
-    const isSupervisor = isCustomerSupervisor(actor);
     const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
     const byInvoiceNo = new Map<string, Record<string, unknown>>();
     for (const appItem of erp.applications) {
@@ -6970,10 +6368,6 @@ export function registerErpRoutes(
           (actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase()) ||
           appItem.customerId === actor.userId;
         if (!owns) continue;
-      } else if (!isSupervisor && actor.role !== 'AUDITOR') {
-        const isAuthorizedApp =
-          appItem.assignedStaffId === actor.userId || appItem.createdBy === actor.userId;
-        if (!isAuthorizedApp) continue;
       }
       const appPayments = erp.payments.filter(
         (p) => p.applicationNo === appItem.applicationNo && p.verificationStatus === 'Confirmed'
@@ -7022,24 +6416,15 @@ export function registerErpRoutes(
   app.get('/api/erp/receipts', requireAuth, (req: AuthedRequest, res) => {
     const actor = checkPerm(req, res, 'receipts', 'VIEW');
     if (!actor) return;
-    const isSupervisor = isCustomerSupervisor(actor);
-    const appByNo = new Map(erp.applications.map((a) => [a.applicationNo, a]));
     const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
     const items = erp.payments
       .filter((p) => {
-        if (actor.role === 'CUSTOMER') {
-          const cust = erp.customers.find((c) => c.customerId === p.customerId);
-          return (
-            (actor.mobile && cust?.mobile === actor.mobile) ||
-            (actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase()) ||
-            p.customerId === actor.userId
-          );
-        }
-        if (isSupervisor || actor.role === 'AUDITOR') return true;
-        const appItem = appByNo.get(p.applicationNo);
-        return Boolean(
-          p.collectedBy === actor.userId ||
-            (appItem && (appItem.assignedStaffId === actor.userId || appItem.createdBy === actor.userId))
+        if (actor.role !== 'CUSTOMER') return true;
+        const cust = erp.customers.find((c) => c.customerId === p.customerId);
+        return (
+          (actor.mobile && cust?.mobile === actor.mobile) ||
+          (actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase()) ||
+          p.customerId === actor.userId
         );
       })
       .map((p) => ({
@@ -7073,34 +6458,10 @@ export function registerErpRoutes(
       return fail(res, 'Forbidden: Missing transactions.VIEW or receipts.VIEW permission.', 403);
     }
 
-    const isSupervisor = isCustomerSupervisor(actor);
-    const canSeeAllFinance =
-      isSupervisor ||
-      actor.role === 'AUDITOR' ||
-      securityStore.hasPermission(actor, 'transactions', 'VIEW');
-    const appByNo = new Map(erp.applications.map((a) => [a.applicationNo, a]));
-    const payments = canSeeAllFinance
-      ? erp.payments
-      : erp.payments.filter((p) => {
-          const appItem = appByNo.get(p.applicationNo);
-          return Boolean(
-            p.collectedBy === actor.userId ||
-              (appItem && (appItem.assignedStaffId === actor.userId || appItem.createdBy === actor.userId))
-          );
-        });
-    const refunds =
-      canSeeAllFinance || securityStore.hasPermission(actor, 'approvals', 'APPROVE')
-        ? erp.refunds
-        : [];
-    const expenses =
-      canSeeAllFinance || securityStore.hasPermission(actor, 'expenses', 'VIEW')
-        ? erp.expenses
-        : [];
-
     return ok(res, {
-      payments,
-      refunds,
-      expenses,
+      payments: erp.payments,
+      refunds: erp.refunds,
+      expenses: erp.expenses,
     });
   });
 
@@ -7112,17 +6473,6 @@ export function registerErpRoutes(
       req.body ?? {};
     const application = erp.applications.find((a) => a.applicationNo === applicationNo);
     if (!application) return fail(res, 'Application not found.', 404);
-    if (!isCustomerSupervisor(actor) && !canAccessApplication(actor, application)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from recording payment on unauthorized application ${application.applicationNo}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to collect payment for this application.', 403);
-    }
 
     const amt = round2(Number(amount));
     if (!Number.isFinite(amt) || amt <= 0) {
@@ -7798,21 +7148,6 @@ export function registerErpRoutes(
     if (!application || !payment) {
       return fail(res, 'Valid application and original payment transaction are required.', 404);
     }
-    if (
-      !isCustomerSupervisor(actor) &&
-      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL') &&
-      !canAccessApplication(actor, application)
-    ) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from initiating refund on unauthorized application ${application.applicationNo}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to initiate a refund for this application.', 403);
-    }
     if (payment.verificationStatus !== 'Confirmed') {
       return fail(
         res,
@@ -8462,18 +7797,23 @@ export function registerErpRoutes(
     if (!hasView && actor.role !== 'CUSTOMER' && actor.role !== 'EMPLOYEE') {
       return fail(res, 'Forbidden: Missing notifications.VIEW permission.', 403);
     }
-    if (isCustomerSupervisor(actor) || actor.role === 'AUDITOR') {
-      return ok(res, erp.notifications);
+    if (actor.role === 'CUSTOMER' || actor.role === 'EMPLOYEE') {
+      const ownedCustomerIds = new Set(
+        erp.customers
+          .filter(
+            (c) =>
+              (actor.mobile && c.mobile === actor.mobile) ||
+              (actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase()) ||
+              c.customerId === actor.userId
+          )
+          .map((c) => c.customerId)
+      );
+      return ok(
+        res,
+        erp.notifications.filter((n) => ownedCustomerIds.has(n.customerId))
+      );
     }
-    const custMap = new Map(erp.customers.map((c) => [c.customerId, c]));
-    return ok(
-      res,
-      erp.notifications.filter((n) => {
-        const cust = custMap.get(n.customerId);
-        if (cust && canAccessCustomer(actor, cust)) return true;
-        return actor.role !== 'CUSTOMER' && n.createdBy === actor.userId;
-      })
-    );
+    return ok(res, erp.notifications);
   });
 
   app.post('/api/erp/notifications/send', requireAuth, safeAsyncHandler(async (req: AuthedRequest, res) => {
@@ -8483,17 +7823,6 @@ export function registerErpRoutes(
     const { customerId, applicationNo, channel, eventKey, consentCategory, messagePreview } = req.body ?? {};
     const customer = erp.customers.find((c) => c.customerId === customerId);
     if (!customer) return fail(res, 'Customer not found.', 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: 'UNAUTHORIZED_ACCESS',
-        result: 'BLOCKED',
-        ipAddress: getIp(req),
-        deviceInfo: String(req.headers['user-agent'] || 'Client').slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from sending notification to unrelated customer ${customer.customerId}.`,
-      });
-      return fail(res, 'Forbidden: you are not authorized to notify this customer.', 403);
-    }
     if (!messagePreview) return fail(res, 'Message preview is required.', 422);
 
     const dispatch = erp.dispatchNotification({
@@ -8533,16 +7862,6 @@ export function registerErpRoutes(
     const target = erp.notifications.find(
       (n) => String(n.id) === rawId || `NOTIF-${n.id}` === rawId || (Number.isFinite(numericId) && n.id === numericId)
     );
-    if (!isCustomerSupervisor(actor) && actor.role !== 'AUDITOR') {
-      if (!target) {
-        return fail(res, 'Notification not found.', 404);
-      }
-      const cust = erp.customers.find((c) => c.customerId === target.customerId);
-      const allowed = Boolean((cust && canAccessCustomer(actor, cust)) || target.createdBy === actor.userId);
-      if (!allowed) {
-        return fail(res, 'Forbidden: you are not authorized to update this notification.', 403);
-      }
-    }
     const readAt = new Date().toISOString();
     if (target) {
       (target as typeof target & { isRead?: boolean; readAt?: string | null }).isRead = true;
@@ -8565,15 +7884,7 @@ export function registerErpRoutes(
     if (!actor) return;
     const readAt = new Date().toISOString();
     const ids: string[] = [];
-    const isSupervisor = isCustomerSupervisor(actor) || actor.role === 'AUDITOR';
-    const custMap = new Map(erp.customers.map((c) => [c.customerId, c]));
     for (const n of erp.notifications) {
-      if (!isSupervisor) {
-        const cust = custMap.get(n.customerId);
-        if (!(cust && canAccessCustomer(actor, cust)) && n.createdBy !== actor.userId) {
-          continue;
-        }
-      }
       (n as typeof n & { isRead?: boolean; readAt?: string | null }).isRead = true;
       (n as typeof n & { isRead?: boolean; readAt?: string | null }).readAt = readAt;
       ids.push(`NOTIF-${n.id}`);

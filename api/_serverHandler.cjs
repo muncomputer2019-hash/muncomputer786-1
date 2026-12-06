@@ -115,7 +115,7 @@ var require_main = __commonJS({
     var fs9 = require("fs");
     var path9 = require("path");
     var os2 = require("os");
-    var crypto20 = require("crypto");
+    var crypto19 = require("crypto");
     var packageJson = require_package();
     var version = packageJson.version;
     var TIPS = [
@@ -369,7 +369,7 @@ var require_main = __commonJS({
       const authTag = ciphertext.subarray(-16);
       ciphertext = ciphertext.subarray(12, -16);
       try {
-        const aesgcm = crypto20.createDecipheriv("aes-256-gcm", key, nonce);
+        const aesgcm = crypto19.createDecipheriv("aes-256-gcm", key, nonce);
         aesgcm.setAuthTag(authTag);
         return `${aesgcm.update(ciphertext)}${aesgcm.final()}`;
       } catch (error) {
@@ -21089,14 +21089,14 @@ var require_etag = __commonJS({
   "node_modules/etag/index.js"(exports2, module2) {
     "use strict";
     module2.exports = etag;
-    var crypto20 = require("crypto");
+    var crypto19 = require("crypto");
     var Stats = require("fs").Stats;
     var toString = Object.prototype.toString;
     function entitytag(entity) {
       if (entity.length === 0) {
         return '"0-2jmj7l5rSw0yVb/vlWAYkK/YBwk"';
       }
-      var hash2 = crypto20.createHash("sha1").update(entity, "utf8").digest("base64").substring(0, 27);
+      var hash2 = crypto19.createHash("sha1").update(entity, "utf8").digest("base64").substring(0, 27);
       var len = typeof entity === "string" ? Buffer.byteLength(entity, "utf8") : entity.length;
       return '"' + len.toString(16) + "-" + hash2 + '"';
     }
@@ -24005,11 +24005,11 @@ var require_request = __commonJS({
 // node_modules/cookie-signature/index.js
 var require_cookie_signature = __commonJS({
   "node_modules/cookie-signature/index.js"(exports2) {
-    var crypto20 = require("crypto");
+    var crypto19 = require("crypto");
     exports2.sign = function(val, secret) {
       if ("string" !== typeof val) throw new TypeError("Cookie value must be provided as a string.");
       if (null == secret) throw new TypeError("Secret key must be provided.");
-      return val + "." + crypto20.createHmac("sha256", secret).update(val).digest("base64").replace(/\=+$/, "");
+      return val + "." + crypto19.createHmac("sha256", secret).update(val).digest("base64").replace(/\=+$/, "");
     };
     exports2.unsign = function(val, secret) {
       if ("string" !== typeof val) throw new TypeError("Signed cookie string must be provided.");
@@ -24018,7 +24018,7 @@ var require_cookie_signature = __commonJS({
       return sha1(mac) == sha1(val) ? str : false;
     };
     function sha1(str) {
-      return crypto20.createHash("sha1").update(str).digest("hex");
+      return crypto19.createHash("sha1").update(str).digest("hex");
     }
   }
 });
@@ -32444,7 +32444,7 @@ module.exports = __toCommonJS(vercelHandler_exports);
 })();
 
 // server/app.ts
-var import_node_crypto17 = __toESM(require("node:crypto"), 1);
+var import_node_crypto16 = __toESM(require("node:crypto"), 1);
 var import_node_fs8 = __toESM(require("node:fs"), 1);
 var import_node_path8 = __toESM(require("node:path"), 1);
 var import_express3 = __toESM(require_express2(), 1);
@@ -34185,7 +34185,7 @@ function isTestOrEmulatorDevRuntime() {
   return !isProd;
 }
 function getServerSecret() {
-  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || "").trim();
+  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || process.env.TOTP_ENCRYPTION_KEY || "").trim();
   if (configured) {
     return configured;
   }
@@ -34195,10 +34195,6 @@ function getServerSecret() {
   throw new Error(
     "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
   );
-}
-function redactSensitiveErrorText(raw) {
-  const str = raw instanceof Error ? raw.message : String(raw ?? "");
-  return str.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]").replace(/("?(?:private_key|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[REDACTED]");
 }
 function getPreviousServerSecrets() {
   const raw = (process.env.SESSION_SECRET_PREVIOUS || "").trim();
@@ -34810,10 +34806,10 @@ function getClientIp(req) {
 }
 
 // server/rateLimiter.ts
-var import_node_crypto5 = __toESM(require("node:crypto"), 1);
+var import_node_crypto4 = __toESM(require("node:crypto"), 1);
 
 // server/firebaseAdminDb.ts
-var import_node_crypto4 = __toESM(require("node:crypto"), 1);
+var import_node_crypto3 = __toESM(require("node:crypto"), 1);
 var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_module = require("node:module");
 var import_node_path = __toESM(require("node:path"), 1);
@@ -35085,116 +35081,6 @@ function classifyAndNormalizeCustomerDoc(doc, sourceCol) {
     candidateCustomerId: candidateId,
     detectedSignals
   };
-}
-
-// server/customerVerificationToken.ts
-var import_node_crypto3 = __toESM(require("node:crypto"), 1);
-var TOKEN_PREFIX = "custv1";
-var DEFAULT_VERIFY_TTL_SECONDS = 30 * 24 * 60 * 60;
-var DEFAULT_OTP_REVEAL_TTL_SECONDS = 15 * 60;
-var MIN_TTL_SECONDS = 60;
-var MAX_TTL_SECONDS = 365 * 24 * 60 * 60;
-function resolveDefaultVerifyTtlSeconds() {
-  const raw = Number(process.env.CUSTOMER_VERIFICATION_TOKEN_TTL_SECONDS);
-  if (Number.isFinite(raw) && raw > 0) {
-    return Math.max(MIN_TTL_SECONDS, Math.min(MAX_TTL_SECONDS, Math.floor(raw)));
-  }
-  return DEFAULT_VERIFY_TTL_SECONDS;
-}
-function signPayloadEncoded(encodedPayload, secret) {
-  return import_node_crypto3.default.createHmac("sha256", secret).update(`${TOKEN_PREFIX}.${encodedPayload}`).digest("base64url");
-}
-function timingSafeBase64UrlEqual(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  try {
-    const bufA = Buffer.from(a, "utf8");
-    const bufB = Buffer.from(b, "utf8");
-    if (bufA.length !== bufB.length) return false;
-    return import_node_crypto3.default.timingSafeEqual(bufA, bufB);
-  } catch {
-    return false;
-  }
-}
-function createCustomerVerificationToken(customerId, opts) {
-  const cleanId = String(customerId || "").trim();
-  if (!cleanId) {
-    throw new Error("customerId is required to issue a customer verification token.");
-  }
-  const purpose = opts?.purpose ?? "customer_id_verify";
-  const nowSec = Math.floor((opts?.nowMs ?? Date.now()) / 1e3);
-  const defaultTtl = purpose === "customer_id_otp_reveal" ? DEFAULT_OTP_REVEAL_TTL_SECONDS : resolveDefaultVerifyTtlSeconds();
-  const rawTtl = typeof opts?.ttlSeconds === "number" && Number.isFinite(opts.ttlSeconds) && opts.ttlSeconds > 0 ? Math.floor(opts.ttlSeconds) : defaultTtl;
-  const ttlSeconds = Math.min(MAX_TTL_SECONDS, Math.max(1, rawTtl));
-  const payload = {
-    cid: cleanId,
-    p: purpose,
-    iat: nowSec,
-    exp: nowSec + ttlSeconds
-  };
-  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig2 = signPayloadEncoded(encoded, getServerSecret());
-  return {
-    token: `${TOKEN_PREFIX}.${encoded}.${sig2}`,
-    expiresAt: new Date(payload.exp * 1e3).toISOString(),
-    expiresAtSec: payload.exp,
-    purpose
-  };
-}
-function verifyCustomerVerificationToken(rawToken, expectedCustomerId, opts) {
-  const token = String(rawToken || "").trim();
-  const cleanExpectedId = String(expectedCustomerId || "").trim();
-  if (!token || !cleanExpectedId) {
-    return { valid: false, reason: "Missing verification token or customer ID." };
-  }
-  const parts = token.split(".");
-  if (parts.length !== 3 || parts[0] !== TOKEN_PREFIX || !parts[1] || !parts[2]) {
-    return { valid: false, reason: "Malformed customer verification token." };
-  }
-  const [, encoded, providedSig] = parts;
-  const secrets = [getServerSecret(), ...getPreviousServerSecrets()];
-  const sigValid = secrets.some(
-    (secret) => timingSafeBase64UrlEqual(providedSig, signPayloadEncoded(encoded, secret))
-  );
-  if (!sigValid) {
-    return { valid: false, reason: "Invalid customer verification token signature." };
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
-  } catch {
-    return { valid: false, reason: "Corrupted customer verification token payload." };
-  }
-  if (typeof parsed.cid !== "string" || !parsed.cid.trim() || parsed.p !== "customer_id_verify" && parsed.p !== "customer_id_otp_reveal" || typeof parsed.iat !== "number" || !Number.isFinite(parsed.iat) || typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp)) {
-    return { valid: false, reason: "Invalid customer verification token claims." };
-  }
-  const allowedPurposes = opts?.allowedPurposes ?? ["customer_id_verify", "customer_id_otp_reveal"];
-  if (!allowedPurposes.includes(parsed.p)) {
-    return { valid: false, reason: "Customer verification token purpose mismatch." };
-  }
-  if (parsed.cid.trim().toLowerCase() !== cleanExpectedId.toLowerCase()) {
-    return { valid: false, reason: "Customer verification token is bound to a different Customer ID." };
-  }
-  const nowSec = Math.floor((opts?.nowMs ?? Date.now()) / 1e3);
-  if (parsed.exp <= nowSec) {
-    return { valid: false, reason: "Customer verification token has expired." };
-  }
-  if (parsed.iat > nowSec + 60) {
-    return { valid: false, reason: "Customer verification token issue time is invalid." };
-  }
-  return {
-    valid: true,
-    customerId: parsed.cid.trim(),
-    purpose: parsed.p,
-    expiresAtSec: parsed.exp
-  };
-}
-function maskPanValue(rawPan) {
-  const clean = String(rawPan ?? "").trim().toUpperCase().replace(/\s+/g, "");
-  if (!clean) return void 0;
-  if (clean.length <= 4) {
-    return "*".repeat(clean.length);
-  }
-  return `${"X".repeat(clean.length - 4)}${clean.slice(-4)}`;
 }
 
 // shared/cscCatalogSeed.ts
@@ -37859,35 +37745,18 @@ var ErpStore = class {
     this.activities.unshift(item);
     return item;
   }
-  sanitizePublicCustomer(c, includeUnmaskedAadhaar = false, opts) {
+  sanitizePublicCustomer(c, includeUnmaskedAadhaar = false) {
     const isSafeUrl = (u) => typeof u === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(u);
     const safeDownloadUrl = isSafeUrl(c.photoDownloadURL) ? c.photoDownloadURL : isSafeUrl(c.photoUrl) ? c.photoUrl : void 0;
     const base = isCustomerOtpConsentLocked(c) ? applyPermanentOtpConsentLockToCustomer(c) : c;
     const photoNicVerified = typeof base.photoNicVerified === "boolean" ? base.photoNicVerified : Boolean(safeDownloadUrl);
-    const maskedPan = maskPanValue(base.panNumber);
-    const minimalOverrides = opts?.minimal ? {
-      dob: "",
-      email: "",
-      voterId: void 0,
-      permanentAddress: "",
-      consentHistory: [],
-      contactHistory: [],
-      notesAndFollowUps: [],
-      statusHistory: [],
-      referredByCustomerId: null,
-      referralCodeUsed: null,
-      referredAt: null
-    } : {};
     return {
       ...base,
-      ...minimalOverrides,
-      panNumber: maskedPan,
-      panMasked: maskedPan,
       referenceNo: base.referenceNo || (base.customerId ? `MCR-${base.customerId.replace(/^MCC-/, "")}` : void 0),
       referralCode: base.referralCode || (base.customerId ? `REF-${base.customerId.replace(/^MCC-/, "")}` : void 0),
-      referredByCustomerId: opts?.minimal ? null : base.referredByCustomerId ?? null,
-      referralCodeUsed: opts?.minimal ? null : base.referralCodeUsed ?? null,
-      referredAt: opts?.minimal ? null : base.referredAt ?? null,
+      referredByCustomerId: base.referredByCustomerId ?? null,
+      referralCodeUsed: base.referralCodeUsed ?? null,
+      referredAt: base.referredAt ?? null,
       referralLocked: Boolean(base.referralLocked || base.referredByCustomerId),
       photoStoragePath: base.photoStoragePath || void 0,
       photoDownloadURL: safeDownloadUrl,
@@ -38920,12 +38789,6 @@ function isTestRuntimeWithoutEmulator() {
   }
   return (process.env.NODE_ENV === "test" || Boolean(process.env.NODE_TEST_CONTEXT)) && !process.env.FIRESTORE_EMULATOR_HOST;
 }
-function isProductionRuntime() {
-  return process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production";
-}
-function isSessionRemoteVerificationRequired() {
-  return Boolean(testFirestoreAdapter) || Boolean(process.env.FIRESTORE_EMULATOR_HOST) || isProductionRuntime();
-}
 var preloadedRuntimeModules = {};
 var preloadPromise = null;
 var firebaseJwks = null;
@@ -39465,7 +39328,7 @@ function sanitizeKey(raw) {
   return raw.replace(/[.#$/[\]]/g, "_");
 }
 function toFirestoreChallengeDocId(prefix, rawId) {
-  const digest2 = import_node_crypto4.default.createHash("sha256").update(String(rawId || ""), "utf8").digest("hex").slice(0, 48);
+  const digest2 = import_node_crypto3.default.createHash("sha256").update(String(rawId || ""), "utf8").digest("hex").slice(0, 48);
   return `${prefix}_${digest2}`;
 }
 async function syncUserRecordToFirebase(user) {
@@ -39554,7 +39417,7 @@ async function consumeCaptchaNonceInFirebase(nonce, expiresAt) {
   const cleanNonce = String(nonce || "").trim();
   if (!cleanNonce) return false;
   const docId = sanitizeKey(
-    import_node_crypto4.default.createHash("sha256").update(cleanNonce, "utf8").digest("hex").slice(0, 48)
+    import_node_crypto3.default.createHash("sha256").update(cleanNonce, "utf8").digest("hex").slice(0, 48)
   );
   const ref = firestore.collection("auth_captcha_nonces").doc(docId);
   const nowMs = Date.now();
@@ -39903,200 +39766,6 @@ async function runGlobalDeviceQuotaTransaction(params) {
     releaseChain();
   }
 }
-function applyFirestoreUserRecord(target, rec) {
-  if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) return void 0;
-  const upperId = rec.userId.toUpperCase();
-  if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
-    return void 0;
-  }
-  const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
-  if (existing) {
-    const seededHashes = /* @__PURE__ */ new Set([
-      "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
-      "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
-    ]);
-    const existingIsSeed = seededHashes.has(existing.passwordHash);
-    const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
-    const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
-    const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
-    const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
-    const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
-    const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
-    if (canOverwritePassword) {
-      if (typeof rec.passwordHash === "string" && rec.passwordHash) {
-        existing.passwordHash = rec.passwordHash;
-      }
-      if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
-      if (typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
-        existing.passwordChangedAt = rec.passwordChangedAt;
-      }
-      if (typeof rec.mustChangePassword === "boolean") {
-        existing.mustChangePassword = rec.mustChangePassword;
-      }
-      if (typeof rec.passwordMigrationRequired === "boolean") {
-        existing.passwordMigrationRequired = rec.passwordMigrationRequired;
-      }
-      if (typeof rec.isFirstLogin === "boolean") {
-        existing.isFirstLogin = rec.isFirstLogin;
-      }
-      if (typeof rec.passwordChanged === "boolean") {
-        existing.passwordChanged = rec.passwordChanged;
-      }
-    }
-    if (typeof rec.totpEnabled === "boolean") existing.totpEnabled = rec.totpEnabled;
-    if (typeof rec.totpSecretEncrypted === "string") {
-      existing.totpSecretEncrypted = rec.totpSecretEncrypted || void 0;
-    }
-    if (typeof rec.totpEnrolledAt === "string") {
-      existing.totpEnrolledAt = rec.totpEnrolledAt || void 0;
-    }
-    if (rec.lastTotpStepUsed !== void 0) {
-      existing.lastTotpStepUsed = typeof rec.lastTotpStepUsed === "number" ? rec.lastTotpStepUsed : void 0;
-    }
-    if (Array.isArray(rec.recoveryCodeHashes)) {
-      existing.recoveryCodeHashes = rec.recoveryCodeHashes;
-    }
-    if (rec.status) existing.status = rec.status;
-    const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-    if (normalizedExistingMobile && !existing.mobile) {
-      existing.mobile = normalizedExistingMobile;
-    }
-    if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
-      existing.firebaseUid = rec.firebaseUid;
-    }
-    if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
-    if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
-    if (typeof rec.failedLoginAttempts === "number") {
-      existing.failedLoginAttempts = rec.failedLoginAttempts;
-    }
-    if (rec.lockedUntil !== void 0) {
-      existing.lockedUntil = rec.lockedUntil ?? null;
-    }
-    if (rec.customPermissions && typeof rec.customPermissions === "object") {
-      existing.customPermissions = rec.customPermissions;
-    }
-    if (typeof rec.customRoleCode === "string") {
-      existing.customRoleCode = rec.customRoleCode || void 0;
-    }
-    if (typeof rec.designation === "string" && rec.designation) {
-      existing.designation = rec.designation;
-    }
-    if (typeof rec.departmentCode === "string" && rec.departmentCode) {
-      existing.departmentCode = rec.departmentCode;
-    }
-    if (typeof rec.joiningDate === "string" && rec.joiningDate) {
-      existing.joiningDate = rec.joiningDate;
-    }
-    if (typeof rec.branch === "string" && rec.branch) {
-      existing.branch = rec.branch;
-    }
-    if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
-      existing.emergencyContact = rec.emergencyContact;
-    }
-    if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
-      existing.aadhaarEncrypted = rec.aadhaarEncrypted;
-    }
-    if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
-      existing.aadhaarLast4 = rec.aadhaarLast4;
-    }
-    if (typeof rec.createdAt === "string" && rec.createdAt) {
-      existing.createdAt = rec.createdAt;
-    }
-    if (typeof rec.updatedAt === "string" && rec.updatedAt) {
-      existing.updatedAt = rec.updatedAt;
-    }
-    if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
-      existing.passwordChangedAt = rec.passwordChangedAt;
-    }
-    if (upperId === "MC2627110001") {
-      existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
-      existing.role = "ADMIN";
-      existing.isMasterAdmin = true;
-      existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
-      existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
-      existing.address = SINGLE_DESIGNATED_ADDRESS;
-      existing.status = "ACTIVE";
-    } else if (upperId === "MC2627110002") {
-      existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
-      existing.role = "MANAGER";
-      existing.isMasterAdmin = false;
-      existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
-      existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
-      existing.address = SINGLE_DESIGNATED_ADDRESS;
-      existing.status = "ACTIVE";
-    }
-    return existing;
-  }
-  if (typeof rec.passwordHash === "string" && rec.passwordHash && typeof rec.role === "string" && typeof rec.fullName === "string") {
-    const normalizedMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-    const isCoreAdmin = upperId === "MC2627110001";
-    const isCoreManager = upperId === "MC2627110002";
-    const rawEmail = typeof rec.email === "string" ? rec.email.trim() : "";
-    const pushed = {
-      id: Number(rec.id || target.users.length + 1),
-      userId: isCoreAdmin ? "MC2627110001" : isCoreManager ? "MC2627110002" : rec.userId,
-      isMasterAdmin: isCoreAdmin ? true : false,
-      fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
-      role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
-      mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
-      email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
-      address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
-      designation: typeof rec.designation === "string" ? rec.designation : "",
-      departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
-      joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
-      ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
-      ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
-      ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
-      branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
-      status: rec.status || "ACTIVE",
-      mobileVerified: Boolean(rec.mobileVerified),
-      emailVerified: Boolean(rec.emailVerified),
-      passwordHash: rec.passwordHash,
-      passwordAlgo: rec.passwordAlgo || "bcrypt-12",
-      mustChangePassword: Boolean(rec.mustChangePassword),
-      passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
-      isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
-      passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
-      failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
-      lockedUntil: rec.lockedUntil ?? null,
-      createdBy: rec.createdBy ?? null,
-      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
-      updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
-      passwordChangedAt: typeof rec.passwordChangedAt === "string" ? rec.passwordChangedAt : (/* @__PURE__ */ new Date()).toISOString(),
-      customPermissions: rec.customPermissions && typeof rec.customPermissions === "object" ? rec.customPermissions : {},
-      customRoleCode: typeof rec.customRoleCode === "string" ? rec.customRoleCode || void 0 : void 0,
-      firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
-      totpEnabled: Boolean(rec.totpEnabled),
-      totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
-      totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
-      lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
-      recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
-    };
-    target.users.push(pushed);
-    return pushed;
-  }
-  return void 0;
-}
-async function refreshUserRecordFromFirebase(target, userId) {
-  const cleanId = String(userId || "").trim();
-  if (!cleanId) return void 0;
-  const upperId = cleanId.toUpperCase();
-  const localMatch = target.users.find((u) => u.userId.toUpperCase() === upperId);
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
-    return localMatch;
-  }
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return localMatch;
-  try {
-    const snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
-    if (!snap.exists) return localMatch;
-    return applyFirestoreUserRecord(target, snap.data()) ?? localMatch;
-  } catch (err) {
-    logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
-    return localMatch;
-  }
-}
 var authHydrationPromises = /* @__PURE__ */ new WeakMap();
 var hydratedAuthTargets = /* @__PURE__ */ new WeakSet();
 async function hydrateAuthStateFromFirebase(target, opts) {
@@ -40143,7 +39812,173 @@ async function hydrateAuthStateFromFirebase(target, opts) {
         rawChallenges[d.id] = d.data();
       });
       for (const rec of Object.values(rawUsers)) {
-        applyFirestoreUserRecord(target, rec);
+        if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) continue;
+        const upperId = rec.userId.toUpperCase();
+        if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
+          continue;
+        }
+        const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
+        if (existing) {
+          const seededHashes = /* @__PURE__ */ new Set([
+            "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
+            "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
+          ]);
+          const existingIsSeed = seededHashes.has(existing.passwordHash);
+          const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
+          const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
+          const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
+          const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
+          const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
+          const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
+          if (canOverwritePassword) {
+            if (typeof rec.passwordHash === "string" && rec.passwordHash) {
+              existing.passwordHash = rec.passwordHash;
+            }
+            if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
+            if (typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+              existing.passwordChangedAt = rec.passwordChangedAt;
+            }
+            if (typeof rec.mustChangePassword === "boolean") {
+              existing.mustChangePassword = rec.mustChangePassword;
+            }
+            if (typeof rec.passwordMigrationRequired === "boolean") {
+              existing.passwordMigrationRequired = rec.passwordMigrationRequired;
+            }
+            if (typeof rec.isFirstLogin === "boolean") {
+              existing.isFirstLogin = rec.isFirstLogin;
+            }
+            if (typeof rec.passwordChanged === "boolean") {
+              existing.passwordChanged = rec.passwordChanged;
+            }
+          }
+          if (typeof rec.totpEnabled === "boolean") existing.totpEnabled = rec.totpEnabled;
+          if (typeof rec.totpSecretEncrypted === "string" && rec.totpSecretEncrypted) {
+            existing.totpSecretEncrypted = rec.totpSecretEncrypted;
+          }
+          if (typeof rec.totpEnrolledAt === "string" && rec.totpEnrolledAt) {
+            existing.totpEnrolledAt = rec.totpEnrolledAt;
+          }
+          if (typeof rec.lastTotpStepUsed === "number") {
+            existing.lastTotpStepUsed = rec.lastTotpStepUsed;
+          }
+          if (Array.isArray(rec.recoveryCodeHashes)) {
+            existing.recoveryCodeHashes = rec.recoveryCodeHashes;
+          }
+          if (rec.status) existing.status = rec.status;
+          const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
+          if (normalizedExistingMobile && !existing.mobile) {
+            existing.mobile = normalizedExistingMobile;
+          }
+          if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
+            existing.firebaseUid = rec.firebaseUid;
+          }
+          if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
+          if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
+          if (typeof rec.failedLoginAttempts === "number") {
+            existing.failedLoginAttempts = rec.failedLoginAttempts;
+          }
+          if (rec.lockedUntil !== void 0) {
+            existing.lockedUntil = rec.lockedUntil ?? null;
+          }
+          if (rec.customPermissions && typeof rec.customPermissions === "object") {
+            existing.customPermissions = rec.customPermissions;
+          }
+          if (typeof rec.customRoleCode === "string") {
+            existing.customRoleCode = rec.customRoleCode || void 0;
+          }
+          if (typeof rec.designation === "string" && rec.designation) {
+            existing.designation = rec.designation;
+          }
+          if (typeof rec.departmentCode === "string" && rec.departmentCode) {
+            existing.departmentCode = rec.departmentCode;
+          }
+          if (typeof rec.joiningDate === "string" && rec.joiningDate) {
+            existing.joiningDate = rec.joiningDate;
+          }
+          if (typeof rec.branch === "string" && rec.branch) {
+            existing.branch = rec.branch;
+          }
+          if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
+            existing.emergencyContact = rec.emergencyContact;
+          }
+          if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
+            existing.aadhaarEncrypted = rec.aadhaarEncrypted;
+          }
+          if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
+            existing.aadhaarLast4 = rec.aadhaarLast4;
+          }
+          if (typeof rec.createdAt === "string" && rec.createdAt) {
+            existing.createdAt = rec.createdAt;
+          }
+          if (typeof rec.updatedAt === "string" && rec.updatedAt) {
+            existing.updatedAt = rec.updatedAt;
+          }
+          if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+            existing.passwordChangedAt = rec.passwordChangedAt;
+          }
+          if (upperId === "MC2627110001") {
+            existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
+            existing.role = "ADMIN";
+            existing.isMasterAdmin = true;
+            existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
+            existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+            existing.address = SINGLE_DESIGNATED_ADDRESS;
+            existing.status = "ACTIVE";
+          } else if (upperId === "MC2627110002") {
+            existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
+            existing.role = "MANAGER";
+            existing.isMasterAdmin = false;
+            existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
+            existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+            existing.address = SINGLE_DESIGNATED_ADDRESS;
+            existing.status = "ACTIVE";
+          }
+        } else if (typeof rec.passwordHash === "string" && rec.passwordHash && typeof rec.role === "string" && typeof rec.fullName === "string") {
+          const normalizedMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
+          const isCoreAdmin = upperId === "MC2627110001";
+          const isCoreManager = upperId === "MC2627110002";
+          const rawEmail = typeof rec.email === "string" ? rec.email.trim() : "";
+          target.users.push({
+            id: Number(rec.id || target.users.length + 1),
+            userId: isCoreAdmin ? "MC2627110001" : isCoreManager ? "MC2627110002" : rec.userId,
+            isMasterAdmin: isCoreAdmin ? true : false,
+            fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
+            role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
+            mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
+            email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
+            address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
+            designation: typeof rec.designation === "string" ? rec.designation : "",
+            departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
+            joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
+            ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
+            ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
+            ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
+            branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
+            status: rec.status || "ACTIVE",
+            mobileVerified: Boolean(rec.mobileVerified),
+            emailVerified: Boolean(rec.emailVerified),
+            passwordHash: rec.passwordHash,
+            passwordAlgo: rec.passwordAlgo || "bcrypt-12",
+            mustChangePassword: Boolean(rec.mustChangePassword),
+            passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
+            isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
+            passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
+            failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
+            lockedUntil: rec.lockedUntil ?? null,
+            createdBy: rec.createdBy ?? null,
+            createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
+            updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+            passwordChangedAt: typeof rec.passwordChangedAt === "string" ? rec.passwordChangedAt : (/* @__PURE__ */ new Date()).toISOString(),
+            customPermissions: rec.customPermissions && typeof rec.customPermissions === "object" ? rec.customPermissions : {},
+            customRoleCode: typeof rec.customRoleCode === "string" ? rec.customRoleCode || void 0 : void 0,
+            firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
+            totpEnabled: Boolean(rec.totpEnabled),
+            totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
+            totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
+            lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
+            recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
+          });
+        }
       }
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
@@ -40195,113 +40030,58 @@ async function hydrateAuthStateFromFirebase(target, opts) {
   return promise;
 }
 async function verifyActiveSessionInFirebase(tokenHash, userId, deviceId) {
-  const remoteRequired = isSessionRemoteVerificationRequired();
-  if (!remoteRequired && (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive())) {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return { checked: false, valid: true };
   }
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) {
-    throw new FirestorePersistenceError(
-      lastInitError || "Cloud Firestore Admin SDK is unavailable; cannot verify active session.",
-      503,
-      "FIRESTORE_UNCONFIGURED"
-    );
+    return { checked: false, valid: true };
   }
-  const cleanTokenHash = String(tokenHash || "").trim();
-  const cleanUserId = String(userId || "").trim();
-  const cleanDeviceId = String(deviceId || "").trim();
-  if (!cleanTokenHash || !cleanUserId) {
-    return {
-      checked: true,
-      valid: false,
-      reason: "Missing session token hash or user identifier."
-    };
-  }
-  const safeTokenKey = sanitizeKey(cleanTokenHash);
-  const safeUserKey = sanitizeKey(cleanUserId.toUpperCase());
-  let sessSnap;
-  let userSnap;
-  let deviceSnap;
-  try {
-    [sessSnap, userSnap, deviceSnap] = await Promise.all([
-      firestore.collection("auth_sessions").doc(safeTokenKey).get(),
-      firestore.collection("auth_users").doc(safeUserKey).get(),
-      cleanDeviceId ? firestore.collection("registeredDevices").doc(sanitizeKey(`${cleanUserId}_${cleanDeviceId}`)).get() : Promise.resolve(null)
-    ]);
-  } catch (err) {
-    throw formatAdminFirestoreError("session verification", err);
-  }
+  const safeTokenKey = sanitizeKey(tokenHash);
+  const safeUserKey = sanitizeKey(userId.toUpperCase());
+  const cleanDeviceId = (deviceId || "").trim();
+  const [sessSnap, userSnap, deviceSnap] = await Promise.all([
+    firestore.collection("auth_sessions").doc(safeTokenKey).get(),
+    firestore.collection("auth_users").doc(safeUserKey).get(),
+    cleanDeviceId ? firestore.collection("registeredDevices").doc(sanitizeKey(`${userId}_${cleanDeviceId}`)).get().catch(() => null) : Promise.resolve(null)
+  ]);
   if (deviceSnap && deviceSnap.exists) {
-    const dev = deviceSnap.data() || {};
-    if (dev.verificationStatus !== "TRUSTED") {
+    const dev = deviceSnap.data();
+    if (dev.verificationStatus && dev.verificationStatus !== "TRUSTED") {
       return {
         checked: true,
         valid: false,
-        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus || "UNTRUSTED"}. Session terminated.`
+        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus}. Session terminated.`
       };
     }
   }
-  if (!sessSnap.exists) {
+  if (sessSnap.exists) {
+    const sess = sessSnap.data();
+    if (sess.status !== "ACTIVE" || typeof sess.expiresAt === "number" && sess.expiresAt <= Date.now()) {
+      return { checked: true, valid: false, reason: "Session has been invalidated." };
+    }
+  }
+  if (userSnap.exists) {
+    const u = userSnap.data();
+    if (u.status && u.status !== "ACTIVE") {
+      return {
+        checked: true,
+        valid: false,
+        reason: "User account is not active.",
+        remoteRole: u.role,
+        remoteStatus: u.status
+      };
+    }
     return {
       checked: true,
-      valid: false,
-      reason: "Authoritative session record not found or invalidated."
-    };
-  }
-  const sess = sessSnap.data() || {};
-  const sessUserId = typeof sess.userId === "string" ? sess.userId.trim() : "";
-  if (!sessUserId || sessUserId.toUpperCase() !== cleanUserId.toUpperCase()) {
-    return {
-      checked: true,
-      valid: false,
-      reason: "Session user mismatch or invalid session record."
-    };
-  }
-  if (typeof sess.deviceId === "string" && sess.deviceId.trim() && cleanDeviceId && sess.deviceId.trim() !== cleanDeviceId) {
-    return {
-      checked: true,
-      valid: false,
-      reason: "Session device mismatch."
-    };
-  }
-  if (sess.status === "EXPIRED") {
-    return { checked: true, valid: false, reason: "Session has expired." };
-  }
-  if (sess.status !== "ACTIVE") {
-    return { checked: true, valid: false, reason: "Session has been invalidated." };
-  }
-  const now = Date.now();
-  if (typeof sess.expiresAt !== "number" || !Number.isFinite(sess.expiresAt) || sess.expiresAt <= now) {
-    return { checked: true, valid: false, reason: "Session has expired." };
-  }
-  if (sess.maxAllowedExpiresAt !== void 0 && sess.maxAllowedExpiresAt !== null && (typeof sess.maxAllowedExpiresAt !== "number" || !Number.isFinite(sess.maxAllowedExpiresAt) || sess.maxAllowedExpiresAt <= now)) {
-    return { checked: true, valid: false, reason: "Session has expired." };
-  }
-  if (!userSnap.exists) {
-    return {
-      checked: true,
-      valid: false,
-      reason: "Authoritative user record not found or invalidated."
-    };
-  }
-  const u = userSnap.data() || {};
-  if (u.status !== "ACTIVE") {
-    return {
-      checked: true,
-      valid: false,
-      reason: "User account is not active.",
+      valid: true,
       remoteRole: u.role,
-      remoteStatus: u.status
+      remoteStatus: u.status,
+      remotePasswordChangedAt: u.passwordChangedAt
     };
   }
-  return {
-    checked: true,
-    valid: true,
-    remoteRole: u.role,
-    remoteStatus: u.status,
-    remotePasswordChangedAt: u.passwordChangedAt
-  };
+  return { checked: true, valid: true };
 }
 function isAdminDemoDoc(docId, data) {
   const verStatus = String(data.verificationStatus ?? "").trim();
@@ -40643,7 +40423,7 @@ var CLEANUP_INTERVAL_MS = 5 * 6e4;
 var CLEANUP_BATCH_LIMIT = 25;
 var MAX_IN_MEMORY_BUCKETS = 5e3;
 function buildRateLimitBucketKey(scope, identity) {
-  const digest2 = import_node_crypto5.default.createHash("sha256").update(`${scope}:${identity}`, "utf8").digest("hex");
+  const digest2 = import_node_crypto4.default.createHash("sha256").update(`${scope}:${identity}`, "utf8").digest("hex");
   return `rl_${digest2.slice(0, 40)}`;
 }
 function resolveRateLimitPolicies(baseAuthMaxPerMin = 40, captchaMaxPerMin) {
@@ -40776,20 +40556,6 @@ function resolveRateLimitPolicies(baseAuthMaxPerMin = 40, captchaMaxPerMin) {
       unverifiedFallbackMax: 8,
       windowMs: 10 * 6e4,
       message: "Too many OTP verification attempts from this network. Please wait a few minutes."
-    },
-    public_customer_verify: {
-      scope: "public_customer_verify",
-      maxRequests: 20,
-      unverifiedFallbackMax: 10,
-      windowMs: 6e4,
-      message: "Too many customer verification requests. Please wait a minute and retry."
-    },
-    public_customer_otp: {
-      scope: "public_customer_otp",
-      maxRequests: 8,
-      unverifiedFallbackMax: 5,
-      windowMs: 10 * 6e4,
-      message: "Too many customer verification OTP attempts. Please wait a few minutes and retry."
     }
   };
 }
@@ -42993,10 +42759,10 @@ function validateStrongPassword(password) {
 }
 
 // server/authRoutes.ts
-var import_node_crypto8 = __toESM(require("node:crypto"), 1);
+var import_node_crypto7 = __toESM(require("node:crypto"), 1);
 
 // node_modules/otpauth/dist/otpauth.node.mjs
-var crypto7 = __toESM(require("node:crypto"), 1);
+var crypto6 = __toESM(require("node:crypto"), 1);
 var uintDecode = (num) => {
   const buf = new ArrayBuffer(8);
   const arr = new Uint8Array(buf);
@@ -43054,8 +42820,8 @@ var canonicalizeAlgorithm = (algorithm) => {
   }
 };
 var hmacDigest = (algorithm, key, message2) => {
-  if (crypto7?.createHmac) {
-    const hmac2 = crypto7.createHmac(algorithm, globalScope.Buffer.from(key));
+  if (crypto6?.createHmac) {
+    const hmac2 = crypto6.createHmac(algorithm, globalScope.Buffer.from(key));
     hmac2.update(globalScope.Buffer.from(message2));
     return hmac2.digest();
   } else {
@@ -43154,8 +42920,8 @@ var utf8Encode = (arr) => {
   return DECODER.decode(arr);
 };
 var randomBytes3 = (size) => {
-  if (crypto7?.randomBytes) {
-    return crypto7.randomBytes(size);
+  if (crypto6?.randomBytes) {
+    return crypto6.randomBytes(size);
   } else if (globalScope.crypto?.getRandomValues) {
     return globalScope.crypto.getRandomValues(new Uint8Array(size));
   } else {
@@ -43280,8 +43046,8 @@ var Secret = class _Secret {
   }
 };
 var timingSafeEqual3 = (a, b) => {
-  if (crypto7?.timingSafeEqual) {
-    return crypto7.timingSafeEqual(globalScope.Buffer.from(a), globalScope.Buffer.from(b));
+  if (crypto6?.timingSafeEqual) {
+    return crypto6.timingSafeEqual(globalScope.Buffer.from(a), globalScope.Buffer.from(b));
   } else {
     if (a.length !== b.length) {
       throw new TypeError("Input strings must have the same length");
@@ -43887,15 +43653,15 @@ function resolveFast2SmsConfig(runtime, purpose) {
 function isFast2SmsConfigured(runtime) {
   return Boolean(resolveFast2SmsConfig(runtime).apiKey);
 }
-function isProductionRuntime2() {
+function isProductionRuntime() {
   return process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production";
 }
 function isSandboxOtpAllowed() {
-  if (isProductionRuntime2()) return false;
+  if (isProductionRuntime()) return false;
   return process.env.ALLOW_SANDBOX_OTP !== "false";
 }
 function isProviderErrorSandboxFallbackAllowed() {
-  if (isProductionRuntime2()) return false;
+  if (isProductionRuntime()) return false;
   return process.env.ALLOW_SANDBOX_OTP === "true";
 }
 function getFast2SmsTimeoutMs() {
@@ -44328,7 +44094,7 @@ async function sendFast2SmsTemplateMessage(params) {
 }
 
 // server/firestoreRepo.ts
-var import_node_crypto6 = __toESM(require("node:crypto"), 1);
+var import_node_crypto5 = __toESM(require("node:crypto"), 1);
 var MAX_FIRESTORE_DOC_BYTES = 9e5;
 var SHARD_TARGET_BYTES = 36e4;
 var BLOB_SHARD_LIMIT = 4e5;
@@ -44337,7 +44103,7 @@ var MAX_BATCH_OPS = 400;
 var JOURNAL_LEASE_TTL_MS = 12e4;
 var RESOLVED_JOURNAL_TTL_MS = 7 * 864e5;
 var MAX_RESOLVED_JOURNALS = 50;
-var PROCESS_WORKER_ID = `mbw_${process.pid}_${import_node_crypto6.default.randomUUID().slice(0, 8)}`;
+var PROCESS_WORKER_ID = `mbw_${process.pid}_${import_node_crypto5.default.randomUUID().slice(0, 8)}`;
 var MULTI_BATCH_JOURNAL_COLLECTION = "firestore_operation_journals";
 var MULTI_BATCH_JOURNAL_CHUNK_COLLECTION = "firestore_operation_journal_chunks";
 function splitStringChunks(serialized, maxBytes = BLOB_SHARD_LIMIT) {
@@ -44370,7 +44136,7 @@ function buildChunkedBlobOps(params) {
     );
   }
   const shardLimit = params.shardBytes ?? BLOB_SHARD_LIMIT;
-  const bundleSha256 = import_node_crypto6.default.createHash("sha256").update(params.payload, "utf8").digest("hex");
+  const bundleSha256 = import_node_crypto5.default.createHash("sha256").update(params.payload, "utf8").digest("hex");
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const safeParent = sanitizeKey(params.parentId);
   const ops = [];
@@ -44439,7 +44205,7 @@ function reconstructChunkedBlobFromDocs(params) {
       );
     }
     if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
-      const actualSha = import_node_crypto6.default.createHash("sha256").update(inlineVal, "utf8").digest("hex");
+      const actualSha = import_node_crypto5.default.createHash("sha256").update(inlineVal, "utf8").digest("hex");
       if (actualSha !== manifest.bundleSha256) {
         throw new FirestorePersistenceError(
           `SHA-256 checksum mismatch in ${parentCollection}/${parentId}.`,
@@ -44506,7 +44272,7 @@ function reconstructChunkedBlobFromDocs(params) {
       );
     }
     if (typeof manifest.bundleSha256 === "string" && manifest.bundleSha256) {
-      const actualSha = import_node_crypto6.default.createHash("sha256").update(joined, "utf8").digest("hex");
+      const actualSha = import_node_crypto5.default.createHash("sha256").update(joined, "utf8").digest("hex");
       if (actualSha !== manifest.bundleSha256) {
         throw new FirestorePersistenceError(
           `Reconstructed SHA-256 checksum mismatch for ${parentCollection}/${parentId}.`,
@@ -44589,7 +44355,7 @@ function pushShardedBundleOps(ops, opts) {
           "STORAGE_NOT_ENABLED"
         );
       }
-      const bundleSha256 = import_node_crypto6.default.createHash("sha256").update(serialized, "utf8").digest("hex");
+      const bundleSha256 = import_node_crypto5.default.createHash("sha256").update(serialized, "utf8").digest("hex");
       const chunks = splitStringChunks(serialized, SHARD_TARGET_BYTES);
       const shardIds = chunks.map((_, idx) => `${opts.manifestId}__${key}__${String(idx).padStart(4, "0")}`);
       chunks.forEach((chunkData, idx) => {
@@ -44735,7 +44501,7 @@ function reconstructShardedBundle(legacyDoc, manifestDoc, shardDocs) {
         );
       }
       if (typeof ref.bundleSha256 === "string" && ref.bundleSha256) {
-        const actualSha = import_node_crypto6.default.createHash("sha256").update(joined, "utf8").digest("hex");
+        const actualSha = import_node_crypto5.default.createHash("sha256").update(joined, "utf8").digest("hex");
         if (actualSha !== ref.bundleSha256) {
           throw new FirestorePersistenceError(
             `Object shard SHA-256 mismatch for section ${key}.`,
@@ -44866,7 +44632,7 @@ function markDocCommitted(anchor, collection, rawId, data) {
 }
 function stableHash(value) {
   const json = JSON.stringify(value) ?? "";
-  return import_node_crypto6.default.createHash("sha1").update(json).digest("hex");
+  return import_node_crypto5.default.createHash("sha1").update(json).digest("hex");
 }
 function makeDocKey(collection, id) {
   return `${collection}/${sanitizeKey(id)}`;
@@ -45430,7 +45196,7 @@ async function pruneResolvedBatchJournals(firestore, opts) {
 async function persistJournalChunksAndManifest(firestore, manifest, payloadJson) {
   const sealedEnvelope = sealJournalPayload(payloadJson);
   const totalBytes = Buffer.byteLength(sealedEnvelope, "utf8");
-  const payloadSha256 = import_node_crypto6.default.createHash("sha256").update(sealedEnvelope, "utf8").digest("hex");
+  const payloadSha256 = import_node_crypto5.default.createHash("sha256").update(sealedEnvelope, "utf8").digest("hex");
   manifest.totalBytes = totalBytes;
   manifest.payloadSha256 = payloadSha256;
   if (totalBytes <= SHARD_TARGET_BYTES) {
@@ -45501,7 +45267,7 @@ async function reconstructJournalPayload(firestore, manifest) {
   }
   if (!rawJson) return null;
   if (manifest.payloadSha256) {
-    const actualSha = import_node_crypto6.default.createHash("sha256").update(rawJson, "utf8").digest("hex");
+    const actualSha = import_node_crypto5.default.createHash("sha256").update(rawJson, "utf8").digest("hex");
     if (actualSha !== manifest.payloadSha256) return null;
   }
   try {
@@ -45664,7 +45430,7 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
   const totalBatches = Math.ceil(ops.length / MAX_BATCH_OPS);
   const preImages = await capturePreImagesForOps(firestore, ops);
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  const journalId = `MBJ-${Date.now()}-${import_node_crypto6.default.randomBytes(4).toString("hex")}`;
+  const journalId = `MBJ-${Date.now()}-${import_node_crypto5.default.randomBytes(4).toString("hex")}`;
   const leaseExpiresAt = new Date(Date.now() + JOURNAL_LEASE_TTL_MS).toISOString();
   const sanitizedOps = ops.map((op) => ({
     collection: op.collection,
@@ -47798,7 +47564,7 @@ async function executeIdempotentMutation(opts) {
 }
 
 // server/phase08/phase08Crypto.ts
-var import_node_crypto7 = __toESM(require("node:crypto"), 1);
+var import_node_crypto6 = __toESM(require("node:crypto"), 1);
 var DEVICE_BINDING_COOKIE = "mun_device_id";
 function parseBackupVersionedKeyMap() {
   const raw = (process.env.BACKUP_MASTER_KEYS_JSON || "").trim();
@@ -47830,7 +47596,7 @@ function getBackupMasterMaterial(keyVersion) {
       "Production backup encryption secret is missing: configure BACKUP_MASTER_KEY (or SESSION_SECRET)."
     );
   }
-  return import_node_crypto7.default.createHash("sha256").update("mun-computer-phase08-backup-master-key-seed").digest("hex");
+  return import_node_crypto6.default.createHash("sha256").update("mun-computer-phase08-backup-master-key-seed").digest("hex");
 }
 function getCandidateBackupMasterMaterials(keyVersion) {
   const candidates = [];
@@ -47852,18 +47618,18 @@ function getCandidateBackupMasterMaterials(keyVersion) {
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 function deriveKeyMaterial(keyVersion, masterMaterial) {
-  const encKey = import_node_crypto7.default.scryptSync(
+  const encKey = import_node_crypto6.default.scryptSync(
     `${masterMaterial}:${keyVersion}`,
     `mun-aes-salt-${keyVersion}`,
     32,
     { N: 16384, r: 8, p: 1 }
   );
-  const hmacKey = import_node_crypto7.default.createHmac("sha256", masterMaterial).update(`mun-sig-${keyVersion}`).digest();
+  const hmacKey = import_node_crypto6.default.createHmac("sha256", masterMaterial).update(`mun-sig-${keyVersion}`).digest();
   return { encKey, hmacKey };
 }
 var derivedKeyCache = /* @__PURE__ */ new Map();
 function getKeysForVersionAndMaterial(keyVersion, masterMaterial) {
-  const matTag = import_node_crypto7.default.createHash("sha256").update(masterMaterial).digest("hex").slice(0, 16);
+  const matTag = import_node_crypto6.default.createHash("sha256").update(masterMaterial).digest("hex").slice(0, 16);
   const cacheKey = `${keyVersion}:${matTag}`;
   let cached = derivedKeyCache.get(cacheKey);
   if (!cached) {
@@ -47880,13 +47646,13 @@ function getKeysForVersion(keyVersion) {
 }
 function encryptBackupSnapshot(snapshotJson, keyVersion) {
   const { encKey, hmacKey } = getKeysForVersion(keyVersion);
-  const iv = import_node_crypto7.default.randomBytes(12);
-  const cipher = import_node_crypto7.default.createCipheriv("aes-256-gcm", encKey, iv);
+  const iv = import_node_crypto6.default.randomBytes(12);
+  const cipher = import_node_crypto6.default.createCipheriv("aes-256-gcm", encKey, iv);
   const encrypted = Buffer.concat([cipher.update(snapshotJson, "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   const ciphertextBase64 = encrypted.toString("base64");
-  const checksumSha256 = import_node_crypto7.default.createHash("sha256").update(ciphertextBase64, "utf8").digest("hex");
-  const signatureHmac = import_node_crypto7.default.createHmac("sha256", hmacKey).update(`${keyVersion}:${iv.toString("hex")}:${authTag.toString("hex")}:${checksumSha256}`).digest("hex");
+  const checksumSha256 = import_node_crypto6.default.createHash("sha256").update(ciphertextBase64, "utf8").digest("hex");
+  const signatureHmac = import_node_crypto6.default.createHmac("sha256", hmacKey).update(`${keyVersion}:${iv.toString("hex")}:${authTag.toString("hex")}:${checksumSha256}`).digest("hex");
   const envelope = {
     version: 1,
     keyVersion,
@@ -47915,7 +47681,7 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   if (!envelope || typeof envelope !== "object" || typeof envelope.ciphertextBase64 !== "string" || typeof envelope.keyVersion !== "string" || typeof envelope.ivHex !== "string" || typeof envelope.authTagHex !== "string" || typeof envelope.checksumSha256 !== "string") {
     throw new Error("Backup integrity verification failed: incomplete backup envelope metadata.");
   }
-  const computedSha = import_node_crypto7.default.createHash("sha256").update(String(envelope.ciphertextBase64 || ""), "utf8").digest("hex");
+  const computedSha = import_node_crypto6.default.createHash("sha256").update(String(envelope.ciphertextBase64 || ""), "utf8").digest("hex");
   const checksumMatch = computedSha === envelope.checksumSha256 && (!expectedChecksumSha256 || expectedChecksumSha256 === computedSha);
   const keyRegistered = knownKeys.some((k) => k.keyVersion === envelope.keyVersion);
   if (!keyRegistered) {
@@ -47930,11 +47696,11 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   let matchedKeys = null;
   for (const material of candidateMaterials) {
     const keys = getKeysForVersionAndMaterial(envelope.keyVersion, material);
-    const expectedSig = import_node_crypto7.default.createHmac("sha256", keys.hmacKey).update(
+    const expectedSig = import_node_crypto6.default.createHmac("sha256", keys.hmacKey).update(
       `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}`
     ).digest("hex");
     const expectedSigBuf = Buffer.from(expectedSig, "hex");
-    if (providedSigBuf.length === expectedSigBuf.length && import_node_crypto7.default.timingSafeEqual(expectedSigBuf, providedSigBuf)) {
+    if (providedSigBuf.length === expectedSigBuf.length && import_node_crypto6.default.timingSafeEqual(expectedSigBuf, providedSigBuf)) {
       matchedKeys = keys;
       break;
     }
@@ -47948,7 +47714,7 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   if (ivBuf.length !== 12 || authTagBuf.length !== 16) {
     throw new Error("Backup decryption failed: invalid AES-GCM IV or authentication tag length.");
   }
-  const decipher = import_node_crypto7.default.createDecipheriv("aes-256-gcm", matchedKeys.encKey, ivBuf);
+  const decipher = import_node_crypto6.default.createDecipheriv("aes-256-gcm", matchedKeys.encKey, ivBuf);
   decipher.setAuthTag(authTagBuf);
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(envelope.ciphertextBase64, "base64")),
@@ -47978,15 +47744,15 @@ function parsePrivacyDeviceMetadata(userAgent, clientDeviceLabel) {
   else if (/Linux/i.test(ua)) osInfo = "Linux";
   const cleanLabel = String(clientDeviceLabel || "").replace(/[<>]/g, "").trim().slice(0, 64);
   const deviceName = cleanLabel || `${browserInfo} on ${osInfo}`;
-  const deviceId = `DEV-${import_node_crypto7.default.createHash("sha256").update(`${osInfo}|${browserInfo}|${cleanLabel || ua.slice(0, 80)}`).digest("hex").slice(0, 12).toUpperCase()}`;
+  const deviceId = `DEV-${import_node_crypto6.default.createHash("sha256").update(`${osInfo}|${browserInfo}|${cleanLabel || ua.slice(0, 80)}`).digest("hex").slice(0, 12).toUpperCase()}`;
   return { deviceId, deviceName, browserInfo, osInfo };
 }
 function generateRandomDeviceId() {
-  return `DEV-${import_node_crypto7.default.randomBytes(6).toString("hex").toUpperCase()}`;
+  return `DEV-${import_node_crypto6.default.randomBytes(6).toString("hex").toUpperCase()}`;
 }
 function signDeviceBindingToken(deviceId) {
   const cleanId = deviceId.trim().toUpperCase();
-  const sig2 = import_node_crypto7.default.createHmac("sha256", getServerSecret()).update(`device-bind:v1:${cleanId}`).digest("hex").slice(0, 32);
+  const sig2 = import_node_crypto6.default.createHmac("sha256", getServerSecret()).update(`device-bind:v1:${cleanId}`).digest("hex").slice(0, 32);
   return `dev1.${cleanId}.${sig2}`;
 }
 function verifyDeviceBindingToken(rawToken) {
@@ -47996,7 +47762,7 @@ function verifyDeviceBindingToken(rawToken) {
   const [, deviceId, providedSig] = match;
   const secrets = [getServerSecret(), ...getPreviousServerSecrets()];
   for (const secret of secrets) {
-    const expectedSig = import_node_crypto7.default.createHmac("sha256", secret).update(`device-bind:v1:${deviceId}`).digest("hex").slice(0, 32);
+    const expectedSig = import_node_crypto6.default.createHmac("sha256", secret).update(`device-bind:v1:${deviceId}`).digest("hex").slice(0, 32);
     if (verifyTimingSafeHex(expectedSig, providedSig)) {
       return deviceId;
     }
@@ -48073,13 +47839,12 @@ function registerAuthRoutes(deps) {
   const respondWithAuthServerError = (req, res, context, fallbackMessage, err) => {
     const errorName = err instanceof Error ? err.name : "UnknownError";
     const errorCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
-    const errorMessage = redactSensitiveErrorText(err);
-    const safeStack = err instanceof Error && err.stack ? redactSensitiveErrorText(err.stack) : void 0;
+    const errorMessage = err instanceof Error ? err.message : String(err);
     console.error(`[${context}] ${req.method} ${req.originalUrl}`, {
       errorName,
       errorCode: errorCode || void 0,
       errorMessage,
-      stack: safeStack
+      stack: err instanceof Error ? err.stack : void 0
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
@@ -48090,24 +47855,6 @@ function registerAuthRoutes(deps) {
   const sealChallengeToken = (prefix, payload) => {
     const sealed = Buffer.from(encryptSensitiveField(JSON.stringify(payload))).toString("base64url");
     return `${prefix}.${sealed}`;
-  };
-  const isSessionTokenInvalidatedByPasswordChange = (rawToken, sessionCreatedAt, remotePasswordChangedAt) => {
-    if (!remotePasswordChangedAt) return false;
-    const remotePwdMs = Date.parse(remotePasswordChangedAt);
-    if (!Number.isFinite(remotePwdMs)) return false;
-    if (rawToken.startsWith("sess1.")) {
-      try {
-        const enc = Buffer.from(rawToken.slice(6), "base64url").toString("utf8");
-        const parsed = JSON.parse(decryptSensitiveField(enc));
-        if (parsed.pca) {
-          const sealedPwdMs = Date.parse(parsed.pca);
-          return parsed.pca !== remotePasswordChangedAt && (!Number.isFinite(sealedPwdMs) || remotePwdMs > sealedPwdMs);
-        }
-      } catch {
-      }
-    }
-    const sessCreatedMs = Date.parse(sessionCreatedAt || "");
-    return Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1e3;
   };
   const appendDeviceBindingCookie = (req, res, deviceId) => {
     const xfProto = req.headers["x-forwarded-proto"];
@@ -48292,12 +48039,7 @@ function registerAuthRoutes(deps) {
           ...!cleanPassword ? { password: ["Password is required."] } : {}
         });
       }
-      let user = store.findUserByIdentifier(rawIdentifier);
-      if (user) {
-        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
-      } else if (/^mc/i.test(rawIdentifier)) {
-        user = await refreshUserRecordFromFirebase(store, rawIdentifier);
-      }
+      const user = store.findUserByIdentifier(rawIdentifier);
       store.pruneExpiredSecurityState();
       if (!user) {
         verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
@@ -48526,7 +48268,7 @@ function registerAuthRoutes(deps) {
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "CAPTCHA", req, res);
       if (!challenge) return;
-      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
+      const user = store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -48746,7 +48488,7 @@ function registerAuthRoutes(deps) {
           const waitSec = Math.ceil((authChallenge.otpResendAvailableAt - Date.now()) / 1e3);
           return apiError2(res, `Please wait ${waitSec}s before requesting another OTP.`, 429);
         }
-        const user = await refreshUserRecordFromFirebase(store, authChallenge.userId) || store.findUserByUserId(authChallenge.userId);
+        const user = store.findUserByUserId(authChallenge.userId);
         if (!user) return apiError2(res, "User account not found.", 404);
         const cleanMobile = String(user.mobile || "").trim();
         if (!cleanMobile) {
@@ -49093,7 +48835,7 @@ function registerAuthRoutes(deps) {
           401
         );
       }
-      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
+      const user = store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -49214,7 +48956,7 @@ function registerAuthRoutes(deps) {
       if (!challenge.captchaVerifiedAt || !challenge.otpVerifiedAt) {
         return apiError2(res, "Mandatory Step 2/Step 3 verification missing.", 403);
       }
-      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
+      const user = store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -49846,12 +49588,7 @@ function registerAuthRoutes(deps) {
         });
       }
       const genericResetMessage = "If an eligible account matches the provided identifier, a password reset OTP has been dispatched.";
-      let user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
-      if (user) {
-        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
-      } else if (/^mc/i.test(cleanIdentifier)) {
-        user = await refreshUserRecordFromFirebase(store, cleanIdentifier);
-      }
+      const user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
       const cleanMobile = user ? String(user.mobile || "").trim() : "";
       if (!user || !cleanMobile || user.status !== "ACTIVE") {
         verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
@@ -49969,7 +49706,7 @@ function registerAuthRoutes(deps) {
         genericResetMessage
       );
     } catch (err) {
-      console.error("[Auth Forgot Password Error]", redactSensitiveErrorText(err));
+      console.error("[Auth Forgot Password Error]", err);
       if (!res.headersSent) {
         return apiError2(res, "Internal server error during password reset request.", 500);
       }
@@ -50075,7 +49812,7 @@ function registerAuthRoutes(deps) {
         }
         return apiError2(res, "Invalid password reset OTP.", 401);
       }
-      const user = challenge.userId ? await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId) : void 0;
+      const user = challenge.userId ? store.findUserByUserId(challenge.userId) : void 0;
       if (!user) {
         return apiError2(res, "User account not found.", 404);
       }
@@ -50578,7 +50315,7 @@ function registerAuthRoutes(deps) {
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
         return apiError2(res, "Forbidden: Missing users.MANAGE permission to reset another user authenticator.", 403);
       }
-      const target = await refreshUserRecordFromFirebase(store, req.params.userId) || store.findUserByUserId(req.params.userId);
+      const target = store.findUserByUserId(req.params.userId);
       if (!target) {
         return apiError2(res, "Target user not found.", 404);
       }
@@ -50840,25 +50577,18 @@ function registerAuthRoutes(deps) {
       }
       try {
         const remote = verifyRemoteSess === verifyActiveSessionInFirebase ? await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId) : await verifyRemoteSess(session.tokenHash, user.userId);
-        if (!remote.checked) {
-          if (verifyRemoteSess === verifyActiveSessionInFirebase && isSessionRemoteVerificationRequired()) {
-            return apiError2(res, "Unable to verify active session state with Firestore.", 503);
-          }
-        } else {
-          let invalidated = !remote.valid || Boolean(remote.remoteStatus && remote.remoteStatus !== "ACTIVE");
+        if (remote.checked) {
+          let invalidated = !remote.valid;
           let invalidReason = remote.reason || "Session has been invalidated.";
           let reasonCode = invalidReason.toLowerCase().includes("device") ? "REVOKED_DEVICE" : invalidReason.toLowerCase().includes("expired") ? "EXPIRED" : "REVOKED_SESSION";
           if (!invalidated && remote.remotePasswordChangedAt) {
             const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
             const localPwdMs = Date.parse(user.passwordChangedAt || "1970-01-01T00:00:00.000Z");
+            const sessCreatedMs = Date.parse(session.createdAt || "");
             if (Number.isFinite(remotePwdMs) && (!Number.isFinite(localPwdMs) || remotePwdMs > localPwdMs)) {
               user.passwordChangedAt = remote.remotePasswordChangedAt;
             }
-            if (isSessionTokenInvalidatedByPasswordChange(
-              rawToken,
-              session.createdAt,
-              remote.remotePasswordChangedAt
-            )) {
+            if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1e3) {
               invalidated = true;
               invalidReason = "Session invalidated after password change.";
               reasonCode = "PASSWORD_CHANGED";
@@ -50937,31 +50667,24 @@ function registerAuthRoutes(deps) {
         const csrfHeader = typeof req.headers["x-csrf-token"] === "string" ? req.headers["x-csrf-token"] : "";
         const csrfCookieBuf = Buffer.from(csrfCookie || "", "utf8");
         const csrfHeaderBuf = Buffer.from(csrfHeader, "utf8");
-        const csrfValid = csrfCookieBuf.length > 0 && csrfCookieBuf.length === csrfHeaderBuf.length && import_node_crypto8.default.timingSafeEqual(csrfCookieBuf, csrfHeaderBuf);
+        const csrfValid = csrfCookieBuf.length > 0 && csrfCookieBuf.length === csrfHeaderBuf.length && import_node_crypto7.default.timingSafeEqual(csrfCookieBuf, csrfHeaderBuf);
         if (!csrfValid) {
           return apiError2(res, "Invalid or missing CSRF token for session refresh.", 403);
         }
       }
       try {
         const remote = verifyRemoteSess === verifyActiveSessionInFirebase ? await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId) : await verifyRemoteSess(session.tokenHash, user.userId);
-        if (!remote.checked) {
-          if (verifyRemoteSess === verifyActiveSessionInFirebase && isSessionRemoteVerificationRequired()) {
-            return apiError2(res, "Unable to verify active session state with Firestore.", 503);
-          }
-        } else {
-          let invalidated = !remote.valid || Boolean(remote.remoteStatus && remote.remoteStatus !== "ACTIVE");
+        if (remote.checked) {
+          let invalidated = !remote.valid;
           let invalidReason = remote.reason || "Session has been invalidated.";
           if (!invalidated && remote.remotePasswordChangedAt) {
             const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
             const localPwdMs = Date.parse(user.passwordChangedAt || "1970-01-01T00:00:00.000Z");
+            const sessCreatedMs = Date.parse(session.createdAt || "");
             if (Number.isFinite(remotePwdMs) && (!Number.isFinite(localPwdMs) || remotePwdMs > localPwdMs)) {
               user.passwordChangedAt = remote.remotePasswordChangedAt;
             }
-            if (isSessionTokenInvalidatedByPasswordChange(
-              rawToken,
-              session.createdAt,
-              remote.remotePasswordChangedAt
-            )) {
+            if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1e3) {
               invalidated = true;
               invalidReason = "Session invalidated after password change.";
             }
@@ -51175,7 +50898,7 @@ function registerAuthRoutes(deps) {
 }
 
 // server/phase03Store.ts
-var import_node_crypto9 = __toESM(require("node:crypto"), 1);
+var import_node_crypto8 = __toESM(require("node:crypto"), 1);
 
 // server/smsDefaults.ts
 var FAST2SMS_TEMPLATE_PURPOSES = [
@@ -51921,7 +51644,7 @@ var Phase03Store = class {
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
       id: this.nextBackupId++,
-      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`,
       storageTarget,
       encryptionAlgo: "AES-256-GCM",
       checksumSha256,
@@ -52058,7 +51781,7 @@ var Phase03Store = class {
 };
 
 // server/phase03Routes.ts
-var import_node_crypto10 = __toESM(require("node:crypto"), 1);
+var import_node_crypto9 = __toESM(require("node:crypto"), 1);
 function apiOk(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -53287,7 +53010,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     }
     const item = {
       id: p3.uploadedDocuments.length + 1,
-      fileUuid: `doc-${import_node_crypto10.default.randomUUID()}`,
+      fileUuid: `doc-${import_node_crypto9.default.randomUUID()}`,
       originalName: sanitizeText(rawName),
       mimeType: mimeStr,
       fileSizeBytes: Number(fileSizeBytes),
@@ -53401,7 +53124,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
 }
 
 // server/erpRoutes.ts
-var import_node_crypto12 = __toESM(require("node:crypto"), 1);
+var import_node_crypto11 = __toESM(require("node:crypto"), 1);
 
 // shared/billingDiscount.ts
 function roundCurrency2(amount) {
@@ -53445,7 +53168,7 @@ function calculateDiscountedBilling(input) {
 }
 
 // server/rewardsService.ts
-var import_node_crypto11 = __toESM(require("node:crypto"), 1);
+var import_node_crypto10 = __toESM(require("node:crypto"), 1);
 var pendingExpiryWrites = /* @__PURE__ */ new WeakMap();
 async function flushPendingRewardExpiryWrites(erp) {
   const bucket = pendingExpiryWrites.get(erp);
@@ -53507,7 +53230,7 @@ function generateCustomerReferralCode(customerId) {
   if (clean.startsWith("MCC-")) {
     return `REF-${clean.slice(4)}`;
   }
-  return `REF-${clean.replace(/[^A-Z0-9-]/g, "") || import_node_crypto11.default.randomBytes(4).toString("hex").toUpperCase()}`;
+  return `REF-${clean.replace(/[^A-Z0-9-]/g, "") || import_node_crypto10.default.randomBytes(4).toString("hex").toUpperCase()}`;
 }
 function resolveCustomerByReferralInput(erp, rawCode) {
   const trimmed = String(rawCode || "").trim();
@@ -53593,7 +53316,7 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(Math.max(0, currentBal - remaining));
         createdExpiryLedger = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -53906,7 +53629,7 @@ async function redeemRewardsForInvoice(erp, params) {
         const currBal = getWalletBalanceFromLedger(erp, params.customerId, "SCRATCH");
         const balAfter = round2(Math.max(0, currBal - scratchRedeemed));
         const ledgerEntry = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: params.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -53947,7 +53670,7 @@ async function redeemRewardsForInvoice(erp, params) {
       referralRedeemed = targetReferral;
       const balAfter = round2(Math.max(0, availableReferral - referralRedeemed));
       const refEntry = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: params.customerId,
         ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: "REFERRAL",
@@ -54068,7 +53791,7 @@ async function issueScratchCardForInvoice(erp, params) {
         (settings.consolationPoolSlots ?? 10) - stats.consolationsToday
       );
       const totalTickets = remainingPrizes.length + remainingConsolationSlots;
-      const pick = import_node_crypto11.default.randomInt(0, Math.max(1, totalTickets));
+      const pick = import_node_crypto10.default.randomInt(0, Math.max(1, totalTickets));
       if (pick < remainingPrizes.length) {
         const candidate = remainingPrizes[pick];
         if (candidate <= stats.remainingBudget + 1e-3) {
@@ -54078,7 +53801,7 @@ async function issueScratchCardForInvoice(erp, params) {
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const expiresAt = addDaysToIsoTimestamp(nowIso, settings.scratchExpiryDays || 30);
-    const cardId = `SC-${campaignDate.replace(/-/g, "")}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`;
+    const cardId = `SC-${campaignDate.replace(/-/g, "")}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`;
     const outcome = prizeAmount > 0 ? "WON" : "CONSOLATION";
     const card = {
       cardId,
@@ -54149,7 +53872,7 @@ async function revealScratchCard(erp, cardId, actorUserId) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(currentBal + card.prizeAmount);
         createdLedger = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -54243,7 +53966,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
       return { earning: null, alreadyCredited: false, skippedReason: "Computed referral amount is 0." };
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`;
     const referrerUid = resolveCustomerFirebaseUid(erp, referrer.customerId);
     const earning = {
       earningId,
@@ -54269,7 +53992,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
     const prevBal = getWalletBalanceFromLedger(erp, referrer.customerId, "REFERRAL");
     const nextBal = round2(prevBal + earnedAmount);
     const ledgerEntry = {
-      ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: referrer.customerId,
       ...referrerUid ? { customerUid: referrerUid } : {},
       walletType: "REFERRAL",
@@ -54340,7 +54063,7 @@ async function reverseRewardsForInvoice(erp, params) {
       }
       const currBal = getWalletBalanceFromLedger(erp, entry.customerId, entry.walletType);
       const revLedger = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: entry.customerId,
         ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: entry.walletType,
@@ -54377,7 +54100,7 @@ async function reverseRewardsForInvoice(erp, params) {
       const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
       const nextBal = round2(Math.max(0, currBal - earning.earnedAmount));
       const revLedger = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: earning.referrerCustomerId,
         ...referrerUid ? { customerUid: referrerUid } : {},
         walletType: "REFERRAL",
@@ -54416,7 +54139,7 @@ async function reverseRewardsForInvoice(erp, params) {
         if (!erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) {
           const currBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
           const revLedger = {
-            ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+            ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
             customerId: card.customerId,
             ...ownerUid ? { customerUid: ownerUid } : {},
             walletType: "SCRATCH",
@@ -54507,7 +54230,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
     const reason = sanitizeText(
       String(input.reason || (rateChanged ? "Referral rate configuration updated" : "Campaign settings updated"))
     );
-    const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`;
     let lifetimeAdjustmentSummary;
     const touchedEarnings = [];
     const createdAdjLedger = [];
@@ -54542,7 +54265,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
         const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
         const nextBal = round2(Math.max(0, currBal + delta));
         const adjEntry = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: earning.referrerCustomerId,
           ...referrerUid ? { customerUid: referrerUid } : {},
           walletType: "REFERRAL",
@@ -54647,7 +54370,7 @@ async function manualAdjustCustomerWallet(erp, params) {
       if (params.direction === "CREDIT") {
         const expAt = addDaysToIsoTimestamp(nowIso, erp.rewardCampaignSettings.scratchExpiryDays || 30);
         createdCard = {
-          cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`,
+          cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`,
           customerId: customer.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           customerName: customer.fullName,
@@ -54663,7 +54386,7 @@ async function manualAdjustCustomerWallet(erp, params) {
           issuedAt: nowIso,
           scratchedAt: nowIso,
           expiresAt: expAt,
-          idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto11.default.randomBytes(4).toString("hex")}`
+          idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto10.default.randomBytes(4).toString("hex")}`
         };
         erp.scratchCards.unshift(createdCard);
       } else {
@@ -54696,7 +54419,7 @@ async function manualAdjustCustomerWallet(erp, params) {
     const currBal = getWalletBalanceFromLedger(erp, customer.customerId, params.walletType);
     const nextBal = round2(Math.max(0, currBal + signedAmount));
     const entry = {
-      ledgerId: `LED-${Date.now()}-${import_node_crypto11.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: customer.customerId,
       ...ownerUid ? { customerUid: ownerUid } : {},
       walletType: params.walletType,
@@ -54707,12 +54430,12 @@ async function manualAdjustCustomerWallet(erp, params) {
       status: "POSTED",
       reason: `Admin ${params.direction}: ${reason}`,
       actorUserId: params.actorUserId,
-      idempotencyKey: `MANUAL-ADJ:${Date.now()}:${import_node_crypto11.default.randomBytes(4).toString("hex")}`,
+      idempotencyKey: `MANUAL-ADJ:${Date.now()}:${import_node_crypto10.default.randomBytes(4).toString("hex")}`,
       createdAt: nowIso
     };
     erp.rewardLedger.unshift(entry);
     const auditLog = {
-      auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`,
       changeType: "WALLET_ADJUSTMENT",
       targetCustomerId: customer.customerId,
       walletType: params.walletType,
@@ -55021,12 +54744,8 @@ function resolveErpMutationTopics(method, path9) {
   if (cleanPath.startsWith("/notifications")) return ["mun:notifications-changed"];
   return [];
 }
-function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStore, cscStore, routeOptions) {
+function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStore, cscStore) {
   const reservedCustomerIds = /* @__PURE__ */ new Set();
-  const noopRateLimit = (_req, _res, next) => next();
-  const publicCustomerVerifyRateLimit = routeOptions?.publicCustomerVerifyRateLimit ?? noopRateLimit;
-  const publicCustomerOtpRateLimit = routeOptions?.publicCustomerOtpRateLimit ?? noopRateLimit;
-  const resolveOptionalActor = routeOptions?.resolveOptionalActor ?? (() => null);
   app.use("/api/erp", (req, res, next) => {
     const topics = resolveErpMutationTopics(req.method, req.path || "");
     if (topics.length > 0) {
@@ -55138,56 +54857,17 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     return true;
   };
-  const isCustomerSupervisor = (actor) => {
-    if (securityStore.isMasterAdminUser(actor)) return true;
-    if (actor.role === "MANAGER") return true;
-    if (securityStore.hasPermission(actor, "customers", "MANAGE") || securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "applications", "ASSIGN")) {
-      return true;
-    }
-    return false;
-  };
-  const canAccessCustomer = (actor, customer) => {
-    if (actor.role === "CUSTOMER") {
-      const ownCust = resolveCustomerRecordForActor(actor);
-      return Boolean(ownCust && ownCust.customerId === customer.customerId);
-    }
-    if (isCustomerSupervisor(actor) || actor.role === "AUDITOR") {
-      return true;
-    }
-    if (customer.createdBy === actor.userId) return true;
-    const myCounters = actor.role === "EMPLOYEE" ? /* @__PURE__ */ new Set() : getStaffAssignedCounterCodes(actor.userId);
-    const hasAuthorizedApp = erp.applications.some(
-      (a) => !a.archivedAt && a.customerId === customer.customerId && (a.assignedStaffId === actor.userId || a.createdBy === actor.userId || actor.role !== "EMPLOYEE" && Boolean(a.assignedCounterCode && myCounters.has(a.assignedCounterCode)))
-    );
-    if (hasAuthorizedApp) return true;
-    if (actor.role !== "EMPLOYEE") {
-      const hasAssignedFollowUp = erp.followUps.some((f) => {
-        if (f.assignedStaffId !== actor.userId) return false;
-        const appItem = erp.applications.find((a) => a.applicationNo === f.applicationNo);
-        return Boolean(appItem && !appItem.archivedAt && appItem.customerId === customer.customerId);
-      });
-      if (hasAssignedFollowUp) return true;
-      const hasAssignedAppointment = (erp.appointments ?? []).some(
-        (apt) => apt.existingCustomerId === customer.customerId && apt.assignedStaffId === actor.userId
-      );
-      if (hasAssignedAppointment) return true;
-    }
-    return false;
-  };
   const canAccessApplication = (actor, application) => {
     if (actor.role === "CUSTOMER") {
       const ownCust = resolveCustomerRecordForActor(actor);
       return Boolean(ownCust && application.customerId === ownCust.customerId);
     }
-    if (isCustomerSupervisor(actor) || actor.role === "AUDITOR") {
+    if (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "applications", "ASSIGN")) {
       return true;
     }
+    const myCounters = getStaffAssignedCounterCodes(actor.userId);
     if (application.assignedStaffId === actor.userId) return true;
     if (application.createdBy === actor.userId) return true;
-    if (actor.role === "EMPLOYEE") {
-      return false;
-    }
-    const myCounters = getStaffAssignedCounterCodes(actor.userId);
     if (!application.assignedStaffId) return true;
     if (application.assignedCounterCode && myCounters.has(application.assignedCounterCode)) {
       return true;
@@ -55353,10 +55033,19 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!base) return pinCode ? `${country} - ${pinCode}` : country;
     return pinCode && !base.includes(pinCode) ? `${base} - ${pinCode}` : base;
   };
-  const resolvePublicVerifyCustomerRecord = async (rawId) => {
+  app.get("/api/public/customers/verify/:customerId", safeAsyncHandler(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    let rawId = "";
+    try {
+      rawId = decodeURIComponent(String(req.params.customerId ?? "")).trim();
+    } catch {
+      return fail(res, "Invalid customer ID format.", 400);
+    }
+    if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
+      return fail(res, "Invalid customer ID format.", 400);
+    }
     const lowerId = rawId.toLowerCase();
-    const ramCustomer = erp.customers.find((c) => c.customerId.toLowerCase() === lowerId) ?? null;
-    const ramMatched = ramCustomer ? ramCustomer : null;
+    const ramMatched = erp.customers.find((c) => c.customerId.toLowerCase() === lowerId) ?? null;
     let fsMatched = null;
     let isTombstonedInFs = erp.deletedCustomerIds.has(rawId);
     try {
@@ -55416,11 +55105,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     } else if (fsMatched) {
       matched = fsMatched;
     }
-    const tombstoned = Boolean(isTombstonedInFs || !matched || matched.deletedAt || matched.isArchived);
-    return { matched, ramCustomer, tombstoned };
-  };
-  const buildMinimalPublicVerificationPayload = (matched, fallbackId) => {
-    const customerId = String(matched.customerId || fallbackId).trim();
+    if (isTombstonedInFs || !matched || matched.deletedAt || matched.isArchived) {
+      return fail(res, "Customer ID record not found or archived.", 404);
+    }
+    const customerId = String(matched.customerId || rawId).trim();
     const rawPhoto = String(matched.photoDownloadURL ?? matched.photoUrl ?? "").trim();
     const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhoto) ? rawPhoto : null;
     const verificationStatus = String(matched.verificationStatus || "Unverified").trim();
@@ -55433,245 +55121,32 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       matched.photoNicVerified ?? safePhotoUrl
     );
     const photoNicVerifiedAt = typeof matched.photoNicVerifiedAt === "string" && String(matched.photoNicVerifiedAt).trim() ? String(matched.photoNicVerifiedAt).trim() : photoNicVerified ? String(matched.updatedAt || matched.createdAt || "").trim() || null : null;
-    return {
-      customerId,
-      referenceNo: String(
-        matched.referenceNo || `MCR-${customerId.replace(/^MCC-/, "")}`
-      ).trim(),
-      fullName: String(matched.fullName || matched.name || "Customer").trim(),
-      fatherOrHusbandName: String(matched.fatherOrHusbandName || "").trim(),
-      maskedMobile: maskPublicMobile(matched.mobile ?? matched.phone),
-      village: String(matched.village || "").trim(),
-      district: String(matched.district || "").trim(),
-      pinCode: String(matched.pinCode || "").trim(),
-      addressDisplay: buildPublicAddressDisplay(matched),
-      issuedDate: String(matched.createdAt || "").trim(),
-      accountStatus: String(matched.status || "Active").trim(),
-      verificationStatus,
-      verificationBadge,
-      mobileOtpVerifiedAt,
-      photoUrl: safePhotoUrl,
-      photoNicVerified,
-      photoNicVerifiedAt
-    };
-  };
-  app.get(
-    "/api/public/customers/verify/:customerId",
-    publicCustomerVerifyRateLimit,
-    safeAsyncHandler(async (req, res) => {
-      res.setHeader("Cache-Control", "no-store");
-      let rawId = "";
-      try {
-        rawId = decodeURIComponent(String(req.params.customerId ?? "")).trim();
-      } catch {
-        return fail(res, "Invalid customer ID format.", 400);
-      }
-      if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
-        return fail(res, "Invalid customer ID format.", 400);
-      }
-      const querySig = typeof req.query.sig === "string" ? req.query.sig.trim() : "";
-      const queryToken = typeof req.query.token === "string" ? req.query.token.trim() : "";
-      const headerToken = typeof req.headers["x-verification-token"] === "string" ? req.headers["x-verification-token"].trim() : "";
-      const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
-      const bearerRaw = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-      const suppliedToken = querySig || queryToken || headerToken || (bearerRaw.startsWith("custv1.") ? bearerRaw : "");
-      const actor = resolveOptionalActor(req);
-      let authorizedViaToken = false;
-      if (suppliedToken) {
-        const tokenCheck = verifyCustomerVerificationToken(suppliedToken, rawId, {
-          allowedPurposes: ["customer_id_verify", "customer_id_otp_reveal"]
-        });
-        if (!tokenCheck.valid) {
-          securityStore.addSecurityLog({
-            actorUserId: actor?.userId || "PUBLIC_ANONYMOUS",
-            eventType: "UNAUTHORIZED_ACCESS",
-            result: "BLOCKED",
-            ipAddress: getClientIp(req),
-            deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-            summary: `Rejected invalid/expired public customer verification token for ${rawId}: ${tokenCheck.reason}`
-          });
-          return fail(res, tokenCheck.reason || "Invalid or expired verification token.", 401);
-        }
-        authorizedViaToken = true;
-      }
-      if (!authorizedViaToken && !actor) {
-        return fail(
-          res,
-          "Verification token or OTP verification is required to view customer verification details.",
-          401
-        );
-      }
-      const { matched, ramCustomer, tombstoned } = await resolvePublicVerifyCustomerRecord(rawId);
-      if (!authorizedViaToken && actor) {
-        if (!securityStore.hasPermission(actor, "customers", "VIEW") && actor.role !== "CUSTOMER") {
-          return fail(res, `Forbidden: ${actor.role} lacks customers.VIEW permission.`, 403);
-        }
-        const scopeCandidate = ramCustomer ?? {
-          customerId: String(matched?.customerId || rawId),
-          createdBy: String(matched?.createdBy || ""),
-          mobile: String(matched?.mobile || matched?.phone || ""),
-          portalUid: typeof matched?.portalUid === "string" ? matched.portalUid : void 0
-        };
-        if (!canAccessCustomer(actor, scopeCandidate)) {
-          securityStore.addSecurityLog({
-            actorUserId: actor.userId,
-            eventType: "UNAUTHORIZED_ACCESS",
-            result: "BLOCKED",
-            ipAddress: getClientIp(req),
-            deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-            summary: `Blocked ${actor.role} ${actor.userId} accessing unrelated customer ${rawId} via verify endpoint.`
-          });
-          return fail(res, "Forbidden: you are not authorized to access this customer record.", 403);
-        }
-      }
-      if (tombstoned || !matched) {
-        return fail(res, "Customer ID record not found or archived.", 404);
-      }
-      return ok(
-        res,
-        buildMinimalPublicVerificationPayload(matched, rawId),
-        "Customer verification record fetched."
-      );
-    })
-  );
-  app.post(
-    "/api/public/customers/verify/:customerId/otp/send",
-    publicCustomerOtpRateLimit,
-    safeAsyncHandler(async (req, res) => {
-      res.setHeader("Cache-Control", "no-store");
-      let rawId = "";
-      try {
-        rawId = decodeURIComponent(String(req.params.customerId ?? "")).trim();
-      } catch {
-        return fail(res, "Invalid customer ID format.", 400);
-      }
-      if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
-        return fail(res, "Invalid customer ID format.", 400);
-      }
-      const mobileNorm = normalizePhone(String(req.body?.mobile ?? ""));
-      if (!/^\d{10}$/.test(mobileNorm)) {
-        return fail(res, "Enter a valid 10-digit registered mobile number.", 422);
-      }
-      const { matched, tombstoned } = await resolvePublicVerifyCustomerRecord(rawId);
-      const recordMobile = normalizePhone(String(matched?.mobile ?? matched?.phone ?? ""));
-      if (tombstoned || !matched || !recordMobile || recordMobile !== mobileNorm) {
-        securityStore.addSecurityLog({
-          actorUserId: "PUBLIC_ANONYMOUS",
-          eventType: "UNAUTHORIZED_ACCESS",
-          result: "BLOCKED",
-          ipAddress: getClientIp(req),
-          deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-          summary: `Blocked mismatched/unknown public customer OTP verification attempt for ${rawId}.`
-        });
-        return fail(
-          res,
-          "Customer verification details did not match an active customer record.",
-          403
-        );
-      }
-      const canonicalCustomerId = String(matched.customerId || rawId).trim();
-      const challengeId = generateToken(16);
-      const otp = generateNumericOtp(6);
-      const expiresInSeconds = 300;
-      securityStore.otpChallenges.set(challengeId, {
-        id: challengeId,
-        target: `public_cust_verify:${canonicalCustomerId}`,
-        purpose: "MOBILE_VERIFICATION",
-        channel: "SMS",
-        otpHash: hmacOtp(otp, challengeId),
-        attempts: 0,
-        maxAttempts: 5,
-        resendAvailableAt: Date.now() + 3e4,
-        expiresAt: Date.now() + expiresInSeconds * 1e3,
-        verified: false,
-        userId: canonicalCustomerId
-      });
-      const smsResult = await sendFast2SmsOtp({
-        mobile: recordMobile,
-        otp,
-        purpose: "PORTAL_LOGIN_OTP",
-        runtimeConfig: erp.phase03Store.getSmsGatewayConfig()
-      });
-      return ok(
-        res,
-        {
-          challengeId,
-          customerId: canonicalCustomerId,
-          maskedMobile: maskPublicMobile(recordMobile),
-          expiresInSeconds,
-          providerConfigured: smsResult.providerConfigured,
-          ...smsResult.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}
-        },
-        "OTP sent to the registered mobile number."
-      );
-    })
-  );
-  const handlePublicOtpVerifyAndReveal = safeAsyncHandler(async (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
-    let rawId = "";
-    try {
-      rawId = decodeURIComponent(String(req.params.customerId ?? "")).trim();
-    } catch {
-      return fail(res, "Invalid customer ID format.", 400);
-    }
-    if (!/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
-      return fail(res, "Invalid customer ID format.", 400);
-    }
-    const challengeId = String(req.body?.challengeId ?? "").trim();
-    const otp = String(req.body?.otp ?? "").trim();
-    if (!challengeId || !/^\d{6}$/.test(otp)) {
-      return fail(res, "Valid OTP challengeId and 6-digit OTP code are required.", 401);
-    }
-    const challenge = securityStore.otpChallenges.get(challengeId);
-    if (!challenge || challenge.purpose !== "MOBILE_VERIFICATION" || challenge.target.toLowerCase() !== `public_cust_verify:${rawId.toLowerCase()}` || String(challenge.userId || "").toLowerCase() !== rawId.toLowerCase()) {
-      return fail(res, "Invalid or expired customer verification OTP challenge.", 401);
-    }
-    if (challenge.expiresAt <= Date.now()) {
-      securityStore.otpChallenges.delete(challengeId);
-      return fail(res, "Customer verification OTP has expired. Please request a new OTP.", 401);
-    }
-    const maxAttempts = challenge.maxAttempts || 5;
-    if (challenge.attempts >= maxAttempts) {
-      securityStore.otpChallenges.delete(challengeId);
-      return fail(res, "Maximum OTP verification attempts exceeded. Request a new OTP.", 429);
-    }
-    const expectedHash = hmacOtp(otp, challengeId);
-    if (!verifyTimingSafeHex(challenge.otpHash, expectedHash)) {
-      challenge.attempts += 1;
-      if (challenge.attempts >= maxAttempts) {
-        securityStore.otpChallenges.delete(challengeId);
-      }
-      return fail(res, "Invalid OTP code entered.", 401);
-    }
-    securityStore.otpChallenges.delete(challengeId);
-    const { matched, tombstoned } = await resolvePublicVerifyCustomerRecord(rawId);
-    if (tombstoned || !matched) {
-      return fail(res, "Customer ID record not found or archived.", 404);
-    }
-    const canonicalId = String(matched.customerId || rawId).trim();
-    const issued = createCustomerVerificationToken(canonicalId, {
-      purpose: "customer_id_otp_reveal"
-    });
     return ok(
       res,
       {
-        ...buildMinimalPublicVerificationPayload(matched, canonicalId),
-        verificationToken: issued.token,
-        expiresAt: issued.expiresAt
+        customerId,
+        referenceNo: String(
+          matched.referenceNo || `MCR-${customerId.replace(/^MCC-/, "")}`
+        ).trim(),
+        fullName: String(matched.fullName || matched.name || "Customer").trim(),
+        fatherOrHusbandName: String(matched.fatherOrHusbandName || "").trim(),
+        maskedMobile: maskPublicMobile(matched.mobile ?? matched.phone),
+        village: String(matched.village || "").trim(),
+        district: String(matched.district || "").trim(),
+        pinCode: String(matched.pinCode || "").trim(),
+        addressDisplay: buildPublicAddressDisplay(matched),
+        issuedDate: String(matched.createdAt || "").trim(),
+        accountStatus: String(matched.status || "Active").trim(),
+        verificationStatus,
+        verificationBadge,
+        mobileOtpVerifiedAt,
+        photoUrl: safePhotoUrl,
+        photoNicVerified,
+        photoNicVerifiedAt
       },
-      "Customer verification confirmed."
+      "Customer verification record fetched."
     );
-  });
-  app.post(
-    "/api/public/customers/verify/:customerId/otp/verify",
-    publicCustomerOtpRateLimit,
-    handlePublicOtpVerifyAndReveal
-  );
-  app.post(
-    "/api/public/customers/verify/:customerId/reveal",
-    publicCustomerOtpRateLimit,
-    handlePublicOtpVerifyAndReveal
-  );
+  }));
   app.get("/api/erp/customers", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "customers", "VIEW");
     if (!actor) return;
@@ -55679,10 +55154,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const status = String(req.query.status ?? "").trim();
     const segment = String(req.query.segment ?? "").trim();
     const includeDeleted = String(req.query.includeDeleted ?? "") === "true";
-    const isSupervisor = isCustomerSupervisor(actor);
-    const canViewFinance = actor.role !== "EMPLOYEE" && (isSupervisor || actor.role === "AUDITOR" || securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW"));
     const filtered = erp.customers.filter((c) => {
-      if (!canAccessCustomer(actor, c)) return false;
       const archived = Boolean(c.deletedAt || c.isArchived);
       if (!includeDeleted && archived) return false;
       if (status && c.status !== status) return false;
@@ -55695,34 +55167,29 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           c.mobile,
           c.whatsapp,
           c.village,
-          ...isSupervisor ? [c.email] : [],
-          maskPanValue(c.panNumber) ?? ""
+          c.email,
+          c.panNumber ?? ""
         ].join(" ").toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;
     });
     const data = filtered.map((c) => {
-      const sanitized = erp.sanitizePublicCustomer(c, false, { minimal: !isSupervisor });
-      const custApps = erp.applications.filter((a) => {
-        if (a.customerId !== c.customerId || a.archivedAt) return false;
-        if (isSupervisor || actor.role === "AUDITOR") return true;
-        return a.assignedStaffId === actor.userId || a.createdBy === actor.userId;
-      });
-      const accessibleAppNos = new Set(custApps.map((a) => a.applicationNo));
-      const custPayments = canViewFinance ? erp.payments.filter((p) => {
-        if (p.customerId !== c.customerId || p.verificationStatus !== "Confirmed") return false;
-        if (isSupervisor || actor.role === "AUDITOR") return true;
-        return accessibleAppNos.has(p.applicationNo) || p.collectedBy === actor.userId;
-      }) : [];
-      const totalBilled = canViewFinance ? round22(
+      const sanitized = erp.sanitizePublicCustomer(c);
+      const custApps = erp.applications.filter(
+        (a) => a.customerId === c.customerId && !a.archivedAt
+      );
+      const custPayments = erp.payments.filter(
+        (p) => p.customerId === c.customerId && p.verificationStatus === "Confirmed"
+      );
+      const totalBilled = round22(
         custApps.filter((a) => a.status !== "Cancelled").reduce((acc, a) => {
           const sub = a.subtotalAmount ?? a.serviceSnapshot.customerChargeSnapshot;
           const disc = Math.min(sub, Math.max(0, Number(a.discountAmount ?? 0) || 0));
           return acc + Math.max(0, sub - disc);
         }, 0)
-      ) : 0;
-      const totalPaid = canViewFinance ? round22(custPayments.reduce((acc, p) => acc + p.amount, 0)) : 0;
+      );
+      const totalPaid = round22(custPayments.reduce((acc, p) => acc + p.amount, 0));
       return {
         ...sanitized,
         name: sanitized.fullName,
@@ -55736,106 +55203,38 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             (a) => !["Completed", "Cancelled", "Rejected"].includes(a.status)
           ).length,
           totalPaid,
-          pendingBalance: canViewFinance ? round22(Math.max(0, totalBilled - totalPaid)) : 0
+          pendingBalance: round22(Math.max(0, totalBilled - totalPaid))
         }
       };
     });
     return ok(res, data);
-  });
-  app.get("/api/erp/customers/:customerId/verification-token", requireAuth, (req, res) => {
-    const actor = checkPerm(req, res, "customers", "VIEW");
-    if (!actor) return;
-    const rawId = decodeURIComponent(String(req.params.customerId ?? "")).trim();
-    const customer = erp.customers.find(
-      (c) => c.customerId.toLowerCase() === rawId.toLowerCase() && !c.deletedAt && !c.isArchived
-    );
-    if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} requesting verification token for unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to access this customer record.", 403);
-    }
-    const issued = createCustomerVerificationToken(customer.customerId, {
-      purpose: "customer_id_verify"
-    });
-    return ok(res, {
-      customerId: customer.customerId,
-      token: issued.token,
-      expiresAt: issued.expiresAt,
-      verificationPath: `/?verifyCustomer=${encodeURIComponent(customer.customerId)}&sig=${encodeURIComponent(issued.token)}`
-    });
   });
   app.get("/api/erp/customers/:customerId", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "customers", "VIEW");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} direct-ID read on unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to access this customer record.", 403);
-    }
-    const isSupervisor = isCustomerSupervisor(actor);
-    const canViewPayments = actor.role !== "EMPLOYEE" && (isSupervisor || actor.role === "AUDITOR" || securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "receipts", "VIEW"));
-    const canViewRefunds = actor.role !== "EMPLOYEE" && (isSupervisor || actor.role === "AUDITOR" || securityStore.hasPermission(actor, "transactions", "VIEW") || securityStore.hasPermission(actor, "approvals", "APPROVE"));
-    const custApps = erp.applications.filter((a) => {
-      if (a.customerId !== customer.customerId) return false;
-      if (isSupervisor || actor.role === "AUDITOR") return true;
-      return a.assignedStaffId === actor.userId || a.createdBy === actor.userId;
-    }).map((a) => enrichApplication(a, isSupervisor));
-    const accessibleAppNos = new Set(custApps.map((a) => a.applicationNo));
-    const custDocs = erp.documents.filter((d) => {
-      if (d.customerId !== customer.customerId || d.deletedAt) return false;
-      if (isSupervisor || actor.role === "AUDITOR") return true;
-      return accessibleAppNos.has(d.applicationNo);
-    }).map((d) => erp.sanitizePublicDocument(d));
-    const custPayments = canViewPayments ? erp.payments.filter((p) => {
-      if (p.customerId !== customer.customerId) return false;
-      if (isSupervisor || actor.role === "AUDITOR") return true;
-      return accessibleAppNos.has(p.applicationNo) || p.collectedBy === actor.userId;
-    }) : [];
-    const custRefunds = canViewRefunds ? erp.refunds.filter((r) => {
-      if (r.customerId !== customer.customerId) return false;
-      if (isSupervisor || actor.role === "AUDITOR") return true;
-      return accessibleAppNos.has(r.applicationNo);
-    }) : [];
-    const custDeliveries = erp.deliveries.filter((d) => {
-      if (d.customerId !== customer.customerId) return false;
-      if (isSupervisor || actor.role === "AUDITOR") return true;
-      return accessibleAppNos.has(d.applicationNo);
-    });
+    const custApps = erp.applications.filter((a) => a.customerId === customer.customerId && canAccessApplication(actor, a)).map((a) => enrichApplication(a, true));
+    const custDocs = erp.documents.filter((d) => d.customerId === customer.customerId && !d.deletedAt).map((d) => erp.sanitizePublicDocument(d));
+    const custPayments = erp.payments.filter((p) => p.customerId === customer.customerId);
+    const custRefunds = erp.refunds.filter((r) => r.customerId === customer.customerId);
+    const custDeliveries = erp.deliveries.filter((d) => d.customerId === customer.customerId);
     const custFollowUps = erp.followUps.filter(
       (f) => custApps.some((a) => a.applicationNo === f.applicationNo)
     );
-    const custNotifs = erp.notifications.filter((n) => {
-      if (n.customerId !== customer.customerId) return false;
-      if (isSupervisor || actor.role === "AUDITOR") return true;
-      return n.applicationNo && accessibleAppNos.has(n.applicationNo) || n.createdBy === actor.userId;
-    });
-    const totalBilled = canViewPayments ? round22(
+    const custNotifs = erp.notifications.filter((n) => n.customerId === customer.customerId);
+    const totalBilled = round22(
       custApps.reduce((s2, a) => s2 + Number(a.financialSummary?.netPayable ?? a.financialSummary?.serviceCharge ?? 0), 0)
-    ) : 0;
-    const totalPaid = canViewPayments ? round22(
+    );
+    const totalPaid = round22(
       custPayments.filter((p) => p.verificationStatus === "Confirmed").reduce((s2, p) => s2 + Number(p.amount || 0), 0)
-    ) : 0;
-    const balanceDue = canViewPayments ? round22(Math.max(0, totalBilled - totalPaid)) : 0;
+    );
+    const balanceDue = round22(Math.max(0, totalBilled - totalPaid));
     const uniqueVisitDates = new Set(
       custApps.map((a) => String(a.submissionDate || a.createdAt || "").slice(0, 10)).filter(Boolean)
     );
     return ok(res, {
-      customer: erp.sanitizePublicCustomer(customer, false, { minimal: !isSupervisor }),
+      customer: erp.sanitizePublicCustomer(customer),
       applications: custApps,
       documents: custDocs,
       payments: custPayments,
@@ -56158,17 +55557,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from updating unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to update this customer record.", 403);
-    }
     const b = req.body ?? {};
     const attemptedRefOwner = b.referredByCustomerId !== void 0 ? String(b.referredByCustomerId ?? "").trim() : void 0;
     const attemptedRefCode = b.referredByCode !== void 0 ? String(b.referredByCode ?? "").trim() : b.referralCodeUsed !== void 0 ? String(b.referralCodeUsed ?? "").trim() : void 0;
@@ -56189,11 +55577,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (typeof b.whatsapp === "string" && b.whatsapp.trim() && !/^\d{10}$/.test(b.whatsapp.trim())) {
       errors.whatsapp = ["WhatsApp number must be exactly 10 digits."];
     }
-    const existingMaskedPan = maskPanValue(customer.panNumber) || "";
     if (typeof b.panNumber === "string" || typeof b.pan === "string") {
       const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? "").toUpperCase());
-      const isUnchangedMasked = Boolean(existingMaskedPan && nextPan === existingMaskedPan);
-      if (nextPan && !isUnchangedMasked && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(nextPan)) {
+      if (nextPan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(nextPan)) {
         errors.panNumber = ["PAN must follow standard format AAAAA9999A."];
       }
     }
@@ -56260,9 +55646,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
       if (typeof b.panNumber === "string" || typeof b.pan === "string") {
         const nextPan = sanitizeText(String(b.panNumber ?? b.pan ?? "").toUpperCase());
-        if (!existingMaskedPan || nextPan !== existingMaskedPan) {
-          customer.panNumber = nextPan || void 0;
-        }
+        customer.panNumber = nextPan || void 0;
       }
       if (typeof b.photoStoragePath === "string") {
         const rawNextPath = b.photoStoragePath.trim();
@@ -56339,11 +55723,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         newValue: customer.customerId,
         ipAddress: getClientIp(req)
       });
-      return ok(
-        res,
-        erp.sanitizePublicCustomer(customer, false, { minimal: !isCustomerSupervisor(actor) }),
-        "Customer profile updated."
-      );
+      return ok(res, erp.sanitizePublicCustomer(customer), "Customer profile updated.");
     });
   }));
   app.post("/api/erp/customers/:customerId/verify-mobile", requireAuth, safeAsyncHandler(async (req, res) => {
@@ -56351,17 +55731,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from verifying mobile on unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to access this customer record.", 403);
-    }
     const { newMobile, newWhatsapp, verificationToken, adminOverrideReason } = req.body ?? {};
     let verifiedByOtp = false;
     let consumedVerificationToken = "";
@@ -56471,28 +55840,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       reason: adminOverrideReason ? sanitizeText(String(adminOverrideReason)) : "OTP verified & all 7 consents permanently locked",
       ipAddress: getClientIp(req)
     });
-    return ok(
-      res,
-      erp.sanitizePublicCustomer(customer, false, { minimal: !isCustomerSupervisor(actor) }),
-      "Customer contact verification recorded."
-    );
+    return ok(res, erp.sanitizePublicCustomer(customer), "Customer contact verification recorded.");
   }));
   app.put("/api/erp/customers/:customerId/consents", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from updating consents on unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to access this customer record.", 403);
-    }
     if (isCustomerOtpConsentLocked(customer)) {
       const locked = applyPermanentOtpConsentLockToCustomer(customer, {
         actorUserId: actor.userId
@@ -56589,28 +55943,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       reason: sanitizeText(String(notes ?? method)),
       ipAddress: getClientIp(req)
     });
-    return ok(
-      res,
-      erp.sanitizePublicCustomer(customer, false, { minimal: !isCustomerSupervisor(actor) }),
-      "Customer consent preferences saved."
-    );
+    return ok(res, erp.sanitizePublicCustomer(customer), "Customer consent preferences saved.");
   }));
   app.post("/api/erp/customers/:customerId/notes", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from adding CRM notes to unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to access this customer record.", 403);
-    }
     const { type, text, followUpDate, status } = req.body ?? {};
     if (!text || String(text).trim().length < 2) {
       return fail(res, "Note text is required.", 422);
@@ -56643,12 +55982,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       Object.assign(customer, prevCustomerSnap);
       throw err;
     }
-    return ok(
-      res,
-      erp.sanitizePublicCustomer(customer, false, { minimal: !isCustomerSupervisor(actor) }),
-      "Customer CRM note added.",
-      201
-    );
+    return ok(res, erp.sanitizePublicCustomer(customer), "Customer CRM note added.", 201);
   }));
   app.get("/api/erp/customers/:customerId/aadhaar", requireAuth, (req, res) => {
     const actor = req.authUser;
@@ -56678,17 +56012,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from archiving unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to archive this customer record.", 403);
-    }
     const prevCustomerSnap = structuredClone(customer);
     customer.isArchived = true;
     customer.deletedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -56725,17 +56048,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!actor) return;
     const customer = erp.customers.find((c) => c.customerId === req.params.customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from restoring unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to restore this customer record.", 403);
-    }
     const prevCustomerSnap = structuredClone(customer);
     customer.isArchived = false;
     customer.deletedAt = null;
@@ -56999,7 +56311,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           erp.customers.unshift(restoredCustomer);
           erp.seedCustomerSequenceFromId(customerId);
           syncedRecords.push(restoredCustomer);
-        } else if (canEditExisting && canAccessCustomer(actor, existing)) {
+        } else if (canEditExisting) {
           const incomingTime = Date.parse(String(raw.updatedAt || raw.createdAt || "")) || 0;
           const existingTime = Date.parse(existing.updatedAt || existing.createdAt || "") || 0;
           const existingLocked = isCustomerOtpConsentLocked(existing);
@@ -57081,13 +56393,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           return (b.id || 0) - (a.id || 0);
         });
       }
-      const isSupervisor = isCustomerSupervisor(actor);
       return ok(
         res,
         {
           syncedCount: syncedRecords.length,
           skippedTombstonedIds,
-          customers: syncedRecords.map((c) => erp.sanitizePublicCustomer(c, false, { minimal: !isSupervisor }))
+          customers: syncedRecords.map((c) => erp.sanitizePublicCustomer(c))
         },
         `Synchronized ${syncedRecords.length} customer record(s).`
       );
@@ -57096,16 +56407,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.post("/api/erp/customers/recover-verified", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "VIEW");
     if (!actor) return;
-    if (!isCustomerSupervisor(actor) || !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "EDIT")) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from bulk verified-customer recovery.`
-      });
-      return fail(res, "Forbidden: Missing Admin/Manager customers.EDIT permission to recover verified customer records.", 403);
+    if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "EDIT")) {
+      return fail(res, "Forbidden: Missing customers.EDIT permission to recover verified customer records.", 403);
     }
     return withOperationLock("erp:customers:recover-verified", async () => {
       const requestedIds = Array.isArray(req.body?.customerIds) ? req.body.customerIds.map((id) => sanitizeText(String(id ?? "")).slice(0, 64)).filter((id) => /^[A-Za-z0-9_-]{4,64}$/.test(id)) : [];
@@ -57236,17 +56539,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.post("/api/erp/customers/merge", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "customers", "EDIT");
     if (!actor) return;
-    if (!isCustomerSupervisor(actor)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from merging customer records.`
-      });
-      return fail(res, "Forbidden: Customer merge is restricted to Admin or Manager.", 403);
-    }
     const {
       primaryCustomerId,
       duplicateCustomerId,
@@ -58747,13 +58039,8 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (actor.role === "CUSTOMER" || actor.role === "EMPLOYEE" || !securityStore.hasPermission(actor, "dashboard", "VIEW")) {
       return fail(res, "Forbidden: Missing dashboard.VIEW permission.", 403);
     }
-    const isSupervisor = isCustomerSupervisor(actor);
     const visibleApps = erp.applications.filter(
       (a) => !a.archivedAt && canAccessApplication(actor, a)
-    );
-    const visibleAppNos = new Set(visibleApps.map((a) => a.applicationNo));
-    const visibleCustomers = erp.customers.filter(
-      (c) => !c.deletedAt && c.isArchived !== true && canAccessCustomer(actor, c)
     );
     const pendingFollowUps = erp.followUps.filter((f) => {
       if (f.status !== "Pending") return false;
@@ -58766,31 +58053,17 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     });
     const unassignedApps = visibleApps.filter((a) => !a.assignedStaffId);
     const overdueApps = visibleApps.filter((a) => erp.computeSlaStatus(a).label === "Overdue");
-    const canSeeAllFinance = isSupervisor || actor.role === "AUDITOR" || securityStore.hasPermission(actor, "transactions", "VIEW");
-    const canSeeScopedPayments = canSeeAllFinance || securityStore.hasPermission(actor, "receipts", "VIEW");
-    const visiblePayments = canSeeScopedPayments ? erp.payments.filter((p) => {
-      if (canSeeAllFinance) return true;
-      return visibleAppNos.has(p.applicationNo) || p.collectedBy === actor.userId;
-    }) : [];
     const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-    const todayPayments = visiblePayments.filter(
+    const todayPayments = erp.payments.filter(
       (p) => p.verificationStatus === "Confirmed" && p.recordedAt.startsWith(todayStr)
     );
-    const allConfirmedPayments = visiblePayments.filter((p) => p.verificationStatus === "Confirmed");
+    const allConfirmedPayments = erp.payments.filter((p) => p.verificationStatus === "Confirmed");
     const totalRevenue = allConfirmedPayments.reduce((s2, p) => s2 + p.amount, 0);
     const todayRevenue = todayPayments.reduce((s2, p) => s2 + p.amount, 0);
-    const canSeeExpenses = isSupervisor || actor.role === "AUDITOR" || securityStore.hasPermission(actor, "expenses", "VIEW");
-    const totalExpenses = canSeeExpenses ? erp.expenses.reduce((s2, e) => s2 + e.amount, 0) : 0;
-    const visibleNotifications = erp.notifications.filter((n) => {
-      if (isSupervisor || actor.role === "AUDITOR") return true;
-      const cust = erp.customers.find((c) => c.customerId === n.customerId);
-      return Boolean(
-        cust && canAccessCustomer(actor, cust) || n.applicationNo && visibleAppNos.has(n.applicationNo) || n.createdBy === actor.userId
-      );
-    });
+    const totalExpenses = erp.expenses.reduce((s2, e) => s2 + e.amount, 0);
     return ok(res, {
       kpis: {
-        totalCustomers: visibleCustomers.length,
+        totalCustomers: erp.customers.filter((c) => !c.deletedAt && c.isArchived !== true).length,
         totalApplications: visibleApps.length,
         activeApplications: visibleApps.filter(
           (a) => !["Completed", "Cancelled", "Rejected"].includes(a.status)
@@ -58810,16 +58083,12 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         missingOrPendingDocs: pendingDocApps.length,
         unassignedApplications: unassignedApps.length,
         overdueSlaApplications: overdueApps.length,
-        pendingReassignments: erp.reassignmentRequests.filter(
-          (r) => r.status === "Pending" && (isSupervisor || visibleAppNos.has(r.applicationNo))
-        ).length,
-        pendingCancellations: erp.cancellationRequests.filter(
-          (c) => c.status === "Pending" && (isSupervisor || visibleAppNos.has(c.applicationNo))
-        ).length
+        pendingReassignments: erp.reassignmentRequests.filter((r) => r.status === "Pending").length,
+        pendingCancellations: erp.cancellationRequests.filter((c) => c.status === "Pending").length
       },
-      recentApplications: visibleApps.slice(0, 8).map((a) => enrichApplication(a, isSupervisor)),
-      recentPayments: visiblePayments.slice(0, 8),
-      recentNotifications: visibleNotifications.slice(0, 8),
+      recentApplications: visibleApps.slice(0, 8).map((a) => enrichApplication(a, true)),
+      recentPayments: erp.payments.slice(0, 8),
+      recentNotifications: erp.notifications.slice(0, 8),
       applicationStatusBreakdown: visibleApps.reduce((acc, a) => {
         acc[a.status] = (acc[a.status] || 0) + 1;
         return acc;
@@ -58830,20 +58099,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const actor = checkPerm(req, res, "applications", "ADD");
     if (!actor) return;
     const { customerId, serviceId, serviceIds } = req.body ?? {};
-    const targetCustomer = customerId ? erp.customers.find((c) => c.customerId === String(customerId).trim()) : void 0;
-    if (!isCustomerSupervisor(actor)) {
-      if (!targetCustomer || !canAccessCustomer(actor, targetCustomer)) {
-        securityStore.addSecurityLog({
-          actorUserId: actor.userId,
-          eventType: "UNAUTHORIZED_ACCESS",
-          result: "BLOCKED",
-          ipAddress: getClientIp(req),
-          deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-          summary: `Blocked ${actor.role} ${actor.userId} duplicate-application check on unauthorized customer ${String(customerId ?? "")}.`
-        });
-        return fail(res, "Forbidden: you are not authorized to inspect applications for this customer.", 403);
-      }
-    }
     const targetIds = new Set(
       Array.isArray(serviceIds) ? serviceIds.map((id) => String(id)).filter(Boolean) : serviceId ? [String(serviceId)] : []
     );
@@ -58904,10 +58159,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
       return true;
     });
-    const isSupervisor = isCustomerSupervisor(actor);
     return ok(
       res,
-      list.map((a) => enrichApplication(a, isSupervisor))
+      list.map((a) => enrichApplication(a, true))
     );
   });
   app.get("/api/erp/applications/:appNo", requireAuth, (req, res) => {
@@ -58926,12 +58180,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       });
       return fail(res, "Forbidden: you are not assigned to this application.", 403);
     }
-    const isSupervisor = isCustomerSupervisor(actor);
     const customer = erp.customers.find((c) => c.customerId === application.customerId) || null;
-    const canSeeCustomer = Boolean(customer && canAccessCustomer(actor, customer));
     return ok(res, {
-      application: enrichApplication(application, isSupervisor),
-      customer: canSeeCustomer && customer ? erp.sanitizePublicCustomer(customer, false, { minimal: !isSupervisor }) : null
+      application: enrichApplication(application, true),
+      customer: customer ? erp.sanitizePublicCustomer(customer) : null
     });
   });
   app.post("/api/erp/applications", requireAuth, safeAsyncHandler(async (req, res) => {
@@ -59252,7 +58504,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             const mime = d.mimeType;
             erp.documents.unshift({
               id: erp.nextNumericId("doc"),
-              fileUuid: import_node_crypto12.default.randomUUID(),
+              fileUuid: import_node_crypto11.default.randomUUID(),
               applicationNo,
               customerId: customer.customerId,
               docKey: sanitizeText(String(d.docKey || "supporting_doc")),
@@ -60078,7 +59330,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const newDoc = {
       id: erp.nextNumericId("doc"),
-      fileUuid: import_node_crypto12.default.randomUUID(),
+      fileUuid: import_node_crypto11.default.randomUUID(),
       applicationNo: application.applicationNo,
       customerId: application.customerId,
       docKey: sanitizeText(String(docKey || "supporting_doc")),
@@ -60523,19 +59775,15 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       );
       return ok(res, erp.deliveries.filter((d) => custIds.has(d.customerId)));
     }
-    const isSupervisor = isCustomerSupervisor(actor);
     const items = erp.deliveries.filter((d) => {
-      if (isSupervisor || actor.role === "AUDITOR") return true;
       const appItem = erp.applications.find((a) => a.applicationNo === d.applicationNo);
-      if (!appItem) return false;
-      return appItem.assignedStaffId === actor.userId || appItem.createdBy === actor.userId;
+      return appItem ? canAccessApplication(actor, appItem) : true;
     });
     return ok(res, items);
   });
   app.get("/api/erp/invoices", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "invoices", "VIEW");
     if (!actor) return;
-    const isSupervisor = isCustomerSupervisor(actor);
     const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
     const byInvoiceNo = /* @__PURE__ */ new Map();
     for (const appItem of erp.applications) {
@@ -60544,9 +59792,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         const cust = erp.customers.find((c) => c.customerId === appItem.customerId);
         const owns = actor.mobile && cust?.mobile === actor.mobile || actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase() || appItem.customerId === actor.userId;
         if (!owns) continue;
-      } else if (!isSupervisor && actor.role !== "AUDITOR") {
-        const isAuthorizedApp = appItem.assignedStaffId === actor.userId || appItem.createdBy === actor.userId;
-        if (!isAuthorizedApp) continue;
       }
       const appPayments = erp.payments.filter(
         (p) => p.applicationNo === appItem.applicationNo && p.verificationStatus === "Confirmed"
@@ -60585,19 +59830,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.get("/api/erp/receipts", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "receipts", "VIEW");
     if (!actor) return;
-    const isSupervisor = isCustomerSupervisor(actor);
-    const appByNo = new Map(erp.applications.map((a) => [a.applicationNo, a]));
     const customerMap = new Map(erp.customers.map((c) => [c.customerId, c.fullName]));
     const items = erp.payments.filter((p) => {
-      if (actor.role === "CUSTOMER") {
-        const cust = erp.customers.find((c) => c.customerId === p.customerId);
-        return actor.mobile && cust?.mobile === actor.mobile || actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase() || p.customerId === actor.userId;
-      }
-      if (isSupervisor || actor.role === "AUDITOR") return true;
-      const appItem = appByNo.get(p.applicationNo);
-      return Boolean(
-        p.collectedBy === actor.userId || appItem && (appItem.assignedStaffId === actor.userId || appItem.createdBy === actor.userId)
-      );
+      if (actor.role !== "CUSTOMER") return true;
+      const cust = erp.customers.find((c) => c.customerId === p.customerId);
+      return actor.mobile && cust?.mobile === actor.mobile || actor.email && cust?.email?.toLowerCase() === actor.email.toLowerCase() || p.customerId === actor.userId;
     }).map((p) => ({
       receiptNo: p.receiptNo || p.transactionId,
       transactionId: p.transactionId,
@@ -60623,21 +59860,10 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!canSeeFinance) {
       return fail(res, "Forbidden: Missing transactions.VIEW or receipts.VIEW permission.", 403);
     }
-    const isSupervisor = isCustomerSupervisor(actor);
-    const canSeeAllFinance = isSupervisor || actor.role === "AUDITOR" || securityStore.hasPermission(actor, "transactions", "VIEW");
-    const appByNo = new Map(erp.applications.map((a) => [a.applicationNo, a]));
-    const payments = canSeeAllFinance ? erp.payments : erp.payments.filter((p) => {
-      const appItem = appByNo.get(p.applicationNo);
-      return Boolean(
-        p.collectedBy === actor.userId || appItem && (appItem.assignedStaffId === actor.userId || appItem.createdBy === actor.userId)
-      );
-    });
-    const refunds = canSeeAllFinance || securityStore.hasPermission(actor, "approvals", "APPROVE") ? erp.refunds : [];
-    const expenses = canSeeAllFinance || securityStore.hasPermission(actor, "expenses", "VIEW") ? erp.expenses : [];
     return ok(res, {
-      payments,
-      refunds,
-      expenses
+      payments: erp.payments,
+      refunds: erp.refunds,
+      expenses: erp.expenses
     });
   });
   app.post("/api/erp/payments", requireAuth, safeAsyncHandler(async (req, res) => {
@@ -60646,17 +59872,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const { applicationNo, amount, paymentType, paymentMethod, upiReference, counterCode, notes } = req.body ?? {};
     const application = erp.applications.find((a) => a.applicationNo === applicationNo);
     if (!application) return fail(res, "Application not found.", 404);
-    if (!isCustomerSupervisor(actor) && !canAccessApplication(actor, application)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from recording payment on unauthorized application ${application.applicationNo}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to collect payment for this application.", 403);
-    }
     const amt = round22(Number(amount));
     if (!Number.isFinite(amt) || amt <= 0) {
       return fail(res, "Payment amount must be greater than zero.", 422);
@@ -61207,17 +60422,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     );
     if (!application || !payment) {
       return fail(res, "Valid application and original payment transaction are required.", 404);
-    }
-    if (!isCustomerSupervisor(actor) && !securityStore.hasPermission(actor, "transactions", "FINANCIAL") && !canAccessApplication(actor, application)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from initiating refund on unauthorized application ${application.applicationNo}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to initiate a refund for this application.", 403);
     }
     if (payment.verificationStatus !== "Confirmed") {
       return fail(
@@ -61773,18 +60977,18 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!hasView && actor.role !== "CUSTOMER" && actor.role !== "EMPLOYEE") {
       return fail(res, "Forbidden: Missing notifications.VIEW permission.", 403);
     }
-    if (isCustomerSupervisor(actor) || actor.role === "AUDITOR") {
-      return ok(res, erp.notifications);
+    if (actor.role === "CUSTOMER" || actor.role === "EMPLOYEE") {
+      const ownedCustomerIds = new Set(
+        erp.customers.filter(
+          (c) => actor.mobile && c.mobile === actor.mobile || actor.email && c.email && c.email.toLowerCase() === actor.email.toLowerCase() || c.customerId === actor.userId
+        ).map((c) => c.customerId)
+      );
+      return ok(
+        res,
+        erp.notifications.filter((n) => ownedCustomerIds.has(n.customerId))
+      );
     }
-    const custMap = new Map(erp.customers.map((c) => [c.customerId, c]));
-    return ok(
-      res,
-      erp.notifications.filter((n) => {
-        const cust = custMap.get(n.customerId);
-        if (cust && canAccessCustomer(actor, cust)) return true;
-        return actor.role !== "CUSTOMER" && n.createdBy === actor.userId;
-      })
-    );
+    return ok(res, erp.notifications);
   });
   app.post("/api/erp/notifications/send", requireAuth, safeAsyncHandler(async (req, res) => {
     const actor = checkPerm(req, res, "notifications", "ADD");
@@ -61792,17 +60996,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const { customerId, applicationNo, channel, eventKey, consentCategory, messagePreview } = req.body ?? {};
     const customer = erp.customers.find((c) => c.customerId === customerId);
     if (!customer) return fail(res, "Customer not found.", 404);
-    if (!canAccessCustomer(actor, customer)) {
-      securityStore.addSecurityLog({
-        actorUserId: actor.userId,
-        eventType: "UNAUTHORIZED_ACCESS",
-        result: "BLOCKED",
-        ipAddress: getClientIp(req),
-        deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-        summary: `Blocked ${actor.role} ${actor.userId} from sending notification to unrelated customer ${customer.customerId}.`
-      });
-      return fail(res, "Forbidden: you are not authorized to notify this customer.", 403);
-    }
     if (!messagePreview) return fail(res, "Message preview is required.", 422);
     const dispatch = erp.dispatchNotification({
       customer,
@@ -61837,16 +61030,6 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     const target = erp.notifications.find(
       (n) => String(n.id) === rawId || `NOTIF-${n.id}` === rawId || Number.isFinite(numericId) && n.id === numericId
     );
-    if (!isCustomerSupervisor(actor) && actor.role !== "AUDITOR") {
-      if (!target) {
-        return fail(res, "Notification not found.", 404);
-      }
-      const cust = erp.customers.find((c) => c.customerId === target.customerId);
-      const allowed = Boolean(cust && canAccessCustomer(actor, cust) || target.createdBy === actor.userId);
-      if (!allowed) {
-        return fail(res, "Forbidden: you are not authorized to update this notification.", 403);
-      }
-    }
     const readAt = (/* @__PURE__ */ new Date()).toISOString();
     if (target) {
       target.isRead = true;
@@ -61869,15 +61052,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!actor) return;
     const readAt = (/* @__PURE__ */ new Date()).toISOString();
     const ids = [];
-    const isSupervisor = isCustomerSupervisor(actor) || actor.role === "AUDITOR";
-    const custMap = new Map(erp.customers.map((c) => [c.customerId, c]));
     for (const n of erp.notifications) {
-      if (!isSupervisor) {
-        const cust = custMap.get(n.customerId);
-        if (!(cust && canAccessCustomer(actor, cust)) && n.createdBy !== actor.userId) {
-          continue;
-        }
-      }
       n.isRead = true;
       n.readAt = readAt;
       ids.push(`NOTIF-${n.id}`);
@@ -62406,7 +61581,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
 }
 
 // server/appointmentRoutes.ts
-var import_node_crypto13 = __toESM(require("node:crypto"), 1);
+var import_node_crypto12 = __toESM(require("node:crypto"), 1);
 var import_qrcode2 = __toESM(require_lib3(), 1);
 
 // server/reports/pdfExportService.ts
@@ -69274,7 +68449,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       );
     }
     const challengeId = `aptotp_${generateToken(12)}`;
-    const salt = import_node_crypto13.default.randomBytes(16).toString("hex");
+    const salt = import_node_crypto12.default.randomBytes(16).toString("hex");
     const otp = generateNumericOtp(6);
     const otpHash = hmacOtp(otp, `${challengeId}:${salt}`);
     const challenge = {
@@ -69959,7 +69134,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Custom start/end times must be valid HH:mm.", 400);
     }
     const record = {
-      holidayId: `HOL-${date}-${import_node_crypto13.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      holidayId: `HOL-${date}-${import_node_crypto12.default.randomBytes(2).toString("hex").toUpperCase()}`,
       date,
       name,
       type,
@@ -74455,7 +73630,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
 // server/reports/reportStore.ts
 var import_node_fs4 = __toESM(require("node:fs"), 1);
 var import_node_path4 = __toESM(require("node:path"), 1);
-var import_node_crypto14 = __toESM(require("node:crypto"), 1);
+var import_node_crypto13 = __toESM(require("node:crypto"), 1);
 var MAX_REPORT_ARCHIVE_BLOB_BYTES = 35e5;
 var ReportStore = class {
   constructor(options) {
@@ -74657,7 +73832,7 @@ var ReportStore = class {
     const versionNo = existingVersions.length > 0 ? Math.max(...existingVersions.map((v) => v.versionNo)) + 1 : 1;
     const archiveCode = `ARC-${params.financialYear.replace("-", "")}-${String(
       this.nextArchiveId
-    ).padStart(5, "0")}-${import_node_crypto14.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    ).padStart(5, "0")}-${import_node_crypto13.default.randomBytes(2).toString("hex").toUpperCase()}`;
     const base64Raw = params.fileBuffer.toString("base64");
     const encryptedBlob = encryptSensitiveField(base64Raw);
     const checksumSha256 = sha256(params.fileBuffer.toString("hex"));
@@ -76370,7 +75545,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
 // server/phase08/phase08Store.ts
 var import_node_fs5 = __toESM(require("node:fs"), 1);
 var import_node_path5 = __toESM(require("node:path"), 1);
-var import_node_crypto15 = __toESM(require("node:crypto"), 1);
+var import_node_crypto14 = __toESM(require("node:crypto"), 1);
 var APP_BOOT_TIME = Date.now();
 function createFirestoreDistributedLockAdapter() {
   const localLocks = /* @__PURE__ */ new Map();
@@ -76996,7 +76171,7 @@ var Phase08Store = class _Phase08Store {
   }
   recordBeforeAfterAudit(entry) {
     const createdAt = (/* @__PURE__ */ new Date()).toISOString();
-    const auditUuid = import_node_crypto15.default.randomUUID();
+    const auditUuid = import_node_crypto14.default.randomUUID();
     const previousHash = this.lastAuditHash;
     const frozenBefore = entry.beforeValues ? JSON.parse(JSON.stringify(entry.beforeValues)) : null;
     const frozenAfter = entry.afterValues ? JSON.parse(JSON.stringify(entry.afterValues)) : null;
@@ -77197,7 +76372,7 @@ var Phase08Store = class _Phase08Store {
     if (this.backupOperationActive) {
       throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running.");
     }
-    const lockOwner = `bkp_${process.pid}_${import_node_crypto15.default.randomUUID()}`;
+    const lockOwner = `bkp_${process.pid}_${import_node_crypto14.default.randomUUID()}`;
     const lockAcquired = await this.distributedLock.tryAcquireLock("phase08_full_backup", lockOwner, 12e4);
     if (!lockAcquired) {
       throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running on an active instance.");
@@ -77571,7 +76746,7 @@ var Phase08Store = class _Phase08Store {
     const existingVoucherNos = new Set(this.financeStore.vouchers.map((v) => v.voucherNo));
     const backupVouchers = parsed.finance?.vouchers ?? [];
     const duplicateVouchers = backupVouchers.filter((v) => existingVoucherNos.has(v.voucherNo)).length;
-    const previewId = `PRV-${import_node_crypto15.default.randomBytes(6).toString("hex").toUpperCase()}`;
+    const previewId = `PRV-${import_node_crypto14.default.randomBytes(6).toString("hex").toUpperCase()}`;
     const preview = {
       previewId,
       backupCode,
@@ -77621,7 +76796,7 @@ var Phase08Store = class _Phase08Store {
     if (this.restoreOperationActive) {
       throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already in progress.");
     }
-    const lockOwner = `rst_${process.pid}_${import_node_crypto15.default.randomUUID()}`;
+    const lockOwner = `rst_${process.pid}_${import_node_crypto14.default.randomUUID()}`;
     const lockAcquired = await this.distributedLock.tryAcquireLock("phase08_restore", lockOwner, 18e4);
     if (!lockAcquired) {
       throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already active on another instance.");
@@ -80620,7 +79795,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
 }
 
 // server/backup/backupOrchestrator.ts
-var import_node_crypto16 = __toESM(require("node:crypto"), 1);
+var import_node_crypto15 = __toESM(require("node:crypto"), 1);
 
 // server/backup/backupMetadataStore.ts
 var import_node_fs6 = __toESM(require("node:fs"), 1);
@@ -81831,7 +81006,7 @@ var BackupOrchestrator = class {
     this.healthChecker = options?.healthChecker;
   }
   nextId(prefix) {
-    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${import_node_crypto16.default.randomBytes(3).toString("hex").toUpperCase()}`;
+    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${import_node_crypto15.default.randomBytes(3).toString("hex").toUpperCase()}`;
   }
   async buildConnectionStatus() {
     if (this.healthChecker) {
@@ -88806,21 +87981,16 @@ function createApp(store = new SecurityStore(), options = {}) {
       return apiError(res, resolved.message, resolved.status);
     }
     const { user, session, rawToken, source, cookies } = resolved;
-    const remoteVerificationRequired = Boolean(options.verifyRemoteSession) || isSessionRemoteVerificationRequired() || isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();
-    if (remoteVerificationRequired) {
+    if (options.verifyRemoteSession || isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
       const reqPath = (req.originalUrl || req.path || "").split("?")[0];
       const forceRemoteCheck = reqPath.startsWith("/api/auth/") || reqPath.startsWith("/api/users") || reqPath.startsWith("/api/v1/security") || reqPath.startsWith("/api/security");
       const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
       if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3e3) {
         try {
           const remote = options.verifyRemoteSession ? await options.verifyRemoteSession(session.tokenHash, user.userId) : await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId);
-          if (!remote.checked) {
-            if (!options.verifyRemoteSession && isSessionRemoteVerificationRequired()) {
-              return apiError(res, "Unable to verify active session state with Firestore.", 503);
-            }
-          } else {
-            remoteSessionCheckAt.set(session.tokenHash, Date.now());
-            if (!remote.valid || remote.remoteStatus && remote.remoteStatus !== "ACTIVE") {
+          remoteSessionCheckAt.set(session.tokenHash, Date.now());
+          if (remote.checked) {
+            if (!remote.valid) {
               session.status = "REVOKED";
               store.revokedTokenHashes.add(session.tokenHash);
               store.revokedTokenHashes.add(sha256(rawToken));
@@ -88870,7 +88040,7 @@ function createApp(store = new SecurityStore(), options = {}) {
       const csrfHeader = typeof req.headers["x-csrf-token"] === "string" ? req.headers["x-csrf-token"] : "";
       const csrfBufA = Buffer.from(String(csrfCookie || ""), "utf8");
       const csrfBufB = Buffer.from(csrfHeader, "utf8");
-      const csrfValid = csrfBufA.length > 0 && csrfBufA.length === csrfBufB.length && import_node_crypto17.default.timingSafeEqual(csrfBufA, csrfBufB);
+      const csrfValid = csrfBufA.length > 0 && csrfBufA.length === csrfBufB.length && import_node_crypto16.default.timingSafeEqual(csrfBufA, csrfBufB);
       if (!csrfValid) {
         return apiError(res, "Invalid or missing CSRF token.", 403);
       }
@@ -89092,7 +88262,7 @@ data: ${serialized}
       if (typeof res.flushHeaders === "function") {
         res.flushHeaders();
       }
-      const clientId = import_node_crypto17.default.randomUUID();
+      const clientId = import_node_crypto16.default.randomUUID();
       sseClients.set(clientId, { res, userId: actor.userId, role: actor.role });
       res.write(
         `event: connected
@@ -91265,14 +90435,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     return apiSuccess(res, notif, "Notification marked read.");
   });
   registerPhase03Routes(app, store, phase03Store, requireAuth, persistSecurityState);
-  registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore, {
-    publicCustomerVerifyRateLimit: authRateLimitFor("public_customer_verify"),
-    publicCustomerOtpRateLimit: authRateLimitFor("public_customer_otp"),
-    resolveOptionalActor: (req) => {
-      const resolved = resolveSessionFromRequest(req);
-      return resolved.ok ? resolved.user : null;
-    }
-  });
+  registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore);
   registerRewardsRoutes(
     app,
     store,
@@ -91394,7 +90557,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   app.use("/api", (err, req, res, _next) => {
     const rawStatus = err && typeof err === "object" ? Number(err.status ?? err.statusCode) : NaN;
     const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-    const safeMsg = err instanceof Error && err.message ? redactSensitiveErrorText(err.message).replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
+    const safeMsg = err instanceof Error && err.message ? err.message.replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
     console.error(`[API Error] ${req.method} ${req.originalUrl} (${status}): ${safeMsg}`);
     if (res.headersSent) return;
     const errCode = err instanceof FirestorePersistenceError ? err.code : void 0;

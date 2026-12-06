@@ -43,15 +43,17 @@ import {
 } from './fast2smsService.js';
 import {
   assertRequiredAdminFirestoreWrite,
+  assertRequiredSessionFirestoreWrite,
   checkFirebaseConnectionHealth,
   consumeOtpChallengeInFirebase,
   fetchFirestoreUserDocWithIdToken,
   FirestorePersistenceError,
+  getFirestoreTestAdapter,
   getResolvedFirebaseAdminConfig,
   hydrateAuthStateFromFirebase,
   inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
-  isSessionRemoteVerificationRequired,
+  isProductionRuntime,
   isTestRuntimeWithoutEmulator,
   logSafeFirestoreSyncError,
   markNotificationReadInFirebase,
@@ -101,7 +103,11 @@ import { BackupSchedulerService } from './phase08/backupScheduler.js';
 import { registerPhase08Routes } from './phase08/phase08Routes.js';
 import { BackupOrchestrator } from './backup/backupOrchestrator.js';
 import { registerFirebaseBackupRoutes } from './backup/backupRoutes.js';
-import { parsePrivacyDeviceMetadata } from './phase08/phase08Crypto.js';
+import {
+  DEVICE_BINDING_COOKIE,
+  parsePrivacyDeviceMetadata,
+  verifyDeviceBindingToken,
+} from './phase08/phase08Crypto.js';
 import { OtpChannel } from './phase08/phase08Types.js';
 import { QaStore } from './phase09/qaStore.js';
 import { registerQaRoutes } from './phase09/qaRoutes.js';
@@ -161,6 +167,10 @@ export interface CreateAppOptions {
     remoteRole?: ServerUser['role'];
     remoteStatus?: ServerUser['status'];
     remotePasswordChangedAt?: string;
+    remoteMustChangePassword?: boolean;
+    remoteExpiresAt?: number;
+    remoteMaxAllowedExpiresAt?: number;
+    remoteLastActiveAt?: string;
   }>;
 }
 
@@ -675,10 +685,11 @@ export function createApp(
       logSafeFirestoreSyncError('API Firebase Hydration Middleware', err);
       const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
       const code = err instanceof FirestorePersistenceError ? err.code : 'FIRESTORE_HYDRATION_FAILED';
-      const msg =
+      const msg = redactSensitiveErrorText(
         err instanceof Error
           ? err.message
-          : 'Cloud Firestore cold-start hydration failed. Retry shortly.';
+          : 'Cloud Firestore cold-start hydration failed. Retry shortly.'
+      );
       return apiError(res, msg, status, { code: [code] });
     }
   });
@@ -788,17 +799,34 @@ export function createApp(
 
   const VALID_ROLES: RoleName[] = ['ADMIN', 'MANAGER', 'STAFF'];
 
+  const isRemoteSessionVerificationRequired = (): boolean =>
+    Boolean(
+      options.verifyRemoteSession ||
+        isProductionRuntime() ||
+        (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) ||
+        Boolean(getFirestoreTestAdapter())
+    );
+
   const evaluateSessionToken = (
     req: Request,
-    rawToken: string
+    rawToken: string,
+    evalOpts?: { skipPreVerifyExpiryForCold?: boolean }
   ):
-    | { ok: true; user: ServerUser; session: ServerSession }
+    | {
+        ok: true;
+        user: ServerUser;
+        session: ServerSession;
+        isColdCandidate: boolean;
+        commitVerifiedSession: (allowSealedPasswordClearance?: boolean) => void;
+      }
     | { ok: false; status: number; message: string } => {
     const tokenHash = sha256(rawToken);
     if (store.revokedTokenHashes.has(tokenHash)) {
       return { ok: false, status: 401, message: 'Session has been invalidated.' };
     }
-    let session = store.sessions.get(tokenHash);
+    const existingSession = store.sessions.get(tokenHash);
+    let session = existingSession;
+    let isColdCandidate = false;
     let sealedMcp: boolean | undefined;
     let sealedPca: string | undefined;
     if (rawToken.startsWith('sess1.')) {
@@ -820,7 +848,14 @@ export function createApp(
         };
         sealedMcp = parsed.mcp;
         sealedPca = parsed.pca;
-        if (!session) {
+        if (existingSession) {
+          if (
+            (parsed.u && String(parsed.u).trim().toUpperCase() !== existingSession.userId.toUpperCase()) ||
+            (parsed.sid && parsed.sid !== existingSession.id)
+          ) {
+            return { ok: false, status: 401, message: 'Session token binding mismatch.' };
+          }
+        } else {
           const storeUser = parsed.u ? store.findUserByUserId(parsed.u) : undefined;
           const resolvedRole: RoleName | undefined = storeUser
             ? storeUser.role
@@ -832,16 +867,22 @@ export function createApp(
           const isAllowedColdStartRole =
             resolvedRole &&
             (resolvedRole !== 'ADMIN' || parsed.u === 'MC2627110001');
+          const allowDeferredExpiryCheck = Boolean(
+            evalOpts?.skipPreVerifyExpiryForCold && isRemoteSessionVerificationRequired()
+          );
           if (
             parsed.sid &&
             parsed.u &&
             isAllowedColdStartRole &&
             parsed.ca &&
             typeof parsed.ea === 'number' &&
+            Number.isFinite(parsed.ea) &&
             typeof parsed.mea === 'number' &&
-            parsed.ea > Date.now() &&
-            parsed.mea > Date.now()
+            Number.isFinite(parsed.mea) &&
+            parsed.mea > Date.now() &&
+            (allowDeferredExpiryCheck || parsed.ea > Date.now())
           ) {
+            // Construct candidate session WITHOUT inserting into store.sessions until verified
             session = {
               id: parsed.sid,
               tokenHash,
@@ -858,7 +899,7 @@ export function createApp(
               maxAllowedExpiresAt: parsed.mea,
               reauthenticatedUntil: parsed.ra,
             };
-            store.sessions.set(tokenHash, session);
+            isColdCandidate = true;
           }
         }
       } catch {
@@ -874,9 +915,18 @@ export function createApp(
     }
 
     const now = Date.now();
+    const deferExpiryToRemote = Boolean(
+      isColdCandidate && evalOpts?.skipPreVerifyExpiryForCold && isRemoteSessionVerificationRequired()
+    );
     // Enforce server-side absolute cap (Remember Me max 240 minutes, never silently extended)
-    if (session.expiresAt <= now || session.maxAllowedExpiresAt <= now) {
-      session.status = 'EXPIRED';
+    if (
+      !Number.isFinite(session.maxAllowedExpiresAt) ||
+      session.maxAllowedExpiresAt <= now ||
+      (!deferExpiryToRemote && (!Number.isFinite(session.expiresAt) || session.expiresAt <= now))
+    ) {
+      if (!isColdCandidate) {
+        session.status = 'EXPIRED';
+      }
       store.addSecurityLog({
         actorUserId: session.userId,
         eventType: 'SESSION_EXPIRED',
@@ -890,8 +940,15 @@ export function createApp(
 
     // Idle session protection for non-Remember-Me sessions (60 min idle cutoff)
     const lastActiveMs = Date.parse(session.lastActiveAt || session.createdAt);
-    if (!session.rememberMe && Number.isFinite(lastActiveMs) && now - lastActiveMs > store.sessionTtlMs) {
-      session.status = 'EXPIRED';
+    if (
+      !deferExpiryToRemote &&
+      !session.rememberMe &&
+      Number.isFinite(lastActiveMs) &&
+      now - lastActiveMs > store.sessionTtlMs
+    ) {
+      if (!isColdCandidate) {
+        session.status = 'EXPIRED';
+      }
       store.addSecurityLog({
         actorUserId: session.userId,
         eventType: 'SESSION_EXPIRED',
@@ -909,23 +966,38 @@ export function createApp(
 
     const user = store.findUserByUserId(session.userId);
     if (!user || user.status !== 'ACTIVE') {
-      session.status = 'REVOKED';
+      if (!isColdCandidate) {
+        session.status = 'REVOKED';
+      }
       return { ok: false, status: 401, message: 'User account is not active.' };
     }
     if (user.role === 'ADMIN' && !store.isMasterAdminUser(user)) {
-      return { ok: false, status: 403, message: 'Forbidden: Only the single designated Root ADMIN may hold ADMIN sessions.' };
+      return {
+        ok: false,
+        status: 403,
+        message: 'Forbidden: Only the single designated Root ADMIN may hold ADMIN sessions.',
+      };
     }
 
-    // Propagate server-signed password-change clearance across cold starts / serverless instances
-    if ((user.mustChangePassword || user.passwordMigrationRequired) && sealedMcp === false && sealedPca) {
-      const sealedPwdMs = Date.parse(sealedPca);
-      const localPwdMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
-      if (Number.isFinite(sealedPwdMs) && (!Number.isFinite(localPwdMs) || sealedPwdMs > localPwdMs)) {
-        user.mustChangePassword = false;
-        user.passwordMigrationRequired = false;
-        user.isFirstLogin = false;
-        user.passwordChanged = true;
-        user.passwordChangedAt = sealedPca;
+    // Enforce device binding against request cookies / headers when supplied
+    const reqCookies = parseCookies(req.headers.cookie);
+    const cookieDeviceId = verifyDeviceBindingToken(reqCookies[DEVICE_BINDING_COOKIE]);
+    const headerDeviceId =
+      typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : '';
+    if (session.deviceId) {
+      if (cookieDeviceId && cookieDeviceId !== session.deviceId) {
+        return {
+          ok: false,
+          status: 401,
+          message: 'Device mismatch: session is bound to a different device.',
+        };
+      }
+      if (headerDeviceId && headerDeviceId !== session.deviceId) {
+        return {
+          ok: false,
+          status: 401,
+          message: 'Device mismatch: request device header does not match session.',
+        };
       }
     }
 
@@ -945,7 +1017,9 @@ export function createApp(
       Number.isFinite(sessionCreatedMs) &&
       userPwdChangedMs > sessionCreatedMs + 1000;
     if (invalidatedBySealedPca || invalidatedByCreatedAt) {
-      session.status = 'REVOKED';
+      if (!isColdCandidate) {
+        session.status = 'REVOKED';
+      }
       store.revokedTokenHashes.add(tokenHash);
       store.revokedTokenHashes.add(session.tokenHash);
       return { ok: false, status: 401, message: 'Session invalidated after password change.' };
@@ -955,7 +1029,9 @@ export function createApp(
     if (session.deviceId) {
       const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
       if (regDevice && regDevice.verificationStatus !== 'TRUSTED') {
-        session.status = 'REVOKED';
+        if (!isColdCandidate) {
+          session.status = 'REVOKED';
+        }
         store.revokedTokenHashes.add(tokenHash);
         store.revokedTokenHashes.add(session.tokenHash);
         return {
@@ -969,7 +1045,30 @@ export function createApp(
     // Always bind session role to authoritative backend user role (never trust stale token role)
     session.role = user.role;
 
-    return { ok: true, user, session };
+    const validatedSession = session;
+    const commitVerifiedSession = (allowSealedPasswordClearance = true) => {
+      if (
+        allowSealedPasswordClearance &&
+        (user.mustChangePassword || user.passwordMigrationRequired) &&
+        sealedMcp === false &&
+        sealedPca
+      ) {
+        const sealedPwdMs = Date.parse(sealedPca);
+        const localPwdMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
+        if (Number.isFinite(sealedPwdMs) && (!Number.isFinite(localPwdMs) || sealedPwdMs > localPwdMs)) {
+          user.mustChangePassword = false;
+          user.passwordMigrationRequired = false;
+          user.isFirstLogin = false;
+          user.passwordChanged = true;
+          user.passwordChangedAt = sealedPca;
+        }
+      }
+      if (!store.revokedTokenHashes.has(tokenHash) && validatedSession.status === 'ACTIVE') {
+        store.sessions.set(tokenHash, validatedSession);
+      }
+    };
+
+    return { ok: true, user, session: validatedSession, isColdCandidate, commitVerifiedSession };
   };
 
   const resolveSessionFromRequest = (
@@ -982,6 +1081,8 @@ export function createApp(
         rawToken: string;
         source: 'bearer' | 'cookie';
         cookies: Record<string, string>;
+        isColdCandidate: boolean;
+        commitVerifiedSession: (allowSealedPasswordClearance?: boolean) => void;
       }
     | {
         ok: false;
@@ -1018,7 +1119,9 @@ export function createApp(
 
     let firstFailure: { status: number; message: string } | null = null;
     for (const candidate of candidates) {
-      const result = evaluateSessionToken(req, candidate.token);
+      const result = evaluateSessionToken(req, candidate.token, {
+        skipPreVerifyExpiryForCold: true,
+      });
       if (result.ok) {
         return {
           ok: true,
@@ -1027,6 +1130,8 @@ export function createApp(
           rawToken: candidate.token,
           source: candidate.source,
           cookies,
+          isColdCandidate: result.isColdCandidate,
+          commitVerifiedSession: result.commitVerifiedSession,
         };
       }
       if (!firstFailure) {
@@ -1079,66 +1184,123 @@ export function createApp(
     return null;
   };
 
-  // Authentication & Session Expiration Middleware
-  const remoteSessionCheckAt = new Map<string, number>();
+  // Authentication & Session Expiration Middleware (fail-closed, zero stale validation cache)
   const requireAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
     const resolved = resolveSessionFromRequest(req);
     if (!resolved.ok) {
+      if (
+        (resolved.hasCookieToken || resolved.hasBearerToken) &&
+        !options.verifyRemoteSession &&
+        isProductionRuntime() &&
+        !isFirebaseAdminActive() &&
+        !getFirestoreTestAdapter()
+      ) {
+        return apiError(res, 'Unable to verify active session state with Firestore.', 503);
+      }
       return apiError(res, resolved.message, resolved.status);
     }
 
-    const { user, session, rawToken, source, cookies } = resolved;
+    const { user, session, rawToken, source, cookies, isColdCandidate, commitVerifiedSession } =
+      resolved;
 
-    const remoteVerificationRequired =
-      Boolean(options.verifyRemoteSession) ||
-      isSessionRemoteVerificationRequired() ||
-      (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator());
-    if (remoteVerificationRequired) {
-      const reqPath = (req.originalUrl || req.path || '').split('?')[0];
-      const forceRemoteCheck =
-        reqPath.startsWith('/api/auth/') ||
-        reqPath.startsWith('/api/users') ||
-        reqPath.startsWith('/api/v1/security') ||
-        reqPath.startsWith('/api/security');
-      const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
-      if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3000) {
-        try {
-          const remote = options.verifyRemoteSession
-            ? await options.verifyRemoteSession(session.tokenHash, user.userId)
-            : await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId);
-          if (!remote.checked) {
-            if (!options.verifyRemoteSession && isSessionRemoteVerificationRequired()) {
-              return apiError(res, 'Unable to verify active session state with Firestore.', 503);
-            }
-          } else {
-            remoteSessionCheckAt.set(session.tokenHash, Date.now());
-            if (!remote.valid || (remote.remoteStatus && remote.remoteStatus !== 'ACTIVE')) {
-              session.status = 'REVOKED';
-              store.revokedTokenHashes.add(session.tokenHash);
-              store.revokedTokenHashes.add(sha256(rawToken));
-              return apiError(res, remote.reason || 'Session has been invalidated.', 401);
-            }
-            if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
-              user.role = remote.remoteRole;
-              session.role = remote.remoteRole;
-            }
-            if (remote.remotePasswordChangedAt) {
-              const rMs = Date.parse(remote.remotePasswordChangedAt);
-              const lMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
-              if (Number.isFinite(rMs) && (!Number.isFinite(lMs) || rMs > lMs)) {
-                user.passwordChangedAt = remote.remotePasswordChangedAt;
-                const recheck = evaluateSessionToken(req, rawToken);
-                if (!recheck.ok) {
-                  return apiError(res, recheck.message, recheck.status);
-                }
-              }
-            }
-          }
-        } catch (err) {
-          logSafeFirestoreSyncError('Remote Session Verification', err);
+    // Reject tampered mun_device_id cookie if present on authenticated API requests
+    const rawDeviceBindingCookie = cookies[DEVICE_BINDING_COOKIE];
+    if (
+      typeof rawDeviceBindingCookie === 'string' &&
+      rawDeviceBindingCookie.trim().length > 0 &&
+      !verifyDeviceBindingToken(rawDeviceBindingCookie)
+    ) {
+      return apiError(res, 'Invalid device binding token.', 401);
+    }
+
+    const mustVerifyRemote = isRemoteSessionVerificationRequired();
+    if (mustVerifyRemote) {
+      let remote: Awaited<ReturnType<typeof verifyActiveSessionInFirebase>>;
+      try {
+        remote = options.verifyRemoteSession
+          ? await options.verifyRemoteSession(session.tokenHash, user.userId)
+          : await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId);
+      } catch (err) {
+        logSafeFirestoreSyncError('Remote Session Verification', err);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(res, 'Unable to verify active session state with Firestore.', status);
+      }
+
+      if (!remote.checked) {
+        if (isProductionRuntime() || isFirebaseAdminActive() || Boolean(getFirestoreTestAdapter())) {
           return apiError(res, 'Unable to verify active session state with Firestore.', 503);
         }
+      } else {
+        if (!remote.valid) {
+          if (!isColdCandidate) {
+            session.status = 'REVOKED';
+            store.sessions.delete(session.tokenHash);
+          }
+          store.revokedTokenHashes.add(session.tokenHash);
+          store.revokedTokenHashes.add(sha256(rawToken));
+          if (source === 'cookie' || cookies[SESSION_COOKIE]) {
+            clearSessionCookies(res);
+          }
+          return apiError(res, remote.reason || 'Session has been invalidated.', 401);
+        }
+        if (remote.remoteStatus && remote.remoteStatus !== 'ACTIVE') {
+          user.status = remote.remoteStatus;
+          if (!isColdCandidate) {
+            session.status = 'REVOKED';
+            store.sessions.delete(session.tokenHash);
+          }
+          store.revokedTokenHashes.add(session.tokenHash);
+          store.revokedTokenHashes.add(sha256(rawToken));
+          if (source === 'cookie' || cookies[SESSION_COOKIE]) {
+            clearSessionCookies(res);
+          }
+          return apiError(res, 'User account is not active.', 401);
+        }
+        if (typeof remote.remoteExpiresAt === 'number' && Number.isFinite(remote.remoteExpiresAt)) {
+          session.expiresAt = remote.remoteExpiresAt;
+        }
+        if (
+          typeof remote.remoteMaxAllowedExpiresAt === 'number' &&
+          Number.isFinite(remote.remoteMaxAllowedExpiresAt)
+        ) {
+          session.maxAllowedExpiresAt = remote.remoteMaxAllowedExpiresAt;
+        }
+        if (remote.remoteLastActiveAt) {
+          session.lastActiveAt = remote.remoteLastActiveAt;
+        }
+        if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
+          user.role = remote.remoteRole;
+          session.role = remote.remoteRole;
+        }
+        if (remote.remotePasswordChangedAt) {
+          const rMs = Date.parse(remote.remotePasswordChangedAt);
+          const lMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
+          if (Number.isFinite(rMs) && (!Number.isFinite(lMs) || rMs > lMs)) {
+            user.passwordChangedAt = remote.remotePasswordChangedAt;
+          }
+        }
+        if (
+          remote.remoteMustChangePassword === false &&
+          (user.mustChangePassword || user.passwordMigrationRequired)
+        ) {
+          user.mustChangePassword = false;
+          user.passwordMigrationRequired = false;
+          user.isFirstLogin = false;
+          user.passwordChanged = true;
+        }
       }
+      // Only cache cold-start session in store.sessions AFTER Firestore verification succeeds
+      commitVerifiedSession(remote.remoteMustChangePassword === undefined);
+      const recheck = evaluateSessionToken(req, rawToken);
+      if (!recheck.ok) {
+        store.sessions.delete(session.tokenHash);
+        if (source === 'cookie' || cookies[SESSION_COOKIE]) {
+          clearSessionCookies(res);
+        }
+        return apiError(res, recheck.message, recheck.status);
+      }
+    } else {
+      commitVerifiedSession(true);
     }
 
     // Enforce registered device trust status across active sessions (instant lock on revocation)
@@ -1146,8 +1308,12 @@ export function createApp(
       const regDevice = phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`);
       if (regDevice && regDevice.verificationStatus !== 'TRUSTED') {
         session.status = 'REVOKED';
+        store.sessions.delete(session.tokenHash);
         store.revokedTokenHashes.add(session.tokenHash);
         store.revokedTokenHashes.add(sha256(rawToken));
+        if (source === 'cookie' || cookies[SESSION_COOKIE]) {
+          clearSessionCookies(res);
+        }
         return apiError(
           res,
           `Device ${regDevice.deviceId} is marked ${regDevice.verificationStatus}. Session terminated.`,
@@ -2320,7 +2486,7 @@ export function createApp(
     }
 
     try {
-      await assertRequiredAdminFirestoreWrite(`auth_users/${target.userId} change-password`, () =>
+      await assertRequiredSessionFirestoreWrite(`auth_users/${target.userId} change-password`, () =>
         Promise.all([
           syncUserRecordToFirebase(target),
           ...sessionsToSync.map((sess) => syncSessionRecordToFirebase(sess)),
@@ -3511,7 +3677,7 @@ export function createApp(
       store.revokedTokenHashes.add(targetSession.tokenHash);
     }
     try {
-      await assertRequiredAdminFirestoreWrite(`auth_sessions/${targetSession.id} revoke`, () =>
+      await assertRequiredSessionFirestoreWrite(`auth_sessions/${targetSession.id} revoke`, () =>
         syncSessionRecordToFirebase(targetSession)
       );
     } catch (err) {
@@ -3521,7 +3687,9 @@ export function createApp(
       const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
       return apiError(
         res,
-        err instanceof Error ? err.message : 'Unable to persist session revocation to Cloud Firestore.',
+        err instanceof Error
+          ? redactSensitiveErrorText(err.message)
+          : 'Unable to persist session revocation to Cloud Firestore.',
         status
       );
     }
@@ -3891,14 +4059,7 @@ export function createApp(
   // ==========================================================================
   // ENTERPRISE ERP Q1-51: CUSTOMERS CRM, SERVICES/FORMS, WORKFLOWS & FINANCE
   // ==========================================================================
-  registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore, {
-    publicCustomerVerifyRateLimit: authRateLimitFor('public_customer_verify'),
-    publicCustomerOtpRateLimit: authRateLimitFor('public_customer_otp'),
-    resolveOptionalActor: (req: Request) => {
-      const resolved = resolveSessionFromRequest(req);
-      return resolved.ok ? resolved.user : null;
-    },
-  });
+  registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore);
   registerRewardsRoutes(
     app,
     store,

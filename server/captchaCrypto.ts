@@ -43,7 +43,10 @@ export function redactSensitiveErrorText(raw: unknown): string {
   return str
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/("?(?:private_key|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, '$1[REDACTED]');
+    .replace(/\b(?:sess1|ch[123]|fp1)\.[A-Za-z0-9_-]+/gi, '[REDACTED_TOKEN]')
+    .replace(/\b(mun_session|mun_csrf)=[^;\s"']+/gi, '$1=[REDACTED]')
+    .replace(/FIREBASE_SERVICE_ACCOUNT_JSON\s*=\s*\{[\s\S]*?\}(?=\s|$)/gi, 'FIREBASE_SERVICE_ACCOUNT_JSON=[REDACTED]')
+    .replace(/("?(?:private_key|client_email|serviceAccountJson|FIREBASE_SERVICE_ACCOUNT_JSON|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, '$1[REDACTED]');
 }
 
 /**

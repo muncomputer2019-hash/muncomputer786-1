@@ -25,6 +25,7 @@ import {
   isCustomerOtpConsentLocked,
 } from './erpStore.js';
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
+import { redactSensitiveErrorText } from './crypto.js';
 
 export const ENABLE_FIREBASE_STORAGE = false;
 
@@ -63,6 +64,27 @@ export function getFirestoreTestAdapter(): Firestore | null {
   return testFirestoreAdapter;
 }
 
+export function isProductionRuntime(): boolean {
+  const vercelVal = String(process.env.VERCEL || '').trim().toLowerCase();
+  const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
+  const kService = String(process.env.K_SERVICE || '').trim();
+  const isAiStudioDevContainer = kService.startsWith('ais-dev-');
+  const isCloudRunNonDev =
+    Boolean(kService || process.env.CLOUD_RUN_JOB) &&
+    !isAiStudioDevContainer &&
+    process.env.NODE_ENV !== 'development' &&
+    process.env.NODE_ENV !== 'test' &&
+    !process.env.NODE_TEST_CONTEXT;
+  return (
+    process.env.NODE_ENV === 'production' ||
+    vercelVal === '1' ||
+    vercelVal === 'true' ||
+    vercelEnv === 'production' ||
+    vercelEnv === 'preview' ||
+    isCloudRunNonDev
+  );
+}
+
 export function isTestRuntimeWithoutEmulator(): boolean {
   if (testFirestoreAdapter) {
     return false;
@@ -70,21 +92,6 @@ export function isTestRuntimeWithoutEmulator(): boolean {
   return (
     (process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT)) &&
     !process.env.FIRESTORE_EMULATOR_HOST
-  );
-}
-
-export function isProductionRuntime(): boolean {
-  return (
-    process.env.NODE_ENV === 'production' ||
-    process.env.VERCEL_ENV === 'production'
-  );
-}
-
-export function isSessionRemoteVerificationRequired(): boolean {
-  return (
-    Boolean(testFirestoreAdapter) ||
-    Boolean(process.env.FIRESTORE_EMULATOR_HOST) ||
-    isProductionRuntime()
   );
 }
 
@@ -462,7 +469,9 @@ export function formatAdminFirestoreError(area: string, err: unknown): Firestore
         ? `Concurrency conflict on ${area}: ${msg}`
         : `Cloud Firestore ${area} failed: ${msg}`;
 
-  lastInitError = friendly;
+  if (!testFirestoreAdapter) {
+    lastInitError = friendly;
+  }
   return new FirestorePersistenceError(
     friendly,
     revConflict ? 409 : 503,
@@ -476,12 +485,11 @@ export function logSafeFirestoreSyncError(context: string, err: unknown): void {
   if (code === 'FIRESTORE_UNCONFIGURED' && !isFirebaseAdminActive()) {
     return;
   }
-  const rawMsg = err instanceof Error ? err.message : String(err);
-  const safeMsg = rawMsg.replace(
-    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
-    '$1[REDACTED]'
-  );
-  console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
+  const redacted = redactSensitiveErrorText(err)
+    .replace(/sess1\.[A-Za-z0-9_-]+/gi, 'sess1.[REDACTED]')
+    .replace(/mun_session=[^;\s"']+/gi, 'mun_session=[REDACTED]')
+    .replace(/(FIREBASE_SERVICE_ACCOUNT_JSON|client_email["']?\s*[:=]\s*["']?)[^\s"',;}]+/gi, '$1[REDACTED]');
+  console.warn(`[Firestore Sync Error][${context}]`, redacted);
 }
 
 export function trackFirestoreSync(context: string, promise: Promise<unknown>): void {
@@ -524,6 +532,32 @@ export async function assertRequiredAdminFirestoreWrite(
       clearTimeout(timeoutId);
     }
   }
+}
+
+export async function assertRequiredSessionFirestoreWrite(
+  context: string,
+  writeFn: () => Promise<unknown>
+): Promise<void> {
+  if (!testFirestoreAdapter) {
+    await preloadFirebaseAdminModules();
+    const { enabled, firestore } = ensureFirebaseAdminInitialized();
+    const adminExpected =
+      isProductionRuntime() ||
+      (!isTestRuntimeWithoutEmulator() && Boolean(lastInitError)) ||
+      Boolean(
+        process.env.FIRESTORE_EMULATOR_HOST ||
+          process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+          process.env.FIREBASE_PRIVATE_KEY
+      );
+    if (adminExpected && (!enabled || !firestore || !isFirebaseAdminActive())) {
+      throw new FirestorePersistenceError(
+        `Cloud Firestore Admin SDK is unavailable (${context}); session operation failed closed.`,
+        503,
+        'FIREBASE_ADMIN_UNAVAILABLE'
+      );
+    }
+  }
+  return assertRequiredAdminFirestoreWrite(context, writeFn);
 }
 
 export async function requireAdminFirestore(area = 'operation'): Promise<Firestore> {
@@ -1757,7 +1791,20 @@ export async function hydrateAuthStateFromFirebase(
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
         if (!sess?.tokenHash) continue;
-        if (sess.status === 'ACTIVE' && Number(sess.expiresAt) > now && !target.revokedTokenHashes?.has(sess.tokenHash)) {
+        const maxOk =
+          sess.maxAllowedExpiresAt === undefined ||
+          sess.maxAllowedExpiresAt === null ||
+          (typeof sess.maxAllowedExpiresAt === 'number' &&
+            Number.isFinite(sess.maxAllowedExpiresAt) &&
+            sess.maxAllowedExpiresAt > now);
+        if (
+          sess.status === 'ACTIVE' &&
+          typeof sess.expiresAt === 'number' &&
+          Number.isFinite(sess.expiresAt) &&
+          sess.expiresAt > now &&
+          maxOk &&
+          !target.revokedTokenHashes?.has(sess.tokenHash)
+        ) {
           target.sessions.set(sess.tokenHash, sess);
         } else {
           target.sessions.delete(sess.tokenHash);
@@ -1819,132 +1866,109 @@ export async function verifyActiveSessionInFirebase(
   remoteRole?: ServerUser['role'];
   remoteStatus?: ServerUser['status'];
   remotePasswordChangedAt?: string;
+  remoteMustChangePassword?: boolean;
+  remoteExpiresAt?: number;
+  remoteMaxAllowedExpiresAt?: number;
+  remoteLastActiveAt?: string;
 }> {
-  const remoteRequired = isSessionRemoteVerificationRequired();
-  if (!remoteRequired && (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive())) {
-    return { checked: false, valid: true };
-  }
-
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) {
-    throw new FirestorePersistenceError(
-      lastInitError ||
-        'Cloud Firestore Admin SDK is unavailable; cannot verify active session.',
-      503,
-      'FIRESTORE_UNCONFIGURED'
-    );
+  let activeFirestore: Firestore | null = testFirestoreAdapter;
+  if (!activeFirestore) {
+    await preloadFirebaseAdminModules();
+    const { enabled, firestore } = ensureFirebaseAdminInitialized();
+    const adminExpected =
+      isProductionRuntime() ||
+      (!isTestRuntimeWithoutEmulator() && Boolean(lastInitError)) ||
+      Boolean(
+        process.env.FIRESTORE_EMULATOR_HOST ||
+          process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+          process.env.FIREBASE_PRIVATE_KEY
+      );
+    if (!enabled || !firestore || !isFirebaseAdminActive()) {
+      if (adminExpected) {
+        throw new FirestorePersistenceError(
+          'Cloud Firestore Admin SDK is unavailable; active session validation failed closed.',
+          503,
+          'FIREBASE_ADMIN_UNAVAILABLE'
+        );
+      }
+      if (isTestRuntimeWithoutEmulator() || !isProductionRuntime()) {
+        return { checked: false, valid: true };
+      }
+      throw new FirestorePersistenceError(
+        'Cloud Firestore Admin SDK is unavailable; active session validation failed closed.',
+        503,
+        'FIREBASE_ADMIN_UNAVAILABLE'
+      );
+    }
+    activeFirestore = firestore;
   }
 
   const cleanTokenHash = String(tokenHash || '').trim();
   const cleanUserId = String(userId || '').trim();
   const cleanDeviceId = String(deviceId || '').trim();
   if (!cleanTokenHash || !cleanUserId) {
-    return {
-      checked: true,
-      valid: false,
-      reason: 'Missing session token hash or user identifier.',
-    };
+    return { checked: true, valid: false, reason: 'Invalid session or user identifier.' };
   }
 
   const safeTokenKey = sanitizeKey(cleanTokenHash);
   const safeUserKey = sanitizeKey(cleanUserId.toUpperCase());
 
-  let sessSnap: FirebaseFirestore.DocumentSnapshot;
-  let userSnap: FirebaseFirestore.DocumentSnapshot;
-  let deviceSnap: FirebaseFirestore.DocumentSnapshot | null;
-  try {
-    [sessSnap, userSnap, deviceSnap] = await Promise.all([
-      firestore.collection('auth_sessions').doc(safeTokenKey).get(),
-      firestore.collection('auth_users').doc(safeUserKey).get(),
-      cleanDeviceId
-        ? firestore
-            .collection('registeredDevices')
-            .doc(sanitizeKey(`${cleanUserId}_${cleanDeviceId}`))
-            .get()
-        : Promise.resolve(null),
-    ]);
-  } catch (err) {
-    throw formatAdminFirestoreError('session verification', err);
-  }
-
-  if (deviceSnap && deviceSnap.exists) {
-    const dev = (deviceSnap.data() || {}) as { verificationStatus?: string; deviceId?: string };
-    if (dev.verificationStatus !== 'TRUSTED') {
-      return {
-        checked: true,
-        valid: false,
-        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus || 'UNTRUSTED'}. Session terminated.`,
-      };
-    }
-  }
+  const [sessSnap, userSnap, initialDeviceSnap] = await Promise.all([
+    activeFirestore.collection('auth_sessions').doc(safeTokenKey).get(),
+    activeFirestore.collection('auth_users').doc(safeUserKey).get(),
+    cleanDeviceId
+      ? activeFirestore
+          .collection('registeredDevices')
+          .doc(sanitizeKey(`${cleanUserId}_${cleanDeviceId}`))
+          .get()
+      : Promise.resolve(null),
+  ]);
 
   if (!sessSnap.exists) {
-    return {
-      checked: true,
-      valid: false,
-      reason: 'Authoritative session record not found or invalidated.',
-    };
+    return { checked: true, valid: false, reason: 'Session record not found in Firestore.' };
   }
-
   const sess = (sessSnap.data() || {}) as Partial<ServerSession>;
-  const sessUserId = typeof sess.userId === 'string' ? sess.userId.trim() : '';
-  if (!sessUserId || sessUserId.toUpperCase() !== cleanUserId.toUpperCase()) {
-    return {
-      checked: true,
-      valid: false,
-      reason: 'Session user mismatch or invalid session record.',
-    };
+  if (!sess.userId || String(sess.userId).trim().toUpperCase() !== cleanUserId.toUpperCase()) {
+    return { checked: true, valid: false, reason: 'Session user mismatch.' };
   }
-
-  if (
-    typeof sess.deviceId === 'string' &&
-    sess.deviceId.trim() &&
-    cleanDeviceId &&
-    sess.deviceId.trim() !== cleanDeviceId
-  ) {
-    return {
-      checked: true,
-      valid: false,
-      reason: 'Session device mismatch.',
-    };
-  }
-
-  if (sess.status === 'EXPIRED') {
-    return { checked: true, valid: false, reason: 'Session has expired.' };
+  if (sess.tokenHash && String(sess.tokenHash).trim() !== cleanTokenHash) {
+    return { checked: true, valid: false, reason: 'Session token mismatch.' };
   }
   if (sess.status !== 'ACTIVE') {
     return { checked: true, valid: false, reason: 'Session has been invalidated.' };
   }
 
-  const now = Date.now();
-  if (
-    typeof sess.expiresAt !== 'number' ||
-    !Number.isFinite(sess.expiresAt) ||
-    sess.expiresAt <= now
-  ) {
-    return { checked: true, valid: false, reason: 'Session has expired.' };
+  const nowMs = Date.now();
+  if (typeof sess.expiresAt !== 'number' || !Number.isFinite(sess.expiresAt) || sess.expiresAt <= nowMs) {
+    return { checked: true, valid: false, reason: 'Session expired. Please sign in again.' };
   }
   if (
     sess.maxAllowedExpiresAt !== undefined &&
     sess.maxAllowedExpiresAt !== null &&
     (typeof sess.maxAllowedExpiresAt !== 'number' ||
       !Number.isFinite(sess.maxAllowedExpiresAt) ||
-      sess.maxAllowedExpiresAt <= now)
+      sess.maxAllowedExpiresAt <= nowMs)
   ) {
-    return { checked: true, valid: false, reason: 'Session has expired.' };
-  }
-
-  // Explicit fail-closed user policy: authoritative auth_users/{userId} must exist and be ACTIVE.
-  if (!userSnap.exists) {
     return {
       checked: true,
       valid: false,
-      reason: 'Authoritative user record not found or invalidated.',
+      reason: 'Maximum session lifetime reached. Please sign in again.',
     };
   }
 
+  if (!userSnap.exists) {
+    return { checked: true, valid: false, reason: 'User account record not found in Firestore.' };
+  }
   const u = (userSnap.data() || {}) as Partial<ServerUser>;
+  if (!u.userId || String(u.userId).trim().toUpperCase() !== cleanUserId.toUpperCase()) {
+    return {
+      checked: true,
+      valid: false,
+      reason: 'User account mismatch.',
+      remoteRole: u.role,
+      remoteStatus: u.status,
+    };
+  }
   if (u.status !== 'ACTIVE') {
     return {
       checked: true,
@@ -1955,12 +1979,59 @@ export async function verifyActiveSessionInFirebase(
     };
   }
 
+  const sessDeviceId = typeof sess.deviceId === 'string' ? sess.deviceId.trim() : '';
+  if (sessDeviceId && sessDeviceId !== cleanDeviceId) {
+    return { checked: true, valid: false, reason: 'Session device binding mismatch.' };
+  }
+  const effectiveDeviceId = cleanDeviceId || sessDeviceId;
+  if (!effectiveDeviceId) {
+    return { checked: true, valid: false, reason: 'Session device binding is missing.' };
+  }
+
+  let deviceSnap = initialDeviceSnap;
+  if (!deviceSnap || (!deviceSnap.exists && String(u.userId).trim() !== cleanUserId)) {
+    deviceSnap = await activeFirestore
+      .collection('registeredDevices')
+      .doc(sanitizeKey(`${String(u.userId).trim()}_${effectiveDeviceId}`))
+      .get();
+  }
+  if (!deviceSnap || !deviceSnap.exists) {
+    return {
+      checked: true,
+      valid: false,
+      reason: `Registered device ${effectiveDeviceId} record not found. Session terminated.`,
+    };
+  }
+  const dev = (deviceSnap.data() || {}) as {
+    verificationStatus?: string;
+    deviceId?: string;
+    userId?: string;
+  };
+  if (dev.userId && String(dev.userId).trim().toUpperCase() !== cleanUserId.toUpperCase()) {
+    return { checked: true, valid: false, reason: 'Device user mismatch.' };
+  }
+  if (dev.deviceId && String(dev.deviceId).trim() !== effectiveDeviceId) {
+    return { checked: true, valid: false, reason: 'Device identifier mismatch.' };
+  }
+  if (dev.verificationStatus !== 'TRUSTED') {
+    return {
+      checked: true,
+      valid: false,
+      reason: `Device ${dev.deviceId || effectiveDeviceId} is marked ${dev.verificationStatus || 'UNTRUSTED'}. Session terminated.`,
+    };
+  }
+
   return {
     checked: true,
     valid: true,
     remoteRole: u.role,
     remoteStatus: u.status,
     remotePasswordChangedAt: u.passwordChangedAt,
+    remoteMustChangePassword: Boolean(u.mustChangePassword || u.passwordMigrationRequired),
+    remoteExpiresAt: sess.expiresAt,
+    remoteMaxAllowedExpiresAt:
+      typeof sess.maxAllowedExpiresAt === 'number' ? sess.maxAllowedExpiresAt : undefined,
+    remoteLastActiveAt: typeof sess.lastActiveAt === 'string' ? sess.lastActiveAt : undefined,
   };
 }
 

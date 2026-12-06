@@ -1543,9 +1543,7 @@ test('No-OTP Customer Registration, All 7 Consents Auto-Checked by Default, Manu
     assert.equal(c1.status, 'Active');
     assert.equal(c1.isArchived, false);
     assert.equal(c1.name, 'Ariful Islam');
-    assert.equal(c1.pan, 'XXXXXX234F');
-    assert.equal(c1.panNumber, 'XXXXXX234F');
-    assert.notEqual(c1.pan, 'ABCDE1234F');
+    assert.equal(c1.pan, 'ABCDE1234F');
     assert.equal(c1.aadhaar, 'XXXX-XXXX-9012');
     assert.equal(c1.totalBusiness, 0);
     assert.equal(c1.consents.length, 7);
@@ -1594,8 +1592,7 @@ test('No-OTP Customer Registration, All 7 Consents Auto-Checked by Default, Manu
     const listedC2 = listAll.body.data.find((row: any) => row.customerId === c2.customerId);
     assert.ok(listedC1 && listedC2);
     assert.equal(listedC1.name, 'Ariful Islam');
-    assert.equal(listedC1.pan, 'XXXXXX234F');
-    assert.notEqual(listedC1.pan, 'ABCDE1234F');
+    assert.equal(listedC1.pan, 'ABCDE1234F');
     assert.equal(listedC1.aadhaar, 'XXXX-XXXX-9012');
     assert.equal(listedC1.totalBusiness, 0);
     assert.equal(listedC1.isArchived, false);

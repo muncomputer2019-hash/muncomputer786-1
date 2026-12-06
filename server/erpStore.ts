@@ -35,7 +35,6 @@ import { encryptSensitiveField, maskAadhaar, sanitizeText } from './crypto.js';
 import { Phase03Store } from './phase03Store.js';
 import { SecurityStore } from './securityStore.js';
 import { compareCustomerFreshness } from './customerIntegrity.js';
-import { maskPanValue } from './customerVerificationToken.js';
 import {
   CATALOG_CATEGORIES_21,
   CATALOG_SERVICES_675,
@@ -624,11 +623,7 @@ export class ErpStore {
     return item;
   }
 
-  public sanitizePublicCustomer(
-    c: ErpCustomer,
-    includeUnmaskedAadhaar = false,
-    opts?: { minimal?: boolean }
-  ) {
+  public sanitizePublicCustomer(c: ErpCustomer, includeUnmaskedAadhaar = false) {
     const isSafeUrl = (u: unknown): u is string =>
       typeof u === 'string' &&
       (/^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(u));
@@ -642,33 +637,14 @@ export class ErpStore {
       typeof base.photoNicVerified === 'boolean'
         ? base.photoNicVerified
         : Boolean(safeDownloadUrl);
-    const maskedPan = maskPanValue(base.panNumber);
-    const minimalOverrides = opts?.minimal
-      ? {
-          dob: '',
-          email: '',
-          voterId: undefined,
-          permanentAddress: '',
-          consentHistory: [],
-          contactHistory: [],
-          notesAndFollowUps: [],
-          statusHistory: [],
-          referredByCustomerId: null,
-          referralCodeUsed: null,
-          referredAt: null,
-        }
-      : {};
     return {
       ...base,
-      ...minimalOverrides,
-      panNumber: maskedPan,
-      panMasked: maskedPan,
       referenceNo: base.referenceNo || (base.customerId ? `MCR-${base.customerId.replace(/^MCC-/, '')}` : undefined),
       referralCode:
         base.referralCode || (base.customerId ? `REF-${base.customerId.replace(/^MCC-/, '')}` : undefined),
-      referredByCustomerId: opts?.minimal ? null : (base.referredByCustomerId ?? null),
-      referralCodeUsed: opts?.minimal ? null : (base.referralCodeUsed ?? null),
-      referredAt: opts?.minimal ? null : (base.referredAt ?? null),
+      referredByCustomerId: base.referredByCustomerId ?? null,
+      referralCodeUsed: base.referralCodeUsed ?? null,
+      referredAt: base.referredAt ?? null,
       referralLocked: Boolean(base.referralLocked || base.referredByCustomerId),
       photoStoragePath: base.photoStoragePath || undefined,
       photoDownloadURL: safeDownloadUrl,
