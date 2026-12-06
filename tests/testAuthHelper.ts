@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import * as OTPAuth from 'otpauth';
 import { SecurityStore } from '../server/securityStore';
 import { decryptTotpSecret, hashPassword, hmacOtp } from '../server/crypto';
+import {
+  refreshUserRecordFromFirebase,
+  syncUserRecordToFirebase,
+} from '../server/firebaseAdminDb';
 import type { RoleName, ServerUser } from '../server/types';
 
 const secretCache = new WeakMap<SecurityStore, Map<string, string>>();
@@ -182,9 +186,18 @@ export async function performFourLayerLogin(
   const secret = storeSecrets.get(canonicalUserId);
   assert.ok(secret, `Expected TOTP secret to be cached for ${canonicalUserId}`);
 
-  // Reset lastTotpStepUsed in tests so multiple logins within 30s window succeed cleanly
-  if (userObj) {
-    userObj.lastTotpStepUsed = undefined;
+  // Reset lastTotpStepUsed in tests (including active shared test Firestore) so helper logins within a 30s window succeed cleanly
+  const refreshedUser = (await refreshUserRecordFromFirebase(store, canonicalUserId)) || userObj;
+  if (refreshedUser) {
+    refreshedUser.lastTotpStepUsed = undefined;
+    if (userObj && userObj !== refreshedUser) {
+      userObj.lastTotpStepUsed = undefined;
+    }
+    try {
+      await syncUserRecordToFirebase(refreshedUser);
+    } catch {
+      // Ignore if suite does not configure writable Firestore persistence
+    }
   }
 
   const totp = new OTPAuth.TOTP({

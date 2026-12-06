@@ -496,6 +496,19 @@ export function registerPhase08Routes(
     });
   };
 
+  const resolveTargetDevice = (deviceId: string, targetUserId: string) => {
+    if (targetUserId) {
+      const exact = Array.from(p8.registeredDevices.values()).find(
+        (d) => d.deviceId === deviceId && d.userId === targetUserId
+      );
+      return exact ? { kind: 'FOUND' as const, device: exact } : { kind: 'NOT_FOUND' as const };
+    }
+    const matches = Array.from(p8.registeredDevices.values()).filter((d) => d.deviceId === deviceId);
+    if (matches.length === 0) return { kind: 'NOT_FOUND' as const };
+    if (matches.length > 1) return { kind: 'AMBIGUOUS' as const };
+    return { kind: 'FOUND' as const, device: matches[0] };
+  };
+
   const handleApproveDevice = async (req: AuthedRequest, res: Response) => {
     return withOperationLock('phase08_global_device_quota', async () => {
       const actor = req.authUser!;
@@ -508,6 +521,7 @@ export function registerPhase08Routes(
 
       type ApproveTxRes =
         | { kind: 'NOT_FOUND' }
+        | { kind: 'AMBIGUOUS' }
         | {
             kind: 'REJECTED';
             status: number;
@@ -528,12 +542,14 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === 'NOT_FOUND') {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
+            if (lookup.kind === 'AMBIGUOUS') {
+              return { result: { kind: 'AMBIGUOUS' }, shouldPersist: false };
+            }
+            const device = lookup.device;
             const beforeStatus = device.verificationStatus;
             const outcome = p8.approveOrRecoverDevice({
               device,
@@ -615,6 +631,14 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Registered device not found.', 404);
       }
+      if (txOutcome.result.kind === 'AMBIGUOUS') {
+        return res.status(409).json({
+          success: false,
+          message: 'Multiple accounts share this physical deviceId; explicit userId is required.',
+          data: { code: 'DEVICE_USER_ID_REQUIRED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
       if (txOutcome.result.kind === 'REJECTED') {
         return res.status(txOutcome.result.status).json({
           success: false,
@@ -653,6 +677,7 @@ export function registerPhase08Routes(
 
       type RejectTxRes =
         | { kind: 'NOT_FOUND' }
+        | { kind: 'AMBIGUOUS' }
         | { kind: 'CONFLICT'; message: string; code: string }
         | {
             kind: 'REJECTED_OK';
@@ -668,12 +693,14 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === 'NOT_FOUND') {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
+            if (lookup.kind === 'AMBIGUOUS') {
+              return { result: { kind: 'AMBIGUOUS' }, shouldPersist: false };
+            }
+            const device = lookup.device;
             const beforeStatus = device.verificationStatus;
             if (beforeStatus === 'REVOKED' || beforeStatus === 'SUSPICIOUS') {
               return {
@@ -758,6 +785,14 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Registered device not found.', 404);
       }
+      if (txOutcome.result.kind === 'AMBIGUOUS') {
+        return res.status(409).json({
+          success: false,
+          message: 'Multiple accounts share this physical deviceId; explicit userId is required.',
+          data: { code: 'DEVICE_USER_ID_REQUIRED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
       if (txOutcome.result.kind === 'CONFLICT') {
         return res.status(409).json({
           success: false,
@@ -795,6 +830,7 @@ export function registerPhase08Routes(
 
       type RecoverTxRes =
         | { kind: 'NOT_FOUND' }
+        | { kind: 'AMBIGUOUS' }
         | {
             kind: 'REJECTED';
             status: number;
@@ -815,12 +851,14 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === 'NOT_FOUND') {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
+            if (lookup.kind === 'AMBIGUOUS') {
+              return { result: { kind: 'AMBIGUOUS' }, shouldPersist: false };
+            }
+            const device = lookup.device;
             const beforeStatus = device.verificationStatus;
             const outcome = p8.approveOrRecoverDevice({
               device,
@@ -906,6 +944,14 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Registered device not found.', 404);
       }
+      if (txOutcome.result.kind === 'AMBIGUOUS') {
+        return res.status(409).json({
+          success: false,
+          message: 'Multiple accounts share this physical deviceId; explicit userId is required.',
+          data: { code: 'DEVICE_USER_ID_REQUIRED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
       if (txOutcome.result.kind === 'REJECTED') {
         return res.status(txOutcome.result.status).json({
           success: false,
@@ -941,6 +987,7 @@ export function registerPhase08Routes(
 
       type SuspTxRes =
         | { kind: 'NOT_FOUND' }
+        | { kind: 'AMBIGUOUS' }
         | { kind: 'FLAGGED'; device: ReturnType<typeof structuredClone<any>>; revokedSessions: ServerSession[] };
 
       let txOutcome: { usedFirestoreTx: boolean; result: SuspTxRes };
@@ -950,12 +997,14 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === 'NOT_FOUND') {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
+            if (lookup.kind === 'AMBIGUOUS') {
+              return { result: { kind: 'AMBIGUOUS' }, shouldPersist: false };
+            }
+            const device = lookup.device;
             const beforeStatus = device.verificationStatus;
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
@@ -1024,6 +1073,14 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Device not found.', 404);
       }
+      if (txOutcome.result.kind === 'AMBIGUOUS') {
+        return res.status(409).json({
+          success: false,
+          message: 'Multiple accounts share this physical deviceId; explicit userId is required.',
+          data: { code: 'DEVICE_USER_ID_REQUIRED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
 
       persistSecurityState?.();
       return apiOk(
@@ -1046,6 +1103,7 @@ export function registerPhase08Routes(
 
       type RevokeTxRes =
         | { kind: 'NOT_FOUND' }
+        | { kind: 'AMBIGUOUS' }
         | { kind: 'REVOKED_OK'; device: ReturnType<typeof structuredClone<any>>; revokedSessions: ServerSession[] };
 
       let txOutcome: { usedFirestoreTx: boolean; result: RevokeTxRes };
@@ -1055,12 +1113,14 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === 'NOT_FOUND') {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
+            if (lookup.kind === 'AMBIGUOUS') {
+              return { result: { kind: 'AMBIGUOUS' }, shouldPersist: false };
+            }
+            const device = lookup.device;
             const beforeStatus = device.verificationStatus;
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
@@ -1121,6 +1181,14 @@ export function registerPhase08Routes(
 
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Device not found.', 404);
+      }
+      if (txOutcome.result.kind === 'AMBIGUOUS') {
+        return res.status(409).json({
+          success: false,
+          message: 'Multiple accounts share this physical deviceId; explicit userId is required.',
+          data: { code: 'DEVICE_USER_ID_REQUIRED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
       }
 
       persistSecurityState?.();

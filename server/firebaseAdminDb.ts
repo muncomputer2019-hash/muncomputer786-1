@@ -25,6 +25,7 @@ import {
   isCustomerOtpConsentLocked,
 } from './erpStore.js';
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
+import { redactSensitiveErrorText } from './captchaCrypto.js';
 
 export const ENABLE_FIREBASE_STORAGE = false;
 
@@ -461,11 +462,7 @@ export function logSafeFirestoreSyncError(context: string, err: unknown): void {
   if (code === 'FIRESTORE_UNCONFIGURED' && !isFirebaseAdminActive()) {
     return;
   }
-  const rawMsg = err instanceof Error ? err.message : String(err);
-  const safeMsg = rawMsg.replace(
-    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
-    '$1[REDACTED]'
-  );
+  const safeMsg = redactSensitiveErrorText(err instanceof Error ? err.message : String(err));
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
 

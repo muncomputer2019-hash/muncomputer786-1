@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import type PDFKit from 'pdfkit';
 import { Express, Request, Response } from 'express';
 import QRCode from 'qrcode';
 import { SecurityStore } from './securityStore.js';
@@ -665,7 +668,15 @@ async function generateAppointmentSlipPdfBuffer(
   record: AppointmentRecord,
   p3: Phase03Store
 ): Promise<Buffer> {
-  const { default: PDFDocument } = await import('pdfkit');
+  let PDFDocument: typeof PDFKit;
+  try {
+    const mod = await import('pdfkit');
+    PDFDocument = ((mod as unknown as { default?: typeof PDFKit }).default ?? mod) as unknown as typeof PDFKit;
+  } catch {
+    const reqFromCwd = createRequire(path.resolve(process.cwd(), 'package.json'));
+    const mod = reqFromCwd('pdfkit') as typeof PDFKit & { default?: typeof PDFKit };
+    PDFDocument = (mod.default ?? mod) as unknown as typeof PDFKit;
+  }
   const slip = buildConfirmationSlip(record, p3);
   const qrBuffer = await QRCode.toBuffer(slip.qrPayload, {
     width: 140,

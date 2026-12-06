@@ -110,6 +110,11 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
       return;
     }
 
+    if (!device.userId?.trim()) {
+      onShowToast('error', 'Missing User ID', 'Cannot process device action without an explicit target User ID.');
+      return;
+    }
+
     setSubmittingAction(true);
     try {
       if (mode === 'recover') {
@@ -139,6 +144,10 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
   };
 
   const handleFlagSuspicious = async (device: RegisteredDeviceItem) => {
+    if (!device.userId?.trim()) {
+      onShowToast('error', 'Missing User ID', 'Cannot flag device without an explicit target User ID.');
+      return;
+    }
     try {
       await phase08Api.markDeviceSuspicious(
         device.deviceId,
@@ -153,6 +162,10 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
   };
 
   const handleRejectDevice = async (device: RegisteredDeviceItem) => {
+    if (!device.userId?.trim()) {
+      onShowToast('error', 'Missing User ID', 'Cannot reject device without an explicit target User ID.');
+      return;
+    }
     try {
       await phase08Api.rejectDevice(
         device.deviceId,
@@ -167,6 +180,10 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
   };
 
   const handleRevokeDevice = async (device: RegisteredDeviceItem) => {
+    if (!device.userId?.trim()) {
+      onShowToast('error', 'Missing User ID', 'Cannot revoke device without an explicit target User ID.');
+      return;
+    }
     try {
       await phase08Api.revokeDevice(
         device.deviceId,

@@ -113,7 +113,7 @@ var require_package = __commonJS({
 var require_main = __commonJS({
   "node_modules/dotenv/lib/main.js"(exports2, module2) {
     var fs9 = require("fs");
-    var path9 = require("path");
+    var path12 = require("path");
     var os2 = require("os");
     var crypto19 = require("crypto");
     var packageJson = require_package();
@@ -262,7 +262,7 @@ var require_main = __commonJS({
           possibleVaultPath = options.path.endsWith(".vault") ? options.path : `${options.path}.vault`;
         }
       } else {
-        possibleVaultPath = path9.resolve(process.cwd(), ".env.vault");
+        possibleVaultPath = path12.resolve(process.cwd(), ".env.vault");
       }
       if (fs9.existsSync(possibleVaultPath)) {
         return possibleVaultPath;
@@ -270,7 +270,7 @@ var require_main = __commonJS({
       return null;
     }
     function _resolveHome(envPath) {
-      return envPath[0] === "~" ? path9.join(os2.homedir(), envPath.slice(1)) : envPath;
+      return envPath[0] === "~" ? path12.join(os2.homedir(), envPath.slice(1)) : envPath;
     }
     function _configVault(options) {
       const debug = parseBoolean(process.env.DOTENV_CONFIG_DEBUG || options && options.debug);
@@ -287,7 +287,7 @@ var require_main = __commonJS({
       return { parsed };
     }
     function configDotenv(options) {
-      const dotenvPath = path9.resolve(process.cwd(), ".env");
+      const dotenvPath = path12.resolve(process.cwd(), ".env");
       let encoding = "utf8";
       let processEnv = process.env;
       if (options && options.processEnv != null) {
@@ -315,13 +315,13 @@ var require_main = __commonJS({
       }
       let lastError;
       const parsedAll = {};
-      for (const path10 of optionPaths) {
+      for (const path13 of optionPaths) {
         try {
-          const parsed = DotenvModule.parse(fs9.readFileSync(path10, { encoding }));
+          const parsed = DotenvModule.parse(fs9.readFileSync(path13, { encoding }));
           DotenvModule.populate(parsedAll, parsed, options);
         } catch (e) {
           if (debug) {
-            _debug(`Failed to load ${path10} ${e.message}`);
+            _debug(`Failed to load ${path13} ${e.message}`);
           }
           lastError = e;
         }
@@ -334,7 +334,7 @@ var require_main = __commonJS({
         const shortPaths = [];
         for (const filePath of optionPaths) {
           try {
-            const relative = path9.relative(process.cwd(), filePath);
+            const relative = path12.relative(process.cwd(), filePath);
             shortPaths.push(relative);
           } catch (e) {
             if (debug) {
@@ -14547,11 +14547,11 @@ var require_mime_types = __commonJS({
       }
       return exts[0];
     }
-    function lookup(path9) {
-      if (!path9 || typeof path9 !== "string") {
+    function lookup(path12) {
+      if (!path12 || typeof path12 !== "string") {
         return false;
       }
-      var extension2 = extname("x." + path9).toLowerCase().substr(1);
+      var extension2 = extname("x." + path12).toLowerCase().substr(1);
       if (!extension2) {
         return false;
       }
@@ -19559,7 +19559,7 @@ var require_path_to_regexp = __commonJS({
   "node_modules/path-to-regexp/index.js"(exports2, module2) {
     module2.exports = pathToRegexp;
     var MATCHING_GROUP_REGEXP = /\\.|\((?:\?<(.*?)>)?(?!\?)/g;
-    function pathToRegexp(path9, keys, options) {
+    function pathToRegexp(path12, keys, options) {
       options = options || {};
       keys = keys || [];
       var strict = options.strict;
@@ -19573,8 +19573,8 @@ var require_path_to_regexp = __commonJS({
       var pos = 0;
       var backtrack = "";
       var m;
-      if (path9 instanceof RegExp) {
-        while (m = MATCHING_GROUP_REGEXP.exec(path9.source)) {
+      if (path12 instanceof RegExp) {
+        while (m = MATCHING_GROUP_REGEXP.exec(path12.source)) {
           if (m[0][0] === "\\") continue;
           keys.push({
             name: m[1] || name++,
@@ -19582,18 +19582,18 @@ var require_path_to_regexp = __commonJS({
             offset: m.index
           });
         }
-        return path9;
+        return path12;
       }
-      if (Array.isArray(path9)) {
-        path9 = path9.map(function(value) {
+      if (Array.isArray(path12)) {
+        path12 = path12.map(function(value) {
           return pathToRegexp(value, keys, options).source;
         });
-        return new RegExp(path9.join("|"), flags);
+        return new RegExp(path12.join("|"), flags);
       }
-      if (typeof path9 !== "string") {
+      if (typeof path12 !== "string") {
         throw new TypeError("path must be a string, array of strings, or regular expression");
       }
-      path9 = path9.replace(
+      path12 = path12.replace(
         /\\.|(\/)?(\.)?:(\w+)(\(.*?\))?(\*)?(\?)?|[.*]|\/\(/g,
         function(match, slash, format, key, capture, star, optional, offset) {
           if (match[0] === "\\") {
@@ -19610,7 +19610,7 @@ var require_path_to_regexp = __commonJS({
           if (slash || format) {
             backtrack = "";
           } else {
-            backtrack += path9.slice(pos, offset);
+            backtrack += path12.slice(pos, offset);
           }
           pos = offset + match.length;
           if (match === "*") {
@@ -19640,7 +19640,7 @@ var require_path_to_regexp = __commonJS({
           return result;
         }
       );
-      while (m = MATCHING_GROUP_REGEXP.exec(path9)) {
+      while (m = MATCHING_GROUP_REGEXP.exec(path12)) {
         if (m[0][0] === "\\") continue;
         if (keysOffset + i === keys.length || keys[keysOffset + i].offset > m.index) {
           keys.splice(keysOffset + i, 0, {
@@ -19652,13 +19652,13 @@ var require_path_to_regexp = __commonJS({
         }
         i++;
       }
-      path9 += strict ? "" : path9[path9.length - 1] === "/" ? "?" : "/?";
+      path12 += strict ? "" : path12[path12.length - 1] === "/" ? "?" : "/?";
       if (end) {
-        path9 += "$";
-      } else if (path9[path9.length - 1] !== "/") {
-        path9 += lookahead ? "(?=/|$)" : "(?:/|$)";
+        path12 += "$";
+      } else if (path12[path12.length - 1] !== "/") {
+        path12 += lookahead ? "(?=/|$)" : "(?:/|$)";
       }
-      return new RegExp("^" + path9, flags);
+      return new RegExp("^" + path12, flags);
     }
   }
 });
@@ -19671,19 +19671,19 @@ var require_layer = __commonJS({
     var debug = require_src3()("express:router:layer");
     var hasOwnProperty = Object.prototype.hasOwnProperty;
     module2.exports = Layer;
-    function Layer(path9, options, fn) {
+    function Layer(path12, options, fn) {
       if (!(this instanceof Layer)) {
-        return new Layer(path9, options, fn);
+        return new Layer(path12, options, fn);
       }
-      debug("new %o", path9);
+      debug("new %o", path12);
       var opts = options || {};
       this.handle = fn;
       this.name = fn.name || "<anonymous>";
       this.params = void 0;
       this.path = void 0;
-      this.regexp = pathRegexp(path9, this.keys = [], opts);
-      this.regexp.fast_star = path9 === "*";
-      this.regexp.fast_slash = path9 === "/" && opts.end === false;
+      this.regexp = pathRegexp(path12, this.keys = [], opts);
+      this.regexp.fast_star = path12 === "*";
+      this.regexp.fast_slash = path12 === "/" && opts.end === false;
     }
     Layer.prototype.handle_error = function handle_error(error, req, res, next) {
       var fn = this.handle;
@@ -19707,20 +19707,20 @@ var require_layer = __commonJS({
         next(err);
       }
     };
-    Layer.prototype.match = function match(path9) {
+    Layer.prototype.match = function match(path12) {
       var match2;
-      if (path9 != null) {
+      if (path12 != null) {
         if (this.regexp.fast_slash) {
           this.params = {};
           this.path = "";
           return true;
         }
         if (this.regexp.fast_star) {
-          this.params = { "0": decode_param(path9) };
-          this.path = path9;
+          this.params = { "0": decode_param(path12) };
+          this.path = path12;
           return true;
         }
-        match2 = this.regexp.exec(path9);
+        match2 = this.regexp.exec(path12);
       }
       if (!match2) {
         this.params = void 0;
@@ -19813,10 +19813,10 @@ var require_route = __commonJS({
     var slice = Array.prototype.slice;
     var toString = Object.prototype.toString;
     module2.exports = Route;
-    function Route(path9) {
-      this.path = path9;
+    function Route(path12) {
+      this.path = path12;
       this.stack = [];
-      debug("new %o", path9);
+      debug("new %o", path12);
       this.methods = {};
     }
     Route.prototype._handles_method = function _handles_method(method) {
@@ -20028,8 +20028,8 @@ var require_router = __commonJS({
         if (++sync > 100) {
           return setImmediate(next, err);
         }
-        var path9 = getPathname(req);
-        if (path9 == null) {
+        var path12 = getPathname(req);
+        if (path12 == null) {
           return done(layerError);
         }
         var layer;
@@ -20037,7 +20037,7 @@ var require_router = __commonJS({
         var route;
         while (match !== true && idx < stack.length) {
           layer = stack[idx++];
-          match = matchLayer(layer, path9);
+          match = matchLayer(layer, path12);
           route = layer.route;
           if (typeof match !== "boolean") {
             layerError = layerError || match;
@@ -20075,18 +20075,18 @@ var require_router = __commonJS({
           } else if (route) {
             layer.handle_request(req, res, next);
           } else {
-            trim_prefix(layer, layerError, layerPath, path9);
+            trim_prefix(layer, layerError, layerPath, path12);
           }
           sync = 0;
         });
       }
-      function trim_prefix(layer, layerError, layerPath, path9) {
+      function trim_prefix(layer, layerError, layerPath, path12) {
         if (layerPath.length !== 0) {
-          if (layerPath !== path9.slice(0, layerPath.length)) {
+          if (layerPath !== path12.slice(0, layerPath.length)) {
             next(layerError);
             return;
           }
-          var c = path9[layerPath.length];
+          var c = path12[layerPath.length];
           if (c && c !== "/" && c !== ".") return next(layerError);
           debug("trim prefix (%s) from url %s", layerPath, req.url);
           removed = layerPath;
@@ -20164,7 +20164,7 @@ var require_router = __commonJS({
     };
     proto.use = function use(fn) {
       var offset = 0;
-      var path9 = "/";
+      var path12 = "/";
       if (typeof fn !== "function") {
         var arg = fn;
         while (Array.isArray(arg) && arg.length !== 0) {
@@ -20172,7 +20172,7 @@ var require_router = __commonJS({
         }
         if (typeof arg !== "function") {
           offset = 1;
-          path9 = fn;
+          path12 = fn;
         }
       }
       var callbacks = flatten(slice.call(arguments, offset));
@@ -20184,8 +20184,8 @@ var require_router = __commonJS({
         if (typeof fn !== "function") {
           throw new TypeError("Router.use() requires a middleware function but got a " + gettype(fn));
         }
-        debug("use %o %s", path9, fn.name || "<anonymous>");
-        var layer = new Layer(path9, {
+        debug("use %o %s", path12, fn.name || "<anonymous>");
+        var layer = new Layer(path12, {
           sensitive: this.caseSensitive,
           strict: false,
           end: false
@@ -20195,9 +20195,9 @@ var require_router = __commonJS({
       }
       return this;
     };
-    proto.route = function route(path9) {
-      var route2 = new Route(path9);
-      var layer = new Layer(path9, {
+    proto.route = function route(path12) {
+      var route2 = new Route(path12);
+      var layer = new Layer(path12, {
         sensitive: this.caseSensitive,
         strict: this.strict,
         end: true
@@ -20207,8 +20207,8 @@ var require_router = __commonJS({
       return route2;
     };
     methods.concat("all").forEach(function(method) {
-      proto[method] = function(path9) {
-        var route = this.route(path9);
+      proto[method] = function(path12) {
+        var route = this.route(path12);
         route[method].apply(route, slice.call(arguments, 1));
         return this;
       };
@@ -20244,9 +20244,9 @@ var require_router = __commonJS({
       }
       return toString.call(obj).replace(objectRegExp, "$1");
     }
-    function matchLayer(layer, path9) {
+    function matchLayer(layer, path12) {
       try {
-        return layer.match(path9);
+        return layer.match(path12);
       } catch (err) {
         return err;
       }
@@ -20364,13 +20364,13 @@ var require_view = __commonJS({
   "node_modules/express/lib/view.js"(exports2, module2) {
     "use strict";
     var debug = require_src3()("express:view");
-    var path9 = require("path");
+    var path12 = require("path");
     var fs9 = require("fs");
-    var dirname = path9.dirname;
-    var basename = path9.basename;
-    var extname = path9.extname;
-    var join = path9.join;
-    var resolve = path9.resolve;
+    var dirname = path12.dirname;
+    var basename = path12.basename;
+    var extname = path12.extname;
+    var join = path12.join;
+    var resolve = path12.resolve;
     module2.exports = View;
     function View(name, options) {
       var opts = options || {};
@@ -20399,17 +20399,17 @@ var require_view = __commonJS({
       this.path = this.lookup(fileName);
     }
     View.prototype.lookup = function lookup(name) {
-      var path10;
+      var path13;
       var roots = [].concat(this.root);
       debug('lookup "%s"', name);
-      for (var i = 0; i < roots.length && !path10; i++) {
+      for (var i = 0; i < roots.length && !path13; i++) {
         var root = roots[i];
         var loc = resolve(root, name);
         var dir = dirname(loc);
         var file = basename(loc);
-        path10 = this.resolve(dir, file);
+        path13 = this.resolve(dir, file);
       }
-      return path10;
+      return path13;
     };
     View.prototype.render = function render(options, callback) {
       debug('render "%s"', this.path);
@@ -20417,21 +20417,21 @@ var require_view = __commonJS({
     };
     View.prototype.resolve = function resolve2(dir, file) {
       var ext = this.ext;
-      var path10 = join(dir, file);
-      var stat = tryStat(path10);
+      var path13 = join(dir, file);
+      var stat = tryStat(path13);
       if (stat && stat.isFile()) {
-        return path10;
+        return path13;
       }
-      path10 = join(dir, basename(file, ext), "index" + ext);
-      stat = tryStat(path10);
+      path13 = join(dir, basename(file, ext), "index" + ext);
+      stat = tryStat(path13);
       if (stat && stat.isFile()) {
-        return path10;
+        return path13;
       }
     };
-    function tryStat(path10) {
-      debug('stat "%s"', path10);
+    function tryStat(path13) {
+      debug('stat "%s"', path13);
       try {
-        return fs9.statSync(path10);
+        return fs9.statSync(path13);
       } catch (e) {
         return void 0;
       }
@@ -21209,7 +21209,7 @@ var require_types = __commonJS({
 // node_modules/mime/mime.js
 var require_mime = __commonJS({
   "node_modules/mime/mime.js"(exports2, module2) {
-    var path9 = require("path");
+    var path12 = require("path");
     var fs9 = require("fs");
     function Mime() {
       this.types = /* @__PURE__ */ Object.create(null);
@@ -21239,8 +21239,8 @@ var require_mime = __commonJS({
       this.define(map);
       this._loading = null;
     };
-    Mime.prototype.lookup = function(path10, fallback) {
-      var ext = path10.replace(/^.*[\.\/\\]/, "").toLowerCase();
+    Mime.prototype.lookup = function(path13, fallback) {
+      var ext = path13.replace(/^.*[\.\/\\]/, "").toLowerCase();
       return this.types[ext] || fallback || this.default_type;
     };
     Mime.prototype.extension = function(mimeType) {
@@ -21474,28 +21474,28 @@ var require_send = __commonJS({
     var ms = require_ms5();
     var onFinished = require_on_finished();
     var parseRange = require_range_parser();
-    var path9 = require("path");
+    var path12 = require("path");
     var statuses = require_statuses();
     var Stream = require("stream");
     var util = require("util");
-    var extname = path9.extname;
-    var join = path9.join;
-    var normalize = path9.normalize;
-    var resolve = path9.resolve;
-    var sep = path9.sep;
+    var extname = path12.extname;
+    var join = path12.join;
+    var normalize = path12.normalize;
+    var resolve = path12.resolve;
+    var sep = path12.sep;
     var BYTES_RANGE_REGEXP = /^ *bytes=/;
     var MAX_MAXAGE = 60 * 60 * 24 * 365 * 1e3;
     var UP_PATH_REGEXP = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
     module2.exports = send;
     module2.exports.mime = mime;
-    function send(req, path10, options) {
-      return new SendStream(req, path10, options);
+    function send(req, path13, options) {
+      return new SendStream(req, path13, options);
     }
-    function SendStream(req, path10, options) {
+    function SendStream(req, path13, options) {
       Stream.call(this);
       var opts = options || {};
       this.options = opts;
-      this.path = path10;
+      this.path = path13;
       this.req = req;
       this._acceptRanges = opts.acceptRanges !== void 0 ? Boolean(opts.acceptRanges) : true;
       this._cacheControl = opts.cacheControl !== void 0 ? Boolean(opts.cacheControl) : true;
@@ -21541,8 +21541,8 @@ var require_send = __commonJS({
       this._index = index2;
       return this;
     }, "send.index: pass index as option");
-    SendStream.prototype.root = function root(path10) {
-      this._root = resolve(String(path10));
+    SendStream.prototype.root = function root(path13) {
+      this._root = resolve(String(path13));
       debug("root %s", this._root);
       return this;
     };
@@ -21655,10 +21655,10 @@ var require_send = __commonJS({
       var lastModified = this.res.getHeader("Last-Modified");
       return parseHttpDate(lastModified) <= parseHttpDate(ifRange);
     };
-    SendStream.prototype.redirect = function redirect(path10) {
+    SendStream.prototype.redirect = function redirect(path13) {
       var res = this.res;
       if (hasListeners(this, "directory")) {
-        this.emit("directory", res, path10);
+        this.emit("directory", res, path13);
         return;
       }
       if (this.hasTrailingSlash()) {
@@ -21678,42 +21678,42 @@ var require_send = __commonJS({
     SendStream.prototype.pipe = function pipe(res) {
       var root = this._root;
       this.res = res;
-      var path10 = decode2(this.path);
-      if (path10 === -1) {
+      var path13 = decode2(this.path);
+      if (path13 === -1) {
         this.error(400);
         return res;
       }
-      if (~path10.indexOf("\0")) {
+      if (~path13.indexOf("\0")) {
         this.error(400);
         return res;
       }
       var parts;
       if (root !== null) {
-        if (path10) {
-          path10 = normalize("." + sep + path10);
+        if (path13) {
+          path13 = normalize("." + sep + path13);
         }
-        if (UP_PATH_REGEXP.test(path10)) {
-          debug('malicious path "%s"', path10);
+        if (UP_PATH_REGEXP.test(path13)) {
+          debug('malicious path "%s"', path13);
           this.error(403);
           return res;
         }
-        parts = path10.split(sep);
-        path10 = normalize(join(root, path10));
+        parts = path13.split(sep);
+        path13 = normalize(join(root, path13));
       } else {
-        if (UP_PATH_REGEXP.test(path10)) {
-          debug('malicious path "%s"', path10);
+        if (UP_PATH_REGEXP.test(path13)) {
+          debug('malicious path "%s"', path13);
           this.error(403);
           return res;
         }
-        parts = normalize(path10).split(sep);
-        path10 = resolve(path10);
+        parts = normalize(path13).split(sep);
+        path13 = resolve(path13);
       }
       if (containsDotFile(parts)) {
         var access = this._dotfiles;
         if (access === void 0) {
           access = parts[parts.length - 1][0] === "." ? this._hidden ? "allow" : "ignore" : "allow";
         }
-        debug('%s dotfile "%s"', access, path10);
+        debug('%s dotfile "%s"', access, path13);
         switch (access) {
           case "allow":
             break;
@@ -21727,13 +21727,13 @@ var require_send = __commonJS({
         }
       }
       if (this._index.length && this.hasTrailingSlash()) {
-        this.sendIndex(path10);
+        this.sendIndex(path13);
         return res;
       }
-      this.sendFile(path10);
+      this.sendFile(path13);
       return res;
     };
-    SendStream.prototype.send = function send2(path10, stat) {
+    SendStream.prototype.send = function send2(path13, stat) {
       var len = stat.size;
       var options = this.options;
       var opts = {};
@@ -21745,9 +21745,9 @@ var require_send = __commonJS({
         this.headersAlreadySent();
         return;
       }
-      debug('pipe "%s"', path10);
-      this.setHeader(path10, stat);
-      this.type(path10);
+      debug('pipe "%s"', path13);
+      this.setHeader(path13, stat);
+      this.type(path13);
       if (this.isConditionalGET()) {
         if (this.isPreconditionFailure()) {
           this.error(412);
@@ -21796,26 +21796,26 @@ var require_send = __commonJS({
         res.end();
         return;
       }
-      this.stream(path10, opts);
+      this.stream(path13, opts);
     };
-    SendStream.prototype.sendFile = function sendFile(path10) {
+    SendStream.prototype.sendFile = function sendFile(path13) {
       var i = 0;
       var self2 = this;
-      debug('stat "%s"', path10);
-      fs9.stat(path10, function onstat(err, stat) {
-        if (err && err.code === "ENOENT" && !extname(path10) && path10[path10.length - 1] !== sep) {
+      debug('stat "%s"', path13);
+      fs9.stat(path13, function onstat(err, stat) {
+        if (err && err.code === "ENOENT" && !extname(path13) && path13[path13.length - 1] !== sep) {
           return next(err);
         }
         if (err) return self2.onStatError(err);
-        if (stat.isDirectory()) return self2.redirect(path10);
-        self2.emit("file", path10, stat);
-        self2.send(path10, stat);
+        if (stat.isDirectory()) return self2.redirect(path13);
+        self2.emit("file", path13, stat);
+        self2.send(path13, stat);
       });
       function next(err) {
         if (self2._extensions.length <= i) {
           return err ? self2.onStatError(err) : self2.error(404);
         }
-        var p = path10 + "." + self2._extensions[i++];
+        var p = path13 + "." + self2._extensions[i++];
         debug('stat "%s"', p);
         fs9.stat(p, function(err2, stat) {
           if (err2) return next(err2);
@@ -21825,7 +21825,7 @@ var require_send = __commonJS({
         });
       }
     };
-    SendStream.prototype.sendIndex = function sendIndex(path10) {
+    SendStream.prototype.sendIndex = function sendIndex(path13) {
       var i = -1;
       var self2 = this;
       function next(err) {
@@ -21833,7 +21833,7 @@ var require_send = __commonJS({
           if (err) return self2.onStatError(err);
           return self2.error(404);
         }
-        var p = join(path10, self2._index[i]);
+        var p = join(path13, self2._index[i]);
         debug('stat "%s"', p);
         fs9.stat(p, function(err2, stat) {
           if (err2) return next(err2);
@@ -21844,10 +21844,10 @@ var require_send = __commonJS({
       }
       next();
     };
-    SendStream.prototype.stream = function stream(path10, options) {
+    SendStream.prototype.stream = function stream(path13, options) {
       var self2 = this;
       var res = this.res;
-      var stream2 = fs9.createReadStream(path10, options);
+      var stream2 = fs9.createReadStream(path13, options);
       this.emit("stream", stream2);
       stream2.pipe(res);
       function cleanup() {
@@ -21862,10 +21862,10 @@ var require_send = __commonJS({
         self2.emit("end");
       });
     };
-    SendStream.prototype.type = function type(path10) {
+    SendStream.prototype.type = function type(path13) {
       var res = this.res;
       if (res.getHeader("Content-Type")) return;
-      var type2 = mime.lookup(path10);
+      var type2 = mime.lookup(path13);
       if (!type2) {
         debug("no content-type");
         return;
@@ -21874,9 +21874,9 @@ var require_send = __commonJS({
       debug("content-type %s", type2);
       res.setHeader("Content-Type", type2 + (charset ? "; charset=" + charset : ""));
     };
-    SendStream.prototype.setHeader = function setHeader(path10, stat) {
+    SendStream.prototype.setHeader = function setHeader(path13, stat) {
       var res = this.res;
-      this.emit("headers", res, path10, stat);
+      this.emit("headers", res, path13, stat);
       if (this._acceptRanges && !res.getHeader("Accept-Ranges")) {
         debug("accept ranges");
         res.setHeader("Accept-Ranges", "bytes");
@@ -21935,9 +21935,9 @@ var require_send = __commonJS({
       }
       return err instanceof Error ? createError(status, err, { expose: false }) : createError(status, err);
     }
-    function decode2(path10) {
+    function decode2(path13) {
       try {
-        return decodeURIComponent(path10);
+        return decodeURIComponent(path13);
       } catch (err) {
         return -1;
       }
@@ -22862,10 +22862,10 @@ var require_utils2 = __commonJS({
     var querystring = require("querystring");
     exports2.etag = createETagGenerator({ weak: false });
     exports2.wetag = createETagGenerator({ weak: true });
-    exports2.isAbsolute = function(path9) {
-      if ("/" === path9[0]) return true;
-      if (":" === path9[1] && ("\\" === path9[2] || "/" === path9[2])) return true;
-      if ("\\\\" === path9.substring(0, 2)) return true;
+    exports2.isAbsolute = function(path12) {
+      if ("/" === path12[0]) return true;
+      if (":" === path12[1] && ("\\" === path12[2] || "/" === path12[2])) return true;
+      if ("\\\\" === path12.substring(0, 2)) return true;
     };
     exports2.flatten = deprecate.function(
       flatten,
@@ -23077,7 +23077,7 @@ var require_application = __commonJS({
     };
     app.use = function use(fn) {
       var offset = 0;
-      var path9 = "/";
+      var path12 = "/";
       if (typeof fn !== "function") {
         var arg = fn;
         while (Array.isArray(arg) && arg.length !== 0) {
@@ -23085,7 +23085,7 @@ var require_application = __commonJS({
         }
         if (typeof arg !== "function") {
           offset = 1;
-          path9 = fn;
+          path12 = fn;
         }
       }
       var fns = flatten(slice.call(arguments, offset));
@@ -23096,12 +23096,12 @@ var require_application = __commonJS({
       var router = this._router;
       fns.forEach(function(fn2) {
         if (!fn2 || !fn2.handle || !fn2.set) {
-          return router.use(path9, fn2);
+          return router.use(path12, fn2);
         }
-        debug(".use app under %s", path9);
-        fn2.mountpath = path9;
+        debug(".use app under %s", path12);
+        fn2.mountpath = path12;
         fn2.parent = this;
-        router.use(path9, function mounted_app(req, res, next) {
+        router.use(path12, function mounted_app(req, res, next) {
           var orig = req.app;
           fn2.handle(req, res, function(err) {
             setPrototypeOf(req, orig.request);
@@ -23113,9 +23113,9 @@ var require_application = __commonJS({
       }, this);
       return this;
     };
-    app.route = function route(path9) {
+    app.route = function route(path12) {
       this.lazyrouter();
-      return this._router.route(path9);
+      return this._router.route(path12);
     };
     app.engine = function engine(ext, fn) {
       if (typeof fn !== "function") {
@@ -23166,7 +23166,7 @@ var require_application = __commonJS({
       }
       return this;
     };
-    app.path = function path9() {
+    app.path = function path12() {
       return this.parent ? this.parent.path() + this.mountpath : "";
     };
     app.enabled = function enabled(setting) {
@@ -23182,19 +23182,19 @@ var require_application = __commonJS({
       return this.set(setting, false);
     };
     methods.forEach(function(method) {
-      app[method] = function(path9) {
+      app[method] = function(path12) {
         if (method === "get" && arguments.length === 1) {
-          return this.set(path9);
+          return this.set(path12);
         }
         this.lazyrouter();
-        var route = this._router.route(path9);
+        var route = this._router.route(path12);
         route[method].apply(route, slice.call(arguments, 1));
         return this;
       };
     });
-    app.all = function all(path9) {
+    app.all = function all(path12) {
       this.lazyrouter();
-      var route = this._router.route(path9);
+      var route = this._router.route(path12);
       var args = slice.call(arguments, 1);
       for (var i = 0; i < methods.length; i++) {
         route[methods[i]].apply(route, args);
@@ -23953,7 +23953,7 @@ var require_request = __commonJS({
       var subdomains2 = !isIP(hostname) ? hostname.split(".").reverse() : [hostname];
       return subdomains2.slice(offset);
     });
-    defineGetter(req, "path", function path9() {
+    defineGetter(req, "path", function path12() {
       return parse(this).pathname;
     });
     defineGetter(req, "hostname", function hostname() {
@@ -24275,7 +24275,7 @@ var require_response = __commonJS({
     var http = require("http");
     var isAbsolute = require_utils2().isAbsolute;
     var onFinished = require_on_finished();
-    var path9 = require("path");
+    var path12 = require("path");
     var statuses = require_statuses();
     var merge = require_utils_merge();
     var sign = require_cookie_signature().sign;
@@ -24284,9 +24284,9 @@ var require_response = __commonJS({
     var setCharset = require_utils2().setCharset;
     var cookie = require_cookie();
     var send = require_send();
-    var extname = path9.extname;
+    var extname = path12.extname;
     var mime = send.mime;
-    var resolve = path9.resolve;
+    var resolve = path12.resolve;
     var vary = require_vary();
     var res = Object.create(http.ServerResponse.prototype);
     module2.exports = res;
@@ -24463,26 +24463,26 @@ var require_response = __commonJS({
       this.type("txt");
       return this.send(body);
     };
-    res.sendFile = function sendFile(path10, options, callback) {
+    res.sendFile = function sendFile(path13, options, callback) {
       var done = callback;
       var req = this.req;
       var res2 = this;
       var next = req.next;
       var opts = options || {};
-      if (!path10) {
+      if (!path13) {
         throw new TypeError("path argument is required to res.sendFile");
       }
-      if (typeof path10 !== "string") {
+      if (typeof path13 !== "string") {
         throw new TypeError("path must be a string to res.sendFile");
       }
       if (typeof options === "function") {
         done = options;
         opts = {};
       }
-      if (!opts.root && !isAbsolute(path10)) {
+      if (!opts.root && !isAbsolute(path13)) {
         throw new TypeError("path must be absolute or specify root to res.sendFile");
       }
-      var pathname = encodeURI(path10);
+      var pathname = encodeURI(path13);
       var file = send(req, pathname, opts);
       sendfile(res2, file, opts, function(err) {
         if (done) return done(err);
@@ -24492,7 +24492,7 @@ var require_response = __commonJS({
         }
       });
     };
-    res.sendfile = function(path10, options, callback) {
+    res.sendfile = function(path13, options, callback) {
       var done = callback;
       var req = this.req;
       var res2 = this;
@@ -24502,7 +24502,7 @@ var require_response = __commonJS({
         done = options;
         opts = {};
       }
-      var file = send(req, path10, opts);
+      var file = send(req, path13, opts);
       sendfile(res2, file, opts, function(err) {
         if (done) return done(err);
         if (err && err.code === "EISDIR") return next();
@@ -24515,7 +24515,7 @@ var require_response = __commonJS({
       res.sendfile,
       "res.sendfile: Use res.sendFile instead"
     );
-    res.download = function download(path10, filename, options, callback) {
+    res.download = function download(path13, filename, options, callback) {
       var done = callback;
       var name = filename;
       var opts = options || null;
@@ -24532,7 +24532,7 @@ var require_response = __commonJS({
         opts = filename;
       }
       var headers = {
-        "Content-Disposition": contentDisposition(name || path10)
+        "Content-Disposition": contentDisposition(name || path13)
       };
       if (opts && opts.headers) {
         var keys = Object.keys(opts.headers);
@@ -24545,7 +24545,7 @@ var require_response = __commonJS({
       }
       opts = Object.create(opts);
       opts.headers = headers;
-      var fullPath = !opts.root ? resolve(path10) : path10;
+      var fullPath = !opts.root ? resolve(path13) : path13;
       return this.sendFile(fullPath, opts, done);
     };
     res.contentType = res.type = function contentType(type) {
@@ -24846,11 +24846,11 @@ var require_serve_static = __commonJS({
         }
         var forwardError = !fallthrough;
         var originalUrl = parseUrl.original(req);
-        var path9 = parseUrl(req).pathname;
-        if (path9 === "/" && originalUrl.pathname.substr(-1) !== "/") {
-          path9 = "";
+        var path12 = parseUrl(req).pathname;
+        if (path12 === "/" && originalUrl.pathname.substr(-1) !== "/") {
+          path12 = "";
         }
-        var stream = send(req, path9, opts);
+        var stream = send(req, path12, opts);
         stream.on("directory", onDirectory);
         if (setHeaders) {
           stream.on("headers", setHeaders);
@@ -29432,10 +29432,10 @@ var require_segments = __commonJS({
       const segs = getSegmentsFromString(data, Utils.isKanjiModeEnabled());
       const nodes = buildNodes(segs);
       const graph = buildGraph(nodes, version);
-      const path9 = dijkstra.find_path(graph.map, "start", "end");
+      const path12 = dijkstra.find_path(graph.map, "start", "end");
       const optimizedSegs = [];
-      for (let i = 1; i < path9.length - 1; i++) {
-        optimizedSegs.push(graph.table[path9[i]].node);
+      for (let i = 1; i < path12.length - 1; i++) {
+        optimizedSegs.push(graph.table[path12[i]].node);
       }
       return exports2.fromArray(mergeSegments(optimizedSegs));
     };
@@ -31912,7 +31912,7 @@ var require_png2 = __commonJS({
       });
       png.pack();
     };
-    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path12, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
@@ -31923,7 +31923,7 @@ var require_png2 = __commonJS({
         called = true;
         cb.apply(null, args);
       };
-      const stream = fs9.createWriteStream(path9);
+      const stream = fs9.createWriteStream(path12);
       stream.on("error", done);
       stream.on("close", done);
       exports2.renderToFileStream(stream, qrData, options);
@@ -31985,14 +31985,14 @@ var require_utf8 = __commonJS({
       }
       return output;
     };
-    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path12, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
       }
       const fs9 = require("fs");
       const utf8 = exports2.render(qrData, options);
-      fs9.writeFile(path9, utf8, cb);
+      fs9.writeFile(path12, utf8, cb);
     };
   }
 });
@@ -32113,7 +32113,7 @@ var require_svg_tag = __commonJS({
       return str;
     }
     function qrToPath(data, size, margin) {
-      let path9 = "";
+      let path12 = "";
       let moveBy = 0;
       let newRow = false;
       let lineLength = 0;
@@ -32124,19 +32124,19 @@ var require_svg_tag = __commonJS({
         if (data[i]) {
           lineLength++;
           if (!(i > 0 && col > 0 && data[i - 1])) {
-            path9 += newRow ? svgCmd("M", col + margin, 0.5 + row + margin) : svgCmd("m", moveBy, 0);
+            path12 += newRow ? svgCmd("M", col + margin, 0.5 + row + margin) : svgCmd("m", moveBy, 0);
             moveBy = 0;
             newRow = false;
           }
           if (!(col + 1 < size && data[i + 1])) {
-            path9 += svgCmd("h", lineLength);
+            path12 += svgCmd("h", lineLength);
             lineLength = 0;
           }
         } else {
           moveBy++;
         }
       }
-      return path9;
+      return path12;
     }
     exports2.render = function render(qrData, options, cb) {
       const opts = Utils.getOptions(options);
@@ -32144,10 +32144,10 @@ var require_svg_tag = __commonJS({
       const data = qrData.modules.data;
       const qrcodesize = size + opts.margin * 2;
       const bg = !opts.color.light.a ? "" : "<path " + getColorAttrib(opts.color.light, "fill") + ' d="M0 0h' + qrcodesize + "v" + qrcodesize + 'H0z"/>';
-      const path9 = "<path " + getColorAttrib(opts.color.dark, "stroke") + ' d="' + qrToPath(data, size, opts.margin) + '"/>';
+      const path12 = "<path " + getColorAttrib(opts.color.dark, "stroke") + ' d="' + qrToPath(data, size, opts.margin) + '"/>';
       const viewBox = 'viewBox="0 0 ' + qrcodesize + " " + qrcodesize + '"';
       const width = !opts.width ? "" : 'width="' + opts.width + '" height="' + opts.width + '" ';
-      const svgTag = '<svg xmlns="http://www.w3.org/2000/svg" ' + width + viewBox + ' shape-rendering="crispEdges">' + bg + path9 + "</svg>\n";
+      const svgTag = '<svg xmlns="http://www.w3.org/2000/svg" ' + width + viewBox + ' shape-rendering="crispEdges">' + bg + path12 + "</svg>\n";
       if (typeof cb === "function") {
         cb(null, svgTag);
       }
@@ -32161,7 +32161,7 @@ var require_svg = __commonJS({
   "node_modules/qrcode/lib/renderer/svg.js"(exports2) {
     var svgTagRenderer = require_svg_tag();
     exports2.render = svgTagRenderer.render;
-    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path12, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
@@ -32169,7 +32169,7 @@ var require_svg = __commonJS({
       const fs9 = require("fs");
       const svgTag = exports2.render(qrData, options);
       const xmlStr = '<?xml version="1.0" encoding="utf-8"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">' + svgTag;
-      fs9.writeFile(path9, xmlStr, cb);
+      fs9.writeFile(path12, xmlStr, cb);
     };
   }
 });
@@ -32327,8 +32327,8 @@ var require_server = __commonJS({
         cb
       };
     }
-    function getTypeFromFilename(path9) {
-      return path9.slice((path9.lastIndexOf(".") - 1 >>> 0) + 2).toLowerCase();
+    function getTypeFromFilename(path12) {
+      return path12.slice((path12.lastIndexOf(".") - 1 >>> 0) + 2).toLowerCase();
     }
     function getRendererFromType(type) {
       switch (type) {
@@ -32392,17 +32392,17 @@ var require_server = __commonJS({
       const renderer = getRendererFromType(params.opts.type);
       return render(renderer.renderToBuffer, text, params);
     };
-    exports2.toFile = function toFile(path9, text, opts, cb) {
-      if (typeof path9 !== "string" || !(typeof text === "string" || typeof text === "object")) {
+    exports2.toFile = function toFile(path12, text, opts, cb) {
+      if (typeof path12 !== "string" || !(typeof text === "string" || typeof text === "object")) {
         throw new Error("Invalid argument");
       }
       if (arguments.length < 3 && !canPromise()) {
         throw new Error("Too few arguments provided");
       }
       const params = checkParams(text, opts, cb);
-      const type = params.opts.type || getTypeFromFilename(path9);
+      const type = params.opts.type || getTypeFromFilename(path12);
       const renderer = getRendererFromType(type);
-      const renderToFile = renderer.renderToFile.bind(null, path9);
+      const renderToFile = renderer.renderToFile.bind(null, path12);
       return render(renderToFile, text, params);
     };
     exports2.toFileStream = function toFileStream(stream, text, opts) {
@@ -32446,7 +32446,7 @@ module.exports = __toCommonJS(vercelHandler_exports);
 // server/app.ts
 var import_node_crypto16 = __toESM(require("node:crypto"), 1);
 var import_node_fs8 = __toESM(require("node:fs"), 1);
-var import_node_path8 = __toESM(require("node:path"), 1);
+var import_node_path11 = __toESM(require("node:path"), 1);
 var import_express3 = __toESM(require_express2(), 1);
 
 // server/crypto.ts
@@ -34185,7 +34185,7 @@ function isTestOrEmulatorDevRuntime() {
   return !isProd;
 }
 function getServerSecret() {
-  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || process.env.TOTP_ENCRYPTION_KEY || "").trim();
+  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || "").trim();
   if (configured) {
     return configured;
   }
@@ -34195,6 +34195,10 @@ function getServerSecret() {
   throw new Error(
     "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
   );
+}
+function redactSensitiveErrorText(raw) {
+  const str = raw instanceof Error ? raw.message : String(raw ?? "");
+  return str.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]").replace(/("?(?:private_key|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[REDACTED]");
 }
 function getPreviousServerSecrets() {
   const raw = (process.env.SESSION_SECRET_PREVIOUS || "").trim();
@@ -39063,11 +39067,7 @@ function logSafeFirestoreSyncError(context, err) {
   if (code === "FIRESTORE_UNCONFIGURED" && !isFirebaseAdminActive()) {
     return;
   }
-  const rawMsg = err instanceof Error ? err.message : String(err);
-  const safeMsg = rawMsg.replace(
-    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
-    "$1[REDACTED]"
-  );
+  const safeMsg = redactSensitiveErrorText(err instanceof Error ? err.message : String(err));
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
 var FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8e3;
@@ -39766,6 +39766,200 @@ async function runGlobalDeviceQuotaTransaction(params) {
     releaseChain();
   }
 }
+function applyFirestoreUserRecord(target, rec) {
+  if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) return void 0;
+  const upperId = rec.userId.toUpperCase();
+  if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
+    return void 0;
+  }
+  const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  if (existing) {
+    const seededHashes = /* @__PURE__ */ new Set([
+      "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
+      "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
+    ]);
+    const existingIsSeed = seededHashes.has(existing.passwordHash);
+    const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
+    const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
+    const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
+    const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
+    const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
+    const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
+    if (canOverwritePassword) {
+      if (typeof rec.passwordHash === "string" && rec.passwordHash) {
+        existing.passwordHash = rec.passwordHash;
+      }
+      if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
+      if (typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+        existing.passwordChangedAt = rec.passwordChangedAt;
+      }
+      if (typeof rec.mustChangePassword === "boolean") {
+        existing.mustChangePassword = rec.mustChangePassword;
+      }
+      if (typeof rec.passwordMigrationRequired === "boolean") {
+        existing.passwordMigrationRequired = rec.passwordMigrationRequired;
+      }
+      if (typeof rec.isFirstLogin === "boolean") {
+        existing.isFirstLogin = rec.isFirstLogin;
+      }
+      if (typeof rec.passwordChanged === "boolean") {
+        existing.passwordChanged = rec.passwordChanged;
+      }
+    }
+    if (typeof rec.totpEnabled === "boolean") existing.totpEnabled = rec.totpEnabled;
+    if (typeof rec.totpSecretEncrypted === "string") {
+      existing.totpSecretEncrypted = rec.totpSecretEncrypted || void 0;
+    }
+    if (typeof rec.totpEnrolledAt === "string") {
+      existing.totpEnrolledAt = rec.totpEnrolledAt || void 0;
+    }
+    if (rec.lastTotpStepUsed !== void 0) {
+      existing.lastTotpStepUsed = typeof rec.lastTotpStepUsed === "number" ? rec.lastTotpStepUsed : void 0;
+    }
+    if (Array.isArray(rec.recoveryCodeHashes)) {
+      existing.recoveryCodeHashes = rec.recoveryCodeHashes;
+    }
+    if (rec.status) existing.status = rec.status;
+    const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
+    if (normalizedExistingMobile && !existing.mobile) {
+      existing.mobile = normalizedExistingMobile;
+    }
+    if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
+      existing.firebaseUid = rec.firebaseUid;
+    }
+    if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
+    if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
+    if (typeof rec.failedLoginAttempts === "number") {
+      existing.failedLoginAttempts = rec.failedLoginAttempts;
+    }
+    if (rec.lockedUntil !== void 0) {
+      existing.lockedUntil = rec.lockedUntil ?? null;
+    }
+    if (rec.customPermissions && typeof rec.customPermissions === "object") {
+      existing.customPermissions = rec.customPermissions;
+    }
+    if (typeof rec.customRoleCode === "string") {
+      existing.customRoleCode = rec.customRoleCode || void 0;
+    }
+    if (typeof rec.designation === "string" && rec.designation) {
+      existing.designation = rec.designation;
+    }
+    if (typeof rec.departmentCode === "string" && rec.departmentCode) {
+      existing.departmentCode = rec.departmentCode;
+    }
+    if (typeof rec.joiningDate === "string" && rec.joiningDate) {
+      existing.joiningDate = rec.joiningDate;
+    }
+    if (typeof rec.branch === "string" && rec.branch) {
+      existing.branch = rec.branch;
+    }
+    if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
+      existing.emergencyContact = rec.emergencyContact;
+    }
+    if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
+      existing.aadhaarEncrypted = rec.aadhaarEncrypted;
+    }
+    if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
+      existing.aadhaarLast4 = rec.aadhaarLast4;
+    }
+    if (typeof rec.createdAt === "string" && rec.createdAt) {
+      existing.createdAt = rec.createdAt;
+    }
+    if (typeof rec.updatedAt === "string" && rec.updatedAt) {
+      existing.updatedAt = rec.updatedAt;
+    }
+    if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+      existing.passwordChangedAt = rec.passwordChangedAt;
+    }
+    if (upperId === "MC2627110001") {
+      existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
+      existing.role = "ADMIN";
+      existing.isMasterAdmin = true;
+      existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
+      existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+      existing.address = SINGLE_DESIGNATED_ADDRESS;
+      existing.status = "ACTIVE";
+    } else if (upperId === "MC2627110002") {
+      existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
+      existing.role = "MANAGER";
+      existing.isMasterAdmin = false;
+      existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
+      existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+      existing.address = SINGLE_DESIGNATED_ADDRESS;
+      existing.status = "ACTIVE";
+    }
+    return existing;
+  }
+  if (typeof rec.passwordHash === "string" && rec.passwordHash && typeof rec.role === "string" && typeof rec.fullName === "string") {
+    const normalizedMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
+    const isCoreAdmin = upperId === "MC2627110001";
+    const isCoreManager = upperId === "MC2627110002";
+    const rawEmail = typeof rec.email === "string" ? rec.email.trim() : "";
+    const pushed = {
+      id: Number(rec.id || target.users.length + 1),
+      userId: isCoreAdmin ? "MC2627110001" : isCoreManager ? "MC2627110002" : rec.userId,
+      isMasterAdmin: isCoreAdmin ? true : false,
+      fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
+      role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
+      mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
+      email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
+      address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
+      designation: typeof rec.designation === "string" ? rec.designation : "",
+      departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
+      joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
+      ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
+      ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
+      ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
+      branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
+      status: rec.status || "ACTIVE",
+      mobileVerified: Boolean(rec.mobileVerified),
+      emailVerified: Boolean(rec.emailVerified),
+      passwordHash: rec.passwordHash,
+      passwordAlgo: rec.passwordAlgo || "bcrypt-12",
+      mustChangePassword: Boolean(rec.mustChangePassword),
+      passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
+      isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
+      passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
+      failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
+      lockedUntil: rec.lockedUntil ?? null,
+      createdBy: rec.createdBy ?? null,
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+      passwordChangedAt: typeof rec.passwordChangedAt === "string" ? rec.passwordChangedAt : (/* @__PURE__ */ new Date()).toISOString(),
+      customPermissions: rec.customPermissions && typeof rec.customPermissions === "object" ? rec.customPermissions : {},
+      customRoleCode: typeof rec.customRoleCode === "string" ? rec.customRoleCode || void 0 : void 0,
+      firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
+      totpEnabled: Boolean(rec.totpEnabled),
+      totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
+      totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
+      lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
+      recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
+    };
+    target.users.push(pushed);
+    return pushed;
+  }
+  return void 0;
+}
+async function refreshUserRecordFromFirebase(target, userId) {
+  const cleanId = String(userId || "").trim();
+  if (!cleanId) return void 0;
+  const upperId = cleanId.toUpperCase();
+  const localMatch = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return localMatch;
+  }
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return localMatch;
+  try {
+    const snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
+    if (!snap.exists) return localMatch;
+    return applyFirestoreUserRecord(target, snap.data()) ?? localMatch;
+  } catch (err) {
+    logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
+    return localMatch;
+  }
+}
 var authHydrationPromises = /* @__PURE__ */ new WeakMap();
 var hydratedAuthTargets = /* @__PURE__ */ new WeakSet();
 async function hydrateAuthStateFromFirebase(target, opts) {
@@ -39812,173 +40006,7 @@ async function hydrateAuthStateFromFirebase(target, opts) {
         rawChallenges[d.id] = d.data();
       });
       for (const rec of Object.values(rawUsers)) {
-        if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) continue;
-        const upperId = rec.userId.toUpperCase();
-        if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
-          continue;
-        }
-        const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
-        if (existing) {
-          const seededHashes = /* @__PURE__ */ new Set([
-            "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
-            "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
-          ]);
-          const existingIsSeed = seededHashes.has(existing.passwordHash);
-          const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
-          const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
-          const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
-          const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
-          const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
-          const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
-          if (canOverwritePassword) {
-            if (typeof rec.passwordHash === "string" && rec.passwordHash) {
-              existing.passwordHash = rec.passwordHash;
-            }
-            if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
-            if (typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
-              existing.passwordChangedAt = rec.passwordChangedAt;
-            }
-            if (typeof rec.mustChangePassword === "boolean") {
-              existing.mustChangePassword = rec.mustChangePassword;
-            }
-            if (typeof rec.passwordMigrationRequired === "boolean") {
-              existing.passwordMigrationRequired = rec.passwordMigrationRequired;
-            }
-            if (typeof rec.isFirstLogin === "boolean") {
-              existing.isFirstLogin = rec.isFirstLogin;
-            }
-            if (typeof rec.passwordChanged === "boolean") {
-              existing.passwordChanged = rec.passwordChanged;
-            }
-          }
-          if (typeof rec.totpEnabled === "boolean") existing.totpEnabled = rec.totpEnabled;
-          if (typeof rec.totpSecretEncrypted === "string" && rec.totpSecretEncrypted) {
-            existing.totpSecretEncrypted = rec.totpSecretEncrypted;
-          }
-          if (typeof rec.totpEnrolledAt === "string" && rec.totpEnrolledAt) {
-            existing.totpEnrolledAt = rec.totpEnrolledAt;
-          }
-          if (typeof rec.lastTotpStepUsed === "number") {
-            existing.lastTotpStepUsed = rec.lastTotpStepUsed;
-          }
-          if (Array.isArray(rec.recoveryCodeHashes)) {
-            existing.recoveryCodeHashes = rec.recoveryCodeHashes;
-          }
-          if (rec.status) existing.status = rec.status;
-          const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-          if (normalizedExistingMobile && !existing.mobile) {
-            existing.mobile = normalizedExistingMobile;
-          }
-          if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
-            existing.firebaseUid = rec.firebaseUid;
-          }
-          if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
-          if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
-          if (typeof rec.failedLoginAttempts === "number") {
-            existing.failedLoginAttempts = rec.failedLoginAttempts;
-          }
-          if (rec.lockedUntil !== void 0) {
-            existing.lockedUntil = rec.lockedUntil ?? null;
-          }
-          if (rec.customPermissions && typeof rec.customPermissions === "object") {
-            existing.customPermissions = rec.customPermissions;
-          }
-          if (typeof rec.customRoleCode === "string") {
-            existing.customRoleCode = rec.customRoleCode || void 0;
-          }
-          if (typeof rec.designation === "string" && rec.designation) {
-            existing.designation = rec.designation;
-          }
-          if (typeof rec.departmentCode === "string" && rec.departmentCode) {
-            existing.departmentCode = rec.departmentCode;
-          }
-          if (typeof rec.joiningDate === "string" && rec.joiningDate) {
-            existing.joiningDate = rec.joiningDate;
-          }
-          if (typeof rec.branch === "string" && rec.branch) {
-            existing.branch = rec.branch;
-          }
-          if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
-            existing.emergencyContact = rec.emergencyContact;
-          }
-          if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
-            existing.aadhaarEncrypted = rec.aadhaarEncrypted;
-          }
-          if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
-            existing.aadhaarLast4 = rec.aadhaarLast4;
-          }
-          if (typeof rec.createdAt === "string" && rec.createdAt) {
-            existing.createdAt = rec.createdAt;
-          }
-          if (typeof rec.updatedAt === "string" && rec.updatedAt) {
-            existing.updatedAt = rec.updatedAt;
-          }
-          if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
-            existing.passwordChangedAt = rec.passwordChangedAt;
-          }
-          if (upperId === "MC2627110001") {
-            existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
-            existing.role = "ADMIN";
-            existing.isMasterAdmin = true;
-            existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
-            existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
-            existing.address = SINGLE_DESIGNATED_ADDRESS;
-            existing.status = "ACTIVE";
-          } else if (upperId === "MC2627110002") {
-            existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
-            existing.role = "MANAGER";
-            existing.isMasterAdmin = false;
-            existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
-            existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
-            existing.address = SINGLE_DESIGNATED_ADDRESS;
-            existing.status = "ACTIVE";
-          }
-        } else if (typeof rec.passwordHash === "string" && rec.passwordHash && typeof rec.role === "string" && typeof rec.fullName === "string") {
-          const normalizedMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-          const isCoreAdmin = upperId === "MC2627110001";
-          const isCoreManager = upperId === "MC2627110002";
-          const rawEmail = typeof rec.email === "string" ? rec.email.trim() : "";
-          target.users.push({
-            id: Number(rec.id || target.users.length + 1),
-            userId: isCoreAdmin ? "MC2627110001" : isCoreManager ? "MC2627110002" : rec.userId,
-            isMasterAdmin: isCoreAdmin ? true : false,
-            fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
-            role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
-            mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
-            email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
-            address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
-            designation: typeof rec.designation === "string" ? rec.designation : "",
-            departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
-            joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
-            ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
-            ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
-            ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
-            branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
-            status: rec.status || "ACTIVE",
-            mobileVerified: Boolean(rec.mobileVerified),
-            emailVerified: Boolean(rec.emailVerified),
-            passwordHash: rec.passwordHash,
-            passwordAlgo: rec.passwordAlgo || "bcrypt-12",
-            mustChangePassword: Boolean(rec.mustChangePassword),
-            passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
-            isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
-            passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
-            failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
-            lockedUntil: rec.lockedUntil ?? null,
-            createdBy: rec.createdBy ?? null,
-            createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
-            updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
-            passwordChangedAt: typeof rec.passwordChangedAt === "string" ? rec.passwordChangedAt : (/* @__PURE__ */ new Date()).toISOString(),
-            customPermissions: rec.customPermissions && typeof rec.customPermissions === "object" ? rec.customPermissions : {},
-            customRoleCode: typeof rec.customRoleCode === "string" ? rec.customRoleCode || void 0 : void 0,
-            firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
-            totpEnabled: Boolean(rec.totpEnabled),
-            totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
-            totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
-            lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
-            recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
-          });
-        }
+        applyFirestoreUserRecord(target, rec);
       }
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
@@ -47839,12 +47867,13 @@ function registerAuthRoutes(deps) {
   const respondWithAuthServerError = (req, res, context, fallbackMessage, err) => {
     const errorName = err instanceof Error ? err.name : "UnknownError";
     const errorCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
-    const errorMessage = err instanceof Error ? err.message : String(err);
+    const errorMessage = redactSensitiveErrorText(err);
+    const safeStack = err instanceof Error && err.stack ? redactSensitiveErrorText(err.stack) : void 0;
     console.error(`[${context}] ${req.method} ${req.originalUrl}`, {
       errorName,
       errorCode: errorCode || void 0,
       errorMessage,
-      stack: err instanceof Error ? err.stack : void 0
+      stack: safeStack
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
@@ -48039,7 +48068,12 @@ function registerAuthRoutes(deps) {
           ...!cleanPassword ? { password: ["Password is required."] } : {}
         });
       }
-      const user = store.findUserByIdentifier(rawIdentifier);
+      let user = store.findUserByIdentifier(rawIdentifier);
+      if (user) {
+        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
+      } else if (/^mc/i.test(rawIdentifier)) {
+        user = await refreshUserRecordFromFirebase(store, rawIdentifier);
+      }
       store.pruneExpiredSecurityState();
       if (!user) {
         verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
@@ -48268,7 +48302,7 @@ function registerAuthRoutes(deps) {
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "CAPTCHA", req, res);
       if (!challenge) return;
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -48488,7 +48522,7 @@ function registerAuthRoutes(deps) {
           const waitSec = Math.ceil((authChallenge.otpResendAvailableAt - Date.now()) / 1e3);
           return apiError2(res, `Please wait ${waitSec}s before requesting another OTP.`, 429);
         }
-        const user = store.findUserByUserId(authChallenge.userId);
+        const user = await refreshUserRecordFromFirebase(store, authChallenge.userId) || store.findUserByUserId(authChallenge.userId);
         if (!user) return apiError2(res, "User account not found.", 404);
         const cleanMobile = String(user.mobile || "").trim();
         if (!cleanMobile) {
@@ -48835,7 +48869,7 @@ function registerAuthRoutes(deps) {
           401
         );
       }
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -48956,7 +48990,7 @@ function registerAuthRoutes(deps) {
       if (!challenge.captchaVerifiedAt || !challenge.otpVerifiedAt) {
         return apiError2(res, "Mandatory Step 2/Step 3 verification missing.", 403);
       }
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -49588,7 +49622,12 @@ function registerAuthRoutes(deps) {
         });
       }
       const genericResetMessage = "If an eligible account matches the provided identifier, a password reset OTP has been dispatched.";
-      const user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
+      let user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
+      if (user) {
+        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
+      } else if (/^mc/i.test(cleanIdentifier)) {
+        user = await refreshUserRecordFromFirebase(store, cleanIdentifier);
+      }
       const cleanMobile = user ? String(user.mobile || "").trim() : "";
       if (!user || !cleanMobile || user.status !== "ACTIVE") {
         verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
@@ -49706,7 +49745,7 @@ function registerAuthRoutes(deps) {
         genericResetMessage
       );
     } catch (err) {
-      console.error("[Auth Forgot Password Error]", err);
+      console.error("[Auth Forgot Password Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError2(res, "Internal server error during password reset request.", 500);
       }
@@ -49812,7 +49851,7 @@ function registerAuthRoutes(deps) {
         }
         return apiError2(res, "Invalid password reset OTP.", 401);
       }
-      const user = challenge.userId ? store.findUserByUserId(challenge.userId) : void 0;
+      const user = challenge.userId ? await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId) : void 0;
       if (!user) {
         return apiError2(res, "User account not found.", 404);
       }
@@ -50315,7 +50354,7 @@ function registerAuthRoutes(deps) {
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
         return apiError2(res, "Forbidden: Missing users.MANAGE permission to reset another user authenticator.", 403);
       }
-      const target = store.findUserByUserId(req.params.userId);
+      const target = await refreshUserRecordFromFirebase(store, req.params.userId) || store.findUserByUserId(req.params.userId);
       if (!target) {
         return apiError2(res, "Target user not found.", 404);
       }
@@ -54716,12 +54755,12 @@ function safeAsyncHandler(handler2) {
     });
   };
 }
-function resolveErpMutationTopics(method, path9) {
+function resolveErpMutationTopics(method, path12) {
   const m = method.toUpperCase();
   if (m !== "POST" && m !== "PUT" && m !== "PATCH" && m !== "DELETE") {
     return [];
   }
-  const cleanPath = path9.split("?")[0];
+  const cleanPath = path12.split("?")[0];
   if (cleanPath === "/customers/reserve-id" || cleanPath === "/applications/check-duplicate" || cleanPath.startsWith("/storage/")) {
     return [];
   }
@@ -61582,10 +61621,13 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
 
 // server/appointmentRoutes.ts
 var import_node_crypto12 = __toESM(require("node:crypto"), 1);
+var import_node_module3 = require("node:module");
+var import_node_path4 = __toESM(require("node:path"), 1);
 var import_qrcode2 = __toESM(require_lib3(), 1);
 
 // server/reports/pdfExportService.ts
 var import_node_fs3 = __toESM(require("node:fs"), 1);
+var import_node_module2 = require("node:module");
 var import_node_path3 = __toESM(require("node:path"), 1);
 
 // server/finance/accountingEngine.ts
@@ -61954,10 +61996,10 @@ function splitLoanEmi(outstandingPrincipal, annualRatePct, emiAmount) {
 
 // server/cscStore.ts
 var FORBIDDEN_FIELD_REGEX = /^(otp|aadhaar_?otp|upi_?pin|atm_?pin|pin|cvv|card_?cvv|bank_?password|netbanking_?password|mpin)$/i;
-function assertNoForbiddenSensitiveFields(payload, path9 = "body") {
+function assertNoForbiddenSensitiveFields(payload, path12 = "body") {
   if (!payload || typeof payload !== "object") return;
   if (Array.isArray(payload)) {
-    payload.forEach((item, idx) => assertNoForbiddenSensitiveFields(item, `${path9}[${idx}]`));
+    payload.forEach((item, idx) => assertNoForbiddenSensitiveFields(item, `${path12}[${idx}]`));
     return;
   }
   for (const [k, v] of Object.entries(payload)) {
@@ -61967,7 +62009,7 @@ function assertNoForbiddenSensitiveFields(payload, path9 = "body") {
       );
     }
     if (v && typeof v === "object") {
-      assertNoForbiddenSensitiveFields(v, `${path9}.${k}`);
+      assertNoForbiddenSensitiveFields(v, `${path12}.${k}`);
     }
   }
 }
@@ -67371,7 +67413,15 @@ async function generatePdfBuffer(datasets, company, options = {}) {
       documentAssembly: false
     };
   }
-  const { default: PDFDocument } = await import("pdfkit");
+  let PDFDocument;
+  try {
+    const mod = await import("pdfkit");
+    PDFDocument = mod.default ?? mod;
+  } catch {
+    const reqFromCwd = (0, import_node_module2.createRequire)(import_node_path3.default.resolve(process.cwd(), "package.json"));
+    const mod = reqFromCwd("pdfkit");
+    PDFDocument = mod.default ?? mod;
+  }
   const doc = new PDFDocument(docOptions);
   if (hasLatin) {
     doc.registerFont("LatinRegular", FONT_LATIN_REGULAR);
@@ -68113,7 +68163,15 @@ function getNextAvailableDates(erp, startDate, now = /* @__PURE__ */ new Date(),
   return out;
 }
 async function generateAppointmentSlipPdfBuffer(record, p3) {
-  const { default: PDFDocument } = await import("pdfkit");
+  let PDFDocument;
+  try {
+    const mod = await import("pdfkit");
+    PDFDocument = mod.default ?? mod;
+  } catch {
+    const reqFromCwd = (0, import_node_module3.createRequire)(import_node_path4.default.resolve(process.cwd(), "package.json"));
+    const mod = reqFromCwd("pdfkit");
+    PDFDocument = mod.default ?? mod;
+  }
   const slip = buildConfirmationSlip(record, p3);
   const qrBuffer = await import_qrcode2.default.toBuffer(slip.qrPayload, {
     width: 140,
@@ -73629,7 +73687,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
 
 // server/reports/reportStore.ts
 var import_node_fs4 = __toESM(require("node:fs"), 1);
-var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_path5 = __toESM(require("node:path"), 1);
 var import_node_crypto13 = __toESM(require("node:crypto"), 1);
 var MAX_REPORT_ARCHIVE_BLOB_BYTES = 35e5;
 var ReportStore = class {
@@ -73841,7 +73899,7 @@ var ReportStore = class {
       this.ensureArchiveDir();
       try {
         if (import_node_fs4.default.existsSync(this.archiveDir)) {
-          import_node_fs4.default.writeFileSync(import_node_path4.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
+          import_node_fs4.default.writeFileSync(import_node_path5.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
         }
       } catch {
       }
@@ -73882,7 +73940,7 @@ var ReportStore = class {
   readArchivedFileBuffer(archive) {
     let encrypted = this.encryptedArchiveBlobs.get(archive.storageFileName);
     if (!encrypted && this.archiveDir) {
-      const fullPath = import_node_path4.default.join(this.archiveDir, archive.storageFileName);
+      const fullPath = import_node_path5.default.join(this.archiveDir, archive.storageFileName);
       if (import_node_fs4.default.existsSync(fullPath)) {
         encrypted = import_node_fs4.default.readFileSync(fullPath, "utf8");
       }
@@ -73975,6 +74033,8 @@ var ReportStore = class {
 };
 
 // server/reports/excelExportService.ts
+var import_node_module4 = require("node:module");
+var import_node_path6 = __toESM(require("node:path"), 1);
 function sanitizeCsvCell(value) {
   const raw = value === null || value === void 0 ? "" : String(value);
   const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
@@ -74015,7 +74075,15 @@ function getExcelColLetter(colIndex1Based) {
 }
 async function generateExcelBuffer(dataset, company, options = {}) {
   validateDatasetForExport(dataset);
-  const { default: ExcelJS } = await import("exceljs");
+  let ExcelJS;
+  try {
+    const mod = await import("exceljs");
+    ExcelJS = mod.default?.Workbook ? mod.default : mod;
+  } catch {
+    const reqFromCwd = (0, import_node_module4.createRequire)(import_node_path6.default.resolve(process.cwd(), "package.json"));
+    const mod = reqFromCwd("exceljs");
+    ExcelJS = mod.default?.Workbook ? mod.default : mod;
+  }
   const wb = new ExcelJS.Workbook();
   wb.creator = company.companyName || "MUN COMPUTER BUSINESS MANAGER";
   wb.created = /* @__PURE__ */ new Date();
@@ -75544,7 +75612,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
 
 // server/phase08/phase08Store.ts
 var import_node_fs5 = __toESM(require("node:fs"), 1);
-var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_path7 = __toESM(require("node:path"), 1);
 var import_node_crypto14 = __toESM(require("node:crypto"), 1);
 var APP_BOOT_TIME = Date.now();
 function createFirestoreDistributedLockAdapter() {
@@ -76467,7 +76535,7 @@ var Phase08Store = class _Phase08Store {
       }
       const okDir = this.ensureDir(this.primaryBackupDir);
       if (okDir && this.primaryBackupDir) {
-        primaryPath = import_node_path5.default.join(this.primaryBackupDir, `${backupCode}.enc.json`);
+        primaryPath = import_node_path7.default.join(this.primaryBackupDir, `${backupCode}.enc.json`);
         import_node_fs5.default.writeFileSync(primaryPath, serializedBundle, "utf8");
       }
       this.encryptedBackupPayloads.set(backupCode, serializedBundle);
@@ -76496,7 +76564,7 @@ var Phase08Store = class _Phase08Store {
     try {
       const okSec = this.ensureDir(this.secondaryBackupDir);
       if (okSec && this.secondaryBackupDir) {
-        secondaryPath = import_node_path5.default.join(this.secondaryBackupDir, `${backupCode}.enc.json`);
+        secondaryPath = import_node_path7.default.join(this.secondaryBackupDir, `${backupCode}.enc.json`);
         import_node_fs5.default.writeFileSync(secondaryPath, serializedBundle, "utf8");
       }
       const secLoc = this.storageLocations.find((s2) => s2.storageCode === "SECONDARY_STORAGE");
@@ -77564,14 +77632,14 @@ var Phase08Store = class _Phase08Store {
     const overallStatus = openCriticalAlerts > 0 ? "CRITICAL" : usagePct > 85 || !lastSuccess ? "WARNING" : "HEALTHY";
     let pkgVersion = "1.1.0";
     try {
-      const distManifestPath = import_node_path5.default.resolve(process.cwd(), "dist", "version.json");
+      const distManifestPath = import_node_path7.default.resolve(process.cwd(), "dist", "version.json");
       if (import_node_fs5.default.existsSync(distManifestPath)) {
         const manifest = JSON.parse(import_node_fs5.default.readFileSync(distManifestPath, "utf8"));
         if (manifest.version) {
           pkgVersion = manifest.version;
         }
       } else {
-        const pkg = JSON.parse(import_node_fs5.default.readFileSync(import_node_path5.default.resolve(process.cwd(), "package.json"), "utf8"));
+        const pkg = JSON.parse(import_node_fs5.default.readFileSync(import_node_path7.default.resolve(process.cwd(), "package.json"), "utf8"));
         if (pkg.version && pkg.version !== "0.0.0") pkgVersion = pkg.version;
       }
     } catch {
@@ -78259,6 +78327,18 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       }
     });
   };
+  const resolveTargetDevice = (deviceId, targetUserId) => {
+    if (targetUserId) {
+      const exact = Array.from(p8.registeredDevices.values()).find(
+        (d) => d.deviceId === deviceId && d.userId === targetUserId
+      );
+      return exact ? { kind: "FOUND", device: exact } : { kind: "NOT_FOUND" };
+    }
+    const matches = Array.from(p8.registeredDevices.values()).filter((d) => d.deviceId === deviceId);
+    if (matches.length === 0) return { kind: "NOT_FOUND" };
+    if (matches.length > 1) return { kind: "AMBIGUOUS" };
+    return { kind: "FOUND", device: matches[0] };
+  };
   const handleApproveDevice = async (req, res) => {
     return withOperationLock("phase08_global_device_quota", async () => {
       const actor = req.authUser;
@@ -78275,12 +78355,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device2 = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device2) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
+            if (lookup.kind === "AMBIGUOUS") {
+              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            }
+            const device2 = lookup.device;
             const beforeStatus = device2.verificationStatus;
             const outcome2 = p8.approveOrRecoverDevice({
               device: device2,
@@ -78360,6 +78442,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "NOT_FOUND") {
         return apiFail2(res, "Registered device not found.", 404);
       }
+      if (txOutcome.result.kind === "AMBIGUOUS") {
+        return res.status(409).json({
+          success: false,
+          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
+          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
       if (txOutcome.result.kind === "REJECTED") {
         return res.status(txOutcome.result.status).json({
           success: false,
@@ -78398,12 +78488,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
+            if (lookup.kind === "AMBIGUOUS") {
+              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            }
+            const device = lookup.device;
             const beforeStatus = device.verificationStatus;
             if (beforeStatus === "REVOKED" || beforeStatus === "SUSPICIOUS") {
               return {
@@ -78487,6 +78579,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "NOT_FOUND") {
         return apiFail2(res, "Registered device not found.", 404);
       }
+      if (txOutcome.result.kind === "AMBIGUOUS") {
+        return res.status(409).json({
+          success: false,
+          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
+          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
       if (txOutcome.result.kind === "CONFLICT") {
         return res.status(409).json({
           success: false,
@@ -78526,12 +78626,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device2 = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device2) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
+            if (lookup.kind === "AMBIGUOUS") {
+              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            }
+            const device2 = lookup.device;
             const beforeStatus = device2.verificationStatus;
             const outcome2 = p8.approveOrRecoverDevice({
               device: device2,
@@ -78616,6 +78718,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "NOT_FOUND") {
         return apiFail2(res, "Registered device not found.", 404);
       }
+      if (txOutcome.result.kind === "AMBIGUOUS") {
+        return res.status(409).json({
+          success: false,
+          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
+          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
       if (txOutcome.result.kind === "REJECTED") {
         return res.status(txOutcome.result.status).json({
           success: false,
@@ -78652,12 +78762,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
+            if (lookup.kind === "AMBIGUOUS") {
+              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            }
+            const device = lookup.device;
             const beforeStatus = device.verificationStatus;
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
@@ -78725,6 +78837,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "NOT_FOUND") {
         return apiFail2(res, "Device not found.", 404);
       }
+      if (txOutcome.result.kind === "AMBIGUOUS") {
+        return res.status(409).json({
+          success: false,
+          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
+          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
       persistSecurityState?.();
       return apiOk2(
         res,
@@ -78748,12 +78868,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const device = Array.from(p8.registeredDevices.values()).find(
-              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-            );
-            if (!device) {
+            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (lookup.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
+            if (lookup.kind === "AMBIGUOUS") {
+              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            }
+            const device = lookup.device;
             const beforeStatus = device.verificationStatus;
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
@@ -78813,6 +78935,14 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       }
       if (txOutcome.result.kind === "NOT_FOUND") {
         return apiFail2(res, "Device not found.", 404);
+      }
+      if (txOutcome.result.kind === "AMBIGUOUS") {
+        return res.status(409).json({
+          success: false,
+          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
+          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
       }
       persistSecurityState?.();
       return apiOk2(
@@ -79799,7 +79929,7 @@ var import_node_crypto15 = __toESM(require("node:crypto"), 1);
 
 // server/backup/backupMetadataStore.ts
 var import_node_fs6 = __toESM(require("node:fs"), 1);
-var import_node_path6 = __toESM(require("node:path"), 1);
+var import_node_path8 = __toESM(require("node:path"), 1);
 var SENSITIVE_KEY_PATTERN = /(api[_-]?key|secret|token|password|private[_-]?key|credential|auth[_-]?header|service[_-]?account)/i;
 function stripSensitiveBackupFields(input) {
   if (Array.isArray(input)) {
@@ -79903,7 +80033,7 @@ var BackupMetadataStore = class {
   }
   persistToDisk() {
     if (!this.persistencePath) return;
-    const dir = import_node_path6.default.dirname(this.persistencePath);
+    const dir = import_node_path8.default.dirname(this.persistencePath);
     if (!import_node_fs6.default.existsSync(dir)) {
       import_node_fs6.default.mkdirSync(dir, { recursive: true });
     }
@@ -82011,7 +82141,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
 // server/phase09/qaRunner.ts
 var import_node_fs7 = __toESM(require("node:fs"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
-var import_node_path7 = __toESM(require("node:path"), 1);
+var import_node_path9 = __toESM(require("node:path"), 1);
 var import_strict = __toESM(require("node:assert/strict"), 1);
 function buildIsolatedSandbox() {
   const s2 = new SecurityStore({ maxFailedAttempts: 5, lockDurationMs: 18e4 });
@@ -82019,10 +82149,10 @@ function buildIsolatedSandbox() {
   const erp = new ErpStore(s2, p3);
   const fin = new FinanceStore(s2, p3, erp);
   const rep = new ReportStore();
-  const tmpRoot = import_node_fs7.default.mkdtempSync(import_node_path7.default.join(import_node_os.default.tmpdir(), "mun-qa-sandbox-"));
+  const tmpRoot = import_node_fs7.default.mkdtempSync(import_node_path9.default.join(import_node_os.default.tmpdir(), "mun-qa-sandbox-"));
   const p8 = new Phase08Store(s2, p3, erp, fin, rep, {
-    primaryBackupDir: import_node_path7.default.join(tmpRoot, "primary"),
-    secondaryBackupDir: import_node_path7.default.join(tmpRoot, "secondary")
+    primaryBackupDir: import_node_path9.default.join(tmpRoot, "primary"),
+    secondaryBackupDir: import_node_path9.default.join(tmpRoot, "secondary")
   });
   const engine = new ReportDataEngine(s2, p3, erp, fin, rep);
   const admin = s2.findUserByUserId("MC2627110001");
@@ -82397,7 +82527,7 @@ async function runAutomatedCaseByKey(automationKey, live) {
         const smsCfg = live.phase08Store.isOtpChannelConfigured("SMS");
         const emailCfg = live.phase08Store.isOtpChannelConfigured("EMAIL");
         const waCfg = live.phase08Store.isOtpChannelConfigured("WHATSAPP");
-        const pkg = JSON.parse(import_node_fs7.default.readFileSync(import_node_path7.default.resolve(process.cwd(), "package.json"), "utf8"));
+        const pkg = JSON.parse(import_node_fs7.default.readFileSync(import_node_path9.default.resolve(process.cwd(), "package.json"), "utf8"));
         const usesFirebase = Boolean(pkg.dependencies?.firebase || pkg.dependencies?.["firebase-admin"]);
         return {
           passed: true,
@@ -82406,11 +82536,11 @@ async function runAutomatedCaseByKey(automationKey, live) {
         };
       }
       case "INT_DB_MIGRATION_SCHEMAS": {
-        const migDir = import_node_path7.default.resolve(process.cwd(), "database", "migrations");
+        const migDir = import_node_path9.default.resolve(process.cwd(), "database", "migrations");
         const files = import_node_fs7.default.readdirSync(migDir).filter((f) => f.endsWith(".sql")).sort();
         import_strict.default.ok(files.includes("007_phase08_security_backup_dr.sql"));
         import_strict.default.ok(files.includes("008_phase09_qa_release.sql"));
-        const sql08 = import_node_fs7.default.readFileSync(import_node_path7.default.join(migDir, "008_phase09_qa_release.sql"), "utf8");
+        const sql08 = import_node_fs7.default.readFileSync(import_node_path9.default.join(migDir, "008_phase09_qa_release.sql"), "utf8");
         for (const tbl of ["qa_test_suites", "qa_test_cases", "qa_bug_reports", "qa_financial_reconciliation", "qa_release_approvals"]) {
           import_strict.default.ok(sql08.includes(tbl), `Missing ${tbl}`);
         }
@@ -82921,10 +83051,10 @@ async function runIsolatedBackupRestoreDrill(drillScope, scheduleTested, actorUs
   }
 }
 function verifyBuildArtifactsOnDisk() {
-  const pkgPath = import_node_path7.default.resolve(process.cwd(), "package.json");
-  const tsConfigPath = import_node_path7.default.resolve(process.cwd(), "tsconfig.json");
-  const distDir = import_node_path7.default.resolve(process.cwd(), "dist");
-  const ciWorkflow = import_node_path7.default.resolve(process.cwd(), ".github", "workflows", "ci-cd-qa.yml");
+  const pkgPath = import_node_path9.default.resolve(process.cwd(), "package.json");
+  const tsConfigPath = import_node_path9.default.resolve(process.cwd(), "tsconfig.json");
+  const distDir = import_node_path9.default.resolve(process.cwd(), "dist");
+  const ciWorkflow = import_node_path9.default.resolve(process.cwd(), ".github", "workflows", "ci-cd-qa.yml");
   return import_node_fs7.default.existsSync(pkgPath) && import_node_fs7.default.existsSync(tsConfigPath) && (import_node_fs7.default.existsSync(distDir) || import_node_fs7.default.existsSync(ciWorkflow));
 }
 
@@ -84009,6 +84139,8 @@ var QaStore = class {
 var import_express2 = __toESM(require_express2(), 1);
 
 // server/phase09/qaReportExporters.ts
+var import_node_module5 = require("node:module");
+var import_node_path10 = __toESM(require("node:path"), 1);
 function safeExcelValue(val) {
   if (val === null || val === void 0) return "";
   if (typeof val === "number" || typeof val === "boolean") return val;
@@ -84330,7 +84462,15 @@ function addStyledSheet(wb, sheetName, bannerTitle, headers, rows) {
   });
 }
 async function generateQaExcelWorkbook(qaStore, company, actorUserId, language = "en") {
-  const { default: ExcelJS } = await import("exceljs");
+  let ExcelJS;
+  try {
+    const mod = await import("exceljs");
+    ExcelJS = mod.default?.Workbook ? mod.default : mod;
+  } catch {
+    const reqFromCwd = (0, import_node_module5.createRequire)(import_node_path10.default.resolve(process.cwd(), "package.json"));
+    const mod = reqFromCwd("exceljs");
+    ExcelJS = mod.default?.Workbook ? mod.default : mod;
+  }
   const wb = new ExcelJS.Workbook();
   wb.creator = company.companyName || "MUN COMPUTER BUSINESS MANAGER";
   wb.created = /* @__PURE__ */ new Date();
@@ -88134,7 +88274,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     ]);
   };
   const readLiveBuildManifest = () => {
-    const manifestPath = import_node_path8.default.resolve(process.cwd(), "dist", "version.json");
+    const manifestPath = import_node_path11.default.resolve(process.cwd(), "dist", "version.json");
     try {
       if (import_node_fs8.default.existsSync(manifestPath)) {
         const parsed = JSON.parse(import_node_fs8.default.readFileSync(manifestPath, "utf8"));
@@ -88153,7 +88293,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     let baseVersion = "1.1.0";
     try {
       const pkg = JSON.parse(
-        import_node_fs8.default.readFileSync(import_node_path8.default.resolve(process.cwd(), "package.json"), "utf8")
+        import_node_fs8.default.readFileSync(import_node_path11.default.resolve(process.cwd(), "package.json"), "utf8")
       );
       if (pkg.version && pkg.version !== "0.0.0") {
         baseVersion = pkg.version;
@@ -88180,7 +88320,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     let appletProjectId = "";
     let appletDbId = "(default)";
     try {
-      const cfgPath = import_node_path8.default.resolve(process.cwd(), "firebase-applet-config.json");
+      const cfgPath = import_node_path11.default.resolve(process.cwd(), "firebase-applet-config.json");
       if (import_node_fs8.default.existsSync(cfgPath)) {
         const parsed = JSON.parse(import_node_fs8.default.readFileSync(cfgPath, "utf8"));
         appletProjectId = String(parsed.projectId || "").trim();
@@ -90557,7 +90697,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   app.use("/api", (err, req, res, _next) => {
     const rawStatus = err && typeof err === "object" ? Number(err.status ?? err.statusCode) : NaN;
     const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-    const safeMsg = err instanceof Error && err.message ? err.message.replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
+    const safeMsg = err instanceof Error && err.message ? redactSensitiveErrorText(err.message).replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
     console.error(`[API Error] ${req.method} ${req.originalUrl} (${status}): ${safeMsg}`);
     if (res.headersSent) return;
     const errCode = err instanceof FirestorePersistenceError ? err.code : void 0;

@@ -1,43 +1,53 @@
-# FULL TEST EXECUTION LOG
+# FULL TEST EXECUTION LOG (`2026-12-06 UTC`)
 
-All commands executed against the final repaired codebase (`v1.1.0`) under Node.js `v22.23.5`, npm `10.9.9`.
+Every command, timestamp, exit code, and exact PASS/FAIL count below comes from actual execution against the final saved codebase.
 
 ---
 
-## 1. Primary CI / Package Test Suite (`npm test` — 21 Suites)
+## 1. Core Toolchain, Rules, Build, Emulators & Browser Runs
 
-- **Command:** `npm test`
-- **Suites Executed:** `security.test.ts`, `sl01_20_hardening.test.ts`, `step5_rate_limit_and_ip.test.ts`, `phase03.test.ts`, `erp.test.ts`, `customer_crm_sync.test.ts`, `finance.test.ts`, `reports.test.ts`, `phase08.test.ts`, `phase09.test.ts`, `csc.test.ts`, `firebase_backup.test.ts`, `appointments.test.ts`, `client_auth.test.ts`, `phase2_auth_and_sync.test.ts`, `role_listeners_and_auth.test.ts`, `phase2_data_integrity_fixes.test.ts`, `master_audit_security_and_journal.test.ts`, `devils_advocate_remediation.test.ts`, `sl01_05_wave1_remediation.test.ts`, `phase2_phase3_sl15_30_remediation.test.ts`
-- **Result:** `tests 140 | suites 1 | pass 140 | fail 0 | cancelled 0 | skipped 0 | todo 0 | duration 128105.7ms`
-- **Exit Code:** `0` (**PASS**)
+| Command | Log File | Timestamp (UTC) | Exit | Exact Result |
+| :--- | :--- | :--- | :--- | :--- |
+| `npm run lint` (`tsc --noEmit`) | stdout | `2026-12-06T06:58Z` | `0` | TypeScript clean (`0` errors) |
+| `npm run build` (`vite build && node scripts/build-api.mjs && npm run smoke:serverless`) | `/tmp/npm_build.log` | `2026-12-06T07:00:11Z` | `0` | `vite` built in `3.24s`; `api/_serverHandler.cjs` `4,026,082` B + `dist/server.cjs` `2,454,855` B; CJS + ESM smoke passed |
+| `npm ci --dry-run` | `/tmp/npm_ci_dry.log` | `2026-12-06T07:00:50Z` | `0` | Package tree valid |
+| `npm ci --omit=dev --dry-run` | `/tmp/npm_ci_omit_dry.log` | `2026-12-06T07:01:00Z` | `0` | Prod-only tree valid |
+| `npm audit --audit-level=high` | `/tmp/npm_audit.log` | `2026-12-06T07:01:05Z` | `0` | `0` High, `0` Critical (`1` low, `7` moderate transitive) |
+| `npx eslint` on Firestore & Storage rules + `diff -u` vs `DRAFT_*` | `/tmp/eslint_rules.log` | `2026-12-06T07:01:10Z` | `0` | `0` lint issues, `0` diff lines |
+| `npx tsx tests/playwright_chromium_sl24_sl29.mjs` | `/tmp/pw_chromium_final.log` | `2026-12-06T07:01:28Z` | `0` | ALL Chromium UI/Multi-tab/503/`404`/`409` checks PASSED (`0` page errors) |
+| `firebase emulators:exec --only firestore --project demo-mun-erp "npx tsx --test tests/firestore.rules.test.ts tests/firestore.rules.emulator.test.ts"` | `/tmp/firestore_rules_emu_final.log` | `2026-12-06T07:02:11Z` | `0` | **`15/15` PASS, `0` FAIL** |
+| `firebase emulators:exec --only firestore,storage --project demo-mun-erp "npx tsx --test tests/storage.rules.emulator.test.ts"` | `/tmp/storage_rules_emu_final.log` | `2026-12-06T07:02:35Z` | `0` | **`11/11` PASS, `0` FAIL** |
+| `firebase emulators:exec --only firestore --project demo-mun-erp "npx tsx --test tests/real_firestore_emulator_integration.test.ts"` | `/tmp/real_firestore_integ_final.log` | `2026-12-06T07:03:00Z` | `0` | **`1/1` PASS, `0` FAIL** |
+| `npx tsx --test tests/devils_advocate_remediation.test.ts` (x2 consecutive runs in <30s) | stdout | `2026-12-06T07:08:41Z` | `0` | **`9/9` PASS** both consecutive runs |
+| `npm test` (`21` CI test suites) | `/tmp/npm_test_final.log` | `2026-12-06T07:08:46Z`–`07:10:53Z` | `1` | **`139/140` PASS, `1` FAIL** (Subtest `118`: `SL-02 & SL-03` fails solely due to external PID 6 regenerating `bun.lock`) |
 
-## 2. Targeted Remediation Suites
+---
 
-| Command | Result | Exit Code | Status |
-| :--- | :--- | :--- | :--- |
-| `npx tsx --test tests/phase2_phase3_sl15_30_remediation.test.ts` | `tests 16 | pass 16 | fail 0 | duration 45827.2ms` | `0` | **PASS** |
-| `npx tsx --test tests/sl01_05_wave1_remediation.test.ts` | `tests 6 | pass 6 | fail 0` | `0` | **PASS** |
+## 2. All 22 Additional Standalone Test Files (`tests/*.test.ts` Outside `npm test`)
 
-## 3. Additional Non-CI Legacy Test Files in `tests/`
+Executed sequentially at `2026-12-06T07:10:57Z`–`07:15:49Z`, logged to `/tmp/extra_tests_final.log`:
 
-| Batch Command | Result | Notes |
-| :--- | :--- | :--- |
-| `npx tsx --test tests/annapurna_and_notifications.test.ts tests/customer_id_card_design.test.ts tests/fast2sms.test.ts tests/firebase_admin_connection.test.ts tests/firebase_password_flow.test.ts tests/india_purge_bills.test.ts tests/mun_workflow_updates.test.ts tests/persistence_password.test.ts tests/phase02_master.test.ts tests/phase8_1_security_hardening.test.ts tests/pvc_card_and_service_persistence.test.ts tests/runtime_persistence_sync.test.ts` | `tests 65 | pass 64 | fail 1` | Only failure at `tests/mun_workflow_updates.test.ts:768` due to legacy `customer_photos/` blocked by SL-19 (`422`) |
-| `npx tsx --test tests/phase12_backup_restore.test.ts tests/phase12_cold_start.test.ts tests/phase12_data_integrity.test.ts tests/phase12_document_storage.test.ts tests/phase12_final_reconciliation.test.ts tests/phase12_firestore_rules_and_rbac.test.ts tests/phase12_multi_instance.test.ts tests/phase12_multi_user.test.ts tests/phase12_part3_blockers.test.ts` | `tests 29 | suites 6 | pass 28 | fail 1` | Only failure at `tests/phase12_part3_blockers.test.ts:1850` due to legacy unscoped `documents/aadhaar-ref.pdf` blocked by SL-15 (`403`) |
-
-## 4. Firebase Emulator Suites (**BLOCKED** — Java Missing)
-
-- **Command:** `npx tsx --test tests/firestore.rules.test.ts tests/firestore.rules.emulator.test.ts tests/storage.rules.emulator.test.ts`
-- **Result:** `tests 25 | pass 0 | fail 25 | duration 1647.8ms`
-- **Cause:** `FIRESTORE_EMULATOR_HOST must be set` / `which java` unavailable (`JAVA_MISSING`). Status: **BLOCKED**.
-
-## 5. TypeScript, Build, Serverless Smoke, Rules ESLint & npm Checks
-
-| Command | Exit Code | Summary |
-| :--- | :--- | :--- |
-| `npm run lint` (`tsc --noEmit`) | `0` | Zero TypeScript errors across client, server, and tests (**PASS**) |
-| `npm run build` | `0` | Vite 8 (`2044` modules), `api/_serverHandler.cjs` (`4,020,136` bytes), `dist/server.cjs` (`2,449,036` bytes), `smoke:serverless` CJS+ESM `function` (**PASS**) |
-| `npx eslint firestore.rules DRAFT_firestore.rules storage.rules DRAFT_storage.rules DRAFT_storage_activation.rules` | `0` | `0` errors, `0` warnings (**PASS**) |
-| `diff -u firestore.rules DRAFT_firestore.rules && diff -u storage.rules DRAFT_storage.rules` | `0` | Exact parity (**PASS**) |
-| `npm ci --dry-run && npm ci --omit=dev --dry-run` | `0` | Deterministic npm resolution (**PASS**) |
-| `npm audit --audit-level=high` | `0` | `0` High/Critical vulnerabilities (**PASS**) |
+| Test File | Exit | Tests | Pass | Fail | Note |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `tests/annapurna_and_notifications.test.ts` | `0` | `2` | `2` | `0` | Clean PASS |
+| `tests/customer_id_card_design.test.ts` | `0` | `4` | `4` | `0` | Clean PASS |
+| `tests/fast2sms.test.ts` | `0` | `14` | `14` | `0` | Clean PASS |
+| `tests/firebase_admin_connection.test.ts` | `0` | `4` | `4` | `0` | Clean PASS |
+| `tests/firebase_password_flow.test.ts` | `0` | `10` | `10` | `0` | Clean PASS |
+| `tests/india_purge_bills.test.ts` | `0` | `2` | `2` | `0` | Clean PASS |
+| `tests/mun_workflow_updates.test.ts` | `1` | `7` | `6` | `1` | Subtest 7 legacy `customer_photos/` rejected by `SL-22` (`422`) |
+| `tests/persistence_password.test.ts` | `0` | `2` | `2` | `0` | Clean PASS |
+| `tests/phase02_master.test.ts` | `0` | `7` | `7` | `0` | Clean PASS |
+| `tests/phase12_backup_restore.test.ts` | `0` | `5` | `5` | `0` | Clean PASS |
+| `tests/phase12_cold_start.test.ts` | `0` | `1` | `1` | `0` | Clean PASS |
+| `tests/phase12_data_integrity.test.ts` | `0` | `7` | `7` | `0` | Clean PASS |
+| `tests/phase12_document_storage.test.ts` | `0` | `5` | `5` | `0` | Clean PASS |
+| `tests/phase12_final_reconciliation.test.ts` | `0` | `1` | `1` | `0` | Clean PASS |
+| `tests/phase12_firestore_rules_and_rbac.test.ts` | `0` | `3` | `3` | `0` | Clean PASS |
+| `tests/phase12_multi_instance.test.ts` | `0` | `1` | `1` | `0` | Clean PASS |
+| `tests/phase12_multi_user.test.ts` | `0` | `1` | `1` | `0` | Clean PASS |
+| `tests/phase12_part3_blockers.test.ts` | `1` | `5` | `3` | `2` | Subtest 4 `SL-20` prefix guard (`403`); Subtest 1 M1 email case drift only (`sarmina...` vs `SARMINA...`) |
+| `tests/phase4_sl31_43_secrets_crypto.test.ts` | `0` | `3` | `3` | `0` | Phase 4 `SL-31..43` crypto & PEM redaction PASS |
+| `tests/phase8_1_security_hardening.test.ts` | `0` | `4` | `4` | `0` | Clean PASS |
+| `tests/pvc_card_and_service_persistence.test.ts` | `0` | `5` | `5` | `0` | Clean PASS |
+| `tests/runtime_persistence_sync.test.ts` | `0` | `4` | `4` | `0` | Clean PASS |

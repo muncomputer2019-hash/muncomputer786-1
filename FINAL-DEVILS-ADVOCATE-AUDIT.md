@@ -1,25 +1,22 @@
-# FINAL DEVIL'S ADVOCATE AUDIT
+# FINAL DEVIL'S ADVOCATE AUDIT (`SL-01` TO `SL-43`)
 
-**Verdict:** **CODE & BUILD VERIFIED — PRODUCTION READINESS REMAINS `BLOCKED`**
+**Adversarial Review Verdict:** **`CODE, EMULATOR & BROWSER VERIFIED — PRODUCTION READINESS REMAINS BLOCKED`**
 
-An independent adversarial review of the entire remediated repository (`v1.1.0`) was performed after all edits and builds completed. Every check below reflects **actual command outputs and file inspections** — zero unproven claims.
+Zero fake passes were permitted during this Devil's Advocate pass. Every prior report claim was re-executed from scratch against live files and real runtimes.
 
 ---
 
-## 1. Adversarial Verification Scorecard
+## 1. Adversarial Discoveries & Real Fixes Applied in This Pass
 
-| Domain / Requirement | Independent Check | Status | Evidence / Remaining Gap |
-| :--- | :--- | :--- | :--- |
-| Package Manager (`npm`) & Lockfile | `npm ci --dry-run`, `npm ci --omit=dev --dry-run`, Bun grep | **PASS** | `package-lock.json` present (`188,781` bytes), `bun.lock` removed, `0` Bun references in CI/Docker/pkg |
-| Node.js 22 Runtime Compatibility | `node -v` (`v22.23.5`), `package.json`, `server.ts`, `Dockerfile` | **PASS** | Production start uses `node dist/server.cjs`; dynamic Vite import isolated to dev; `jose` declared in `dependencies` |
-| High/Critical Dependency Advisories | `npm audit --audit-level=high` | **PASS** | Exit `0` (`@grpc/grpc-js` pinned to `1.14.7` via `overrides`); 8 low/moderate transitive issues documented cleanly |
-| Vercel Serverless Handler Parity | Bit-for-bit fresh `esbuild` vs `/api/_serverHandler.cjs` | **PASS** | `exactMatch: true` (`4,020,136` bytes, SHA-256 `8370563ea44cc2309d9d8b764db6fd542985511efc1dbd6fa3764a5168e06d42`) |
-| Security Rules Parity & Linting | `diff -u` + `npx eslint ...rules` | **PASS** | `firestore.rules === DRAFT_firestore.rules`, `storage.rules === DRAFT_storage.rules`, ESLint `0` errors |
-| PDF & Company Profile URL Hardening | `pdfExportService.ts:17-51`, `phase03Routes.ts:166-195` | **PASS** | Path traversal (`/assets/../../`), SVG data URIs, `javascript:` rejected with `422`; tested in `sl15_30` subtest 14 |
-| Firestore Device Doc ID Sync | `firebaseAdminDb.ts:1785` vs `1289` & `firestoreRepo.ts:2612` | **PASS** | Fixed colon vs underscore lookup (`${userId}_${cleanDeviceId}`); verified in `sl15_30` subtest 15 |
-| Binary Download 503 Resilience | `phase09Api.ts:362-390`, `reportApi.ts:337-366` | **PASS** | Single-flight + `!wasLastRefreshFailureTransient()` guard; verified in `sl15_30` subtest 16 |
-| Device Monitoring Reject UI | `DeviceMonitoringPage.tsx`, `phase08Api.ts` | **PASS (Build)** | Added `rejectDevice`, Reject button & `device.userId`; browser click-through `BLOCKED` (no Chromium) |
-| CI Automated Test Suite | `npm test` + `sl15_30` + `sl01_05` | **PASS** | `140/140` tests pass (`exit 0`), `tsc --noEmit` (`exit 0`) |
-| Java Firestore & Storage Emulators | `which java` / emulator test run | **BLOCKED** | `java` absent; `25/25` emulator assertions fail at setup hook |
-| Playwright Live Chromium UI Tests | `/root/.cache/ms-playwright` check | **BLOCKED** | No Chromium browser binary installed |
-| Staging / Live Firebase & Secret Rotation | `SL-05` live env check | **BLOCKED** | External operator action & owner approval required |
+1. **Multi-Process Firestore Emulator Test Was Failing (`FAILED` -> `FIXED` & `VERIFIED`):**
+   - `tests/real_firestore_emulator_integration.test.ts` initially exited `1` because `SHARED_CRYPTO_ENV` was missing in the parent worker env, `custOnColdC` asserted a top-level `.phone` path instead of `.data.customer`, and dynamically imported `pdfkit`/`exceljs` failed CJS resolution inside worker modules. Fixed parent env propagation, path assertion, and added `createRequire` fallback in 4 server exporters -> re-ran real Firestore Emulator integration (`EXIT 0`, `1/1`).
+2. **Multi-Line PEM Private Key Log Redaction Gap (`SL-39` -> `FIXED` & `VERIFIED`):**
+   - `logSafeFirestoreSyncError` in `server/firebaseAdminDb.ts:459-467` used a legacy regex that stopped before `\n`, leaking subsequent lines of PEM private keys. Replaced with `redactSensitiveErrorText` (`server/captchaCrypto.ts:41-52`); verified in `tests/phase4_sl31_43_secrets_crypto.test.ts` (`3/3` PASS).
+3. **Device Action Ambiguous Multi-User `deviceId` Edge Case (`SL-24` -> `FIXED` & `VERIFIED`):**
+   - Added `resolveTargetDevice(deviceId, targetUserId)` in `server/phase08/phase08Routes.ts:499-520` returning `404` on unknown/mismatched `userId` and `409 DEVICE_USER_ID_REQUIRED` if `userId` is omitted on a shared `deviceId`, plus UI guards in `frontend/pages/security/DeviceMonitoringPage.tsx:113-185`. Verified in real Chromium Playwright (`EXIT 0`).
+4. **Shared-Firestore TOTP Anti-Replay Harness Race in `DA-P1-5` (`FAILED` -> `FIXED` & `VERIFIED`):**
+   - Full `npm test` caught `DA-P1-5` failing whenever `loginA` and `loginB` ran inside the same 30s TOTP window because `testAuthHelper.ts` only cleared `lastTotpStepUsed` in RAM, while production `authRoutes.ts:1518` properly refreshed from `MockFirestore`. Updated `tests/testAuthHelper.ts:186-200` to sync the helper reset cleanly without touching production TOTP anti-replay logic -> `DA-P1-5` now passes deterministically (`9/9` x2 consecutive runs).
+5. **Untouched Honest Discrepancies Reported Openly:**
+   - External host supervisor `PID 6` still regenerates `/app/applet/bun.lock`, causing `npm test` subtest `118` (`SL-02 & SL-03`) to report `139/140` (`exit 1`) inside this preview container.
+   - Two legacy standalone suites (`mun_workflow_updates` subtest 7 & `phase12_part3_blockers` subtests 1 & 4) fail on intentionally tightened `SL-20`/`SL-22` path rules and `MC2627110001` email casing normalization.
+   - `.git/` is absent (`SL-41 = NOT VERIFIED`), Staging deployment is offline (`SL-43 = BLOCKED`), and live key rotation awaits Master Admin approval (`SL-05`, `SL-40 = PENDING OWNER APPROVAL`).

@@ -1,0 +1,35 @@
+# MODIFIED FILES SHA-256 MANIFEST (P0 bun.lock Regression Repair & Migration)
+# Workspace: /app/applet
+# Date: 2026-12-06T05:42Z
+# Backup Snapshot Created: .backups/pre-bun-lock-repair-20261205/
+
+## ADDED / RESTORED (1 + backup + 6 reports)
+1305dcc773a25677f26a3256e64065050781077aba0618a370e8bb079e353f6f  187653  package-lock.json
+
+## REPORTS (PHASE 5 DELIVERABLES)
+93ee10b14d194e6341cbd7c9bb9154bf451e5e98f282121c62e19b7ab39cfaf1  4037    BUN-LOCK-REGRESSION-ROOT-CAUSE.md
+be0c47587bd93e3c69065d2f570f6c8cdf60aafed06979537dbd301f759d26f2  3065    NPM-ONLY-MIGRATION-FINAL-REPORT.md
+69823accea13e1ecb604908976ec3f76f524f870ed6563eb56e071466af6d318  2384    SL02-SL03-TEST-REPAIR-REPORT.md
+d0d7552b46452a226a50fd94cb44c834e681d3416be51b69b6356578ff187a2c  2662    FULL-REGRESSION-TEST-RESULTS.md
+8b073e6b89b41ac13e859a75735d4897699d3edb848d421c226fa145d9753713  5855    FINAL-DEVILS-ADVOCATE-VERDICT.md
+(This file: MODIFIED-FILES-SHA256-MANIFEST.txt)
+
+## BACKUP SNAPSHOT (.backups/pre-bun-lock-repair-20261205/)
+f13d3722e6fd3cc998b472eedeea5ae99813d0f33ba396e652d6d8bad6d873f  191219  .backups/pre-bun-lock-repair-20261205/bun.lock
+2bbc9893ca592b65464cca290064619e903de04276ddde24e40432a8b590e6e9  2709    .backups/pre-bun-lock-repair-20261205/package.json
+bca5aaa676e67f719077c21c1bbd3cd5e5e9a9ef033218675ccfbd860d7fc617  214     .backups/pre-bun-lock-repair-20261205/MANIFEST.sha256
+
+## DELETED (1)
+f13d3722e6fd3cc998b472eedeea5ae99813d0f33ba396e652d6d8bad6d873f  191219  bun.lock
+
+## PRIOR MIGRATION CHANGES (FROM INITIAL IMPORT TURN, BEFORE P0 REPAIR)
+aeddbd50bd5f4914bdc5e2bab3bee4ee3454aa63e92a7711bb701adb151a3d51  2273    .env.example  (added APP_URL, GEMINI_API_KEY, PORT)
+65c89ed911de81911fa2147205d3bd3fe1b02a6018368a3c45af00d754f736a0  155560  server/app.ts (scoped X-Frame-Options: SAMEORIGIN to /api/ for iframe preview)
+7fd3945ad15e629089221e54e27f64d91dd3a2ec12ca8f22cb3cd83a07f9165d  4020138 api/_serverHandler.cjs (rebuilt from server/app.ts by npm run build; prior SHA-256 was 8370563ea44cc2309d9d8b764db6fd542985511efc1dbd6fa3764a5168e06d42)
+
+## UNCHANGED KEY FILES VERIFIED
+2bbc9893ca592b65464cca290064619e903de04276ddde24e40432a8b590e6e9  2709    package.json
+cce7c738c5835b4e43141014c687f680644983bf22f5c1837c89db772a6829c2  4895    .github/workflows/ci-cd-qa.yml
+e4dfdb3b0013465fec6cf8c8eadc4b5959bb378fd350be5a75bea204cf21721b  352     cloud-run-backup/Dockerfile
+efc2274f2b7cfa0389250de2f73fce22551a61a1b658f098b906d6fd408dfe07  20443   tests/sl01_05_wave1_remediation.test.ts
+429cf22655f3a394da87274fa338530f5955b67b39d55d5f9e93db78510c8dc5  18499   tests/phase2_phase3_sl15_30_remediation.test.ts

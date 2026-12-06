@@ -1,33 +1,25 @@
 # EXTERNAL BUN REGENERATION RISK REPORT
 
-**External Regeneration Risk Confirmation:** **`VERIFIED`** *(Active external regeneration observed after npm repair; cannot claim future external restarts cannot regenerate `bun.lock`)*  
 **Repository-Level NPM Compliance:** **`VERIFIED`**  
-**Platform-Level Lockfile Enforcement:** **`FAILED`** *(External container supervisor overrides repo lockfile hygiene during dev/runtime restarts)*
+**Hosted Environment Supervisor Control:** **`FAILED`** *(External container control plane regenerates `/app/applet/bun.lock` on supervisor start/restart)*
 
 ---
 
-## 1. Forensic Evidence & Post-Repair Restart Timeline
+## 1. Observed Forensic Timeline (`2026-12-06 UTC`)
 
-| Timestamp (UTC) | Observed Event / Artifact | Exact Evidence |
+| Timestamp (UTC) | Event | Observed Evidence |
 | :--- | :--- | :--- |
-| `2026-12-06 05:22` | Container supervisor startup | `/app/start.sh` started `PID 5` (`nginx`), `PID 6` (`/app/control-plane-api/control-plane-api --listen-addr=:8000 --app-dir=/app/applet --default-app-port=3000`), and `PID 29` (`tail -f /dev/null`). |
-| `2026-12-06 05:32:09.685Z` | Authoritative npm lockfile created | `/app/applet/package-lock.json` (`187,653` B, `1305dcc773a25677f26a3256e64065050781077aba0618a370e8bb079e353f6f`). |
-| `2026-12-06 05:41:59Z` | Post-repair gate completed cleanly | `test ! -e bun.lock` reported `BUN_LOCK_ABSENT=true` (`exit 0`); `api/_serverHandler.cjs` (`05:42:01.843Z`) and `dist/server.cjs` (`05:42:02.027Z`) completed. |
-| `2026-12-06 05:42:25.298Z` | **`bun.lock` reappeared on disk** | `/app/applet/bun.lock` (`99,594` B, inode `109656`, `Uid: 0/root`, SHA-256 `c3585cae1e5808ddd61571e7453f945a8f1ddcdc3cff4a5b6aca396b6fda492d`) was newly created `26s` after repair verification finished. |
-| `2026-12-06 05:42:25.505Z` | Dev server restarted by `control-plane-api` | `/app/.dev.pid` (inode `109657`, `4` B) updated with PID `2836` (`npm run dev --port 3000 --host 0.0.0.0`, `PPID 6`), `0.207s` after `bun.lock` birth. |
-| `2026-12-06 05:42:25.648Z` | npm dev command log recorded | `/root/.npm/_logs/2026-12-06T05_42_25_648Z-debug-0.log` (`argv "run" "dev" "--" "--port" "3000" "--host" "0.0.0.0"`). |
-
-### Inspection of Supervisor & Logs
-- `ps -ef` confirms the container itself did **not** reboot (`PID 1`, `5`, `6`, `29` stayed running from `05:22`), **but the dev server environment restarted at `05:42:25Z`** under `PID 6` (`/app/control-plane-api/control-plane-api`), spawning `PID 2836` (`npm run dev --port 3000 --host 0.0.0.0`) -> `PID 2848`/`2859` (`tsx server.ts`).
-- `/root/.bun/install/cache` retains container-level cache timestamps (`05:23:09–05:23:14Z`, dir mtime `05:25:42.169Z`), while `/app/start.sh` exposes no control-plane flag disabling Bun dependency sync inside `/app/control-plane-api/control-plane-api`.
+| `2026-12-06T05:42:25.298Z` | Prior container restart recreated `bun.lock` | Previously documented `99,594` B `bun.lock` (`root:root`) created `0.2s` before `PID 6` spawned `npm run dev`. |
+| `2026-12-06T06:39:19.419Z` | Current container restart regenerated `bun.lock` | `/app/applet/bun.lock` (`191,219` B, `root:root`, SHA-256 `f13d37225e6fd3cc998b472eedeea5ae99813d0f33ba396e652d6d8bad6d873f`) created externally at container runtime boot alongside `PID 6` (`/app/control-plane-api/control-plane-api --listen-addr=:8000 --app-dir=/app/applet --default-app-port=3000`). |
+| `2026-12-06T06:43:19.722Z` | Repo `package-lock.json` refreshed cleanly via `npm install` | `187,653` B `package-lock.json` (`1305dcc7...`) updated without altering `bun.lock` timestamp (`06:39:19Z` unchanged). |
+| `2026-12-06T07:00–07:16Z` | `npm run build`, `npm test`, Emulators, Playwright | None of `npm` or `vite` or `firebase` scripts modified or created `bun.lock`. |
 
 ---
 
-## 2. Repository-Level Compliance vs. Platform-Level Enforcement
+## 2. Distinction & Required Platform-Level Mitigation
 
-- **Repository-Level Compliance (`VERIFIED`):**
-  - Zero files, npm scripts, build scripts (`scripts/build-api.mjs`), Dockerfiles (`cloud-run-backup/Dockerfile`), or CI workflows (`.github/workflows/ci-cd-qa.yml`) invoke Bun or create `bun.lock`.
-  - Clean checkouts (`git clone` / CI runners with Node 22 + `npm ci`) remain deterministic and strictly npm-only.
-- **Platform-Level Enforcement (`FAILED` / Uncontrolled Outside Repo):**
-  - The hosted AI Studio container control plane (`/app/control-plane-api/control-plane-api`) runs outside `/app/applet` as `root` and regenerates `/app/applet/bun.lock` during container boot and dev-server restarts.
-  - Consequently, **it cannot be claimed that future external container or dev-server restarts in this environment will not regenerate `bun.lock`**.
+- **Why Deletion Alone Cannot Claim Permanent Hosted Fix:** Repeatedly deleting `/app/applet/bun.lock` only temporarily removes it until the hosted preview supervisor (`PID 6` `/app/control-plane-api/control-plane-api`) runs its next lifecycle hook. Therefore, we do NOT fabricate a claim of permanent container-level elimination and we preserve `tests/sl01_05_wave1_remediation.test.ts:158` intact (`139/140`, exiting `1` honestly on `bun.lock` presence in this preview container).
+- **Required External Platform Mitigation (Vercel / GitHub Actions / Operator Machine):**
+  1. Ensure **GitHub repository** does **not** commit `bun.lock` (listed cleanly in `.gitignore` and verified absent from export ZIP).
+  2. Disable automatic Bun package-manager injection in any hosted container supervisor, or set `PACKAGE_MANAGER=npm` at the platform layer.
+  3. On Vercel & GitHub Actions (`.github/workflows/ci-cd-qa.yml`), `npm ci` runs on clean Node `22.x` Linux runners where no Bun supervisor runs and `tests/sl01_05_wave1_remediation.test.ts:158` passes cleanly when `bun.lock` is absent.
