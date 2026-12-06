@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
@@ -42,10 +43,12 @@ import {
 import {
   assertRequiredAdminFirestoreWrite,
   checkFirebaseConnectionHealth,
+  consumeOtpChallengeInFirebase,
   fetchFirestoreUserDocWithIdToken,
   FirestorePersistenceError,
   getResolvedFirebaseAdminConfig,
   hydrateAuthStateFromFirebase,
+  inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
   isTestRuntimeWithoutEmulator,
   logSafeFirestoreSyncError,
@@ -1093,10 +1096,9 @@ export function createApp(
       const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
       if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3000) {
         try {
-          const remote = await (options.verifyRemoteSession ?? verifyActiveSessionInFirebase)(
-            session.tokenHash,
-            user.userId
-          );
+          const remote = options.verifyRemoteSession
+            ? await options.verifyRemoteSession(session.tokenHash, user.userId)
+            : await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId);
           remoteSessionCheckAt.set(session.tokenHash, Date.now());
           if (remote.checked) {
             if (!remote.valid) {
@@ -1153,8 +1155,14 @@ export function createApp(
         return apiError(res, originErr, 403);
       }
       const csrfCookie = cookies[CSRF_COOKIE];
-      const csrfHeader = req.headers['x-csrf-token'];
-      if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+      const csrfHeader = typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : '';
+      const csrfBufA = Buffer.from(String(csrfCookie || ''), 'utf8');
+      const csrfBufB = Buffer.from(csrfHeader, 'utf8');
+      const csrfValid =
+        csrfBufA.length > 0 &&
+        csrfBufA.length === csrfBufB.length &&
+        crypto.timingSafeEqual(csrfBufA, csrfBufB);
+      if (!csrfValid) {
         return apiError(res, 'Invalid or missing CSRF token.', 403);
       }
     }
@@ -1261,7 +1269,12 @@ export function createApp(
   const clearSessionCookies = (res: Response) => {
     const isHttps = isHttpsResponse(res);
     const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
+    const existing = res.getHeader('Set-Cookie');
+    const preserved = (Array.isArray(existing) ? existing : existing ? [String(existing)] : [])
+      .map(String)
+      .filter((c) => !c.startsWith(`${SESSION_COOKIE}=`) && !c.startsWith(`${CSRF_COOKIE}=`));
     res.setHeader('Set-Cookie', [
+      ...preserved,
       `${SESSION_COOKIE}=; HttpOnly; ${sameSite}; Path=/; Max-Age=0`,
       `${CSRF_COOKIE}=; ${sameSite}; Path=/; Max-Age=0`,
     ]);
@@ -1782,6 +1795,12 @@ export function createApp(
       if (store.users.some((u) => u.mobile === String(mobile).trim())) {
         return apiError(res, 'Mobile number is already registered.', 409);
       }
+      if (typeof email === 'string' && email.trim()) {
+        const emailLower = sanitizeText(email).trim().toLowerCase();
+        if (emailLower === 'sarminakhatun482@gmail.com' || emailLower === 'mamunreja482@gmail.com') {
+          return apiError(res, 'Forbidden: reserved core administrator/manager email address cannot be assigned.', 403);
+        }
+      }
 
       let aadhaarEncrypted: string | undefined;
       let aadhaarLast4: string | undefined;
@@ -2024,8 +2043,21 @@ export function createApp(
       target.fullName = sanitizeText(String(fullName));
     }
     if (typeof email === 'string' && !isProtectedCore) {
-      const cleanedEmail = sanitizeText(email);
+      const cleanedEmail = sanitizeText(email).trim();
       if (cleanedEmail) {
+        const lowerEmail = cleanedEmail.toLowerCase();
+        if (lowerEmail === 'sarminakhatun482@gmail.com' || lowerEmail === 'mamunreja482@gmail.com') {
+          store.addSecurityLog({
+            actorUserId: actor.userId,
+            targetUserId: target.userId,
+            eventType: 'UNAUTHORIZED_ACCESS',
+            result: 'BLOCKED',
+            ipAddress: getClientIp(req),
+            deviceInfo: getDeviceInfo(req),
+            summary: `Blocked attempt by ${actor.userId} to assign reserved core email to ${target.userId}.`,
+          });
+          return apiError(res, 'Forbidden: reserved core administrator/manager email address cannot be assigned.', 403);
+        }
         target.email = cleanedEmail;
       }
     }
@@ -2834,7 +2866,7 @@ export function createApp(
     }
   );
 
-  app.post('/api/registration-requests', authRateLimitFor('auth_registration'), requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/registration-requests', authRateLimitFor('auth_registration'), requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
       !store.hasPermission(actor, 'users', 'ADD') ||
@@ -2911,13 +2943,30 @@ export function createApp(
       return apiError(res, 'Validation failed.', 422, errors);
     }
 
-    const otpRecord = mobileVerificationToken
-      ? store.otpChallenges.get(String(mobileVerificationToken))
-      : undefined;
+    if (typeof email === 'string' && email.trim()) {
+      const lowerEmail = sanitizeText(email).trim().toLowerCase();
+      if (lowerEmail === 'sarminakhatun482@gmail.com' || lowerEmail === 'mamunreja482@gmail.com') {
+        return apiError(res, 'Forbidden: reserved core administrator/manager email address cannot be assigned.', 403);
+      }
+    }
+
+    const tokenId = mobileVerificationToken ? String(mobileVerificationToken).trim() : '';
+    let otpRecord = tokenId ? store.otpChallenges.get(tokenId) : undefined;
+    if (tokenId) {
+      const cloudOtp = await inspectOtpChallengeInFirebase(tokenId).catch(() => null);
+      if (cloudOtp?.checked && cloudOtp.consumed) {
+        store.otpChallenges.delete(tokenId);
+        otpRecord = undefined;
+      } else if (cloudOtp?.checked && cloudOtp.challenge) {
+        otpRecord = { ...cloudOtp.challenge };
+        store.otpChallenges.set(tokenId, otpRecord);
+      }
+    }
     const isMobileVerified = Boolean(
       otpRecord &&
         otpRecord.purpose === 'MOBILE_VERIFICATION' &&
         otpRecord.verified &&
+        otpRecord.expiresAt > Date.now() &&
         otpRecord.target === String(mobile).trim()
     );
 
@@ -2969,8 +3018,22 @@ export function createApp(
       updatedAt: now,
     };
 
+    const prevOtpRecord = otpRecord ? structuredClone(otpRecord) : undefined;
+    store.otpChallenges.delete(tokenId);
+    try {
+      await assertRequiredAdminFirestoreWrite(`otp_challenges consume ${tokenId}`, () =>
+        consumeOtpChallengeInFirebase(tokenId, 422)
+      );
+    } catch (err) {
+      if (prevOtpRecord) store.otpChallenges.set(tokenId, prevOtpRecord);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : 'Mobile verification OTP token has already been used.',
+        status
+      );
+    }
     store.registrationRequests.unshift(record);
-    store.otpChallenges.delete(String(mobileVerificationToken));
     persistSecurityState();
 
     store.addAuditLog({

@@ -35,16 +35,28 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
+
+      - name: Setup Bun (fallback when bun.lock is active)
+        uses: oven-sh/setup-bun@v2
 
       - name: Install Dependencies Cleanly
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            bun install --frozen-lockfile
+          fi
 
       - name: Stage 2 — Static Type Checking & Lint Gate
         run: npm run lint
 
-      - name: Stage 3 — Dependency Security Audit (High / Critical Gate)
-        run: npm audit --audit-level=high || true
+      - name: Stage 3 — Dependency Security Audit (Strict High / Critical Gate)
+        run: |
+          if [ -f package-lock.json ]; then
+            npm audit --audit-level=high
+          else
+            bun audit --audit-level=high
+          fi
 
       - name: Stage 4 — Execute Full Automated Test Suites (Phases 02–09)
         run: npm test
@@ -79,10 +91,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
+
+      - name: Setup Bun (fallback when bun.lock is active)
+        uses: oven-sh/setup-bun@v2
 
       - name: Install Dependencies (@firebase/rules-unit-testing & tsx)
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            bun install --frozen-lockfile
+          fi
 
       - name: Install Firebase CLI (firebase-tools)
         run: npm install -g firebase-tools
@@ -108,10 +127,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
+
+      - name: Setup Bun (fallback when bun.lock is active)
+        uses: oven-sh/setup-bun@v2
 
       - name: Install Dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            bun install --frozen-lockfile
+          fi
 
       - name: Stage 6 — Mandatory Pre-Staging Phase 09 Regression & Reconciliation Suite
         env:

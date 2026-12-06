@@ -244,7 +244,7 @@ export async function verifyServerCaptcha(params: {
     return { valid: false, reason: 'Invalid or expired CAPTCHA verification code.' };
   }
 
-  if (hmacOtp(captchaAnswer, record.id) !== record.answerHash) {
+  if (!verifyTimingSafeHex(hmacOtp(captchaAnswer, record.id), record.answerHash)) {
     return { valid: false, reason: 'CAPTCHA verification code did not match.' };
   }
 

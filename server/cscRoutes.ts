@@ -1325,15 +1325,48 @@ export function registerCscRoutes(
 
   app.post('/api/csc/documents', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    const rawBody = req.body ?? {};
+    const requestedCustomerId = typeof rawBody.customerId === 'string' ? rawBody.customerId.trim() : '';
     if (actor.role === 'CUSTOMER') {
       const cust = resolveCustomerForPortal(actor);
-      if (!cust || req.body?.customerId !== cust.customerId) {
+      if (!cust || !requestedCustomerId || requestedCustomerId !== cust.customerId) {
         return fail(res, 'Forbidden: customers can only upload documents to their own profile.', 403);
+      }
+      if (typeof rawBody.storagePath === 'string' && rawBody.storagePath.trim()) {
+        const sp = rawBody.storagePath.trim();
+        const allowedPrefixes = [
+          `csc-documents/${cust.customerId}/`,
+          `cscDocuments/${cust.customerId}/`,
+          `customers/${cust.customerId}/`,
+        ];
+        if (!allowedPrefixes.some((p) => sp.startsWith(p))) {
+          return fail(res, 'Forbidden: storagePath must stay inside your own customer folder.', 403);
+        }
       }
     } else if (!hasOperatorPerm(actor, 'csc.docUpload')) {
       return fail(res, 'Forbidden: missing csc.docUpload permission.', 403);
     }
-    const rawBody = req.body ?? {};
+
+    // SL-19: Verify linked orderId / grievanceId belongs to the declared customerId (blocks cross-customer injection)
+    if (typeof rawBody.orderId === 'string' && rawBody.orderId.trim()) {
+      const ord = cscStore.orders.find((o) => o.orderId === rawBody.orderId.trim());
+      if (!ord) {
+        return fail(res, 'Linked CSC order not found.', 404);
+      }
+      if (requestedCustomerId && ord.customerId !== requestedCustomerId) {
+        return fail(res, 'Forbidden: cannot attach document to another customer order.', 403);
+      }
+    }
+    if (typeof rawBody.grievanceId === 'string' && rawBody.grievanceId.trim()) {
+      const grv = cscStore.grievances.find((g) => g.internalTrackingId === rawBody.grievanceId.trim());
+      if (!grv) {
+        return fail(res, 'Linked grievance record not found.', 404);
+      }
+      if (requestedCustomerId && grv.customerId && grv.customerId !== requestedCustomerId) {
+        return fail(res, 'Forbidden: cannot attach document to another customer grievance.', 403);
+      }
+    }
+
     const rawBase64 = String(rawBody.contentBase64 ?? '').replace(/^data:[^;]+;base64,/, '').trim();
     if (rawBase64.length > 0) {
       return res.status(503).json({
@@ -1355,12 +1388,13 @@ export function registerCscRoutes(
   app.patch('/api/csc/documents/:docId/verify', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     if (
-      !hasOperatorPerm(actor, 'csc.docUpload') &&
-      !securityStore.hasPermission(actor, 'documents', 'EDIT') &&
-      !securityStore.hasPermission(actor, 'documents', 'APPROVE') &&
-      !securityStore.hasPermission(actor, 'applications', 'APPROVE')
+      actor.role === 'CUSTOMER' ||
+      (!securityStore.isMasterAdminUser(actor) &&
+        !securityStore.hasPermission(actor, 'documents', 'APPROVE') &&
+        !securityStore.hasPermission(actor, 'applications', 'APPROVE') &&
+        !securityStore.hasPermission(actor, 'documents', 'EDIT'))
     ) {
-      return fail(res, 'Forbidden: missing document verification permission.', 403);
+      return fail(res, 'Forbidden: document verification requires Manager, Admin, or APPROVE permission.', 403);
     }
     try {
       const updated = cscStore.verifyOrRejectDocument(

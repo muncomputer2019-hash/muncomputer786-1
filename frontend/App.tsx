@@ -63,9 +63,12 @@ import {
 import { AUTH_SYNC_STORAGE_KEY, emitCrossTabAuthEvent } from './services/authTokenStorage';
 import {
   attemptServerSessionRefresh,
+  markCrossTabSessionRefreshed,
+  SecurityApiError,
   securityRequest,
   setAuthToken,
   setCsrfToken,
+  wasSessionRefreshedRecently,
 } from './services/securityApi';
 import {
   revokeActiveFirestoreSession,
@@ -375,14 +378,18 @@ export function MunComputerApp() {
     const hydrateSession = async () => {
       securityRequest<{
         authenticated: boolean;
+        reason?: string;
         user: Omit<UserProfile, 'avatarInitials'> | null;
         permissions: Record<string, boolean>;
         csrfToken: string | null;
-        accessToken?: string | null;
         runtimeBootId?: string | null;
         runtimeCold?: boolean;
         runtimeRevision?: number;
         runtimePurgedAt?: string | null;
+        device?: {
+          deviceId: string;
+          verificationStatus: string;
+        } | null;
         session?: {
           id: string;
           expiresAt: string;
@@ -395,7 +402,16 @@ export function MunComputerApp() {
         .then(async (res) => {
           if (!active) return;
           observeRuntimeStatus(res.data);
-          if (!res.data.authenticated || !res.data.user) {
+          // Guard against partial hydration: require authenticated === true, valid userId, role, and ACTIVE status
+          const hasCompleteUser = Boolean(
+            res.data.authenticated &&
+              res.data.user &&
+              res.data.user.userId &&
+              res.data.user.role &&
+              res.data.user.status === 'ACTIVE' &&
+              (!res.data.device || res.data.device.verificationStatus === 'TRUSTED')
+          );
+          if (!hasCompleteUser || !res.data.user) {
             setCustomerCacheSession({ authenticated: false });
             setRuntimeSyncSession({ authenticated: false });
             wipeSensitiveUiState();
@@ -408,9 +424,6 @@ export function MunComputerApp() {
             return;
           }
           setCsrfToken(res.data.csrfToken ?? null);
-          if (res.data.accessToken) {
-            setAuthToken(res.data.accessToken);
-          }
           const initials = res.data.user.fullName
             .split(' ')
             .map((p) => p[0])
@@ -420,7 +433,7 @@ export function MunComputerApp() {
           const loadedUser: UserProfile = {
             ...res.data.user,
             avatarInitials: initials || 'MC',
-            permissions: res.data.permissions,
+            permissions: res.data.permissions || {},
           };
           setCustomerCacheSession({
             authenticated: true,
@@ -443,8 +456,15 @@ export function MunComputerApp() {
             setActivePage('customer-portal');
           }
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           if (!active) return;
+          // Classify hydration failure:
+          // - HTTP 401 -> authoritative unauthorized / expired / revoked session -> clear local state.
+          // - HTTP 503 / 5xx / 429 / network drop / timeout -> transient outage -> preserve valid session.
+          const isAuthoritativeUnauth = err instanceof SecurityApiError && err.status === 401;
+          if (!isAuthoritativeUnauth) {
+            return;
+          }
           setCustomerCacheSession({ authenticated: false });
           setRuntimeSyncSession({ authenticated: false });
           wipeSensitiveUiState();
@@ -472,6 +492,8 @@ export function MunComputerApp() {
       clearCustomerLocalCache();
       void clearBrowserRuntimeSnapshot();
       wipeSensitiveUiState();
+      authChannelRef.current?.postMessage({ type: 'LOGOUT' });
+      emitCrossTabAuthEvent('LOGOUT');
       setCsrfToken(null);
       setAuthToken(null);
       setCurrentUser(null);
@@ -565,18 +587,22 @@ export function MunComputerApp() {
     if (typeof BroadcastChannel !== 'undefined') {
       const channel = new BroadcastChannel('mun_auth_sync');
       authChannelRef.current = channel;
-      channel.onmessage = (evt: MessageEvent<{ type?: string }>) => {
+      channel.onmessage = (
+        evt: MessageEvent<{ type?: string; at?: number; csrfToken?: string | null }>
+      ) => {
         if (!active) return;
         if (evt.data?.type === 'LOGOUT') {
           clearLocalSessionState();
         } else if (evt.data?.type === 'LOGIN') {
           hydrateServerSession();
+        } else if (evt.data?.type === 'REFRESHED') {
+          markCrossTabSessionRefreshed(evt.data.at, evt.data.csrfToken);
         }
       };
     }
 
     const silentRefreshTimer = setInterval(() => {
-      if (!active) return;
+      if (!active || wasSessionRefreshedRecently(8 * 60 * 1000)) return;
       void attemptServerSessionRefresh().catch(() => {});
     }, 10 * 60 * 1000);
 

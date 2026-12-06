@@ -715,7 +715,7 @@ test('16. Session-status non-401 probe, Bearer-vs-cookie precedence, and sess1 r
     capturedBearerToken = String(loginResult.verifyData?.accessToken || loginResult.cookies.mun_session);
     assert.ok(capturedBearerToken.startsWith('sess1.'));
 
-    // Authenticated session-status returns user + accessToken
+    // Authenticated session-status returns user and NEVER echoes raw accessToken in JSON body (SL-27)
     const authedStatus = await requestJson(
       baseUrl,
       'GET',
@@ -727,7 +727,7 @@ test('16. Session-status non-401 probe, Bearer-vs-cookie precedence, and sess1 r
     assert.equal(authedStatus.status, 200);
     assert.equal(authedStatus.body.data.authenticated, true);
     assert.equal(authedStatus.body.data.user.userId, 'MC2627110002');
-    assert.equal(authedStatus.body.data.accessToken, capturedBearerToken);
+    assert.equal(authedStatus.body.data.accessToken, null);
 
     // Valid Authorization Bearer succeeds even when paired with a stale/revoked mun_session cookie
     const staleCookieValidBearer = await requestJson(

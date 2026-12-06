@@ -115,10 +115,16 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
           ? `${customWidthMm}mm ${customHeightMm}mm`
           : `${pageSize} ${orientation}`;
       const bottomMarginMm = Math.max(marginMm, 18);
+      const escapeCssString = (raw: string) =>
+        String(raw || '')
+          .replace(/\\/g, '\\\\')
+          .replace(/"/g, '\\"')
+          .replace(/[\r\n\u2028\u2029\x00-\x1f]/g, ' ')
+          .slice(0, 160);
       const footerLeftContent = includeHeaderFooter
-        ? `"${(resolvedCompany.companyName || 'MUN COMPUTER').replace(/"/g, '\\"')} · ${dataset.title.replace(/"/g, '\\"')}"`
+        ? `"${escapeCssString(resolvedCompany.companyName || 'MUN COMPUTER')} · ${escapeCssString(dataset.title)}"`
         : 'none';
-      styleEl.innerHTML = `@media print { @page { size: ${sizeCss}; margin: ${marginMm}mm ${marginMm}mm ${bottomMarginMm}mm ${marginMm}mm; @bottom-left { content: ${footerLeftContent}; font-family: "Plus Jakarta Sans", sans-serif; font-size: 8pt; color: #52525b; } @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 8.5pt; font-weight: 600; color: #0a0a0a; } } }`;
+      styleEl.textContent = `@media print { @page { size: ${sizeCss}; margin: ${marginMm}mm ${marginMm}mm ${bottomMarginMm}mm ${marginMm}mm; @bottom-left { content: ${footerLeftContent}; font-family: "Plus Jakarta Sans", sans-serif; font-size: 8pt; color: #52525b; } @bottom-right { content: "Page " counter(page) " of " counter(pages); font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 8.5pt; font-weight: 600; color: #0a0a0a; } } }`;
 
       window.print();
       onShowToast('success', 'Print Dispatched', `${copies} copy(ies) logged to Report Audit.`);

@@ -1,4 +1,11 @@
-import { getAuthToken, getCsrfToken, securityRequest, setAuthToken, setCsrfToken } from './securityApi';
+import {
+  attemptServerSessionRefresh,
+  getAuthToken,
+  getCsrfToken,
+  securityRequest,
+  setAuthToken,
+  setCsrfToken,
+} from './securityApi';
 
 export type QaEnvironmentKey = 'DEVELOPMENT' | 'TESTING' | 'STAGING' | 'PRODUCTION';
 export type QaCaseStatus = 'PENDING' | 'PASSED' | 'FAILED' | 'BLOCKED';
@@ -338,18 +345,28 @@ async function downloadQaBinary(
   language: 'en' | 'bn',
   fallbackFilename: string
 ): Promise<string> {
-  const csrf = getCsrfToken();
-  const authToken = getAuthToken();
-  const res = await fetch(url, {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
-    },
-    body: JSON.stringify({ language }),
-  });
+  const sendOnce = () => {
+    const csrf = getCsrfToken();
+    const authToken = getAuthToken();
+    return fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
+      },
+      body: JSON.stringify({ language }),
+    });
+  };
+
+  let res = await sendOnce();
+  if (res.status === 401) {
+    const refreshed = await attemptServerSessionRefresh({ force: true });
+    if (refreshed) {
+      res = await sendOnce();
+    }
+  }
 
   if (!res.ok) {
     let msg = `Download failed (${res.status})`;

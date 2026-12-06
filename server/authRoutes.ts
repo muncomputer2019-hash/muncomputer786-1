@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Express, NextFunction, Request, Response } from 'express';
 import * as OTPAuth from 'otpauth';
 import QRCode from 'qrcode';
@@ -6,12 +7,14 @@ import {
   decryptTotpSecret,
   encryptSensitiveField,
   encryptTotpSecret,
+  findMatchingRecoveryCodeIndex,
   generateNumericOtp,
   generateRecoveryCodes,
   generateToken,
   hashPassword,
   hashRecoveryCode,
   hmacOtp,
+  parseCookies,
   sanitizeText,
   sha256,
   verifyPassword,
@@ -29,11 +32,13 @@ import {
   consumeAuthChallengeInFirebase,
   consumeOtpChallengeInFirebase,
   FirestorePersistenceError,
+  type GlobalDeviceQuotaRecordLike,
   inspectAuthChallengeInFirebase,
   inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
   logSafeFirestoreSyncError,
   removeAuthChallengeFromFirebase,
+  runGlobalDeviceQuotaTransaction,
   syncAuthChallengeToFirebase,
   syncOtpChallengeToFirebase,
   syncSessionRecordToFirebase,
@@ -41,11 +46,18 @@ import {
   type VerifiedFirestoreUserProfile,
   verifyActiveSessionInFirebase,
 } from './firebaseAdminDb.js';
-import { commitDomainToFirestore, type StoreBundle } from './firestoreRepo.js';
+import { commitDomainToFirestore, type StoreBundle, withOperationLock } from './firestoreRepo.js';
 import { MAX_REMEMBER_ME_MS, SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import { Phase08Store } from './phase08/phase08Store.js';
-import { parsePrivacyDeviceMetadata } from './phase08/phase08Crypto.js';
+import {
+  DEVICE_BINDING_COOKIE,
+  generateRandomDeviceId,
+  parsePrivacyDeviceMetadata,
+  resolveBoundDeviceMetadata,
+  signDeviceBindingToken,
+  verifyDeviceBindingToken,
+} from './phase08/phase08Crypto.js';
 import {
   AuthChallenge,
   AuthChallengeStage,
@@ -229,6 +241,17 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   const sealChallengeToken = (prefix: 'ch1' | 'ch2' | 'ch3', payload: Record<string, unknown>): string => {
     const sealed = Buffer.from(encryptSensitiveField(JSON.stringify(payload))).toString('base64url');
     return `${prefix}.${sealed}`;
+  };
+
+  const appendDeviceBindingCookie = (req: Request, res: Response, deviceId: string): void => {
+    const xfProto = req.headers['x-forwarded-proto'];
+    const forwardedHttps =
+      typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https';
+    const isHttps = Boolean(req.secure || forwardedHttps || process.env.NODE_ENV === 'production');
+    const sameSite = isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax';
+    const signed = signDeviceBindingToken(deviceId);
+    const cookieStr = `${DEVICE_BINDING_COOKIE}=${encodeURIComponent(signed)}; HttpOnly; ${sameSite}; Path=/; Max-Age=31536000`;
+    res.append('Set-Cookie', cookieStr);
   };
 
   const loadValidChallenge = async (
@@ -470,6 +493,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       if (user.lockedUntil && user.lockedUntil > Date.now()) {
+        // Perform constant-time bcrypt work to prevent lock timing oracle (SL-30)
+        verifyPassword(cleanPassword, user.passwordHash || DUMMY_BCRYPT_HASH);
         const remainingMin = Math.ceil((user.lockedUntil - Date.now()) / 60_000);
         store.addSecurityLog({
           actorUserId: user.userId,
@@ -481,7 +506,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
         return apiError(
           res,
-          `Account is temporarily locked due to failed login attempts. Try again in ${remainingMin} minute(s) or use password reset.`,
+          'Account is temporarily locked due to failed login attempts. Try again later or use password reset.',
           423
         );
       }
@@ -500,6 +525,11 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       if (user.status !== 'ACTIVE') {
+        // Always run constant-time password verification BEFORE revealing account status (SL-30)
+        const nonActivePwdMatches =
+          typeof user.passwordHash === 'string' && user.passwordHash.trim().length > 0
+            ? verifyPassword(cleanPassword, user.passwordHash)
+            : (verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH), false);
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: 'LOGIN_FAILED',
@@ -508,6 +538,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           deviceInfo: getDeviceInfo(req),
           summary: `Blocked Step 1 login attempt for account status: ${user.status}.`,
         });
+        if (!nonActivePwdMatches) {
+          return apiError(res, 'Invalid User ID or password.', 401);
+        }
         return apiError(
           res,
           'Unable to sign in to this account. Contact an Administrator if assistance is needed.',
@@ -516,6 +549,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       if (typeof user.passwordHash !== 'string' || user.passwordHash.trim().length === 0) {
+        verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
         console.error('[Auth Step 1 Error] Missing or invalid passwordHash on user record:', user.userId);
         return apiError(
           res,
@@ -1085,6 +1119,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         try {
           const rawEnc = Buffer.from(rawNonLoginId.slice(4), 'base64url').toString('utf8');
           const parsed = JSON.parse(decryptSensitiveField(rawEnc)) as {
+            d?: number;
             k?: string;
             u?: string;
             t?: string;
@@ -1092,6 +1127,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             r?: number;
             e?: number;
           };
+          if (parsed.d === 1) {
+            return apiError(res, 'OTP challenge expired or invalid.', 400);
+          }
           if (parsed.k && parsed.u && parsed.t && parsed.oh && parsed.e && parsed.e > Date.now()) {
             existing = {
               id: rawNonLoginId,
@@ -1112,7 +1150,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
       }
       if (!existing) {
-        return apiError(res, 'OTP challenge not found or expired.', 404);
+        return apiError(res, 'OTP challenge expired or invalid.', 400);
       }
       if (existing.expiresAt <= Date.now()) {
         store.otpChallenges.delete(existing.id);
@@ -1494,10 +1532,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError(res, 'Recovery codes are not available for this account.', 400);
         }
-        const candidateHash = hashRecoveryCode(cleanRecovery);
-        const matchIdx = user.recoveryCodeHashes.findIndex((h) =>
-          verifyTimingSafeHex(candidateHash, h)
-        );
+        const matchIdx = findMatchingRecoveryCodeIndex(cleanRecovery, user.recoveryCodeHashes);
         if (matchIdx === -1) {
           try {
             await assertRequiredAdminFirestoreWrite(`auth_challenges/${challenge.id}`, () =>
@@ -1602,24 +1637,123 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         }
       }
 
-      // Device tracking, global 3-device quota & Master Admin approval policy
-      const devMeta = parsePrivacyDeviceMetadata(
+      // Atomic device tracking, global 3-device quota & Master Admin approval policy
+      const reqCookies = parseCookies(req.headers.cookie);
+      const rawDeviceCookie = reqCookies[DEVICE_BINDING_COOKIE];
+      const devMeta = resolveBoundDeviceMetadata(
         req.headers['user-agent'],
-        req.headers['x-device-name'] as string | undefined
+        req.headers['x-device-name'] as string | undefined,
+        rawDeviceCookie
       );
-      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } =
-        phase08Store.registerOrTouchDevice({
-          userId: user.userId,
-          userRole: user.role,
-          deviceId: devMeta.deviceId,
-          deviceName: devMeta.deviceName,
-          browserInfo: devMeta.browserInfo,
-          osInfo: devMeta.osInfo,
-          ipAddress: getClientIp(req),
-          trustIfFirst: true,
+      const prevDevicesSnap = Array.from(phase08Store.registeredDevices.entries()).map(
+        ([k, d]) => [k, structuredClone(d)] as const
+      );
+      const prevAuditAlertsSnap = phase08Store.snapshotAuditAndAlerts();
+      const prevSecurityLogsSnap = structuredClone(store.securityLogs);
+      const clientIpForDevice = getClientIp(req);
+      const deviceInfoForLog = getDeviceInfo(req);
+
+      const regOutcome = await withOperationLock('phase08_global_device_quota', async () => {
+        const txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `verify-totp device quota (${devMeta.deviceId})`,
+          registeredDevicesMap: phase08Store.registeredDevices as unknown as Map<
+            string,
+            GlobalDeviceQuotaRecordLike
+          >,
+          mutate: () => {
+            phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+            store.securityLogs.splice(
+              0,
+              store.securityLogs.length,
+              ...structuredClone(prevSecurityLogsSnap)
+            );
+            const result = phase08Store.registerOrTouchDevice({
+              userId: user.userId,
+              userRole: user.role,
+              deviceId: devMeta.deviceId,
+              deviceName: devMeta.deviceName,
+              browserInfo: devMeta.browserInfo,
+              osInfo: devMeta.osInfo,
+              ipAddress: clientIpForDevice,
+              trustIfFirst: true,
+            });
+            const blockedRevoked =
+              result.device.verificationStatus === 'REVOKED' ||
+              result.device.verificationStatus === 'SUSPICIOUS';
+            if (blockedRevoked) {
+              return { result, shouldPersist: false };
+            }
+            const secLogs =
+              result.device.verificationStatus === 'PENDING_VERIFICATION'
+                ? [
+                    store.addSecurityLog(
+                      {
+                        actorUserId: user.userId,
+                        eventType: 'UNAUTHORIZED_ACCESS',
+                        result: 'BLOCKED',
+                        ipAddress: clientIpForDevice,
+                        deviceInfo: deviceInfoForLog,
+                        summary: `Blocked login on unapproved device ${result.device.deviceId} (${result.approvedDeviceCount}/${result.maxApprovedDevices} global approved devices used).`,
+                      },
+                      { skipFirebaseSync: true }
+                    ),
+                  ]
+                : [];
+            return {
+              result,
+              shouldPersist: true,
+              securityLogs: secLogs,
+            };
+          },
         });
+        const bundle = app.locals.storeBundle as StoreBundle | undefined;
+        if (
+          !txOutcome.usedFirestoreTx &&
+          bundle &&
+          isFirebaseAdminActive() &&
+          txOutcome.result.device.verificationStatus !== 'REVOKED' &&
+          txOutcome.result.device.verificationStatus !== 'SUSPICIOUS'
+        ) {
+          await assertRequiredAdminFirestoreWrite(
+            `verify-totp device quota (${txOutcome.result.device.deviceId})`,
+            () => commitDomainToFirestore('phase08', bundle)
+          );
+        }
+        return txOutcome.result;
+      }).catch((err: unknown) => {
+        phase08Store.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
+        phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+        store.securityLogs.splice(
+          0,
+          store.securityLogs.length,
+          ...structuredClone(prevSecurityLogsSnap)
+        );
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        apiError(
+          res,
+          err instanceof Error
+            ? err.message
+            : 'Unable to persist device registration state to Cloud Firestore.',
+          status
+        );
+        return null;
+      });
+      if (!regOutcome) return;
+      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } =
+        regOutcome;
 
       if (device.verificationStatus === 'REVOKED' || device.verificationStatus === 'SUSPICIOUS') {
+        phase08Store.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
+        phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+        store.securityLogs.splice(
+          0,
+          store.securityLogs.length,
+          ...structuredClone(prevSecurityLogsSnap)
+        );
         Object.assign(user, prevUserSnap);
         Object.assign(challenge, prevChallengeSnap);
         return apiError(
@@ -1633,20 +1767,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         Object.assign(user, prevUserSnap);
         Object.assign(challenge, prevChallengeSnap);
         persistSecurityState?.();
-        const bundle = app.locals.storeBundle as StoreBundle | undefined;
-        if (bundle && isFirebaseAdminActive()) {
-          await commitDomainToFirestore('phase08', bundle).catch((err) => {
-            logSafeFirestoreSyncError('verify-totp pending device phase08 sync', err);
-          });
-        }
-        store.addSecurityLog({
-          actorUserId: user.userId,
-          eventType: 'UNAUTHORIZED_ACCESS',
-          result: 'BLOCKED',
-          ipAddress: getClientIp(req),
-          deviceInfo: getDeviceInfo(req),
-          summary: `Blocked login on unapproved device ${device.deviceId} (${approvedDeviceCount}/${maxApprovedDevices} global approved devices used).`,
-        });
+        appendDeviceBindingCookie(req, res, device.deviceId);
         return res.status(403).json({
           success: false,
           message: quotaExceeded
@@ -1793,6 +1914,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       persistSecurityState?.();
       setSessionCookies(res, rawToken, csrfToken, ttl);
+      appendDeviceBindingCookie(req, res, device.deviceId);
 
       store.addSecurityLog({
         actorUserId: user.userId,
@@ -1876,7 +1998,28 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       return apiError(res, 'Challenge ID and verification code are required.', 422);
     }
 
-    const challenge = store.otpChallenges.get(String(challengeId));
+    const rawChallengeId = String(challengeId).trim();
+    const cloudOtp = await inspectOtpChallengeInFirebase(rawChallengeId).catch(() => null);
+    if (cloudOtp?.checked && cloudOtp.consumed) {
+      store.otpChallenges.delete(rawChallengeId);
+      return apiError(res, 'OTP challenge already used.', 400);
+    }
+
+    let challenge = store.otpChallenges.get(rawChallengeId);
+    if (cloudOtp?.checked && cloudOtp.challenge) {
+      if (!challenge) {
+        challenge = { ...cloudOtp.challenge };
+        store.otpChallenges.set(rawChallengeId, challenge);
+      } else {
+        challenge.attempts = Math.max(
+          challenge.attempts,
+          Number(cloudOtp.challenge.attempts || 0)
+        );
+        if (cloudOtp.challenge.verified) {
+          challenge.verified = true;
+        }
+      }
+    }
     if (!challenge) {
       return apiError(res, 'OTP challenge not found or expired.', 400);
     }
@@ -1992,7 +2135,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
       });
       if (!smsRes.sent) {
-        return apiError(res, smsRes.detail || 'Failed to dispatch Fast2SMS OTP.', 502);
+        const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL_ENV);
+        return apiError(
+          res,
+          isProd ? 'Unable to dispatch verification OTP at this time. Please retry shortly.' : smsRes.detail || 'Failed to dispatch Fast2SMS OTP.',
+          502
+        );
       }
 
       const otpRecord: OtpChallenge = {
@@ -2055,19 +2203,48 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
       }
 
+      const genericResetMessage =
+        'If an eligible account matches the provided identifier, a password reset OTP has been dispatched.';
       const user =
         store.findUserByUserId(cleanIdentifier) ||
         store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
-      if (!user) {
-        return apiError(res, 'No account matches the provided User ID.', 404);
-      }
+      const cleanMobile = user ? String(user.mobile || '').trim() : '';
 
-      const cleanMobile = String(user.mobile || '').trim();
-      if (!cleanMobile) {
-        return apiError(
+      // Prevent account/mobile/status enumeration via uniform 200 + decoy sealed challenge (SL-30)
+      if (!user || !cleanMobile || user.status !== 'ACTIVE') {
+        verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
+        const now = Date.now();
+        const decoySealed = Buffer.from(
+          encryptSensitiveField(
+            JSON.stringify({
+              d: 1,
+              n: generateToken(16),
+              e: now + store.otpTtlMs,
+            })
+          )
+        ).toString('base64url');
+        store.addSecurityLog({
+          actorUserId: user ? user.userId : cleanIdentifier,
+          eventType: 'OTP_SENT',
+          result: 'BLOCKED',
+          ipAddress: getClientIp(req),
+          deviceInfo: getDeviceInfo(req),
+          summary: !user
+            ? 'Password reset requested for unknown identifier (decoy response issued).'
+            : !cleanMobile
+              ? 'Password reset requested for account without mobile number (decoy response issued).'
+              : `Password reset requested for non-ACTIVE account status '${user.status}' (decoy response issued).`,
+        });
+        return apiSuccess(
           res,
-          'No registered mobile number is configured on this account. Contact an Administrator.',
-          422
+          {
+            challengeId: `fp1.${decoySealed}`,
+            maskedMobile: '******0000',
+            totpRequired: false,
+            expiresInSeconds: Math.floor(store.otpTtlMs / 1000),
+            providerConfigured: isFast2SmsConfigured(phase03Store.getSmsGatewayConfig()),
+          },
+          genericResetMessage
         );
       }
 
@@ -2080,7 +2257,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
       });
       if (!smsRes.sent) {
-        return apiError(res, smsRes.detail || 'Fast2SMS failed to send reset OTP.', 502);
+        const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL_ENV);
+        return apiError(
+          res,
+          isProd ? 'Unable to dispatch verification OTP at this time. Please retry shortly.' : smsRes.detail || 'Fast2SMS failed to send reset OTP.',
+          502
+        );
       }
 
       const now = Date.now();
@@ -2152,7 +2334,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             ? { sandboxOtpPreview: smsRes.sandboxOtpPreview }
             : {}),
         },
-        'Password reset OTP dispatched.'
+        genericResetMessage
       );
     } catch (err) {
       console.error('[Auth Forgot Password Error]', err);
@@ -2210,6 +2392,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         try {
           const rawEnc = Buffer.from(rawChallengeId.slice(4), 'base64url').toString('utf8');
           const parsed = JSON.parse(decryptSensitiveField(rawEnc)) as {
+            d?: number;
             k?: string;
             u?: string;
             t?: string;
@@ -2217,6 +2400,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             r?: number;
             e?: number;
           };
+          if (parsed.d === 1) {
+            return apiError(res, 'Password reset OTP expired or invalid.', 400);
+          }
           if (parsed.k && parsed.u && parsed.t && parsed.oh && parsed.e && parsed.e > Date.now()) {
             otpVerifySalt = parsed.k;
             challenge = {
@@ -2317,14 +2503,29 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         const totpValid = totpDelta !== null;
         let recoveryValid = false;
         if (!totpValid && Array.isArray(user.recoveryCodeHashes) && user.recoveryCodeHashes.length > 0) {
-          const candidateHash = hashRecoveryCode(cleanTotpOrRecovery);
-          const matchIdx = user.recoveryCodeHashes.findIndex((h) => verifyTimingSafeHex(candidateHash, h));
+          const matchIdx = findMatchingRecoveryCodeIndex(
+            cleanTotpOrRecovery,
+            user.recoveryCodeHashes
+          );
           if (matchIdx >= 0) {
             recoveryValid = true;
             pendingRecoveryMatchIdx = matchIdx;
           }
         }
         if (!totpValid && !recoveryValid) {
+          try {
+            await assertRequiredAdminFirestoreWrite(`otp_challenges/${challenge.id}`, () =>
+              syncOtpChallengeToFirebase(challenge)
+            );
+          } catch (err) {
+            Object.assign(challenge, prevChallengeForAttempt);
+            const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+            return apiError(
+              res,
+              err instanceof Error ? err.message : 'Unable to persist OTP attempt state to Cloud Firestore.',
+              status
+            );
+          }
           return apiError(res, 'Invalid 6-digit Google Authenticator or recovery code.', 401);
         }
         if (totpValid && totpDelta !== null) {
@@ -3036,12 +3237,16 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   app.get('/api/auth/session-status', async (req, res) => {
     try {
       const runtimeMeta = getRuntimeMeta?.();
-      const unauthenticatedPayload = () => ({
+      const unauthenticatedPayload = (
+        reason: 'UNAUTHENTICATED' | 'EXPIRED' | 'REVOKED_SESSION' | 'REVOKED_DEVICE' | 'PASSWORD_CHANGED' = 'UNAUTHENTICATED'
+      ) => ({
         authenticated: false,
+        reason,
         user: null,
         permissions: {},
         csrfToken: null,
         accessToken: null,
+        device: null,
         session: null,
         ...(runtimeMeta
           ? {
@@ -3054,20 +3259,63 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
 
       const resolved = resolveSessionFromRequest(req);
+      const probeCookies = parseCookies(req.headers.cookie);
+      if (!verifyDeviceBindingToken(probeCookies[DEVICE_BINDING_COOKIE])) {
+        const boundId =
+          resolved.ok && resolved.session.deviceId
+            ? resolved.session.deviceId
+            : generateRandomDeviceId();
+        appendDeviceBindingCookie(req, res, boundId);
+      }
       if (!resolved.ok) {
         if (resolved.hasCookieToken) {
           clearSessionCookies(res);
         }
-        return apiSuccess(res, unauthenticatedPayload(), 'No active session.');
+        const msgLower = (resolved.message || '').toLowerCase();
+        const reason = msgLower.includes('device')
+          ? 'REVOKED_DEVICE'
+          : msgLower.includes('expired')
+            ? 'EXPIRED'
+            : msgLower.includes('revoked')
+              ? 'REVOKED_SESSION'
+              : 'UNAUTHENTICATED';
+        return apiSuccess(res, unauthenticatedPayload(reason), 'No active session.');
       }
 
       const { user, session, rawToken, cookies } = resolved;
 
+      // Local device trust enforcement even when remote Firestore check is unavailable (SL-21)
+      const localDeviceRec = session.deviceId
+        ? phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`)
+        : undefined;
+      if (localDeviceRec && localDeviceRec.verificationStatus !== 'TRUSTED') {
+        session.status = 'REVOKED';
+        store.revokedTokenHashes.add(session.tokenHash);
+        store.revokedTokenHashes.add(sha256(rawToken));
+        if (resolved.source === 'cookie' || cookies['mun_session']) {
+          clearSessionCookies(res);
+        }
+        return apiSuccess(
+          res,
+          unauthenticatedPayload('REVOKED_DEVICE'),
+          `Device ${localDeviceRec.deviceId} is ${localDeviceRec.verificationStatus}. Sign in again after Master Admin approval.`
+        );
+      }
+
       try {
-        const remote = await verifyRemoteSess(session.tokenHash, user.userId);
+        const remote =
+          verifyRemoteSess === verifyActiveSessionInFirebase
+            ? await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId)
+            : await verifyRemoteSess(session.tokenHash, user.userId);
         if (remote.checked) {
           let invalidated = !remote.valid;
           let invalidReason = remote.reason || 'Session has been invalidated.';
+          let reasonCode: 'REVOKED_SESSION' | 'REVOKED_DEVICE' | 'PASSWORD_CHANGED' | 'EXPIRED' =
+            invalidReason.toLowerCase().includes('device')
+              ? 'REVOKED_DEVICE'
+              : invalidReason.toLowerCase().includes('expired')
+                ? 'EXPIRED'
+                : 'REVOKED_SESSION';
           if (!invalidated && remote.remotePasswordChangedAt) {
             const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
             const localPwdMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
@@ -3078,6 +3326,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1000) {
               invalidated = true;
               invalidReason = 'Session invalidated after password change.';
+              reasonCode = 'PASSWORD_CHANGED';
             }
           }
           if (invalidated) {
@@ -3087,7 +3336,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             if (resolved.source === 'cookie' || cookies['mun_session']) {
               clearSessionCookies(res);
             }
-            return apiSuccess(res, unauthenticatedPayload(), invalidReason);
+            return apiSuccess(res, unauthenticatedPayload(reasonCode), invalidReason);
           }
           if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
             user.role = remote.remoteRole;
@@ -3108,7 +3357,14 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         permissions: store?.getEffectivePermissions ? store.getEffectivePermissions(user) : {},
         passwordExpired: phase08Store?.isPasswordExpired ? phase08Store.isPasswordExpired(user) : false,
         csrfToken,
-        accessToken: rawToken,
+        // Never leak HttpOnly session token into JSON body on session-status probes (SL-27)
+        accessToken: null,
+        device: session.deviceId
+          ? {
+              deviceId: session.deviceId,
+              verificationStatus: localDeviceRec ? localDeviceRec.verificationStatus : 'TRUSTED',
+            }
+          : null,
         ...(runtimeMeta
           ? {
               runtimeBootId: runtimeMeta.bootId,
@@ -3135,7 +3391,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   });
 
   // Silent session refresh endpoint bounded strictly by session.maxAllowedExpiresAt
-  app.post('/api/auth/refresh', rateLimit('auth_login'), async (req, res) => {
+  app.post('/api/auth/refresh', rateLimit('auth_refresh'), async (req, res) => {
     try {
       const resolved = resolveSessionFromRequest(req);
       if (!resolved.ok) {
@@ -3152,14 +3408,23 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           return apiError(res, originErr, 403);
         }
         const csrfCookie = cookies['mun_csrf'];
-        const csrfHeader = req.headers['x-csrf-token'];
-        if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+        const csrfHeader = typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : '';
+        const csrfCookieBuf = Buffer.from(csrfCookie || '', 'utf8');
+        const csrfHeaderBuf = Buffer.from(csrfHeader, 'utf8');
+        const csrfValid =
+          csrfCookieBuf.length > 0 &&
+          csrfCookieBuf.length === csrfHeaderBuf.length &&
+          crypto.timingSafeEqual(csrfCookieBuf, csrfHeaderBuf);
+        if (!csrfValid) {
           return apiError(res, 'Invalid or missing CSRF token for session refresh.', 403);
         }
       }
 
       try {
-        const remote = await verifyRemoteSess(session.tokenHash, user.userId);
+        const remote =
+          verifyRemoteSess === verifyActiveSessionInFirebase
+            ? await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId)
+            : await verifyRemoteSess(session.tokenHash, user.userId);
         if (remote.checked) {
           let invalidated = !remote.valid;
           let invalidReason = remote.reason || 'Session has been invalidated.';
@@ -3218,12 +3483,33 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, 'Maximum session lifetime reached. Please sign in again.', 401);
       }
 
+      const prevLastActiveAt = session.lastActiveAt;
+      const prevExpiresAt = session.expiresAt;
       session.lastActiveAt = new Date(nowMs).toISOString();
       session.expiresAt = nextExpiresAt;
+      try {
+        await assertRequiredAdminFirestoreWrite(`auth_sessions/${session.id} refresh`, () =>
+          syncSessionRecordToFirebase(session)
+        );
+      } catch (err) {
+        session.lastActiveAt = prevLastActiveAt;
+        session.expiresAt = prevExpiresAt;
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError(
+          res,
+          err instanceof Error
+            ? err.message
+            : 'Unable to persist refreshed session expiry to Cloud Firestore.',
+          status
+        );
+      }
       const remainingMs = Math.max(1000, nextExpiresAt - nowMs);
       const nextCsrf =
         (cookies['mun_csrf'] ? decodeURIComponent(cookies['mun_csrf']) : '') || generateToken(24);
       setSessionCookies(res, rawToken, nextCsrf, remainingMs);
+      if (session.deviceId) {
+        appendDeviceBindingCookie(req, res, session.deviceId);
+      }
       persistSecurityState?.();
 
       return apiSuccess(

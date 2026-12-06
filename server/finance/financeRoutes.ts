@@ -1852,7 +1852,7 @@ export function registerFinanceRoutes(
   app.post('/api/finance/vault/ocr-intake', requireAuth, (req: AuthedRequest, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
       ['finance_engine', 'ADD'],
-      ['documents', 'ADD'],
+      ['transactions', 'FINANCIAL'],
     ]);
     if (!actor) return;
     const { title, extractedVendor, extractedAmount, legalHold } = req.body ?? {};
@@ -1877,10 +1877,16 @@ export function registerFinanceRoutes(
   });
 
   app.post('/api/finance/vault/:vaultId/verify-and-post', requireAuth, (req: AuthedRequest, res) => {
-    const actor = requireFinancePerm(req, res, 'finance_engine', 'ADD');
+    const actor = requireFinanceAnyPerm(req, res, [
+      ['finance_engine', 'APPROVE'],
+      ['finance_engine', 'FINANCIAL'],
+    ]);
     if (!actor) return;
     const doc = finance.documentVault.find((d) => d.vaultId === req.params.vaultId);
     if (!doc) return fail(res, 'Vault document not found.', 404);
+    if (doc.humanVerified || doc.linkedVoucherNo) {
+      return fail(res, `Vault document ${doc.vaultId} has already been verified and posted (${doc.linkedVoucherNo || 'linked'}).`, 409);
+    }
     const amt = round2(Number(req.body?.amount ?? doc.ocrExtractedAmount ?? 0));
     if (amt <= 0) return fail(res, 'Verified amount must be positive.', 422);
 

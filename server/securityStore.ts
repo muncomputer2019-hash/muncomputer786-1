@@ -829,13 +829,19 @@ export class SecurityStore {
   }
 
   public isMasterAdminUser(user: ServerUser): boolean {
+    if (!user || user.role !== 'ADMIN') return false;
+    if (
+      user.userId === 'MC2627110002' ||
+      user.firebaseUid === 'fVhllWK74PaSS8Hr6ZzSltsx0Az2'
+    ) {
+      return false;
+    }
     return Boolean(
-      user.isMasterAdmin ||
+      user.isMasterAdmin === true ||
         user.userId === 'MC2627110001' ||
         user.userId === 'MC262711001' ||
         user.userId === 'MC-AD-202613-0001' ||
-        user.firebaseUid === 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
-        (typeof user.email === 'string' && user.email.trim().toLowerCase() === 'sarminakhatun482@gmail.com')
+        user.firebaseUid === 'Tdzhlv7hycUNYItrcI9G0nAWf112'
     );
   }
 

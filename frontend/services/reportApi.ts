@@ -1,4 +1,11 @@
-import { getAuthToken, getCsrfToken, securityRequest, setAuthToken, setCsrfToken } from './securityApi';
+import {
+  attemptServerSessionRefresh,
+  getAuthToken,
+  getCsrfToken,
+  securityRequest,
+  setAuthToken,
+  setCsrfToken,
+} from './securityApi';
 
 export type ReportCategoryKey =
   | 'CUSTOMER'
@@ -313,18 +320,28 @@ async function fetchBinaryDownload(
   body: unknown | undefined,
   fallbackFilename: string
 ): Promise<{ archiveCode: string | null; blob: Blob; filename: string }> {
-  const csrf = getCsrfToken();
-  const authToken = getAuthToken();
-  const res = await fetch(url, {
-    method,
-    credentials: 'include',
-    headers: {
-      ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
-      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      ...(csrf && method !== 'GET' ? { 'X-CSRF-Token': csrf } : {}),
-    },
-    ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-  });
+  const sendOnce = () => {
+    const csrf = getCsrfToken();
+    const authToken = getAuthToken();
+    return fetch(url, {
+      method,
+      credentials: 'include',
+      headers: {
+        ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        ...(csrf && method !== 'GET' ? { 'X-CSRF-Token': csrf } : {}),
+      },
+      ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+    });
+  };
+
+  let res = await sendOnce();
+  if (res.status === 401) {
+    const refreshed = await attemptServerSessionRefresh({ force: true });
+    if (refreshed) {
+      res = await sendOnce();
+    }
+  }
 
   if (!res.ok) {
     let msg = `Download failed (${res.status})`;

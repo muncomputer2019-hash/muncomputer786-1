@@ -2013,6 +2013,54 @@ export class CscStore {
     assertNoForbiddenSensitiveFields(input);
     const docName = maskAadhaarString(sanitizeText(input.docName || ''));
     if (docName.length < 2) throw new Error('Document name is required.');
+    const blockedExts = new Set(['exe', 'bat', 'cmd', 'sh', 'ps1', 'js', 'mjs', 'cjs', 'php', 'html', 'htm', 'svg', 'dll', 'msi']);
+    const nameExt = docName.includes('.') ? docName.split('.').pop()!.toLowerCase() : '';
+    if (nameExt && blockedExts.has(nameExt)) {
+      throw new Error(`Unsafe file extension (.${nameExt}) is prohibited.`);
+    }
+    const allowedMimes = new Set([
+      'application/pdf',
+      'image/jpeg',
+      'image/jpg',
+      'image/png',
+      'image/webp',
+    ]);
+    const mimeType = sanitizeText(input.mimeType || 'application/pdf').toLowerCase();
+    if (!allowedMimes.has(mimeType)) {
+      throw new Error(`Unsupported MIME type (${mimeType}). Only PDF, JPEG, PNG, and WEBP are allowed.`);
+    }
+    const fileSizeBytes = Number(input.fileSizeBytes ?? 0);
+    if (!Number.isFinite(fileSizeBytes) || fileSizeBytes < 0 || fileSizeBytes > 10 * 1024 * 1024) {
+      throw new Error('File size must be between 0 and 10 MB.');
+    }
+
+    let safeStorageUrl: string | undefined;
+    if (typeof input.storageUrl === 'string' && input.storageUrl.trim()) {
+      const candidate = input.storageUrl.trim();
+      if (!/^https:\/\/[^\s"'<>]+$/i.test(candidate)) {
+        throw new Error('Invalid storageUrl: only HTTPS URLs are permitted.');
+      }
+      safeStorageUrl = candidate.slice(0, 1000);
+    }
+
+    let safeStoragePath: string | undefined;
+    if (typeof input.storagePath === 'string' && input.storagePath.trim()) {
+      const candidate = input.storagePath.trim();
+      if (
+        candidate.includes('\0') ||
+        candidate.includes('\\') ||
+        /%2e|%2f|%5c/i.test(candidate) ||
+        candidate.split('/').some((s) => s === '.' || s === '..' || s.includes('..'))
+      ) {
+        throw new Error('Invalid storagePath: path traversal or disallowed characters detected.');
+      }
+      const root = candidate.split('/').filter(Boolean)[0] || '';
+      if (!['csc-documents', 'cscDocuments', 'customers', 'documents'].includes(root)) {
+        throw new Error(`Invalid storagePath root "${root}".`);
+      }
+      safeStoragePath = sanitizeText(candidate).slice(0, 300);
+    }
+
     const now = new Date().toISOString();
     const doc: CscDocumentRecord = {
       docId: this.nextDocId(),
@@ -2021,17 +2069,11 @@ export class CscStore {
       grievanceId: input.grievanceId,
       category: sanitizeText(input.category || 'Supporting Proof'),
       docName,
-      mimeType: sanitizeText(input.mimeType || 'application/pdf'),
-      fileSizeBytes: Number(input.fileSizeBytes ?? 0),
+      mimeType,
+      fileSizeBytes,
       contentBase64: undefined,
-      storageUrl:
-        typeof input.storageUrl === 'string' && input.storageUrl.trim()
-          ? input.storageUrl.trim().slice(0, 1000)
-          : undefined,
-      storagePath:
-        typeof input.storagePath === 'string' && input.storagePath.trim()
-          ? sanitizeText(input.storagePath.trim()).slice(0, 300)
-          : undefined,
+      storageUrl: safeStorageUrl,
+      storagePath: safeStoragePath,
       verificationStatus: 'Pending',
       uploadedBy: actorId,
       uploadedAt: now,
@@ -2048,11 +2090,13 @@ export class CscStore {
 
     this.documents.unshift(doc);
     if (input.orderId) {
-      const ord = this.orders.find((o) => o.orderId === input.orderId);
+      const ord = this.orders.find((o) => o.orderId === input.orderId && o.customerId === input.customerId);
       if (ord) ord.documents.unshift(doc);
     }
     if (input.grievanceId) {
-      const grv = this.grievances.find((g) => g.internalTrackingId === input.grievanceId);
+      const grv = this.grievances.find(
+        (g) => g.internalTrackingId === input.grievanceId && (!g.customerId || g.customerId === input.customerId)
+      );
       if (grv) grv.uploadedDocuments.unshift(doc);
     }
     return doc;

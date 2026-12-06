@@ -13,6 +13,7 @@ import {
 export type RateLimitPolicyScope =
   | 'captcha_fetch'
   | 'auth_login'
+  | 'auth_refresh'
   | 'auth_login_credentials'
   | 'auth_captcha_verify'
   | 'auth_otp_send'
@@ -111,6 +112,13 @@ export function resolveRateLimitPolicies(
       unverifiedFallbackMax: scaled(10),
       windowMs: 60_000,
       message: 'Too many authentication requests. Please wait a minute and retry.',
+    },
+    auth_refresh: {
+      scope: 'auth_refresh',
+      maxRequests: Math.max(30, safeBase),
+      unverifiedFallbackMax: Math.max(15, scaled(20)),
+      windowMs: 60_000,
+      message: 'Too many session refresh requests. Please wait a minute and retry.',
     },
     auth_login_credentials: {
       scope: 'auth_login_credentials',

@@ -1161,6 +1161,213 @@ export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise
   }
 }
 
+export interface GlobalDeviceQuotaRecordLike {
+  deviceId: string;
+  userId: string;
+  verificationStatus: string;
+  [key: string]: unknown;
+}
+
+// In-process chain guard used alongside Firestore optimistic transaction sentinel lock
+let quotaTxChain: Promise<void> = Promise.resolve();
+
+/**
+ * Persistent, cross-instance atomic global 3-device quota transaction (SL-22..SL-25).
+ *
+ * When Firebase Admin Firestore (or a shared test Firestore adapter) is active:
+ *   1. Locks `systemSecurity/global_device_quota` via `firestore.runTransaction`.
+ *   2. Hydrates persisted `registeredDevices` into `registeredDevicesMap` BEFORE
+ *      evaluating quota decisions (preventing stale/empty cold-start bypasses).
+ *   3. Executes `mutate()` inside the transaction callback.
+ *   4. Atomically writes mutated `registeredDevices/{userId}_{deviceId}` docs,
+ *      updates the `systemSecurity/global_device_quota` version sentinel, and
+ *      persists any device `auditRecords` inside the SAME transaction.
+ *   5. Rolls back in-memory maps automatically on error/abort before throwing.
+ */
+export async function runGlobalDeviceQuotaTransaction<T>(params: {
+  label: string;
+  registeredDevicesMap: Map<string, GlobalDeviceQuotaRecordLike>;
+  mutate: () => {
+    result: T;
+    shouldPersist: boolean;
+    auditRecords?: Array<{ auditUuid?: string; id?: string | number; [key: string]: unknown }>;
+    securityLogs?: SecurityLogRecord[];
+    revokedSessions?: ServerSession[];
+  };
+}): Promise<{ usedFirestoreTx: boolean; result: T }> {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) {
+    const outcome = params.mutate();
+    return { usedFirestoreTx: false, result: outcome.result };
+  }
+
+  const prevChain = quotaTxChain;
+  let releaseChain!: () => void;
+  quotaTxChain = new Promise<void>((resolve) => {
+    releaseChain = resolve;
+  });
+  await prevChain.catch(() => {});
+
+  const sentinelRef = firestore.collection('systemSecurity').doc('global_device_quota');
+  const devicesCol = firestore.collection('registeredDevices');
+  const auditCol = firestore.collection('auditLogs');
+  const secLogCol = firestore.collection('auth_audit_logs');
+  const sessionsCol = firestore.collection('auth_sessions');
+
+  const initialDevicesBackup = Array.from(params.registeredDevicesMap.entries()).map(
+    ([k, v]) => [k, structuredClone(v)] as const
+  );
+
+  const hydrateFromTx = async (
+    txGet: (ref: FirebaseFirestore.DocumentReference) => Promise<FirebaseFirestore.DocumentSnapshot>
+  ): Promise<{ version: number }> => {
+    const sentinelSnap = await txGet(sentinelRef);
+    const sentinelData = sentinelSnap.exists
+      ? ((sentinelSnap.data() || {}) as {
+          version?: number;
+          devices?: Record<string, GlobalDeviceQuotaRecordLike>;
+        })
+      : {};
+
+    // Read full registeredDevices collection for cold-start backward compatibility
+    const colSnap = await devicesCol.get();
+    const ingestDeviceSnap = (docSnap: { data: () => unknown }) => {
+      const d = docSnap.data() as GlobalDeviceQuotaRecordLike | undefined;
+      if (d && typeof d.userId === 'string' && typeof d.deviceId === 'string') {
+        params.registeredDevicesMap.set(`${d.userId}:${d.deviceId}`, structuredClone(d));
+      }
+    };
+    if (colSnap && !colSnap.empty) {
+      if (Array.isArray(colSnap.docs)) {
+        for (const docSnap of colSnap.docs) ingestDeviceSnap(docSnap);
+      } else if (typeof colSnap.forEach === 'function') {
+        colSnap.forEach((docSnap) => ingestDeviceSnap(docSnap));
+      }
+    }
+    if (sentinelData.devices && typeof sentinelData.devices === 'object') {
+      for (const [mapKey, d] of Object.entries(sentinelData.devices)) {
+        if (d && typeof d.userId === 'string' && typeof d.deviceId === 'string') {
+          params.registeredDevicesMap.set(mapKey, structuredClone(d));
+        }
+      }
+    }
+    return { version: Number(sentinelData.version || 0) };
+  };
+
+  try {
+    let finalResult!: T;
+    const executeBody = async (
+      txGet: (ref: FirebaseFirestore.DocumentReference) => Promise<FirebaseFirestore.DocumentSnapshot>,
+      txSet: (ref: FirebaseFirestore.DocumentReference, data: Record<string, unknown>, opts?: { merge?: boolean }) => void
+    ) => {
+      // Restore attempt baseline on transaction retry
+      params.registeredDevicesMap.clear();
+      for (const [k, v] of initialDevicesBackup) {
+        params.registeredDevicesMap.set(k, structuredClone(v));
+      }
+      const { version } = await hydrateFromTx(txGet);
+      const beforeKeys = new Map<string, string>();
+      for (const [k, v] of params.registeredDevicesMap.entries()) {
+        beforeKeys.set(k, JSON.stringify(v));
+      }
+
+      const outcome = params.mutate();
+      finalResult = outcome.result;
+      if (!outcome.shouldPersist) {
+        return;
+      }
+
+      const nextDevicesIndex: Record<string, GlobalDeviceQuotaRecordLike> = {};
+      const approvedIds = new Set<string>();
+      for (const [k, v] of params.registeredDevicesMap.entries()) {
+        const cleanDev = stripUndefinedDeep(structuredClone(v));
+        nextDevicesIndex[k] = cleanDev;
+        if (cleanDev.verificationStatus === 'TRUSTED') {
+          approvedIds.add(String(cleanDev.deviceId));
+        }
+        if (beforeKeys.get(k) !== JSON.stringify(v)) {
+          const docId = sanitizeKey(`${String(cleanDev.userId)}_${String(cleanDev.deviceId)}`);
+          txSet(devicesCol.doc(docId), cleanDev);
+        }
+      }
+
+      txSet(sentinelRef, {
+        version: version + 1,
+        updatedAt: new Date().toISOString(),
+        approvedDeviceIds: Array.from(approvedIds),
+        approvedDeviceCount: approvedIds.size,
+        devices: nextDevicesIndex,
+      });
+
+      if (Array.isArray(outcome.auditRecords)) {
+        for (const audit of outcome.auditRecords) {
+          const aId = sanitizeKey(String(audit.auditUuid || audit.id || `dev_${Date.now()}`));
+          txSet(auditCol.doc(aId), stripUndefinedDeep(structuredClone(audit)));
+        }
+      }
+      if (Array.isArray(outcome.securityLogs)) {
+        for (const log of outcome.securityLogs) {
+          const lId = sanitizeKey(`log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`);
+          txSet(secLogCol.doc(lId), stripUndefinedDeep(structuredClone(log as unknown as Record<string, unknown>)));
+        }
+      }
+      if (Array.isArray(outcome.revokedSessions)) {
+        for (const sess of outcome.revokedSessions) {
+          const sId = sanitizeKey(String(sess.tokenHash || sess.id));
+          txSet(
+            sessionsCol.doc(sId),
+            stripUndefinedDeep({
+              id: sess.id,
+              userId: sess.userId,
+              role: sess.role,
+              tokenHash: sess.tokenHash,
+              status: sess.status,
+              deviceId: sess.deviceId ?? null,
+              expiresAt: sess.expiresAt,
+              maxAllowedExpiresAt: sess.maxAllowedExpiresAt,
+              lastActiveAt: sess.lastActiveAt,
+              createdAt: sess.createdAt,
+            }),
+            { merge: true }
+          );
+        }
+      }
+    };
+
+    if (typeof (firestore as unknown as { runTransaction?: unknown }).runTransaction === 'function') {
+      await firestore.runTransaction(async (tx) => {
+        await executeBody(
+          (ref) => tx.get(ref),
+          (ref, data, opts) => {
+            if (opts?.merge) tx.set(ref, data, { merge: true });
+            else tx.set(ref, data);
+          }
+        );
+      });
+    } else {
+      const pendingWrites: Array<() => Promise<unknown>> = [];
+      await executeBody(
+        (ref) => ref.get(),
+        (ref, data, opts) => {
+          pendingWrites.push(() => (opts?.merge ? ref.set(data, { merge: true }) : ref.set(data)));
+        }
+      );
+      await Promise.all(pendingWrites.map((fn) => fn()));
+    }
+
+    return { usedFirestoreTx: true, result: finalResult };
+  } catch (err) {
+    params.registeredDevicesMap.clear();
+    for (const [k, v] of initialDevicesBackup) {
+      params.registeredDevicesMap.set(k, v);
+    }
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw formatAdminFirestoreError(params.label, err);
+  } finally {
+    releaseChain();
+  }
+}
+
 const authHydrationPromises = new WeakMap<object, Promise<void>>();
 const hydratedAuthTargets = new WeakSet<object>();
 
@@ -1548,7 +1755,8 @@ export async function hydrateAuthStateFromFirebase(
 
 export async function verifyActiveSessionInFirebase(
   tokenHash: string,
-  userId: string
+  userId: string,
+  deviceId?: string
 ): Promise<{
   checked: boolean;
   valid: boolean;
@@ -1567,10 +1775,28 @@ export async function verifyActiveSessionInFirebase(
   }
   const safeTokenKey = sanitizeKey(tokenHash);
   const safeUserKey = sanitizeKey(userId.toUpperCase());
-  const [sessSnap, userSnap] = await Promise.all([
+  const cleanDeviceId = (deviceId || '').trim();
+  const [sessSnap, userSnap, deviceSnap] = await Promise.all([
     firestore.collection('auth_sessions').doc(safeTokenKey).get(),
     firestore.collection('auth_users').doc(safeUserKey).get(),
+    cleanDeviceId
+      ? firestore
+          .collection('registeredDevices')
+          .doc(sanitizeKey(`${userId}:${cleanDeviceId}`))
+          .get()
+          .catch(() => null)
+      : Promise.resolve(null),
   ]);
+  if (deviceSnap && deviceSnap.exists) {
+    const dev = deviceSnap.data() as { verificationStatus?: string; deviceId?: string };
+    if (dev.verificationStatus && dev.verificationStatus !== 'TRUSTED') {
+      return {
+        checked: true,
+        valid: false,
+        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus}. Session terminated.`,
+      };
+    }
+  }
   if (sessSnap.exists) {
     const sess = sessSnap.data() as Partial<ServerSession>;
     if (sess.status !== 'ACTIVE' || (typeof sess.expiresAt === 'number' && sess.expiresAt <= Date.now())) {

@@ -41427,8 +41427,12 @@ var SecurityStore = class {
     return this.users.find((u) => u.id === id);
   }
   isMasterAdminUser(user) {
+    if (!user || user.role !== "ADMIN") return false;
+    if (user.userId === "MC2627110002" || user.firebaseUid === "fVhllWK74PaSS8Hr6ZzSltsx0Az2") {
+      return false;
+    }
     return Boolean(
-      user.isMasterAdmin || user.userId === "MC2627110001" || user.userId === "MC262711001" || user.userId === "MC-AD-202613-0001" || user.firebaseUid === "Tdzhlv7hycUNYItrcI9G0nAWf112" || typeof user.email === "string" && user.email.trim().toLowerCase() === "sarminakhatun482@gmail.com"
+      user.isMasterAdmin === true || user.userId === "MC2627110001" || user.userId === "MC262711001" || user.userId === "MC-AD-202613-0001" || user.firebaseUid === "Tdzhlv7hycUNYItrcI9G0nAWf112"
     );
   }
   getEffectivePermissions(user) {
@@ -43306,7 +43310,7 @@ async function verifyServerCaptcha(params) {
   if (!record || record.expiresAt < Date.now()) {
     return { valid: false, reason: "Invalid or expired CAPTCHA verification code." };
   }
-  if (hmacOtp(captchaAnswer, record.id) !== record.answerHash) {
+  if (!verifyTimingSafeHex(hmacOtp(captchaAnswer, record.id), record.answerHash)) {
     return { valid: false, reason: "CAPTCHA verification code did not match." };
   }
   return { valid: true };
@@ -44579,7 +44583,120 @@ async function acquireJournalLease(firestore, journalId, workerOwner = PROCESS_W
       }
     }
   ]);
+  const verifySnap = await ref.get();
+  if (!verifySnap.exists) return false;
+  const after = verifySnap.data();
+  return Boolean(
+    after && after.leaseOwner === workerOwner && (after.status === "IN_PROGRESS" || after.status === "FAILED_PARTIAL")
+  );
+}
+async function verifyAndRenewJournalLease(firestore, journalId, workerOwner = PROCESS_WORKER_ID, leaseTtlMs = JOURNAL_LEASE_TTL_MS) {
+  const cleanId = sanitizeKey(journalId);
+  if (!cleanId) return false;
+  const ref = firestore.collection(MULTI_BATCH_JOURNAL_COLLECTION).doc(cleanId);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const nextLeaseExpiresAt = new Date(nowMs + Math.max(5e3, leaseTtlMs)).toISOString();
+  const stillOwned = (existing2) => {
+    if (!existing2) return false;
+    if (existing2.status !== "IN_PROGRESS" && existing2.status !== "FAILED_PARTIAL") return false;
+    if (existing2.leaseOwner !== workerOwner) return false;
+    if (existing2.leaseExpiresAt) {
+      const expMs = Date.parse(existing2.leaseExpiresAt);
+      if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+    }
+    return true;
+  };
+  if (typeof firestore.runTransaction === "function") {
+    let valid = false;
+    await firestore.runTransaction(async (tx) => {
+      const snap2 = await tx.get(ref);
+      if (!snap2.exists) {
+        valid = false;
+        return;
+      }
+      const existing2 = snap2.data();
+      if (!stillOwned(existing2)) {
+        valid = false;
+        return;
+      }
+      tx.set(
+        ref,
+        {
+          leaseOwner: workerOwner,
+          leaseExpiresAt: nextLeaseExpiresAt,
+          updatedAt: nowIso
+        },
+        { merge: true }
+      );
+      valid = true;
+    });
+    return valid;
+  }
+  const snap = await ref.get();
+  if (!snap.exists) return false;
+  const existing = snap.data();
+  if (!stillOwned(existing)) return false;
+  await writeOpsSliceBatch(firestore, [
+    {
+      collection: MULTI_BATCH_JOURNAL_COLLECTION,
+      id: cleanId,
+      data: {
+        leaseOwner: workerOwner,
+        leaseExpiresAt: nextLeaseExpiresAt,
+        updatedAt: nowIso
+      }
+    }
+  ]);
   return true;
+}
+async function finalizeJournalWithLeaseCheck(firestore, journalId, workerOwner, patch) {
+  const cleanId = sanitizeKey(journalId);
+  if (!cleanId) return false;
+  const ref = firestore.collection(MULTI_BATCH_JOURNAL_COLLECTION).doc(cleanId);
+  const canFinalize = (existing2) => {
+    if (!existing2) return false;
+    if (existing2.status !== "IN_PROGRESS" && existing2.status !== "FAILED_PARTIAL") return false;
+    return existing2.leaseOwner === workerOwner;
+  };
+  if (typeof firestore.runTransaction === "function") {
+    let finalized = false;
+    await firestore.runTransaction(async (tx) => {
+      const snap2 = await tx.get(ref);
+      if (!snap2.exists) {
+        finalized = false;
+        return;
+      }
+      const existing2 = snap2.data();
+      if (!canFinalize(existing2)) {
+        finalized = false;
+        return;
+      }
+      tx.set(ref, patch, { merge: true });
+      finalized = true;
+    });
+    return finalized;
+  }
+  const snap = await ref.get();
+  if (!snap.exists) return false;
+  const existing = snap.data();
+  if (!canFinalize(existing)) return false;
+  await writeOpsSliceBatch(firestore, [
+    {
+      collection: MULTI_BATCH_JOURNAL_COLLECTION,
+      id: cleanId,
+      data: patch
+    }
+  ]);
+  return true;
+}
+async function releaseJournalLeaseIfOwned(firestore, journalId, workerOwner) {
+  await finalizeJournalWithLeaseCheck(firestore, journalId, workerOwner, {
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  }).catch(() => {
+  });
 }
 async function buildSafeRollbackOps(firestore, preImages, subsetOps) {
   const preMap = /* @__PURE__ */ new Map();
@@ -44588,11 +44705,14 @@ async function buildSafeRollbackOps(firestore, preImages, subsetOps) {
   }
   const expectedMap = /* @__PURE__ */ new Map();
   for (const [k, pre] of preMap.entries()) {
+    const cleanPre = pre.existed ? stripUndefinedDeep(pre.data ?? {}) : void 0;
     expectedMap.set(k, {
       existed: pre.existed,
-      ...pre.existed ? {
-        shallowData: stripUndefinedDeep(pre.data ?? {}),
-        deepData: stripUndefinedDeep(pre.data ?? {})
+      everDeleted: false,
+      candidatePostHashes: /* @__PURE__ */ new Set(),
+      ...cleanPre ? {
+        shallowData: cleanPre,
+        deepData: cleanPre
       } : {}
     });
   }
@@ -44608,27 +44728,44 @@ async function buildSafeRollbackOps(firestore, preImages, subsetOps) {
         seenTargets.add(key);
         orderedTargetKeys.push(key);
       }
-      const prevExpected = expectedMap.get(key) ?? { existed: false };
+      const prevExpected = expectedMap.get(key) ?? {
+        existed: false,
+        everDeleted: false,
+        candidatePostHashes: /* @__PURE__ */ new Set()
+      };
       if (op.delete) {
-        expectedMap.set(key, { existed: false });
+        expectedMap.set(key, {
+          existed: false,
+          everDeleted: true,
+          candidatePostHashes: prevExpected.candidatePostHashes
+        });
       } else if (op.data) {
         const cleanOpData = stripUndefinedDeep(op.data);
         if (op.overwriteExact || !prevExpected.existed) {
+          prevExpected.candidatePostHashes.add(stableHash(cleanOpData));
           expectedMap.set(key, {
             existed: true,
+            everDeleted: prevExpected.everDeleted,
             shallowData: cleanOpData,
-            deepData: cleanOpData
+            deepData: cleanOpData,
+            candidatePostHashes: prevExpected.candidatePostHashes
           });
         } else {
+          const nextShallow = stripUndefinedDeep({
+            ...prevExpected.shallowData ?? {},
+            ...cleanOpData
+          });
+          const nextDeep = stripUndefinedDeep(
+            deepMergeObjects(prevExpected.deepData ?? {}, cleanOpData)
+          );
+          prevExpected.candidatePostHashes.add(stableHash(nextShallow));
+          prevExpected.candidatePostHashes.add(stableHash(nextDeep));
           expectedMap.set(key, {
             existed: true,
-            shallowData: stripUndefinedDeep({
-              ...prevExpected.shallowData ?? {},
-              ...cleanOpData
-            }),
-            deepData: stripUndefinedDeep(
-              deepMergeObjects(prevExpected.deepData ?? {}, cleanOpData)
-            )
+            everDeleted: prevExpected.everDeleted,
+            shallowData: nextShallow,
+            deepData: nextDeep,
+            candidatePostHashes: prevExpected.candidatePostHashes
           });
         }
       }
@@ -44663,7 +44800,7 @@ async function buildSafeRollbackOps(firestore, preImages, subsetOps) {
       const preDataClean = pre.existed ? stripUndefinedDeep(pre.data ?? {}) : void 0;
       const preHash = preDataClean ? stableHash(preDataClean) : "";
       if (!live.exists) {
-        const wasDeletedByBatch = expected ? !expected.existed : false;
+        const wasDeletedByBatch = expected ? !expected.existed || expected.everDeleted : false;
         if (!pre.existed) {
           continue;
         }
@@ -44684,7 +44821,7 @@ async function buildSafeRollbackOps(firestore, preImages, subsetOps) {
         continue;
       }
       const expectedMatchesLive = Boolean(
-        expected?.existed && (expected.shallowData && liveHash === stableHash(expected.shallowData) || expected.deepData && liveHash === stableHash(expected.deepData))
+        expected && (expected.candidatePostHashes.has(liveHash) || expected.existed && (expected.shallowData && liveHash === stableHash(expected.shallowData) || expected.deepData && liveHash === stableHash(expected.deepData)))
       );
       if (expectedMatchesLive) {
         if (!pre.existed) {
@@ -44719,7 +44856,15 @@ async function deleteJournalChunks(firestore, chunkIds) {
 async function pruneResolvedBatchJournals(firestore, opts) {
   const ttlMs = Math.max(0, Number(opts?.ttlMs ?? RESOLVED_JOURNAL_TTL_MS));
   const maxRetained = Math.max(1, Number(opts?.maxRetained ?? MAX_RESOLVED_JOURNALS));
+  const orphanGraceMs = Math.max(0, Number(opts?.orphanGraceMs ?? JOURNAL_LEASE_TTL_MS));
   const docs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_COLLECTION);
+  const activeJournalIds = /* @__PURE__ */ new Set();
+  for (const d of docs) {
+    const rec = d.data;
+    if (rec && (rec.status === "IN_PROGRESS" || rec.status === "FAILED_PARTIAL")) {
+      activeJournalIds.add(String(rec.journalId || d.id));
+    }
+  }
   const resolved = docs.map((d) => ({
     id: d.id,
     record: d.data,
@@ -44729,7 +44874,8 @@ async function pruneResolvedBatchJournals(firestore, opts) {
   })).filter(
     (x) => x.record && (x.record.status === "COMPLETED" || x.record.status === "ROLLED_BACK" || x.record.status === "FAILED")
   ).sort((a, b) => (Number.isFinite(b.ts) ? b.ts : 0) - (Number.isFinite(a.ts) ? a.ts : 0));
-  const cutoff = Date.now() - ttlMs;
+  const nowMs = Date.now();
+  const cutoff = nowMs - ttlMs;
   const toDelete = [];
   resolved.forEach((item, idx) => {
     const expired = Number.isFinite(item.ts) && item.ts < cutoff;
@@ -44741,18 +44887,39 @@ async function pruneResolvedBatchJournals(firestore, opts) {
       });
     }
   });
-  if (toDelete.length === 0) return 0;
-  for (const item of toDelete) {
-    await deleteJournalChunks(firestore, item.chunkIds);
+  if (toDelete.length > 0) {
+    for (const item of toDelete) {
+      await deleteJournalChunks(firestore, item.chunkIds);
+    }
+    const deleteOps = toDelete.map((item) => ({
+      collection: MULTI_BATCH_JOURNAL_COLLECTION,
+      id: item.id,
+      delete: true
+    }));
+    for (let i = 0; i < deleteOps.length; i += MAX_BATCH_OPS) {
+      await writeOpsSliceBatch(firestore, deleteOps.slice(i, i + MAX_BATCH_OPS)).catch(() => {
+      });
+    }
   }
-  const deleteOps = toDelete.map((item) => ({
-    collection: MULTI_BATCH_JOURNAL_COLLECTION,
-    id: item.id,
-    delete: true
-  }));
-  for (let i = 0; i < deleteOps.length; i += MAX_BATCH_OPS) {
-    await writeOpsSliceBatch(firestore, deleteOps.slice(i, i + MAX_BATCH_OPS)).catch(() => {
-    });
+  const chunkDocs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_CHUNK_COLLECTION).catch(
+    () => []
+  );
+  if (chunkDocs.length > 0) {
+    const orphanCutoff = nowMs - orphanGraceMs;
+    const orphanIds = [];
+    for (const cd of chunkDocs) {
+      const jid = typeof cd.data?.journalId === "string" ? cd.data.journalId : "";
+      if (jid && activeJournalIds.has(jid)) continue;
+      if (jid && activeLocalJournals.has(jid)) continue;
+      const chunkTs = Date.parse(String(cd.data?.updatedAt || ""));
+      const isOldEnough = orphanGraceMs === 0 || !Number.isFinite(chunkTs) || chunkTs <= orphanCutoff;
+      if (isOldEnough) {
+        orphanIds.push(cd.id);
+      }
+    }
+    if (orphanIds.length > 0) {
+      await deleteJournalChunks(firestore, orphanIds);
+    }
   }
   return toDelete.length;
 }
@@ -44862,21 +45029,22 @@ async function recoverInterruptedBatchJournals(firestore, opts) {
     recoveredJournals: []
   };
   if (interrupted.length === 0) return report;
-  for (const journal of interrupted) {
-    const leaseAcquired = await acquireJournalLease(firestore, journal.journalId, workerId);
+  for (const listedJournal of interrupted) {
+    const leaseAcquired = await acquireJournalLease(firestore, listedJournal.journalId, workerId);
     if (!leaseAcquired) {
+      continue;
+    }
+    const freshSnap = await firestore.collection(MULTI_BATCH_JOURNAL_COLLECTION).doc(sanitizeKey(listedJournal.journalId)).get();
+    if (!freshSnap.exists) {
+      continue;
+    }
+    const journal = freshSnap.data();
+    if (!journal || journal.status !== "IN_PROGRESS" && journal.status !== "FAILED_PARTIAL" || journal.leaseOwner !== workerId) {
       continue;
     }
     const payload = await reconstructJournalPayload(firestore, journal);
     if (!payload) {
-      await writeOpsSliceBatch(firestore, [
-        {
-          collection: MULTI_BATCH_JOURNAL_COLLECTION,
-          id: journal.journalId,
-          data: { leaseOwner: null, leaseExpiresAt: null, updatedAt: (/* @__PURE__ */ new Date()).toISOString() }
-        }
-      ]).catch(() => {
-      });
+      await releaseJournalLeaseIfOwned(firestore, journal.journalId, workerId);
       throw new FirestorePersistenceError(
         `Interrupted multi-batch journal ${journal.journalId} has corrupted or missing payload chunks.`,
         503,
@@ -44887,34 +45055,36 @@ async function recoverInterruptedBatchJournals(firestore, opts) {
     if (mode === "resume") {
       const startIndex = Math.max(0, Number(journal.committedBatches || 0)) * MAX_BATCH_OPS;
       const remaining = payload.ops.slice(startIndex);
+      let leaseLost = false;
       for (let i = 0; i < remaining.length; i += MAX_BATCH_OPS) {
+        const stillOwned = await verifyAndRenewJournalLease(firestore, journal.journalId, workerId);
+        if (!stillOwned) {
+          leaseLost = true;
+          break;
+        }
         const slice = remaining.slice(i, i + MAX_BATCH_OPS);
         await assertRequiredAdminFirestoreWrite(
           `recoverResume(${journal.journalId})[${startIndex + i}:${startIndex + i + slice.length}]`,
           () => writeOpsSliceBatch(firestore, slice)
         );
       }
+      if (leaseLost) continue;
+      const finalized = await finalizeJournalWithLeaseCheck(firestore, journal.journalId, workerId, {
+        status: "COMPLETED",
+        committedBatches: journal.totalBatches,
+        committedOpsCount: journal.totalOps,
+        recoveryMode: "RESUMED_FORWARD",
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        payloadJson: null,
+        resolvedAt: now,
+        updatedAt: now
+      });
+      if (!finalized) continue;
       await deleteJournalChunks(firestore, journal.chunkIds);
-      await writeOpsSliceBatch(firestore, [
-        {
-          collection: MULTI_BATCH_JOURNAL_COLLECTION,
-          id: journal.journalId,
-          data: {
-            status: "COMPLETED",
-            committedBatches: journal.totalBatches,
-            committedOpsCount: journal.totalOps,
-            recoveryMode: "RESUMED_FORWARD",
-            leaseOwner: null,
-            leaseExpiresAt: null,
-            sharded: false,
-            chunkCount: 0,
-            chunkIds: [],
-            payloadJson: null,
-            resolvedAt: now,
-            updatedAt: now
-          }
-        }
-      ]);
       report.recoveredCount += 1;
       report.recoveredJournals.push({
         journalId: journal.journalId,
@@ -44931,33 +45101,35 @@ async function recoverInterruptedBatchJournals(firestore, opts) {
         payload.preImages,
         subsetOps
       );
+      let leaseLost = false;
       for (let i = 0; i < rollbackOps.length; i += MAX_BATCH_OPS) {
+        const stillOwned = await verifyAndRenewJournalLease(firestore, journal.journalId, workerId);
+        if (!stillOwned) {
+          leaseLost = true;
+          break;
+        }
         const slice = rollbackOps.slice(i, i + MAX_BATCH_OPS);
         await assertRequiredAdminFirestoreWrite(
           `recoverRollback(${journal.journalId})[${i}:${i + slice.length}]`,
           () => writeOpsSliceBatch(firestore, slice)
         );
       }
+      if (leaseLost) continue;
+      const finalized = await finalizeJournalWithLeaseCheck(firestore, journal.journalId, workerId, {
+        status: "ROLLED_BACK",
+        recoveryMode: "INTERRUPTED_ROLLBACK",
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        skippedConflictDocs,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        payloadJson: null,
+        resolvedAt: now,
+        updatedAt: now
+      });
+      if (!finalized) continue;
       await deleteJournalChunks(firestore, journal.chunkIds);
-      await writeOpsSliceBatch(firestore, [
-        {
-          collection: MULTI_BATCH_JOURNAL_COLLECTION,
-          id: journal.journalId,
-          data: {
-            status: "ROLLED_BACK",
-            recoveryMode: "INTERRUPTED_ROLLBACK",
-            leaseOwner: null,
-            leaseExpiresAt: null,
-            skippedConflictDocs,
-            sharded: false,
-            chunkCount: 0,
-            chunkIds: [],
-            payloadJson: null,
-            resolvedAt: now,
-            updatedAt: now
-          }
-        }
-      ]);
       report.recoveredCount += 1;
       report.recoveredJournals.push({
         journalId: journal.journalId,
@@ -45054,6 +45226,7 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
         const errMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
         const partial = committedBatches > 0;
         const failureStatus = partial ? "FAILED_PARTIAL" : "FAILED";
+        const willAutoCompensate = partial && !opts?.skipAutoCompensate;
         await writeOpsSliceBatch(firestore, [
           {
             collection: MULTI_BATCH_JOURNAL_COLLECTION,
@@ -45064,8 +45237,8 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
               committedOpsCount,
               failedBatchIndex: batchIndex,
               errorMessage: errMsg,
-              leaseOwner: null,
-              leaseExpiresAt: null,
+              leaseOwner: willAutoCompensate ? PROCESS_WORKER_ID : null,
+              leaseExpiresAt: willAutoCompensate ? new Date(Date.now() + JOURNAL_LEASE_TTL_MS).toISOString() : null,
               updatedAt: failIso,
               ...partial ? {} : { resolvedAt: failIso }
             }
@@ -45104,26 +45277,27 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
               await writeOpsSliceBatch(firestore, rollbackOps.slice(rb, rb + MAX_BATCH_OPS));
             }
             const resolvedAt = (/* @__PURE__ */ new Date()).toISOString();
-            await deleteJournalChunks(firestore, manifest.chunkIds);
-            await writeOpsSliceBatch(firestore, [
+            const finalized = await finalizeJournalWithLeaseCheck(
+              firestore,
+              journalId,
+              PROCESS_WORKER_ID,
               {
-                collection: MULTI_BATCH_JOURNAL_COLLECTION,
-                id: journalId,
-                data: {
-                  status: "ROLLED_BACK",
-                  recoveryMode: "COMPENSATED_ROLLBACK",
-                  leaseOwner: null,
-                  leaseExpiresAt: null,
-                  skippedConflictDocs,
-                  sharded: false,
-                  chunkCount: 0,
-                  chunkIds: [],
-                  payloadJson: null,
-                  resolvedAt,
-                  updatedAt: resolvedAt
-                }
+                status: "ROLLED_BACK",
+                recoveryMode: "COMPENSATED_ROLLBACK",
+                leaseOwner: null,
+                leaseExpiresAt: null,
+                skippedConflictDocs,
+                sharded: false,
+                chunkCount: 0,
+                chunkIds: [],
+                payloadJson: null,
+                resolvedAt,
+                updatedAt: resolvedAt
               }
-            ]);
+            );
+            if (finalized) {
+              await deleteJournalChunks(firestore, manifest.chunkIds);
+            }
             failureInfo.status = "ROLLED_BACK";
             failureInfo.compensatedRollback = true;
             failureInfo.recoveryMode = "COMPENSATED_ROLLBACK";
@@ -45137,18 +45311,12 @@ async function flushOpsInBatches(firestore, ops, context, opts) {
           } catch (rbErr) {
             const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
             failureInfo.rollbackError = rbMsg;
-            await writeOpsSliceBatch(firestore, [
-              {
-                collection: MULTI_BATCH_JOURNAL_COLLECTION,
-                id: journalId,
-                data: {
-                  rollbackError: rbMsg,
-                  leaseOwner: null,
-                  leaseExpiresAt: null,
-                  updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-                }
-              }
-            ]).catch(() => {
+            await finalizeJournalWithLeaseCheck(firestore, journalId, PROCESS_WORKER_ID, {
+              rollbackError: rbMsg,
+              leaseOwner: null,
+              leaseExpiresAt: null,
+              updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+            }).catch(() => {
             });
             if (opts?.stores) {
               lastMultiBatchFailures.set(opts.stores, { ...failureInfo });
@@ -48780,7 +48948,27 @@ function registerAuthRoutes(deps) {
     if (!challengeId || !otp) {
       return apiError2(res, "Challenge ID and verification code are required.", 422);
     }
-    const challenge = store.otpChallenges.get(String(challengeId));
+    const rawChallengeId = String(challengeId).trim();
+    const cloudOtp = await inspectOtpChallengeInFirebase(rawChallengeId).catch(() => null);
+    if (cloudOtp?.checked && cloudOtp.consumed) {
+      store.otpChallenges.delete(rawChallengeId);
+      return apiError2(res, "OTP challenge already used.", 400);
+    }
+    let challenge = store.otpChallenges.get(rawChallengeId);
+    if (cloudOtp?.checked && cloudOtp.challenge) {
+      if (!challenge) {
+        challenge = { ...cloudOtp.challenge };
+        store.otpChallenges.set(rawChallengeId, challenge);
+      } else {
+        challenge.attempts = Math.max(
+          challenge.attempts,
+          Number(cloudOtp.challenge.attempts || 0)
+        );
+        if (cloudOtp.challenge.verified) {
+          challenge.verified = true;
+        }
+      }
+    }
     if (!challenge) {
       return apiError2(res, "OTP challenge not found or expired.", 400);
     }
@@ -49182,6 +49370,20 @@ function registerAuthRoutes(deps) {
           }
         }
         if (!totpValid && !recoveryValid) {
+          try {
+            await assertRequiredAdminFirestoreWrite(
+              `otp_challenges/${challenge.id}`,
+              () => syncOtpChallengeToFirebase(challenge)
+            );
+          } catch (err) {
+            Object.assign(challenge, prevChallengeForAttempt);
+            const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+            return apiError2(
+              res,
+              err instanceof Error ? err.message : "Unable to persist OTP attempt state to Cloud Firestore.",
+              status
+            );
+          }
           return apiError2(res, "Invalid 6-digit Google Authenticator or recovery code.", 401);
         }
         if (totpValid && totpDelta !== null) {
@@ -54910,11 +55112,25 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (!customer) return fail(res, "Customer not found.", 404);
     const { newMobile, newWhatsapp, verificationToken, adminOverrideReason } = req.body ?? {};
     let verifiedByOtp = false;
+    let consumedVerificationToken = "";
+    let prevOtpChallengeSnap;
     if (verificationToken) {
-      const challenge = securityStore.otpChallenges.get(String(verificationToken));
-      if (!challenge || !challenge.verified || challenge.purpose !== "MOBILE_VERIFICATION") {
+      const tokenId = String(verificationToken).trim();
+      const cloudOtp = await inspectOtpChallengeInFirebase(tokenId).catch(() => null);
+      if (cloudOtp?.checked && cloudOtp.consumed) {
+        securityStore.otpChallenges.delete(tokenId);
+        return fail(res, "Mobile verification OTP token has already been used.", 422);
+      }
+      let challenge = securityStore.otpChallenges.get(tokenId);
+      if (cloudOtp?.checked && cloudOtp.challenge) {
+        challenge = { ...cloudOtp.challenge };
+        securityStore.otpChallenges.set(tokenId, challenge);
+      }
+      if (!challenge || !challenge.verified || challenge.purpose !== "MOBILE_VERIFICATION" || challenge.expiresAt <= Date.now()) {
         return fail(res, "Mobile verification OTP token is invalid or not verified.", 422);
       }
+      consumedVerificationToken = tokenId;
+      prevOtpChallengeSnap = structuredClone(challenge);
       verifiedByOtp = true;
     } else if (!adminOverrideReason || !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "customers", "MANAGE")) {
       return fail(
@@ -54970,6 +55186,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     customer.updatedAt = now;
     try {
+      if (consumedVerificationToken) {
+        securityStore.otpChallenges.delete(consumedVerificationToken);
+        await assertRequiredAdminFirestoreWrite(
+          `otp_challenges consume ${consumedVerificationToken}`,
+          () => consumeOtpChallengeInFirebase(consumedVerificationToken, 422)
+        );
+      }
       await commitRecordRevision({
         req,
         collection: "erp_customers",
@@ -54983,6 +55206,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       );
     } catch (err) {
       Object.assign(customer, prevCustomerSnap);
+      if (consumedVerificationToken && prevOtpChallengeSnap) {
+        securityStore.otpChallenges.set(consumedVerificationToken, prevOtpChallengeSnap);
+      }
       throw err;
     }
     erp.addActivity({
@@ -59831,7 +60057,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
           erp.incomeVouchers.unshift(record);
           await commitRecordRevision({
             req,
-            collection: "incomeVouchers",
+            collection: "income",
             docId: incomeNo,
             record,
             actorUserId: actor.userId,
@@ -75291,10 +75517,42 @@ var Phase08Store = class _Phase08Store {
     });
     return nextKey;
   }
+  static validateCloudEndpointUrl(rawEndpoint) {
+    const trimmed = String(rawEndpoint || "").trim();
+    if (!trimmed) {
+      return { ok: true, normalized: "" };
+    }
+    if (/^local-cloud:\/\/|^memory-cloud:\/\//i.test(trimmed)) {
+      return { ok: true, normalized: sanitizeText(trimmed) };
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, normalized: "", error: "Cloud backup endpoint must be a valid https:// URL." };
+    }
+    if (parsed.protocol !== "https:") {
+      return { ok: false, normalized: "", error: "Cloud backup endpoint must use https:// (or local-cloud:// / memory-cloud:// staging scheme)." };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const isBlockedHost = host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host === "metadata.google.internal" || host === "::1" || host === "0.0.0.0" || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || /^fc[0-9a-f]{2}:/i.test(host) || /^fd[0-9a-f]{2}:/i.test(host) || /^fe80:/i.test(host);
+    if (!host || isBlockedHost) {
+      return {
+        ok: false,
+        normalized: "",
+        error: "Cloud backup endpoint cannot target localhost, private network ranges, or cloud metadata hosts."
+      };
+    }
+    return { ok: true, normalized: parsed.toString().replace(/\/+$/, "") };
+  }
   configureCloudStorage(params) {
+    const checked = _Phase08Store.validateCloudEndpointUrl(params.endpointOrPath || "");
+    if (!checked.ok) {
+      throw new Error(checked.error || "Invalid cloud backup endpoint URL.");
+    }
     const cloud = this.storageLocations.find((s2) => s2.storageCode === "CLOUD_STORAGE");
     cloud.providerName = sanitizeText(params.providerName || cloud.providerName);
-    cloud.endpointOrPath = sanitizeText(params.endpointOrPath || "");
+    cloud.endpointOrPath = checked.normalized;
     if (params.credentialsSecret && params.credentialsSecret.trim()) {
       this.cloudCredentialEncrypted = encryptSensitiveField(params.credentialsSecret.trim());
       cloud.hasCredentials = true;
@@ -75490,15 +75748,20 @@ var Phase08Store = class _Phase08Store {
         verifiedAt: cloudLoc.lastVerifiedAt
       });
     } else {
+      let rawCloudToken = "";
       try {
-        const rawCloudToken = this.cloudCredentialEncrypted ? (() => {
+        const endpointCheck = _Phase08Store.validateCloudEndpointUrl(cloudLoc.endpointOrPath);
+        if (!endpointCheck.ok || !endpointCheck.normalized) {
+          throw new Error(endpointCheck.error || "Blocked unsafe cloud backup endpoint.");
+        }
+        rawCloudToken = this.cloudCredentialEncrypted ? (() => {
           try {
             return decryptSensitiveField(this.cloudCredentialEncrypted);
           } catch {
             return "";
           }
         })() : "";
-        const resp = await fetch(cloudLoc.endpointOrPath, {
+        const resp = await fetch(endpointCheck.normalized, {
           method: "PUT",
           headers: {
             "Content-Type": "application/json",
@@ -75512,7 +75775,7 @@ var Phase08Store = class _Phase08Store {
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status} from cloud endpoint`);
         }
-        cloudObjectKey = `${cloudLoc.endpointOrPath}/${backupCode}.enc.json`;
+        cloudObjectKey = `${endpointCheck.normalized}/${backupCode}.enc.json`;
         cloudLoc.usedMb = Number((cloudLoc.usedMb + sizeMb).toFixed(4));
         cloudLoc.connectionStatus = "CONNECTED";
         cloudLoc.lastVerifiedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -75526,11 +75789,13 @@ var Phase08Store = class _Phase08Store {
       } catch (err) {
         anyConfiguredFailure = true;
         cloudLoc.connectionStatus = "ERROR";
+        const rawErrMsg = err instanceof Error ? err.name === "TimeoutError" || err.name === "AbortError" ? "Cloud backup upload timed out after 15s." : err.message : "Cloud upload error.";
+        const safeDetail = (rawCloudToken ? rawErrMsg.split(rawCloudToken).join("[REDACTED]") : rawErrMsg).slice(0, 240);
         storageResults.push({
           storageCode: "CLOUD_STORAGE",
           locationLabel: cloudLoc.endpointOrPath,
           status: "FAILED",
-          detail: err instanceof Error ? err.message : "Cloud upload error.",
+          detail: safeDetail,
           verifiedAt: null
         });
       }
@@ -76368,7 +76633,7 @@ var Phase08Store = class _Phase08Store {
     return target;
   }
   reviewPermanentDelete(params) {
-    const isMaster = params.actor.userId === "MC2627110001" || params.actor.firebaseUid === "Tdzhlv7hycUNYItrcI9G0nAWf112" || params.actor.email?.toLowerCase() === "sarminakhatun482@gmail.com";
+    const isMaster = this.securityStore.isMasterAdminUser(params.actor);
     if (!isMaster) {
       throw new Error("Only Master Admin can approve or reject permanent deletion.");
     }
@@ -78063,12 +78328,17 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   router.put("/backups/storage/cloud", requireAuth, requireMasterAdmin, (req, res) => {
     const actor = req.authUser;
     const { providerName, endpointOrPath, credentialsSecret, capacityLimitMb } = req.body ?? {};
-    const updated = p8.configureCloudStorage({
-      providerName: String(providerName || "Cloud Object Storage"),
-      endpointOrPath: String(endpointOrPath || ""),
-      credentialsSecret: typeof credentialsSecret === "string" ? credentialsSecret : void 0,
-      capacityLimitMb: typeof capacityLimitMb === "number" ? capacityLimitMb : void 0
-    });
+    let updated;
+    try {
+      updated = p8.configureCloudStorage({
+        providerName: String(providerName || "Cloud Object Storage"),
+        endpointOrPath: String(endpointOrPath || ""),
+        credentialsSecret: typeof credentialsSecret === "string" ? credentialsSecret : void 0,
+        capacityLimitMb: typeof capacityLimitMb === "number" ? capacityLimitMb : void 0
+      });
+    } catch (err) {
+      return apiFail2(res, err instanceof Error ? err.message : "Invalid cloud backup storage endpoint.", 422);
+    }
     p8.recordBeforeAfterAudit({
       userId: actor.userId,
       userRole: actor.role,
@@ -80389,30 +80659,85 @@ function requireBackupAdmin(req, res, securityStore, masterAdminOnly = false) {
   }
   return actor;
 }
-async function tryForwardToCloudRun(subPath, method, body, actor) {
+function validateCloudRunForwardUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").replace(/\/+$/, "").trim();
+  if (!trimmed) return { ok: false, normalized: "", error: "Cloud Run backup URL is empty." };
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, normalized: "", error: "Invalid BACKUP_CLOUD_RUN_URL format." };
+  }
+  if (parsed.protocol !== "https:") {
+    return { ok: false, normalized: "", error: "BACKUP_CLOUD_RUN_URL must use https://." };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const isBlocked = !host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host === "metadata.google.internal" || host === "::1" || host === "0.0.0.0" || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || /^fc[0-9a-f]{2}:/i.test(host) || /^fd[0-9a-f]{2}:/i.test(host) || /^fe80:/i.test(host);
+  if (isBlocked) {
+    return { ok: false, normalized: "", error: "BACKUP_CLOUD_RUN_URL cannot target private or metadata hosts." };
+  }
+  return { ok: true, normalized: parsed.toString().replace(/\/+$/, "") };
+}
+async function tryForwardToCloudRun(subPath, method, body, actor, opts) {
   const cloudRunUrl = (process.env.BACKUP_CLOUD_RUN_URL || "").replace(/\/+$/, "").trim();
   const serviceToken = (process.env.BACKUP_SERVICE_AUTH_TOKEN || "").trim();
-  if (!cloudRunUrl || !serviceToken || process.env.NODE_ENV === "test") {
+  if (!cloudRunUrl || !serviceToken || process.env.NODE_ENV === "test" && !opts?.allowInTest) {
     return { forwarded: false };
   }
-  const resp = await fetch(`${cloudRunUrl}${subPath}`, {
-    method,
-    headers: {
-      "Content-Type": "application/json",
-      "x-backup-service-token": serviceToken,
-      ...actor ? { "x-erp-actor-id": actor.userId, "x-erp-actor-role": actor.role } : {}
-    },
-    ...method !== "GET" && body !== void 0 ? { body: JSON.stringify(body) } : {},
-    signal: AbortSignal.timeout(15e3)
-  });
-  const rawText = await resp.text();
-  let payload;
-  try {
-    payload = rawText ? JSON.parse(rawText) : {};
-  } catch {
-    payload = { success: resp.ok, message: rawText || `Cloud Run HTTP ${resp.status}` };
+  const urlCheck = validateCloudRunForwardUrl(cloudRunUrl);
+  if (!urlCheck.ok) {
+    return {
+      forwarded: true,
+      status: 502,
+      payload: {
+        success: false,
+        message: urlCheck.error || "Backup worker endpoint configuration is invalid.",
+        data: null,
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      }
+    };
   }
-  return { forwarded: true, status: resp.status, payload };
+  const safePath = subPath.startsWith("/") ? subPath : `/${subPath}`;
+  const timeoutMs = Math.max(50, Math.min(3e4, Number(opts?.timeoutMs ?? 15e3)));
+  try {
+    const resp = await fetch(`${urlCheck.normalized}${safePath}`, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        "x-backup-service-token": serviceToken,
+        ...actor ? { "x-erp-actor-id": actor.userId, "x-erp-actor-role": actor.role } : {}
+      },
+      ...method !== "GET" && body !== void 0 ? { body: JSON.stringify(body) } : {},
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const rawText = await resp.text();
+    let payload;
+    try {
+      payload = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      const sanitizedSnippet = rawText.split(serviceToken).join("[REDACTED]").replace(/[\r\n]+/g, " ").trim().slice(0, 240);
+      payload = {
+        success: resp.ok,
+        message: sanitizedSnippet || `Cloud Run backup worker returned HTTP ${resp.status}.`,
+        data: null,
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      };
+    }
+    return { forwarded: true, status: resp.status, payload };
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+    const safeMsg = isTimeout ? `Cloud Run backup worker timed out after ${timeoutMs}ms.` : "Cloud Run backup worker unreachable.";
+    return {
+      forwarded: true,
+      status: isTimeout ? 504 : 502,
+      payload: {
+        success: false,
+        message: safeMsg,
+        data: null,
+        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+      }
+    };
+  }
 }
 function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new BackupOrchestrator(), securityStore) {
   const prefixes = ["/api/v1/security/firebase-backup", "/api/v1/backup"];
@@ -80455,7 +80780,15 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
       const component = b.component === "FIRESTORE" || b.component === "STORAGE" || b.component === "COMPLETE" ? b.component : "COMPLETE";
       try {
         await orchestrator.store.ensureHydrated();
-        const forwarded = await tryForwardToCloudRun("/admin/run", "POST", { component }, actor);
+        const forwarded = await tryForwardToCloudRun(
+          "/admin/run",
+          "POST",
+          {
+            component,
+            ...typeof b.idempotencyKey === "string" && b.idempotencyKey.trim() ? { idempotencyKey: b.idempotencyKey.trim() } : {}
+          },
+          actor
+        );
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
         }
@@ -82370,7 +82703,7 @@ var QaStore = class {
     };
   }
   approveRelease(params) {
-    const isMaster = params.actor.userId === "MC2627110001" || params.actor.firebaseUid === "Tdzhlv7hycUNYItrcI9G0nAWf112" || params.actor.email?.toLowerCase() === "sarminakhatun482@gmail.com";
+    const isMaster = params.actor.role === "ADMIN" && params.actor.userId !== "MC2627110002" && params.actor.firebaseUid !== "fVhllWK74PaSS8Hr6ZzSltsx0Az2" && (params.actor.isMasterAdmin === true || params.actor.userId === "MC2627110001" || params.actor.firebaseUid === "Tdzhlv7hycUNYItrcI9G0nAWf112");
     if (!isMaster) {
       throw new Error("Forbidden: Only Master Admin can provide final release approval.");
     }
@@ -87123,6 +87456,12 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       if (store.users.some((u) => u.mobile === String(mobile).trim())) {
         return apiError(res, "Mobile number is already registered.", 409);
       }
+      if (typeof email === "string" && email.trim()) {
+        const emailLower = sanitizeText(email).trim().toLowerCase();
+        if (emailLower === "sarminakhatun482@gmail.com" || emailLower === "mamunreja482@gmail.com") {
+          return apiError(res, "Forbidden: reserved core administrator/manager email address cannot be assigned.", 403);
+        }
+      }
       let aadhaarEncrypted;
       let aadhaarLast4;
       let aadhaarConsentAt;
@@ -87341,8 +87680,21 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       target.fullName = sanitizeText(String(fullName));
     }
     if (typeof email === "string" && !isProtectedCore) {
-      const cleanedEmail = sanitizeText(email);
+      const cleanedEmail = sanitizeText(email).trim();
       if (cleanedEmail) {
+        const lowerEmail = cleanedEmail.toLowerCase();
+        if (lowerEmail === "sarminakhatun482@gmail.com" || lowerEmail === "mamunreja482@gmail.com") {
+          store.addSecurityLog({
+            actorUserId: actor.userId,
+            targetUserId: target.userId,
+            eventType: "UNAUTHORIZED_ACCESS",
+            result: "BLOCKED",
+            ipAddress: getClientIp(req),
+            deviceInfo: getDeviceInfo(req),
+            summary: `Blocked attempt by ${actor.userId} to assign reserved core email to ${target.userId}.`
+          });
+          return apiError(res, "Forbidden: reserved core administrator/manager email address cannot be assigned.", 403);
+        }
         target.email = cleanedEmail;
       }
     }
@@ -88069,7 +88421,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       return apiSuccess(res, safeRequests);
     }
   );
-  app.post("/api/registration-requests", authRateLimitFor("auth_registration"), requireAuth, (req, res) => {
+  app.post("/api/registration-requests", authRateLimitFor("auth_registration"), requireAuth, async (req, res) => {
     const actor = req.authUser;
     if (!store.hasPermission(actor, "users", "ADD") || !store.isMasterAdminUser(actor) && actor.role !== "MANAGER") {
       store.addSecurityLog({
@@ -88138,9 +88490,26 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     if (Object.keys(errors).length > 0) {
       return apiError(res, "Validation failed.", 422, errors);
     }
-    const otpRecord = mobileVerificationToken ? store.otpChallenges.get(String(mobileVerificationToken)) : void 0;
+    if (typeof email === "string" && email.trim()) {
+      const lowerEmail = sanitizeText(email).trim().toLowerCase();
+      if (lowerEmail === "sarminakhatun482@gmail.com" || lowerEmail === "mamunreja482@gmail.com") {
+        return apiError(res, "Forbidden: reserved core administrator/manager email address cannot be assigned.", 403);
+      }
+    }
+    const tokenId = mobileVerificationToken ? String(mobileVerificationToken).trim() : "";
+    let otpRecord = tokenId ? store.otpChallenges.get(tokenId) : void 0;
+    if (tokenId) {
+      const cloudOtp = await inspectOtpChallengeInFirebase(tokenId).catch(() => null);
+      if (cloudOtp?.checked && cloudOtp.consumed) {
+        store.otpChallenges.delete(tokenId);
+        otpRecord = void 0;
+      } else if (cloudOtp?.checked && cloudOtp.challenge) {
+        otpRecord = { ...cloudOtp.challenge };
+        store.otpChallenges.set(tokenId, otpRecord);
+      }
+    }
     const isMobileVerified = Boolean(
-      otpRecord && otpRecord.purpose === "MOBILE_VERIFICATION" && otpRecord.verified && otpRecord.target === String(mobile).trim()
+      otpRecord && otpRecord.purpose === "MOBILE_VERIFICATION" && otpRecord.verified && otpRecord.expiresAt > Date.now() && otpRecord.target === String(mobile).trim()
     );
     if (!isMobileVerified) {
       return apiError(
@@ -88187,8 +88556,23 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       createdAt: now,
       updatedAt: now
     };
+    const prevOtpRecord = otpRecord ? structuredClone(otpRecord) : void 0;
+    store.otpChallenges.delete(tokenId);
+    try {
+      await assertRequiredAdminFirestoreWrite(
+        `otp_challenges consume ${tokenId}`,
+        () => consumeOtpChallengeInFirebase(tokenId, 422)
+      );
+    } catch (err) {
+      if (prevOtpRecord) store.otpChallenges.set(tokenId, prevOtpRecord);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+      return apiError(
+        res,
+        err instanceof Error ? err.message : "Mobile verification OTP token has already been used.",
+        status
+      );
+    }
     store.registrationRequests.unshift(record);
-    store.otpChallenges.delete(String(mobileVerificationToken));
     persistSecurityState();
     store.addAuditLog({
       actorUserId: actor.userId,

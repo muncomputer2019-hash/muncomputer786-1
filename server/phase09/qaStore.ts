@@ -1044,9 +1044,12 @@ export class QaStore {
     markReleased?: boolean;
   }): QaReleaseReadinessSummary {
     const isMaster =
-      params.actor.userId === 'MC2627110001' ||
-      params.actor.firebaseUid === 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
-      params.actor.email?.toLowerCase() === 'sarminakhatun482@gmail.com';
+      params.actor.role === 'ADMIN' &&
+      params.actor.userId !== 'MC2627110002' &&
+      params.actor.firebaseUid !== 'fVhllWK74PaSS8Hr6ZzSltsx0Az2' &&
+      (params.actor.isMasterAdmin === true ||
+        params.actor.userId === 'MC2627110001' ||
+        params.actor.firebaseUid === 'Tdzhlv7hycUNYItrcI9G0nAWf112');
     if (!isMaster) {
       throw new Error('Forbidden: Only Master Admin can provide final release approval.');
     }

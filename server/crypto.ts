@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import {
   generateCaptchaChallenge,
   generateToken,
+  getPreviousServerSecrets,
   getServerSecret,
   hmacOtp,
   verifyTimingSafeHex,
@@ -15,25 +16,127 @@ const BCRYPT_COST = (() => {
   return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 12;
 })();
 
-function getAesKey(): Buffer {
+function parseSecretList(raw?: string): string[] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return [];
+  return trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function keyFromRawMaterial(raw: string): Buffer {
+  if (raw.length === 64 && /^[0-9a-fA-F]+$/.test(raw)) {
+    return Buffer.from(raw, 'hex');
+  }
+  return crypto.createHash('sha256').update(raw).digest();
+}
+
+function dedupeBuffers(keys: Buffer[]): Buffer[] {
+  const seen = new Set<string>();
+  const out: Buffer[] = [];
+  for (const k of keys) {
+    const hex = k.toString('hex');
+    if (!seen.has(hex)) {
+      seen.add(hex);
+      out.push(k);
+    }
+  }
+  return out;
+}
+
+function deriveLegacyDataAesKey(secret: string): Buffer {
   return crypto
     .createHash('sha256')
-    .update(getServerSecret() + ':aadhaar-aes-256')
+    .update(secret + ':aadhaar-aes-256')
+    .digest();
+}
+
+function getAesKey(): Buffer {
+  const dedicated = (process.env.DATA_ENCRYPTION_KEY || '').trim();
+  if (dedicated) {
+    return keyFromRawMaterial(dedicated);
+  }
+  return deriveLegacyDataAesKey(getServerSecret());
+}
+
+function getCandidateDataAesKeys(): Buffer[] {
+  const keys: Buffer[] = [getAesKey()];
+  for (const prev of parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS)) {
+    keys.push(keyFromRawMaterial(prev));
+  }
+  keys.push(deriveLegacyDataAesKey(getServerSecret()));
+  for (const prevSess of getPreviousServerSecrets()) {
+    keys.push(deriveLegacyDataAesKey(prevSess));
+  }
+  return dedupeBuffers(keys);
+}
+
+function deriveLegacyTotpAesKey(secret: string): Buffer {
+  return crypto
+    .createHash('sha256')
+    .update(secret + ':totp-secret-aes-256')
     .digest();
 }
 
 function getTotpAesKey(): Buffer {
   const raw = (process.env.TOTP_ENCRYPTION_KEY || '').trim();
-  if (raw.length === 64 && /^[0-9a-fA-F]+$/.test(raw)) {
-    return Buffer.from(raw, 'hex');
-  }
   if (raw.length > 0) {
-    return crypto.createHash('sha256').update(raw).digest();
+    return keyFromRawMaterial(raw);
   }
-  return crypto
-    .createHash('sha256')
-    .update(getServerSecret() + ':totp-secret-aes-256')
-    .digest();
+  return deriveLegacyTotpAesKey(getServerSecret());
+}
+
+function getCandidateTotpAesKeys(): Buffer[] {
+  const keys: Buffer[] = [getTotpAesKey()];
+  for (const prev of parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS)) {
+    keys.push(keyFromRawMaterial(prev));
+  }
+  keys.push(deriveLegacyTotpAesKey(getServerSecret()));
+  for (const prevSess of getPreviousServerSecrets()) {
+    keys.push(deriveLegacyTotpAesKey(prevSess));
+  }
+  return dedupeBuffers(keys);
+}
+
+function getPrimaryRecoveryHmacSecret(): string {
+  const dedicated = (process.env.RECOVERY_CODE_HMAC_KEY || '').trim();
+  return dedicated || getServerSecret();
+}
+
+function getCandidateRecoveryHmacSecrets(): string[] {
+  const rawList = [
+    getPrimaryRecoveryHmacSecret(),
+    ...parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS),
+    getServerSecret(),
+    ...getPreviousServerSecrets(),
+  ];
+  return Array.from(new Set(rawList.filter(Boolean)));
+}
+
+function decryptAesGcmWithCandidates(
+  ivHex: string,
+  tagHex: string,
+  dataHex: string,
+  candidates: Buffer[]
+): string {
+  const iv = Buffer.from(ivHex, 'hex');
+  const tag = Buffer.from(tagHex, 'hex');
+  const data = Buffer.from(dataHex, 'hex');
+  let lastError: unknown;
+  for (const key of candidates) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+      return decrypted.toString('utf8');
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Unable to decrypt payload with configured keys');
 }
 
 /**
@@ -96,17 +199,7 @@ export function decryptSensitiveField(payload: string): string {
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error('Malformed encrypted payload');
   }
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    getAesKey(),
-    Buffer.from(ivHex, 'hex')
-  );
-  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(dataHex, 'hex')),
-    decipher.final(),
-  ]);
-  return decrypted.toString('utf8');
+  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateDataAesKeys());
 }
 
 /**
@@ -128,17 +221,7 @@ export function decryptTotpSecret(payload: string): string {
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error('Malformed encrypted TOTP payload');
   }
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    getTotpAesKey(),
-    Buffer.from(ivHex, 'hex')
-  );
-  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(dataHex, 'hex')),
-    decipher.final(),
-  ]);
-  return decrypted.toString('utf8');
+  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateTotpAesKeys());
 }
 
 export function generateRecoveryCodes(count = 8): string[] {
@@ -154,12 +237,40 @@ export function generateRecoveryCodes(count = 8): string[] {
   return codes;
 }
 
+function hmacRecoveryWithSecret(normalizedCode: string, secret: string): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`recovery:${normalizedCode}`)
+    .digest('hex');
+}
+
 export function hashRecoveryCode(code: string): string {
   const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  return crypto
-    .createHmac('sha256', getServerSecret())
-    .update(`recovery:${normalized}`)
-    .digest('hex');
+  return hmacRecoveryWithSecret(normalized, getPrimaryRecoveryHmacSecret());
+}
+
+/**
+ * Verifies a recovery code against stored HMAC hashes across active & retiring keys
+ * so rotating SESSION_SECRET / RECOVERY_CODE_HMAC_KEY does not invalidate existing user codes.
+ */
+export function findMatchingRecoveryCodeIndex(
+  code: string,
+  storedHashes: readonly string[]
+): number {
+  const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!normalized || !storedHashes.length) return -1;
+  const candidateHashes = getCandidateRecoveryHmacSecrets().map((sec) =>
+    hmacRecoveryWithSecret(normalized, sec)
+  );
+  for (let i = 0; i < storedHashes.length; i += 1) {
+    const stored = storedHashes[i];
+    for (const candidate of candidateHashes) {
+      if (verifyTimingSafeHex(candidate, stored)) {
+        return i;
+      }
+    }
+  }
+  return -1;
 }
 
 export function maskAadhaar(last4?: string): string {
@@ -205,7 +316,17 @@ export function signStoragePath(storagePath: string): string {
 
 export function verifyStoragePathSignature(storagePath: string, sig: string): boolean {
   if (!storagePath || !sig) return false;
-  const expected = signStoragePath(storagePath);
-  return verifyTimingSafeHex(expected, sig);
+  const secrets = [getServerSecret(), ...getPreviousServerSecrets()];
+  for (const secret of secrets) {
+    const expected = crypto
+      .createHmac('sha256', secret)
+      .update(`storage-file:${storagePath}`)
+      .digest('hex')
+      .slice(0, 32);
+    if (verifyTimingSafeHex(expected, sig)) {
+      return true;
+    }
+  }
+  return false;
 }
 

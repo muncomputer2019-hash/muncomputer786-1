@@ -46,47 +46,109 @@ export class SecurityApiError extends Error {
 }
 
 let inFlightSessionRefresh: Promise<boolean> | null = null;
+let lastSuccessfulRefreshAt = 0;
+let lastRefreshFailureTransient = false;
 
-async function attemptServerSessionRefresh(): Promise<boolean> {
+export function markCrossTabSessionRefreshed(timestampMs = Date.now(), csrfToken?: string | null): void {
+  if (Number.isFinite(timestampMs) && timestampMs > lastSuccessfulRefreshAt) {
+    lastSuccessfulRefreshAt = timestampMs;
+    lastRefreshFailureTransient = false;
+  }
+  if (typeof csrfToken === 'string' && csrfToken.trim()) {
+    setCsrfToken(csrfToken.trim());
+  }
+}
+
+export function wasSessionRefreshedRecently(withinMs = 8 * 60 * 1000): boolean {
+  return lastSuccessfulRefreshAt > 0 && Date.now() - lastSuccessfulRefreshAt < withinMs;
+}
+
+export function wasLastRefreshFailureTransient(): boolean {
+  return lastRefreshFailureTransient;
+}
+
+async function runSingleRefreshHttpCall(force: boolean): Promise<boolean> {
+  if (!force && wasSessionRefreshedRecently(30_000)) {
+    lastRefreshFailureTransient = false;
+    return true;
+  }
+  try {
+    const targetUrl = resolveApiUrl('/api/auth/refresh');
+    const csrf = getCsrfToken();
+    const authToken = getAuthToken();
+    const res = await performFetchWithTimeout(
+      targetUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
+        },
+        body: '{}',
+      },
+      8000
+    );
+    if (!res.ok) {
+      // Distinguish transient backend/Firestore outage (5xx/429) from authoritative 401/403
+      lastRefreshFailureTransient = res.status >= 500 || res.status === 429;
+      return false;
+    }
+    const payload = (await res.json().catch(() => null)) as ApiResponseEnvelope<{
+      refreshed?: boolean;
+      csrfToken?: string;
+    }> | null;
+    if (!payload?.success || !payload.data?.refreshed) {
+      lastRefreshFailureTransient = false;
+      return false;
+    }
+    const nextCsrf =
+      typeof payload.data.csrfToken === 'string' && payload.data.csrfToken.trim()
+        ? payload.data.csrfToken.trim()
+        : null;
+    if (nextCsrf) {
+      setCsrfToken(nextCsrf);
+    }
+    const nowMs = Date.now();
+    lastSuccessfulRefreshAt = nowMs;
+    lastRefreshFailureTransient = false;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = new BroadcastChannel('mun_auth_sync');
+        ch.postMessage({ type: 'REFRESHED', at: nowMs, csrfToken: nextCsrf });
+        ch.close();
+      } catch {
+        // Ignore BroadcastChannel unavailability
+      }
+    }
+    return true;
+  } catch {
+    // Network drop or timeout — strictly transient, never treat as authoritative revocation
+    lastRefreshFailureTransient = true;
+    return false;
+  }
+}
+
+async function attemptServerSessionRefresh(options?: { force?: boolean }): Promise<boolean> {
+  const force = Boolean(options?.force);
+  if (!force && wasSessionRefreshedRecently(30_000)) {
+    lastRefreshFailureTransient = false;
+    return true;
+  }
   if (inFlightSessionRefresh) {
     return inFlightSessionRefresh;
   }
 
   inFlightSessionRefresh = (async () => {
     try {
-      const targetUrl = resolveApiUrl('/api/auth/refresh');
-      const csrf = getCsrfToken();
-      const authToken = getAuthToken();
-      const res = await performFetchWithTimeout(
-        targetUrl,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-            ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
-          },
-          body: '{}',
-        },
-        8000
-      );
-      if (!res.ok) {
-        return false;
+      const locks =
+        typeof navigator !== 'undefined' &&
+        (navigator as Navigator & { locks?: { request: <R>(name: string, cb: () => Promise<R>) => Promise<R> } }).locks;
+      if (locks && typeof locks.request === 'function') {
+        return await locks.request('mun_auth_refresh_lock', () => runSingleRefreshHttpCall(force));
       }
-      const payload = (await res.json().catch(() => null)) as ApiResponseEnvelope<{
-        refreshed?: boolean;
-        csrfToken?: string;
-      }> | null;
-      if (!payload?.success || !payload.data?.refreshed) {
-        return false;
-      }
-      if (typeof payload.data.csrfToken === 'string' && payload.data.csrfToken.trim()) {
-        setCsrfToken(payload.data.csrfToken.trim());
-      }
-      return true;
-    } catch {
-      return false;
+      return await runSingleRefreshHttpCall(force);
     } finally {
       inFlightSessionRefresh = null;
     }
@@ -388,7 +450,7 @@ export async function securityRequest<T>(
       });
     }
 
-    if (response.status === 401 && shouldAttemptSessionRefresh) {
+    if (response.status === 401 && shouldAttemptSessionRefresh && !lastRefreshFailureTransient) {
       setAuthToken(null);
       setCsrfToken(null);
       if (typeof window !== 'undefined') {

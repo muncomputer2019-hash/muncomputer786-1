@@ -636,7 +636,16 @@ test('4. All 18 ERP Modules Backend-Only Collections & Default-Deny Verification
   const moduleCollections: Array<{ moduleName: string; collections: string[] }> = [
     {
       moduleName: 'M01 Auth/Sessions/Secret State',
-      collections: ['sessions', 'auth_users', 'auth_sessions', 'auth_challenges', 'auth_audit_logs', 'otp_challenges'],
+      collections: [
+        'sessions',
+        'auth_users',
+        'auth_sessions',
+        'auth_challenges',
+        'auth_audit_logs',
+        'otp_challenges',
+        'auth_rate_limits',
+        'auth_captcha_nonces',
+      ],
     },
     {
       moduleName: 'M03 Customers & CRM',
@@ -759,6 +768,8 @@ test('4. All 18 ERP Modules Backend-Only Collections & Default-Deny Verification
         'qaReleases',
         'qaRegistry',
         'qaRegistryShards',
+        'firestore_operation_journals',
+        'firestore_operation_journal_chunks',
       ],
     },
     {
@@ -899,4 +910,47 @@ test('5. All 12 Dirty Dozen Adversarial Security Payloads Rejected (PERMISSION_D
   await assertFails(deleteDoc(doc(ctx.masterAdmin.firestore(), 'users', STAFF_UID)));
   await assertFails(deleteDoc(doc(ctx.customer.firestore(), 'notifications', 'notif_cust_1')));
   await assertFails(deleteDoc(doc(ctx.masterAdmin.firestore(), 'admins', MASTER_ADMIN_UID)));
+
+  // DD-13: Bare-email Master Admin spoof using a non-master UID is rejected even with email_verified=true
+  const spoofedEmailCtx = testEnv.authenticatedContext('non_master_spoof_uid_999', {
+    email: 'sarminakhatun482@gmail.com',
+    email_verified: true,
+  });
+  await assertFails(getDocs(collection(spoofedEmailCtx.firestore(), 'users')));
+  await assertFails(
+    setDoc(
+      doc(spoofedEmailCtx.firestore(), 'admins', 'non_master_spoof_uid_999'),
+      { uid: 'non_master_spoof_uid_999', role: 'ADMIN', createdAt: serverTimestamp() }
+    )
+  );
+
+  // DD-14: Master Admin self-doc downgrade (status != ACTIVE or deleting isMasterAdmin) rejected
+  await assertFails(
+    updateDoc(doc(ctx.masterAdmin.firestore(), 'users', MASTER_ADMIN_UID), {
+      status: 'SUSPENDED',
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // DD-15: Oversized pref_{uid} fields rejected by isValidSettingsDoc bounds
+  await assertFails(
+    setDoc(doc(ctx.staff.firestore(), 'settings', `pref_${STAFF_UID}`), {
+      settingKey: `pref_${STAFF_UID}`,
+      userLanguage: 'x'.repeat(64),
+      appearanceTheme: 'light',
+      updatedByUid: STAFF_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(ctx.staff.firestore(), 'settings', `pref_${STAFF_UID}`), {
+      settingKey: `pref_${STAFF_UID}`,
+      userLanguage: 'en',
+      appearanceTheme: 't'.repeat(128),
+      updatedByUid: STAFF_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
 });

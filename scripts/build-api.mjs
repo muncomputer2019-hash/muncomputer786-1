@@ -9,7 +9,7 @@ await build({
   entryPoints: [path.join(rootDir, 'server/vercelHandler.ts')],
   bundle: true,
   platform: 'node',
-  target: 'node20',
+  target: 'node22',
   format: 'cjs',
   external: [
     'firebase-admin',

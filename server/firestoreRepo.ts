@@ -1192,13 +1192,152 @@ export async function acquireJournalLease(
       },
     },
   ]);
+  const verifySnap = await ref.get();
+  if (!verifySnap.exists) return false;
+  const after = verifySnap.data() as Partial<MultiBatchJournalRecord> | undefined;
+  return Boolean(
+    after &&
+      after.leaseOwner === workerOwner &&
+      (after.status === 'IN_PROGRESS' || after.status === 'FAILED_PARTIAL')
+  );
+}
+
+export async function verifyAndRenewJournalLease(
+  firestore: Firestore,
+  journalId: string,
+  workerOwner = PROCESS_WORKER_ID,
+  leaseTtlMs = JOURNAL_LEASE_TTL_MS
+): Promise<boolean> {
+  const cleanId = sanitizeKey(journalId);
+  if (!cleanId) return false;
+  const ref = firestore.collection(MULTI_BATCH_JOURNAL_COLLECTION).doc(cleanId);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const nextLeaseExpiresAt = new Date(nowMs + Math.max(5_000, leaseTtlMs)).toISOString();
+
+  const stillOwned = (existing: Partial<MultiBatchJournalRecord> | undefined): boolean => {
+    if (!existing) return false;
+    if (existing.status !== 'IN_PROGRESS' && existing.status !== 'FAILED_PARTIAL') return false;
+    if (existing.leaseOwner !== workerOwner) return false;
+    if (existing.leaseExpiresAt) {
+      const expMs = Date.parse(existing.leaseExpiresAt);
+      if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+    }
+    return true;
+  };
+
+  if (typeof (firestore as unknown as { runTransaction?: unknown }).runTransaction === 'function') {
+    let valid = false;
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        valid = false;
+        return;
+      }
+      const existing = snap.data() as Partial<MultiBatchJournalRecord> | undefined;
+      if (!stillOwned(existing)) {
+        valid = false;
+        return;
+      }
+      tx.set(
+        ref,
+        {
+          leaseOwner: workerOwner,
+          leaseExpiresAt: nextLeaseExpiresAt,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+      valid = true;
+    });
+    return valid;
+  }
+
+  const snap = await ref.get();
+  if (!snap.exists) return false;
+  const existing = snap.data() as Partial<MultiBatchJournalRecord> | undefined;
+  if (!stillOwned(existing)) return false;
+  await writeOpsSliceBatch(firestore, [
+    {
+      collection: MULTI_BATCH_JOURNAL_COLLECTION,
+      id: cleanId,
+      data: {
+        leaseOwner: workerOwner,
+        leaseExpiresAt: nextLeaseExpiresAt,
+        updatedAt: nowIso,
+      },
+    },
+  ]);
   return true;
+}
+
+async function finalizeJournalWithLeaseCheck(
+  firestore: Firestore,
+  journalId: string,
+  workerOwner: string,
+  patch: Record<string, unknown>
+): Promise<boolean> {
+  const cleanId = sanitizeKey(journalId);
+  if (!cleanId) return false;
+  const ref = firestore.collection(MULTI_BATCH_JOURNAL_COLLECTION).doc(cleanId);
+
+  const canFinalize = (existing: Partial<MultiBatchJournalRecord> | undefined): boolean => {
+    if (!existing) return false;
+    if (existing.status !== 'IN_PROGRESS' && existing.status !== 'FAILED_PARTIAL') return false;
+    return existing.leaseOwner === workerOwner;
+  };
+
+  if (typeof (firestore as unknown as { runTransaction?: unknown }).runTransaction === 'function') {
+    let finalized = false;
+    await firestore.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        finalized = false;
+        return;
+      }
+      const existing = snap.data() as Partial<MultiBatchJournalRecord> | undefined;
+      if (!canFinalize(existing)) {
+        finalized = false;
+        return;
+      }
+      tx.set(ref, patch, { merge: true });
+      finalized = true;
+    });
+    return finalized;
+  }
+
+  const snap = await ref.get();
+  if (!snap.exists) return false;
+  const existing = snap.data() as Partial<MultiBatchJournalRecord> | undefined;
+  if (!canFinalize(existing)) return false;
+  await writeOpsSliceBatch(firestore, [
+    {
+      collection: MULTI_BATCH_JOURNAL_COLLECTION,
+      id: cleanId,
+      data: patch,
+    },
+  ]);
+  return true;
+}
+
+async function releaseJournalLeaseIfOwned(
+  firestore: Firestore,
+  journalId: string,
+  workerOwner: string
+): Promise<void> {
+  await finalizeJournalWithLeaseCheck(firestore, journalId, workerOwner, {
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    updatedAt: new Date().toISOString(),
+  }).catch(() => {});
 }
 
 interface ExpectedPostState {
   existed: boolean;
+  everDeleted: boolean;
   shallowData?: Record<string, unknown>;
   deepData?: Record<string, unknown>;
+  candidatePostHashes: Set<string>;
 }
 
 async function buildSafeRollbackOps(
@@ -1213,12 +1352,17 @@ async function buildSafeRollbackOps(
 
   const expectedMap = new Map<string, ExpectedPostState>();
   for (const [k, pre] of preMap.entries()) {
+    const cleanPre = pre.existed
+      ? (stripUndefinedDeep(pre.data ?? {}) as Record<string, unknown>)
+      : undefined;
     expectedMap.set(k, {
       existed: pre.existed,
-      ...(pre.existed
+      everDeleted: false,
+      candidatePostHashes: new Set<string>(),
+      ...(cleanPre
         ? {
-            shallowData: stripUndefinedDeep(pre.data ?? {}) as Record<string, unknown>,
-            deepData: stripUndefinedDeep(pre.data ?? {}) as Record<string, unknown>,
+            shallowData: cleanPre,
+            deepData: cleanPre,
           }
         : {}),
     });
@@ -1236,27 +1380,44 @@ async function buildSafeRollbackOps(
         seenTargets.add(key);
         orderedTargetKeys.push(key);
       }
-      const prevExpected = expectedMap.get(key) ?? { existed: false };
+      const prevExpected = expectedMap.get(key) ?? {
+        existed: false,
+        everDeleted: false,
+        candidatePostHashes: new Set<string>(),
+      };
       if (op.delete) {
-        expectedMap.set(key, { existed: false });
+        expectedMap.set(key, {
+          existed: false,
+          everDeleted: true,
+          candidatePostHashes: prevExpected.candidatePostHashes,
+        });
       } else if (op.data) {
         const cleanOpData = stripUndefinedDeep(op.data) as Record<string, unknown>;
         if (op.overwriteExact || !prevExpected.existed) {
+          prevExpected.candidatePostHashes.add(stableHash(cleanOpData));
           expectedMap.set(key, {
             existed: true,
+            everDeleted: prevExpected.everDeleted,
             shallowData: cleanOpData,
             deepData: cleanOpData,
+            candidatePostHashes: prevExpected.candidatePostHashes,
           });
         } else {
+          const nextShallow = stripUndefinedDeep({
+            ...(prevExpected.shallowData ?? {}),
+            ...cleanOpData,
+          }) as Record<string, unknown>;
+          const nextDeep = stripUndefinedDeep(
+            deepMergeObjects(prevExpected.deepData ?? {}, cleanOpData)
+          ) as Record<string, unknown>;
+          prevExpected.candidatePostHashes.add(stableHash(nextShallow));
+          prevExpected.candidatePostHashes.add(stableHash(nextDeep));
           expectedMap.set(key, {
             existed: true,
-            shallowData: stripUndefinedDeep({
-              ...(prevExpected.shallowData ?? {}),
-              ...cleanOpData,
-            }) as Record<string, unknown>,
-            deepData: stripUndefinedDeep(
-              deepMergeObjects(prevExpected.deepData ?? {}, cleanOpData)
-            ) as Record<string, unknown>,
+            everDeleted: prevExpected.everDeleted,
+            shallowData: nextShallow,
+            deepData: nextDeep,
+            candidatePostHashes: prevExpected.candidatePostHashes,
           });
         }
       }
@@ -1297,8 +1458,8 @@ async function buildSafeRollbackOps(
       const preHash = preDataClean ? stableHash(preDataClean) : '';
 
       if (!live.exists) {
-        // Live doc absent: safe if pre-image was also absent, or if THIS batch deleted it (expected.existed === false).
-        const wasDeletedByBatch = expected ? !expected.existed : false;
+        // Live doc absent: safe if pre-image was also absent, or if THIS batch deleted it.
+        const wasDeletedByBatch = expected ? !expected.existed || expected.everDeleted : false;
         if (!pre.existed) {
           // Already absent (matches pre-image).
           continue;
@@ -1324,9 +1485,11 @@ async function buildSafeRollbackOps(
       }
 
       const expectedMatchesLive = Boolean(
-        expected?.existed &&
-          ((expected.shallowData && liveHash === stableHash(expected.shallowData)) ||
-            (expected.deepData && liveHash === stableHash(expected.deepData)))
+        expected &&
+          (expected.candidatePostHashes.has(liveHash) ||
+            (expected.existed &&
+              ((expected.shallowData && liveHash === stableHash(expected.shallowData)) ||
+                (expected.deepData && liveHash === stableHash(expected.deepData)))))
       );
 
       if (expectedMatchesLive) {
@@ -1364,11 +1527,19 @@ async function deleteJournalChunks(firestore: Firestore, chunkIds: string[]): Pr
 
 export async function pruneResolvedBatchJournals(
   firestore: Firestore,
-  opts?: { ttlMs?: number; maxRetained?: number }
+  opts?: { ttlMs?: number; maxRetained?: number; orphanGraceMs?: number }
 ): Promise<number> {
   const ttlMs = Math.max(0, Number(opts?.ttlMs ?? RESOLVED_JOURNAL_TTL_MS));
   const maxRetained = Math.max(1, Number(opts?.maxRetained ?? MAX_RESOLVED_JOURNALS));
+  const orphanGraceMs = Math.max(0, Number(opts?.orphanGraceMs ?? JOURNAL_LEASE_TTL_MS));
   const docs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_COLLECTION);
+  const activeJournalIds = new Set<string>();
+  for (const d of docs) {
+    const rec = d.data as unknown as MultiBatchJournalRecord | undefined;
+    if (rec && (rec.status === 'IN_PROGRESS' || rec.status === 'FAILED_PARTIAL')) {
+      activeJournalIds.add(String(rec.journalId || d.id));
+    }
+  }
   const resolved = docs
     .map((d) => ({
       id: d.id,
@@ -1386,7 +1557,8 @@ export async function pruneResolvedBatchJournals(
     )
     .sort((a, b) => (Number.isFinite(b.ts) ? b.ts : 0) - (Number.isFinite(a.ts) ? a.ts : 0));
 
-  const cutoff = Date.now() - ttlMs;
+  const nowMs = Date.now();
+  const cutoff = nowMs - ttlMs;
   const toDelete: Array<{ id: string; chunkIds: string[] }> = [];
   resolved.forEach((item, idx) => {
     const expired = Number.isFinite(item.ts) && item.ts < cutoff;
@@ -1399,18 +1571,43 @@ export async function pruneResolvedBatchJournals(
     }
   });
 
-  if (toDelete.length === 0) return 0;
-  for (const item of toDelete) {
-    await deleteJournalChunks(firestore, item.chunkIds);
+  if (toDelete.length > 0) {
+    for (const item of toDelete) {
+      await deleteJournalChunks(firestore, item.chunkIds);
+    }
+    const deleteOps: PendingDocOp[] = toDelete.map((item) => ({
+      collection: MULTI_BATCH_JOURNAL_COLLECTION,
+      id: item.id,
+      delete: true,
+    }));
+    for (let i = 0; i < deleteOps.length; i += MAX_BATCH_OPS) {
+      await writeOpsSliceBatch(firestore, deleteOps.slice(i, i + MAX_BATCH_OPS)).catch(() => {});
+    }
   }
-  const deleteOps: PendingDocOp[] = toDelete.map((item) => ({
-    collection: MULTI_BATCH_JOURNAL_COLLECTION,
-    id: item.id,
-    delete: true,
-  }));
-  for (let i = 0; i < deleteOps.length; i += MAX_BATCH_OPS) {
-    await writeOpsSliceBatch(firestore, deleteOps.slice(i, i + MAX_BATCH_OPS)).catch(() => {});
+
+  // Clean up orphaned chunks left behind by failed chunk deletes or crashes before manifest write.
+  const chunkDocs = await readCollectionDocs(firestore, MULTI_BATCH_JOURNAL_CHUNK_COLLECTION).catch(
+    () => []
+  );
+  if (chunkDocs.length > 0) {
+    const orphanCutoff = nowMs - orphanGraceMs;
+    const orphanIds: string[] = [];
+    for (const cd of chunkDocs) {
+      const jid = typeof cd.data?.journalId === 'string' ? cd.data.journalId : '';
+      if (jid && activeJournalIds.has(jid)) continue;
+      if (jid && activeLocalJournals.has(jid)) continue;
+      const chunkTs = Date.parse(String(cd.data?.updatedAt || ''));
+      const isOldEnough =
+        orphanGraceMs === 0 || !Number.isFinite(chunkTs) || chunkTs <= orphanCutoff;
+      if (isOldEnough) {
+        orphanIds.push(cd.id);
+      }
+    }
+    if (orphanIds.length > 0) {
+      await deleteJournalChunks(firestore, orphanIds);
+    }
   }
+
   return toDelete.length;
 }
 
@@ -1556,21 +1753,32 @@ export async function recoverInterruptedBatchJournals(
   };
   if (interrupted.length === 0) return report;
 
-  for (const journal of interrupted) {
-    const leaseAcquired = await acquireJournalLease(firestore, journal.journalId, workerId);
+  for (const listedJournal of interrupted) {
+    const leaseAcquired = await acquireJournalLease(firestore, listedJournal.journalId, workerId);
     if (!leaseAcquired) {
+      continue;
+    }
+
+    // Re-read authoritative manifest after winning the lease to avoid acting on stale committedBatches/status.
+    const freshSnap = await firestore
+      .collection(MULTI_BATCH_JOURNAL_COLLECTION)
+      .doc(sanitizeKey(listedJournal.journalId))
+      .get();
+    if (!freshSnap.exists) {
+      continue;
+    }
+    const journal = freshSnap.data() as unknown as MultiBatchJournalRecord;
+    if (
+      !journal ||
+      (journal.status !== 'IN_PROGRESS' && journal.status !== 'FAILED_PARTIAL') ||
+      journal.leaseOwner !== workerId
+    ) {
       continue;
     }
 
     const payload = await reconstructJournalPayload(firestore, journal);
     if (!payload) {
-      await writeOpsSliceBatch(firestore, [
-        {
-          collection: MULTI_BATCH_JOURNAL_COLLECTION,
-          id: journal.journalId,
-          data: { leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date().toISOString() },
-        },
-      ]).catch(() => {});
+      await releaseJournalLeaseIfOwned(firestore, journal.journalId, workerId);
       throw new FirestorePersistenceError(
         `Interrupted multi-batch journal ${journal.journalId} has corrupted or missing payload chunks.`,
         503,
@@ -1582,34 +1790,37 @@ export async function recoverInterruptedBatchJournals(
     if (mode === 'resume') {
       const startIndex = Math.max(0, Number(journal.committedBatches || 0)) * MAX_BATCH_OPS;
       const remaining = payload.ops.slice(startIndex);
+      let leaseLost = false;
       for (let i = 0; i < remaining.length; i += MAX_BATCH_OPS) {
+        const stillOwned = await verifyAndRenewJournalLease(firestore, journal.journalId, workerId);
+        if (!stillOwned) {
+          leaseLost = true;
+          break;
+        }
         const slice = remaining.slice(i, i + MAX_BATCH_OPS);
         await assertRequiredAdminFirestoreWrite(
           `recoverResume(${journal.journalId})[${startIndex + i}:${startIndex + i + slice.length}]`,
           () => writeOpsSliceBatch(firestore, slice)
         );
       }
+      if (leaseLost) continue;
+
+      const finalized = await finalizeJournalWithLeaseCheck(firestore, journal.journalId, workerId, {
+        status: 'COMPLETED',
+        committedBatches: journal.totalBatches,
+        committedOpsCount: journal.totalOps,
+        recoveryMode: 'RESUMED_FORWARD',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        payloadJson: null,
+        resolvedAt: now,
+        updatedAt: now,
+      });
+      if (!finalized) continue;
       await deleteJournalChunks(firestore, journal.chunkIds);
-      await writeOpsSliceBatch(firestore, [
-        {
-          collection: MULTI_BATCH_JOURNAL_COLLECTION,
-          id: journal.journalId,
-          data: {
-            status: 'COMPLETED',
-            committedBatches: journal.totalBatches,
-            committedOpsCount: journal.totalOps,
-            recoveryMode: 'RESUMED_FORWARD',
-            leaseOwner: null,
-            leaseExpiresAt: null,
-            sharded: false,
-            chunkCount: 0,
-            chunkIds: [],
-            payloadJson: null,
-            resolvedAt: now,
-            updatedAt: now,
-          },
-        },
-      ]);
       report.recoveredCount += 1;
       report.recoveredJournals.push({
         journalId: journal.journalId,
@@ -1629,33 +1840,36 @@ export async function recoverInterruptedBatchJournals(
         payload.preImages,
         subsetOps
       );
+      let leaseLost = false;
       for (let i = 0; i < rollbackOps.length; i += MAX_BATCH_OPS) {
+        const stillOwned = await verifyAndRenewJournalLease(firestore, journal.journalId, workerId);
+        if (!stillOwned) {
+          leaseLost = true;
+          break;
+        }
         const slice = rollbackOps.slice(i, i + MAX_BATCH_OPS);
         await assertRequiredAdminFirestoreWrite(
           `recoverRollback(${journal.journalId})[${i}:${i + slice.length}]`,
           () => writeOpsSliceBatch(firestore, slice)
         );
       }
+      if (leaseLost) continue;
+
+      const finalized = await finalizeJournalWithLeaseCheck(firestore, journal.journalId, workerId, {
+        status: 'ROLLED_BACK',
+        recoveryMode: 'INTERRUPTED_ROLLBACK',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        skippedConflictDocs,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        payloadJson: null,
+        resolvedAt: now,
+        updatedAt: now,
+      });
+      if (!finalized) continue;
       await deleteJournalChunks(firestore, journal.chunkIds);
-      await writeOpsSliceBatch(firestore, [
-        {
-          collection: MULTI_BATCH_JOURNAL_COLLECTION,
-          id: journal.journalId,
-          data: {
-            status: 'ROLLED_BACK',
-            recoveryMode: 'INTERRUPTED_ROLLBACK',
-            leaseOwner: null,
-            leaseExpiresAt: null,
-            skippedConflictDocs,
-            sharded: false,
-            chunkCount: 0,
-            chunkIds: [],
-            payloadJson: null,
-            resolvedAt: now,
-            updatedAt: now,
-          },
-        },
-      ]);
       report.recoveredCount += 1;
       report.recoveredJournals.push({
         journalId: journal.journalId,
@@ -1775,6 +1989,7 @@ async function flushOpsInBatches(
         const partial = committedBatches > 0;
         const failureStatus: MultiBatchJournalStatus = partial ? 'FAILED_PARTIAL' : 'FAILED';
 
+        const willAutoCompensate = partial && !opts?.skipAutoCompensate;
         await writeOpsSliceBatch(firestore, [
           {
             collection: MULTI_BATCH_JOURNAL_COLLECTION,
@@ -1785,8 +2000,10 @@ async function flushOpsInBatches(
               committedOpsCount,
               failedBatchIndex: batchIndex,
               errorMessage: errMsg,
-              leaseOwner: null,
-              leaseExpiresAt: null,
+              leaseOwner: willAutoCompensate ? PROCESS_WORKER_ID : null,
+              leaseExpiresAt: willAutoCompensate
+                ? new Date(Date.now() + JOURNAL_LEASE_TTL_MS).toISOString()
+                : null,
               updatedAt: failIso,
               ...(partial ? {} : { resolvedAt: failIso }),
             },
@@ -1827,26 +2044,27 @@ async function flushOpsInBatches(
               await writeOpsSliceBatch(firestore, rollbackOps.slice(rb, rb + MAX_BATCH_OPS));
             }
             const resolvedAt = new Date().toISOString();
-            await deleteJournalChunks(firestore, manifest.chunkIds);
-            await writeOpsSliceBatch(firestore, [
+            const finalized = await finalizeJournalWithLeaseCheck(
+              firestore,
+              journalId,
+              PROCESS_WORKER_ID,
               {
-                collection: MULTI_BATCH_JOURNAL_COLLECTION,
-                id: journalId,
-                data: {
-                  status: 'ROLLED_BACK',
-                  recoveryMode: 'COMPENSATED_ROLLBACK',
-                  leaseOwner: null,
-                  leaseExpiresAt: null,
-                  skippedConflictDocs,
-                  sharded: false,
-                  chunkCount: 0,
-                  chunkIds: [],
-                  payloadJson: null,
-                  resolvedAt,
-                  updatedAt: resolvedAt,
-                },
-              },
-            ]);
+                status: 'ROLLED_BACK',
+                recoveryMode: 'COMPENSATED_ROLLBACK',
+                leaseOwner: null,
+                leaseExpiresAt: null,
+                skippedConflictDocs,
+                sharded: false,
+                chunkCount: 0,
+                chunkIds: [],
+                payloadJson: null,
+                resolvedAt,
+                updatedAt: resolvedAt,
+              }
+            );
+            if (finalized) {
+              await deleteJournalChunks(firestore, manifest.chunkIds);
+            }
             failureInfo.status = 'ROLLED_BACK';
             failureInfo.compensatedRollback = true;
             failureInfo.recoveryMode = 'COMPENSATED_ROLLBACK';
@@ -1859,18 +2077,12 @@ async function flushOpsInBatches(
           } catch (rbErr) {
             const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
             failureInfo.rollbackError = rbMsg;
-            await writeOpsSliceBatch(firestore, [
-              {
-                collection: MULTI_BATCH_JOURNAL_COLLECTION,
-                id: journalId,
-                data: {
-                  rollbackError: rbMsg,
-                  leaseOwner: null,
-                  leaseExpiresAt: null,
-                  updatedAt: new Date().toISOString(),
-                },
-              },
-            ]).catch(() => {});
+            await finalizeJournalWithLeaseCheck(firestore, journalId, PROCESS_WORKER_ID, {
+              rollbackError: rbMsg,
+              leaseOwner: null,
+              leaseExpiresAt: null,
+              updatedAt: new Date().toISOString(),
+            }).catch(() => {});
             if (opts?.stores) {
               lastMultiBatchFailures.set(opts.stores, { ...failureInfo });
             }

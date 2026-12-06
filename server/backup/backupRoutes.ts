@@ -60,35 +60,116 @@ function requireBackupAdmin(
   return actor;
 }
 
-async function tryForwardToCloudRun<T>(
+export function validateCloudRunForwardUrl(rawUrl: string): { ok: boolean; normalized: string; error?: string } {
+  const trimmed = String(rawUrl || '').replace(/\/+$/, '').trim();
+  if (!trimmed) return { ok: false, normalized: '', error: 'Cloud Run backup URL is empty.' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, normalized: '', error: 'Invalid BACKUP_CLOUD_RUN_URL format.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, normalized: '', error: 'BACKUP_CLOUD_RUN_URL must use https://.' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isBlocked =
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^fc[0-9a-f]{2}:/i.test(host) ||
+    /^fd[0-9a-f]{2}:/i.test(host) ||
+    /^fe80:/i.test(host);
+  if (isBlocked) {
+    return { ok: false, normalized: '', error: 'BACKUP_CLOUD_RUN_URL cannot target private or metadata hosts.' };
+  }
+  return { ok: true, normalized: parsed.toString().replace(/\/+$/, '') };
+}
+
+export async function tryForwardToCloudRun<T>(
   subPath: string,
   method: string,
   body?: unknown,
-  actor?: { userId: string; role: string }
+  actor?: { userId: string; role: string },
+  opts?: { allowInTest?: boolean; timeoutMs?: number }
 ): Promise<{ forwarded: boolean; status?: number; payload?: T }> {
   const cloudRunUrl = (process.env.BACKUP_CLOUD_RUN_URL || '').replace(/\/+$/, '').trim();
   const serviceToken = (process.env.BACKUP_SERVICE_AUTH_TOKEN || '').trim();
-  if (!cloudRunUrl || !serviceToken || process.env.NODE_ENV === 'test') {
+  if (!cloudRunUrl || !serviceToken || (process.env.NODE_ENV === 'test' && !opts?.allowInTest)) {
     return { forwarded: false };
   }
-  const resp = await fetch(`${cloudRunUrl}${subPath}`, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      'x-backup-service-token': serviceToken,
-      ...(actor ? { 'x-erp-actor-id': actor.userId, 'x-erp-actor-role': actor.role } : {}),
-    },
-    ...(method !== 'GET' && body !== undefined ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const rawText = await resp.text();
-  let payload: T;
-  try {
-    payload = (rawText ? JSON.parse(rawText) : {}) as T;
-  } catch {
-    payload = { success: resp.ok, message: rawText || `Cloud Run HTTP ${resp.status}` } as unknown as T;
+  const urlCheck = validateCloudRunForwardUrl(cloudRunUrl);
+  if (!urlCheck.ok) {
+    return {
+      forwarded: true,
+      status: 502,
+      payload: {
+        success: false,
+        message: urlCheck.error || 'Backup worker endpoint configuration is invalid.',
+        data: null,
+        meta: { timestamp: new Date().toISOString() },
+      } as unknown as T,
+    };
   }
-  return { forwarded: true, status: resp.status, payload };
+  const safePath = subPath.startsWith('/') ? subPath : `/${subPath}`;
+  const timeoutMs = Math.max(50, Math.min(30_000, Number(opts?.timeoutMs ?? 15_000)));
+  try {
+    const resp = await fetch(`${urlCheck.normalized}${safePath}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-backup-service-token': serviceToken,
+        ...(actor ? { 'x-erp-actor-id': actor.userId, 'x-erp-actor-role': actor.role } : {}),
+      },
+      ...(method !== 'GET' && body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const rawText = await resp.text();
+    let payload: T;
+    try {
+      payload = (rawText ? JSON.parse(rawText) : {}) as T;
+    } catch {
+      const sanitizedSnippet = rawText
+        .split(serviceToken)
+        .join('[REDACTED]')
+        .replace(/[\r\n]+/g, ' ')
+        .trim()
+        .slice(0, 240);
+      payload = {
+        success: resp.ok,
+        message: sanitizedSnippet || `Cloud Run backup worker returned HTTP ${resp.status}.`,
+        data: null,
+        meta: { timestamp: new Date().toISOString() },
+      } as unknown as T;
+    }
+    return { forwarded: true, status: resp.status, payload };
+  } catch (err) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    const safeMsg = isTimeout
+      ? `Cloud Run backup worker timed out after ${timeoutMs}ms.`
+      : 'Cloud Run backup worker unreachable.';
+    return {
+      forwarded: true,
+      status: isTimeout ? 504 : 502,
+      payload: {
+        success: false,
+        message: safeMsg,
+        data: null,
+        meta: { timestamp: new Date().toISOString() },
+      } as unknown as T,
+    };
+  }
 }
 
 export function registerFirebaseBackupRoutes(
@@ -143,7 +224,17 @@ export function registerFirebaseBackupRoutes(
           : 'COMPLETE';
       try {
         await orchestrator.store.ensureHydrated();
-        const forwarded = await tryForwardToCloudRun('/admin/run', 'POST', { component }, actor);
+        const forwarded = await tryForwardToCloudRun(
+          '/admin/run',
+          'POST',
+          {
+            component,
+            ...(typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()
+              ? { idempotencyKey: b.idempotencyKey.trim() }
+              : {}),
+          },
+          actor
+        );
         if (forwarded.forwarded) {
           return res.status(forwarded.status || 200).json(forwarded.payload);
         }

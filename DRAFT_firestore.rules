@@ -242,6 +242,8 @@ service cloud.firestore {
         hasNoSecretFields(data) &&
         isValidId(data.settingKey) &&
         isValidId(data.updatedByUid) &&
+        isOptStr(data, 'userLanguage', 16) &&
+        isOptStr(data, 'appearanceTheme', 32) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -336,7 +338,12 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         !(
           isProtectedMasterAdminData(existing()) &&
-          (incoming().status != 'ACTIVE' || incoming().role != 'ADMIN' || ('isMasterAdmin' in incoming() && incoming().isMasterAdmin != true))
+          (
+            incoming().status != 'ACTIVE' ||
+            incoming().role != 'ADMIN' ||
+            ('isMasterAdmin' in incoming() && incoming().isMasterAdmin != true) ||
+            ('isMasterAdmin' in existing() && existing().isMasterAdmin == true && !('isMasterAdmin' in incoming()))
+          )
         ) &&
         !(
           isPinnedManagerTarget(userId, existing()) &&

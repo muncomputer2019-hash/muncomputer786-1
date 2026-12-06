@@ -1445,20 +1445,34 @@ export function registerPhase03Routes(
     }
     const { originalName, mimeType, fileSizeBytes, category } = req.body ?? {};
     const allowedMimes = ['application/pdf', 'image/jpeg', 'image/png'];
+    const allowedExtMap: Record<string, string[]> = {
+      'application/pdf': ['pdf'],
+      'image/jpeg': ['jpg', 'jpeg'],
+      'image/png': ['png'],
+    };
     const maxBytes = 10 * 1024 * 1024; // 10 MB
+    const rawName = String(originalName || 'document.pdf').trim();
+    if (rawName.includes('..') || rawName.includes('/') || rawName.includes('\\') || rawName.includes('\0')) {
+      return apiFail(res, 'Invalid file name: path separators and traversal sequences are prohibited.', 422);
+    }
 
-    if (!allowedMimes.includes(String(mimeType))) {
+    const mimeStr = String(mimeType || '').trim().toLowerCase();
+    if (!allowedMimes.includes(mimeStr)) {
       return apiFail(res, 'Only PDF, JPEG, and PNG files are allowed.', 422);
     }
-    if (!fileSizeBytes || Number(fileSizeBytes) > maxBytes || Number(fileSizeBytes) <= 0) {
+    const ext = rawName.includes('.') ? rawName.split('.').pop()!.toLowerCase() : '';
+    if (!ext || !(allowedExtMap[mimeStr] ?? []).includes(ext)) {
+      return apiFail(res, 'File extension does not match declared MIME type.', 422);
+    }
+    if (!fileSizeBytes || !Number.isFinite(Number(fileSizeBytes)) || Number(fileSizeBytes) > maxBytes || Number(fileSizeBytes) <= 0) {
       return apiFail(res, 'File size must be between 1 byte and 10 MB.', 422);
     }
 
     const item = {
       id: p3.uploadedDocuments.length + 1,
       fileUuid: `doc-${crypto.randomUUID()}`,
-      originalName: sanitizeText(String(originalName || 'document.pdf')),
-      mimeType: mimeType as 'application/pdf' | 'image/jpeg' | 'image/png',
+      originalName: sanitizeText(rawName),
+      mimeType: mimeStr as 'application/pdf' | 'image/jpeg' | 'image/png',
       fileSizeBytes: Number(fileSizeBytes),
       category: sanitizeText(String(category || 'Customer Document')),
       uploadedBy: actor.userId,
@@ -1466,11 +1480,12 @@ export function registerPhase03Routes(
       status: 'active' as const,
     };
     p3.uploadedDocuments.unshift(item);
+    persistSecurityState?.();
     return apiOk(res, item, 'Document metadata validated and registered in private storage.', 201);
   });
 
   app.delete('/api/documents/:uuid', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
-    const doc = p3.uploadedDocuments.find((d) => d.fileUuid === req.params.uuid);
+    const doc = p3.uploadedDocuments.find((d) => d.fileUuid === req.params.uuid && d.status !== 'deleted');
     if (!doc) return apiFail(res, 'Document not found.', 404);
     doc.status = 'deleted';
     securityStore.addAuditLog({
@@ -1481,6 +1496,7 @@ export function registerPhase03Routes(
       details: `Admin deleted document ${doc.originalName}.`,
       ipAddress: req.socket?.remoteAddress || '127.0.0.1',
     });
+    persistSecurityState?.();
     return apiOk(res, { deleted: true }, 'Document deleted.');
   });
 

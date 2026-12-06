@@ -767,6 +767,16 @@ export class Phase08Store {
     const dev = params.device;
     const now = new Date().toISOString();
 
+    if (params.mode === 'APPROVE' && dev.verificationStatus === 'TRUSTED') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'DEVICE_ALREADY_APPROVED',
+        message: `Device ${dev.deviceId} is already approved as TRUSTED.`,
+        summary: this.getGlobalApprovedDevicesSummary(),
+      };
+    }
+
     if (params.mode === 'APPROVE' && (dev.verificationStatus === 'REVOKED' || dev.verificationStatus === 'SUSPICIOUS')) {
       return {
         ok: false,
@@ -894,6 +904,32 @@ export class Phase08Store {
     return record;
   }
 
+  public snapshotAuditAndAlerts(): {
+    tamperAuditLogs: TamperEvidentAuditEntry[];
+    lastAuditHash: string;
+    securityAlerts: SecurityAlertRecord[];
+    nextSeq: number;
+  } {
+    return {
+      tamperAuditLogs: structuredClone(this.tamperAuditLogs),
+      lastAuditHash: this.lastAuditHash,
+      securityAlerts: structuredClone(this.securityAlerts),
+      nextSeq: this.nextSeq,
+    };
+  }
+
+  public restoreAuditAndAlerts(snap: {
+    tamperAuditLogs: TamperEvidentAuditEntry[];
+    lastAuditHash: string;
+    securityAlerts: SecurityAlertRecord[];
+    nextSeq: number;
+  }): void {
+    this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...structuredClone(snap.tamperAuditLogs));
+    this.lastAuditHash = snap.lastAuditHash;
+    this.securityAlerts.splice(0, this.securityAlerts.length, ...structuredClone(snap.securityAlerts));
+    this.nextSeq = snap.nextSeq;
+  }
+
   public verifyAuditChainIntegrity(): {
     valid: boolean;
     totalEntriesChecked: number;
@@ -1018,15 +1054,63 @@ export class Phase08Store {
     return nextKey;
   }
 
+  public static validateCloudEndpointUrl(rawEndpoint: string): { ok: boolean; normalized: string; error?: string } {
+    const trimmed = String(rawEndpoint || '').trim();
+    if (!trimmed) {
+      return { ok: true, normalized: '' };
+    }
+    if (/^local-cloud:\/\/|^memory-cloud:\/\//i.test(trimmed)) {
+      return { ok: true, normalized: sanitizeText(trimmed) };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, normalized: '', error: 'Cloud backup endpoint must be a valid https:// URL.' };
+    }
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, normalized: '', error: 'Cloud backup endpoint must use https:// (or local-cloud:// / memory-cloud:// staging scheme).' };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const isBlockedHost =
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === 'metadata.google.internal' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^fc[0-9a-f]{2}:/i.test(host) ||
+      /^fd[0-9a-f]{2}:/i.test(host) ||
+      /^fe80:/i.test(host);
+    if (!host || isBlockedHost) {
+      return {
+        ok: false,
+        normalized: '',
+        error: 'Cloud backup endpoint cannot target localhost, private network ranges, or cloud metadata hosts.',
+      };
+    }
+    return { ok: true, normalized: parsed.toString().replace(/\/+$/, '') };
+  }
+
   public configureCloudStorage(params: {
     providerName: string;
     endpointOrPath: string;
     credentialsSecret?: string;
     capacityLimitMb?: number;
   }): BackupStorageLocationConfig {
+    const checked = Phase08Store.validateCloudEndpointUrl(params.endpointOrPath || '');
+    if (!checked.ok) {
+      throw new Error(checked.error || 'Invalid cloud backup endpoint URL.');
+    }
     const cloud = this.storageLocations.find((s) => s.storageCode === 'CLOUD_STORAGE')!;
     cloud.providerName = sanitizeText(params.providerName || cloud.providerName);
-    cloud.endpointOrPath = sanitizeText(params.endpointOrPath || '');
+    cloud.endpointOrPath = checked.normalized;
     if (params.credentialsSecret && params.credentialsSecret.trim()) {
       this.cloudCredentialEncrypted = encryptSensitiveField(params.credentialsSecret.trim());
       cloud.hasCredentials = true;
@@ -1246,8 +1330,13 @@ export class Phase08Store {
       });
     } else {
       // Real HTTP upload attempt when an https:// URL is configured
+      let rawCloudToken = '';
       try {
-        const rawCloudToken = this.cloudCredentialEncrypted
+        const endpointCheck = Phase08Store.validateCloudEndpointUrl(cloudLoc.endpointOrPath);
+        if (!endpointCheck.ok || !endpointCheck.normalized) {
+          throw new Error(endpointCheck.error || 'Blocked unsafe cloud backup endpoint.');
+        }
+        rawCloudToken = this.cloudCredentialEncrypted
           ? (() => {
               try {
                 return decryptSensitiveField(this.cloudCredentialEncrypted);
@@ -1256,7 +1345,7 @@ export class Phase08Store {
               }
             })()
           : '';
-        const resp = await fetch(cloudLoc.endpointOrPath, {
+        const resp = await fetch(endpointCheck.normalized, {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -1270,7 +1359,7 @@ export class Phase08Store {
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status} from cloud endpoint`);
         }
-        cloudObjectKey = `${cloudLoc.endpointOrPath}/${backupCode}.enc.json`;
+        cloudObjectKey = `${endpointCheck.normalized}/${backupCode}.enc.json`;
         cloudLoc.usedMb = Number((cloudLoc.usedMb + sizeMb).toFixed(4));
         cloudLoc.connectionStatus = 'CONNECTED';
         cloudLoc.lastVerifiedAt = new Date().toISOString();
@@ -1284,11 +1373,18 @@ export class Phase08Store {
       } catch (err) {
         anyConfiguredFailure = true;
         cloudLoc.connectionStatus = 'ERROR';
+        const rawErrMsg =
+          err instanceof Error
+            ? err.name === 'TimeoutError' || err.name === 'AbortError'
+              ? 'Cloud backup upload timed out after 15s.'
+              : err.message
+            : 'Cloud upload error.';
+        const safeDetail = (rawCloudToken ? rawErrMsg.split(rawCloudToken).join('[REDACTED]') : rawErrMsg).slice(0, 240);
         storageResults.push({
           storageCode: 'CLOUD_STORAGE',
           locationLabel: cloudLoc.endpointOrPath,
           status: 'FAILED',
-          detail: err instanceof Error ? err.message : 'Cloud upload error.',
+          detail: safeDetail,
           verifiedAt: null,
         });
       }
@@ -2258,10 +2354,7 @@ export class Phase08Store {
     ipAddress: string;
     deviceInfo: string;
   }): DeletedRecordItem {
-    const isMaster =
-      params.actor.userId === 'MC2627110001' ||
-      params.actor.firebaseUid === 'Tdzhlv7hycUNYItrcI9G0nAWf112' ||
-      params.actor.email?.toLowerCase() === 'sarminakhatun482@gmail.com';
+    const isMaster = this.securityStore.isMasterAdminUser(params.actor);
     if (!isMaster) {
       throw new Error('Only Master Admin can approve or reject permanent deletion.');
     }
@@ -2558,10 +2651,17 @@ export class Phase08Store {
       );
     }
     if (Array.isArray(snapshot.tamperAuditLogs)) {
-      this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...snapshot.tamperAuditLogs);
+      const sortedAudits = [...snapshot.tamperAuditLogs].sort((a, b) => {
+        const idDiff = Number(b?.id ?? 0) - Number(a?.id ?? 0);
+        if (idDiff !== 0) return idDiff;
+        return String(b?.createdAt || '').localeCompare(String(a?.createdAt || ''));
+      });
+      this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...sortedAudits);
     }
     if (typeof snapshot.lastAuditHash === 'string' && snapshot.lastAuditHash) {
       this.lastAuditHash = snapshot.lastAuditHash;
+    } else if (this.tamperAuditLogs.length > 0 && this.tamperAuditLogs[0]?.entryHash) {
+      this.lastAuditHash = this.tamperAuditLogs[0].entryHash;
     }
     if (Array.isArray(snapshot.backupSchedules)) {
       this.backupSchedules.splice(0, this.backupSchedules.length, ...snapshot.backupSchedules);

@@ -36,6 +36,26 @@ export function getServerSecret(): string {
   );
 }
 
+/**
+ * Optional retiring secrets accepted during controlled dual-key rotation windows.
+ * Never used to sign new tokens or encrypt new records.
+ */
+export function getPreviousServerSecrets(): string[] {
+  const raw = (process.env.SESSION_SECRET_PREVIOUS || '').trim();
+  if (!raw) return [];
+  const active = getServerSecret();
+  const seen = new Set<string>([active]);
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const cleaned = part.trim();
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
 export function verifyTimingSafeHex(a: string, b: string): boolean {
   if (!a || !b || a.length !== b.length) return false;
   try {

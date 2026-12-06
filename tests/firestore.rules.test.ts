@@ -82,6 +82,11 @@ function staffDb(uid = STAFF_UID, email = 'staff1@muncomputer.local') {
 before(async () => {
   const { host, port } = parseEmulatorHost();
   const here = path.dirname(fileURLToPath(import.meta.url));
+  // ARCHIVED LEGACY DRAFT ONLY — For active root firestore.rules / DRAFT_firestore.rules,
+  // run: firebase emulators:exec --only firestore --project demo-mun-erp "npx tsx --test tests/firestore.rules.emulator.test.ts"
+  console.warn(
+    '[LEGACY TEST NOTICE] tests/firestore.rules.test.ts evaluates archived docs/MUN_FINAL_ROLE_BASED_FIRESTORE_RULES.rules, NOT active root firestore.rules.'
+  );
   const rulesPath = path.resolve(here, '../docs/MUN_FINAL_ROLE_BASED_FIRESTORE_RULES.rules');
   const rules = fs.readFileSync(rulesPath, 'utf8');
   testEnv = await initializeTestEnvironment({

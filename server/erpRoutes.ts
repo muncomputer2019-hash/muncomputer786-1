@@ -37,9 +37,11 @@ import { calculateDiscountedBilling, DiscountType } from '../shared/billingDisco
 import { sendFast2SmsTemplateMessage } from './fast2smsService.js';
 import {
   assertRequiredAdminFirestoreWrite,
+  consumeOtpChallengeInFirebase,
   deleteErpCustomerFromFirebaseAdmin,
   FirestorePersistenceError,
   getFirebaseAdminFirestore,
+  inspectOtpChallengeInFirebase,
   logSafeFirestoreSyncError,
   markAllNotificationsReadInFirebase,
   markNotificationReadInFirebase,
@@ -335,7 +337,43 @@ export function registerErpRoutes(
     return set;
   };
 
+  const resolveCustomerRecordForActor = (actor: ServerUser) => {
+    const actorMob10 = String(actor.mobile || '').replace(/\D/g, '').slice(-10);
+    return erp.customers.find(
+      (c) =>
+        !c.deletedAt &&
+        (c.portalUid === actor.userId ||
+          (actorMob10.length >= 10 &&
+            String(c.mobile || '').replace(/\D/g, '').slice(-10) === actorMob10))
+    );
+  };
+
+  const isSafeRelativeStoragePath = (raw: string, allowedRoots?: Set<string>): boolean => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || trimmed.length > 300) return false;
+    if (trimmed.includes('\0') || trimmed.includes('\\') || /%2e|%2f|%5c/i.test(trimmed)) {
+      return false;
+    }
+    if (trimmed.startsWith('/') || trimmed.endsWith('/')) return false;
+    const segments = trimmed.split('/');
+    if (segments.length < 2) return false;
+    if (segments.some((s) => !s || s === '.' || s === '..' || s.includes('..'))) {
+      return false;
+    }
+    if (segments.some((s) => s.length > 140 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s))) {
+      return false;
+    }
+    if (allowedRoots && !allowedRoots.has(segments[0])) {
+      return false;
+    }
+    return true;
+  };
+
   const canAccessApplication = (actor: ServerUser, application: ErpApplication): boolean => {
+    if (actor.role === 'CUSTOMER') {
+      const ownCust = resolveCustomerRecordForActor(actor);
+      return Boolean(ownCust && application.customerId === ownCust.customerId);
+    }
     if (
       securityStore.isMasterAdminUser(actor) ||
       securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
@@ -346,7 +384,7 @@ export function registerErpRoutes(
     const myCounters = getStaffAssignedCounterCodes(actor.userId);
     if (application.assignedStaffId === actor.userId) return true;
     if (application.createdBy === actor.userId) return true;
-    if (!application.assignedStaffId) return true; // Unassigned intake queue
+    if (!application.assignedStaffId) return true; // Unassigned intake queue (internal team only)
     if (application.assignedCounterCode && myCounters.has(application.assignedCounterCode)) {
       return true;
     }
@@ -956,7 +994,11 @@ export function registerErpRoutes(
     }
 
     const rawPhotoUrl = String(b.photoDownloadURL ?? b.photoUrl ?? '').trim();
-    const rawPhotoStoragePath = sanitizeText(String(b.photoStoragePath ?? '')).slice(0, 300);
+    const rawPhotoStoragePathInput = String(b.photoStoragePath ?? '').trim();
+    const rawPhotoStoragePath = rawPhotoStoragePathInput ? sanitizeText(rawPhotoStoragePathInput).slice(0, 300) : '';
+    if (rawPhotoStoragePathInput && !isSafeRelativeStoragePath(rawPhotoStoragePathInput, new Set(['customers']))) {
+      errors.photoStoragePath = ['Photograph storage path must be a valid path inside customers/ without traversal sequences.'];
+    }
     if (rawPhotoUrl && !isSafeRemoteHttpsUrl(rawPhotoUrl)) {
       errors.photoDownloadURL = ['Photograph URL must be a valid HTTPS Firebase Storage download URL.'];
     }
@@ -1328,9 +1370,16 @@ export function registerErpRoutes(
         customer.panNumber = nextPan || undefined;
       }
       if (typeof b.photoStoragePath === 'string') {
-        const nextPath = sanitizeText(b.photoStoragePath).slice(0, 300);
-        if (nextPath) {
-          customer.photoStoragePath = nextPath;
+        const rawNextPath = b.photoStoragePath.trim();
+        if (rawNextPath) {
+          if (!isSafeRelativeStoragePath(rawNextPath, new Set(['customers']))) {
+            return fail(res, 'Invalid photoStoragePath: must be a safe path inside customers/ without traversal.', 422);
+          }
+          const pathOwnerSeg = rawNextPath.split('/')[1] || '';
+          if (pathOwnerSeg !== 'temp' && pathOwnerSeg !== customer.customerId) {
+            return fail(res, 'Forbidden: photoStoragePath cannot reference another customer folder.', 403);
+          }
+          customer.photoStoragePath = sanitizeText(rawNextPath).slice(0, 300);
         } else if (b.clearPhoto === true) {
           customer.photoStoragePath = undefined;
         }
@@ -1422,11 +1471,30 @@ export function registerErpRoutes(
     const { newMobile, newWhatsapp, verificationToken, adminOverrideReason } = req.body ?? {};
 
     let verifiedByOtp = false;
+    let consumedVerificationToken = '';
+    let prevOtpChallengeSnap: typeof securityStore.otpChallenges extends Map<string, infer V> ? V | undefined : never;
     if (verificationToken) {
-      const challenge = securityStore.otpChallenges.get(String(verificationToken));
-      if (!challenge || !challenge.verified || challenge.purpose !== 'MOBILE_VERIFICATION') {
+      const tokenId = String(verificationToken).trim();
+      const cloudOtp = await inspectOtpChallengeInFirebase(tokenId).catch(() => null);
+      if (cloudOtp?.checked && cloudOtp.consumed) {
+        securityStore.otpChallenges.delete(tokenId);
+        return fail(res, 'Mobile verification OTP token has already been used.', 422);
+      }
+      let challenge = securityStore.otpChallenges.get(tokenId);
+      if (cloudOtp?.checked && cloudOtp.challenge) {
+        challenge = { ...cloudOtp.challenge };
+        securityStore.otpChallenges.set(tokenId, challenge);
+      }
+      if (
+        !challenge ||
+        !challenge.verified ||
+        challenge.purpose !== 'MOBILE_VERIFICATION' ||
+        challenge.expiresAt <= Date.now()
+      ) {
         return fail(res, 'Mobile verification OTP token is invalid or not verified.', 422);
       }
+      consumedVerificationToken = tokenId;
+      prevOtpChallengeSnap = structuredClone(challenge);
       verifiedByOtp = true;
     } else if (
       !adminOverrideReason ||
@@ -1489,6 +1557,12 @@ export function registerErpRoutes(
     }
     customer.updatedAt = now;
     try {
+      if (consumedVerificationToken) {
+        securityStore.otpChallenges.delete(consumedVerificationToken);
+        await assertRequiredAdminFirestoreWrite(`otp_challenges consume ${consumedVerificationToken}`, () =>
+          consumeOtpChallengeInFirebase(consumedVerificationToken, 422)
+        );
+      }
       await commitRecordRevision({
         req,
         collection: 'erp_customers',
@@ -1501,6 +1575,9 @@ export function registerErpRoutes(
       );
     } catch (err) {
       Object.assign(customer, prevCustomerSnap);
+      if (consumedVerificationToken && prevOtpChallengeSnap) {
+        securityStore.otpChallenges.set(consumedVerificationToken, prevOtpChallengeSnap);
+      }
       throw err;
     }
 
@@ -5663,15 +5740,35 @@ export function registerErpRoutes(
       });
     }
 
-    const cleanStorageUrl =
-      typeof storageUrl === 'string' && /^https:\/\/[^\s]+$/i.test(storageUrl.trim())
-        ? storageUrl.trim().slice(0, 1000)
-        : undefined;
-    const cleanStoragePath =
-      typeof storagePath === 'string' && storagePath.trim()
-        ? sanitizeText(storagePath.trim()).slice(0, 300)
-        : undefined;
+    const rawStorageUrl = typeof storageUrl === 'string' ? storageUrl.trim() : '';
+    if (rawStorageUrl && !/^https:\/\/[^\s"'<>]+$/i.test(rawStorageUrl)) {
+      return fail(res, 'Invalid storageUrl: only HTTPS URLs are permitted.', 422);
+    }
+    const cleanStorageUrl = rawStorageUrl ? rawStorageUrl.slice(0, 1000) : undefined;
+
+    const rawStoragePath = typeof storagePath === 'string' ? storagePath.trim() : '';
+    if (rawStoragePath) {
+      if (!isSafeRelativeStoragePath(rawStoragePath, new Set(['applications', 'documents', 'customers']))) {
+        return fail(res, 'Invalid storagePath: path traversal or disallowed root folder detected.', 422);
+      }
+      const allowedAppPrefixes = [
+        `applications/${application.applicationNo}/`,
+        `applications/${application.customerId}/${application.applicationNo}/`,
+        `customers/${application.customerId}/`,
+      ];
+      if (!allowedAppPrefixes.some((p) => rawStoragePath.startsWith(p))) {
+        return fail(
+          res,
+          'Forbidden: storagePath must be scoped to this application or its owning customer.',
+          403
+        );
+      }
+    }
+    const cleanStoragePath = rawStoragePath ? sanitizeText(rawStoragePath).slice(0, 300) : undefined;
     const resolvedBytes = Number(fileSizeBytes || 0);
+    if (!Number.isFinite(resolvedBytes) || resolvedBytes < 0) {
+      return fail(res, 'Invalid fileSizeBytes.', 422);
+    }
     if (resolvedBytes <= 0 && !cleanStorageUrl && !cleanStoragePath) {
       return fail(res, 'File metadata (fileSizeBytes with storagePath/storageUrl) is required.', 422);
     }
@@ -5682,12 +5779,29 @@ export function registerErpRoutes(
     let versionNo = 1;
     let replacedUuid: string | null = null;
     if (replaceFileUuid) {
-      const oldDoc = erp.documents.find((d) => d.fileUuid === replaceFileUuid);
-      if (oldDoc) {
-        versionNo = oldDoc.versionNo + 1;
-        replacedUuid = oldDoc.fileUuid;
-        oldDoc.deletedAt = new Date().toISOString();
+      const targetUuid = String(replaceFileUuid).trim();
+      const oldDoc = erp.documents.find((d) => d.fileUuid === targetUuid && !d.deletedAt);
+      if (!oldDoc) {
+        return fail(res, 'Document to replace was not found or is already deleted.', 404);
       }
+      // SL-18 & SL-19: Prevent cross-application / cross-customer document soft-delete IDOR
+      if (
+        oldDoc.applicationNo !== application.applicationNo ||
+        oldDoc.customerId !== application.customerId
+      ) {
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: 'UNAUTHORIZED_ACCESS',
+          result: 'BLOCKED',
+          ipAddress: getIp(req),
+          deviceInfo: 'Document Replace IDOR Guard',
+          summary: `Blocked ${actor.role} ${actor.userId} attempting cross-application document replace of ${targetUuid} via ${application.applicationNo}.`,
+        });
+        return fail(res, 'Forbidden: cannot replace or soft-delete a document belonging to another application or customer.', 403);
+      }
+      versionNo = oldDoc.versionNo + 1;
+      replacedUuid = oldDoc.fileUuid;
+      oldDoc.deletedAt = new Date().toISOString();
     }
 
     const now = new Date().toISOString();
@@ -5746,11 +5860,16 @@ export function registerErpRoutes(
     const actor = checkPerm(req, res, 'documents', 'VIEW');
     if (!actor) return;
 
-    const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid);
+    const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid && !d.deletedAt);
     if (!doc) return fail(res, 'Document not found.', 404);
 
+    // SL-16 & SL-19: Fail closed if parent application is missing/orphaned (except Master Admin)
     const application = erp.applications.find((a) => a.applicationNo === doc.applicationNo);
-    if (application && !canAccessApplication(actor, application)) {
+    if (!application) {
+      if (!securityStore.isMasterAdminUser(actor)) {
+        return fail(res, 'Forbidden: orphaned document download restricted to Master Admin.', 403);
+      }
+    } else if (!canAccessApplication(actor, application)) {
       return fail(res, 'Forbidden: unauthorized document download.', 403);
     }
 
@@ -5771,9 +5890,11 @@ export function registerErpRoutes(
   app.post('/api/erp/documents/:fileUuid/verify', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const canVerify =
-      securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
-      securityStore.hasPermission(actor, 'documents', 'APPROVE') ||
-      securityStore.hasPermission(actor, 'documents', 'EDIT');
+      actor.role !== 'CUSTOMER' &&
+      (securityStore.isMasterAdminUser(actor) ||
+        securityStore.hasPermission(actor, 'applications', 'APPROVE') ||
+        securityStore.hasPermission(actor, 'documents', 'APPROVE') ||
+        securityStore.hasPermission(actor, 'documents', 'EDIT'));
     if (!canVerify) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
@@ -5788,6 +5909,13 @@ export function registerErpRoutes(
 
     const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid && !d.deletedAt);
     if (!doc) return fail(res, 'Active document not found.', 404);
+    const parentApp = erp.applications.find((a) => a.applicationNo === doc.applicationNo);
+    if (!parentApp && !securityStore.isMasterAdminUser(actor)) {
+      return fail(res, 'Forbidden: orphaned document verification restricted to Master Admin.', 403);
+    }
+    if (parentApp && !canAccessApplication(actor, parentApp)) {
+      return fail(res, 'Forbidden: cannot verify document belonging to an unauthorized application.', 403);
+    }
 
     const { status, reason } = req.body ?? {};
     if (!['Verified', 'Rejected'].includes(String(status))) {
@@ -7369,7 +7497,7 @@ export function registerErpRoutes(
           erp.incomeVouchers.unshift(record);
           await commitRecordRevision({
             req,
-            collection: 'incomeVouchers',
+            collection: 'income',
             docId: incomeNo,
             record: record as unknown as Record<string, unknown>,
             actorUserId: actor.userId,
@@ -7833,12 +7961,26 @@ export function registerErpRoutes(
   // ==========================================================================
   app.post('/api/erp/storage/upload', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
-    const rawFolder = String(req.body?.folder || '')
+    const rawFolderStr = String(req.body?.folder || '').trim();
+    // SL-15/SL-19: Explicitly reject path traversal, backslashes, null bytes & encoded traversal
+    if (
+      !rawFolderStr ||
+      rawFolderStr.includes('\0') ||
+      rawFolderStr.includes('\\') ||
+      /%2e|%2f|%5c/i.test(rawFolderStr) ||
+      rawFolderStr
+        .split('/')
+        .map((s) => s.trim())
+        .some((s) => s === '.' || s === '..' || s.includes('..'))
+    ) {
+      return fail(res, 'Invalid storage folder: path traversal or unsafe characters are prohibited.', 403);
+    }
+    const rawFolder = rawFolderStr
       .split('/')
       .map((s) => s.trim())
-      .filter((s) => Boolean(s) && s !== '.' && s !== '..');
+      .filter(Boolean);
     const rootFolder = rawFolder[0] || '';
-    const allowedRoots = new Set(['customers', 'applications', 'financeAttachments', 'companyAssets', 'documents']);
+    const allowedRoots = new Set(['customers', 'applications', 'financeAttachments', 'companyAssets', 'documents', 'csc-documents']);
     if (!rootFolder || !allowedRoots.has(rootFolder)) {
       return fail(res, 'Invalid or unpermitted storage folder.', 403);
     }
@@ -7856,11 +7998,37 @@ export function registerErpRoutes(
     ) {
       return fail(res, 'Forbidden: companyAssets requires Master Admin or settings.EDIT permission.', 403);
     }
-    if (actor.role === 'CUSTOMER' && rootFolder !== 'documents' && rootFolder !== 'customers') {
-      return fail(res, 'Forbidden: customers cannot upload to this folder.', 403);
+    if (actor.role === 'CUSTOMER') {
+      if (rootFolder !== 'documents' && rootFolder !== 'customers' && rootFolder !== 'csc-documents') {
+        return fail(res, 'Forbidden: customers cannot upload to this folder.', 403);
+      }
+      const ownCust = resolveCustomerRecordForActor(actor);
+      const targetOwnerSeg = rawFolder[1] || '';
+      if (!ownCust || !targetOwnerSeg || targetOwnerSeg !== ownCust.customerId) {
+        return fail(res, 'Forbidden: customers can only target their own customerId folder.', 403);
+      }
+    } else if (
+      (rootFolder === 'customers' || rootFolder === 'applications' || rootFolder === 'documents' || rootFolder === 'csc-documents') &&
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'documents', 'ADD') &&
+      !securityStore.hasPermission(actor, 'customers', 'ADD') &&
+      !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+      !securityStore.hasPermission(actor, 'applications', 'ADD') &&
+      !securityStore.hasPermission(actor, 'applications', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: missing document upload permission for this storage folder.', 403);
+    }
+
+    const rawFileNameInput = String(req.body?.fileName || `file_${Date.now()}.png`).trim();
+    if (rawFileNameInput.includes('..') || rawFileNameInput.includes('/') || rawFileNameInput.includes('\\') || rawFileNameInput.includes('\0')) {
+      return fail(res, 'Invalid fileName: path separators and traversal sequences are prohibited.', 422);
+    }
+    const reqExt = rawFileNameInput.includes('.') ? rawFileNameInput.split('.').pop()!.toLowerCase() : '';
+    if (reqExt && BLOCKED_EXECUTABLE_EXTS.has(reqExt)) {
+      return fail(res, `Forbidden file extension (.${reqExt}).`, 422);
     }
     const folder = rawFolder.join('/');
-    const safeFileName = sanitizeText(String(req.body?.fileName || `file_${Date.now()}.png`))
+    const safeFileName = sanitizeText(rawFileNameInput)
       .replace(/[^a-zA-Z0-9._-]/g, '_')
       .slice(0, 80);
     const storagePath = `${folder}/${safeFileName || 'upload.bin'}`;

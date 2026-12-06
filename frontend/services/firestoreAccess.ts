@@ -402,15 +402,28 @@ export function buildScopedCollectionQuery<T>(
 }
 
 export function assertAllowedStorageFolder(folder: string): string {
-  const cleanSegments = String(folder || '')
-    .split('/')
-    .map((s) => s.trim())
-    .filter((s) => Boolean(s) && s !== '.' && s !== '..');
+  const raw = String(folder || '').trim();
+  if (
+    !raw ||
+    raw.includes('\0') ||
+    raw.includes('\\') ||
+    /%2e|%2f|%5c/i.test(raw)
+  ) {
+    throw new Error('[invalid-argument] Storage folder contains unsafe or disallowed characters.');
+  }
+  const rawSegments = raw.split('/').map((s) => s.trim());
+  if (rawSegments.some((s) => s === '.' || s === '..' || s.includes('..'))) {
+    throw new Error('[invalid-argument] Path traversal segments are strictly prohibited in storage folder.');
+  }
+  const cleanSegments = rawSegments.filter(Boolean);
   const root = cleanSegments[0] || '';
   if (!root || !ALLOWED_STORAGE_ROOT_FOLDERS.has(root)) {
     throw new Error(
       `[invalid-argument] Storage folder root "${root || '(empty)'}" is not permitted by security policy.`
     );
+  }
+  if (cleanSegments.some((s) => s.length > 100 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s))) {
+    throw new Error('[invalid-argument] Storage folder segment format is invalid.');
   }
   return cleanSegments.join('/');
 }
