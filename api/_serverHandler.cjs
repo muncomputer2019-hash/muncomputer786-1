@@ -113,7 +113,7 @@ var require_package = __commonJS({
 var require_main = __commonJS({
   "node_modules/dotenv/lib/main.js"(exports2, module2) {
     var fs9 = require("fs");
-    var path12 = require("path");
+    var path9 = require("path");
     var os2 = require("os");
     var crypto19 = require("crypto");
     var packageJson = require_package();
@@ -262,7 +262,7 @@ var require_main = __commonJS({
           possibleVaultPath = options.path.endsWith(".vault") ? options.path : `${options.path}.vault`;
         }
       } else {
-        possibleVaultPath = path12.resolve(process.cwd(), ".env.vault");
+        possibleVaultPath = path9.resolve(process.cwd(), ".env.vault");
       }
       if (fs9.existsSync(possibleVaultPath)) {
         return possibleVaultPath;
@@ -270,7 +270,7 @@ var require_main = __commonJS({
       return null;
     }
     function _resolveHome(envPath) {
-      return envPath[0] === "~" ? path12.join(os2.homedir(), envPath.slice(1)) : envPath;
+      return envPath[0] === "~" ? path9.join(os2.homedir(), envPath.slice(1)) : envPath;
     }
     function _configVault(options) {
       const debug = parseBoolean(process.env.DOTENV_CONFIG_DEBUG || options && options.debug);
@@ -287,7 +287,7 @@ var require_main = __commonJS({
       return { parsed };
     }
     function configDotenv(options) {
-      const dotenvPath = path12.resolve(process.cwd(), ".env");
+      const dotenvPath = path9.resolve(process.cwd(), ".env");
       let encoding = "utf8";
       let processEnv = process.env;
       if (options && options.processEnv != null) {
@@ -315,13 +315,13 @@ var require_main = __commonJS({
       }
       let lastError;
       const parsedAll = {};
-      for (const path13 of optionPaths) {
+      for (const path10 of optionPaths) {
         try {
-          const parsed = DotenvModule.parse(fs9.readFileSync(path13, { encoding }));
+          const parsed = DotenvModule.parse(fs9.readFileSync(path10, { encoding }));
           DotenvModule.populate(parsedAll, parsed, options);
         } catch (e) {
           if (debug) {
-            _debug(`Failed to load ${path13} ${e.message}`);
+            _debug(`Failed to load ${path10} ${e.message}`);
           }
           lastError = e;
         }
@@ -334,7 +334,7 @@ var require_main = __commonJS({
         const shortPaths = [];
         for (const filePath of optionPaths) {
           try {
-            const relative = path12.relative(process.cwd(), filePath);
+            const relative = path9.relative(process.cwd(), filePath);
             shortPaths.push(relative);
           } catch (e) {
             if (debug) {
@@ -14547,11 +14547,11 @@ var require_mime_types = __commonJS({
       }
       return exts[0];
     }
-    function lookup(path12) {
-      if (!path12 || typeof path12 !== "string") {
+    function lookup(path9) {
+      if (!path9 || typeof path9 !== "string") {
         return false;
       }
-      var extension2 = extname("x." + path12).toLowerCase().substr(1);
+      var extension2 = extname("x." + path9).toLowerCase().substr(1);
       if (!extension2) {
         return false;
       }
@@ -19559,7 +19559,7 @@ var require_path_to_regexp = __commonJS({
   "node_modules/path-to-regexp/index.js"(exports2, module2) {
     module2.exports = pathToRegexp;
     var MATCHING_GROUP_REGEXP = /\\.|\((?:\?<(.*?)>)?(?!\?)/g;
-    function pathToRegexp(path12, keys, options) {
+    function pathToRegexp(path9, keys, options) {
       options = options || {};
       keys = keys || [];
       var strict = options.strict;
@@ -19573,8 +19573,8 @@ var require_path_to_regexp = __commonJS({
       var pos = 0;
       var backtrack = "";
       var m;
-      if (path12 instanceof RegExp) {
-        while (m = MATCHING_GROUP_REGEXP.exec(path12.source)) {
+      if (path9 instanceof RegExp) {
+        while (m = MATCHING_GROUP_REGEXP.exec(path9.source)) {
           if (m[0][0] === "\\") continue;
           keys.push({
             name: m[1] || name++,
@@ -19582,18 +19582,18 @@ var require_path_to_regexp = __commonJS({
             offset: m.index
           });
         }
-        return path12;
+        return path9;
       }
-      if (Array.isArray(path12)) {
-        path12 = path12.map(function(value) {
+      if (Array.isArray(path9)) {
+        path9 = path9.map(function(value) {
           return pathToRegexp(value, keys, options).source;
         });
-        return new RegExp(path12.join("|"), flags);
+        return new RegExp(path9.join("|"), flags);
       }
-      if (typeof path12 !== "string") {
+      if (typeof path9 !== "string") {
         throw new TypeError("path must be a string, array of strings, or regular expression");
       }
-      path12 = path12.replace(
+      path9 = path9.replace(
         /\\.|(\/)?(\.)?:(\w+)(\(.*?\))?(\*)?(\?)?|[.*]|\/\(/g,
         function(match, slash, format, key, capture, star, optional, offset) {
           if (match[0] === "\\") {
@@ -19610,7 +19610,7 @@ var require_path_to_regexp = __commonJS({
           if (slash || format) {
             backtrack = "";
           } else {
-            backtrack += path12.slice(pos, offset);
+            backtrack += path9.slice(pos, offset);
           }
           pos = offset + match.length;
           if (match === "*") {
@@ -19640,7 +19640,7 @@ var require_path_to_regexp = __commonJS({
           return result;
         }
       );
-      while (m = MATCHING_GROUP_REGEXP.exec(path12)) {
+      while (m = MATCHING_GROUP_REGEXP.exec(path9)) {
         if (m[0][0] === "\\") continue;
         if (keysOffset + i === keys.length || keys[keysOffset + i].offset > m.index) {
           keys.splice(keysOffset + i, 0, {
@@ -19652,13 +19652,13 @@ var require_path_to_regexp = __commonJS({
         }
         i++;
       }
-      path12 += strict ? "" : path12[path12.length - 1] === "/" ? "?" : "/?";
+      path9 += strict ? "" : path9[path9.length - 1] === "/" ? "?" : "/?";
       if (end) {
-        path12 += "$";
-      } else if (path12[path12.length - 1] !== "/") {
-        path12 += lookahead ? "(?=/|$)" : "(?:/|$)";
+        path9 += "$";
+      } else if (path9[path9.length - 1] !== "/") {
+        path9 += lookahead ? "(?=/|$)" : "(?:/|$)";
       }
-      return new RegExp("^" + path12, flags);
+      return new RegExp("^" + path9, flags);
     }
   }
 });
@@ -19671,19 +19671,19 @@ var require_layer = __commonJS({
     var debug = require_src3()("express:router:layer");
     var hasOwnProperty = Object.prototype.hasOwnProperty;
     module2.exports = Layer;
-    function Layer(path12, options, fn) {
+    function Layer(path9, options, fn) {
       if (!(this instanceof Layer)) {
-        return new Layer(path12, options, fn);
+        return new Layer(path9, options, fn);
       }
-      debug("new %o", path12);
+      debug("new %o", path9);
       var opts = options || {};
       this.handle = fn;
       this.name = fn.name || "<anonymous>";
       this.params = void 0;
       this.path = void 0;
-      this.regexp = pathRegexp(path12, this.keys = [], opts);
-      this.regexp.fast_star = path12 === "*";
-      this.regexp.fast_slash = path12 === "/" && opts.end === false;
+      this.regexp = pathRegexp(path9, this.keys = [], opts);
+      this.regexp.fast_star = path9 === "*";
+      this.regexp.fast_slash = path9 === "/" && opts.end === false;
     }
     Layer.prototype.handle_error = function handle_error(error, req, res, next) {
       var fn = this.handle;
@@ -19707,20 +19707,20 @@ var require_layer = __commonJS({
         next(err);
       }
     };
-    Layer.prototype.match = function match(path12) {
+    Layer.prototype.match = function match(path9) {
       var match2;
-      if (path12 != null) {
+      if (path9 != null) {
         if (this.regexp.fast_slash) {
           this.params = {};
           this.path = "";
           return true;
         }
         if (this.regexp.fast_star) {
-          this.params = { "0": decode_param(path12) };
-          this.path = path12;
+          this.params = { "0": decode_param(path9) };
+          this.path = path9;
           return true;
         }
-        match2 = this.regexp.exec(path12);
+        match2 = this.regexp.exec(path9);
       }
       if (!match2) {
         this.params = void 0;
@@ -19813,10 +19813,10 @@ var require_route = __commonJS({
     var slice = Array.prototype.slice;
     var toString = Object.prototype.toString;
     module2.exports = Route;
-    function Route(path12) {
-      this.path = path12;
+    function Route(path9) {
+      this.path = path9;
       this.stack = [];
-      debug("new %o", path12);
+      debug("new %o", path9);
       this.methods = {};
     }
     Route.prototype._handles_method = function _handles_method(method) {
@@ -20028,8 +20028,8 @@ var require_router = __commonJS({
         if (++sync > 100) {
           return setImmediate(next, err);
         }
-        var path12 = getPathname(req);
-        if (path12 == null) {
+        var path9 = getPathname(req);
+        if (path9 == null) {
           return done(layerError);
         }
         var layer;
@@ -20037,7 +20037,7 @@ var require_router = __commonJS({
         var route;
         while (match !== true && idx < stack.length) {
           layer = stack[idx++];
-          match = matchLayer(layer, path12);
+          match = matchLayer(layer, path9);
           route = layer.route;
           if (typeof match !== "boolean") {
             layerError = layerError || match;
@@ -20075,18 +20075,18 @@ var require_router = __commonJS({
           } else if (route) {
             layer.handle_request(req, res, next);
           } else {
-            trim_prefix(layer, layerError, layerPath, path12);
+            trim_prefix(layer, layerError, layerPath, path9);
           }
           sync = 0;
         });
       }
-      function trim_prefix(layer, layerError, layerPath, path12) {
+      function trim_prefix(layer, layerError, layerPath, path9) {
         if (layerPath.length !== 0) {
-          if (layerPath !== path12.slice(0, layerPath.length)) {
+          if (layerPath !== path9.slice(0, layerPath.length)) {
             next(layerError);
             return;
           }
-          var c = path12[layerPath.length];
+          var c = path9[layerPath.length];
           if (c && c !== "/" && c !== ".") return next(layerError);
           debug("trim prefix (%s) from url %s", layerPath, req.url);
           removed = layerPath;
@@ -20164,7 +20164,7 @@ var require_router = __commonJS({
     };
     proto.use = function use(fn) {
       var offset = 0;
-      var path12 = "/";
+      var path9 = "/";
       if (typeof fn !== "function") {
         var arg = fn;
         while (Array.isArray(arg) && arg.length !== 0) {
@@ -20172,7 +20172,7 @@ var require_router = __commonJS({
         }
         if (typeof arg !== "function") {
           offset = 1;
-          path12 = fn;
+          path9 = fn;
         }
       }
       var callbacks = flatten(slice.call(arguments, offset));
@@ -20184,8 +20184,8 @@ var require_router = __commonJS({
         if (typeof fn !== "function") {
           throw new TypeError("Router.use() requires a middleware function but got a " + gettype(fn));
         }
-        debug("use %o %s", path12, fn.name || "<anonymous>");
-        var layer = new Layer(path12, {
+        debug("use %o %s", path9, fn.name || "<anonymous>");
+        var layer = new Layer(path9, {
           sensitive: this.caseSensitive,
           strict: false,
           end: false
@@ -20195,9 +20195,9 @@ var require_router = __commonJS({
       }
       return this;
     };
-    proto.route = function route(path12) {
-      var route2 = new Route(path12);
-      var layer = new Layer(path12, {
+    proto.route = function route(path9) {
+      var route2 = new Route(path9);
+      var layer = new Layer(path9, {
         sensitive: this.caseSensitive,
         strict: this.strict,
         end: true
@@ -20207,8 +20207,8 @@ var require_router = __commonJS({
       return route2;
     };
     methods.concat("all").forEach(function(method) {
-      proto[method] = function(path12) {
-        var route = this.route(path12);
+      proto[method] = function(path9) {
+        var route = this.route(path9);
         route[method].apply(route, slice.call(arguments, 1));
         return this;
       };
@@ -20244,9 +20244,9 @@ var require_router = __commonJS({
       }
       return toString.call(obj).replace(objectRegExp, "$1");
     }
-    function matchLayer(layer, path12) {
+    function matchLayer(layer, path9) {
       try {
-        return layer.match(path12);
+        return layer.match(path9);
       } catch (err) {
         return err;
       }
@@ -20364,13 +20364,13 @@ var require_view = __commonJS({
   "node_modules/express/lib/view.js"(exports2, module2) {
     "use strict";
     var debug = require_src3()("express:view");
-    var path12 = require("path");
+    var path9 = require("path");
     var fs9 = require("fs");
-    var dirname = path12.dirname;
-    var basename = path12.basename;
-    var extname = path12.extname;
-    var join = path12.join;
-    var resolve = path12.resolve;
+    var dirname = path9.dirname;
+    var basename = path9.basename;
+    var extname = path9.extname;
+    var join = path9.join;
+    var resolve = path9.resolve;
     module2.exports = View;
     function View(name, options) {
       var opts = options || {};
@@ -20399,17 +20399,17 @@ var require_view = __commonJS({
       this.path = this.lookup(fileName);
     }
     View.prototype.lookup = function lookup(name) {
-      var path13;
+      var path10;
       var roots = [].concat(this.root);
       debug('lookup "%s"', name);
-      for (var i = 0; i < roots.length && !path13; i++) {
+      for (var i = 0; i < roots.length && !path10; i++) {
         var root = roots[i];
         var loc = resolve(root, name);
         var dir = dirname(loc);
         var file = basename(loc);
-        path13 = this.resolve(dir, file);
+        path10 = this.resolve(dir, file);
       }
-      return path13;
+      return path10;
     };
     View.prototype.render = function render(options, callback) {
       debug('render "%s"', this.path);
@@ -20417,21 +20417,21 @@ var require_view = __commonJS({
     };
     View.prototype.resolve = function resolve2(dir, file) {
       var ext = this.ext;
-      var path13 = join(dir, file);
-      var stat = tryStat(path13);
+      var path10 = join(dir, file);
+      var stat = tryStat(path10);
       if (stat && stat.isFile()) {
-        return path13;
+        return path10;
       }
-      path13 = join(dir, basename(file, ext), "index" + ext);
-      stat = tryStat(path13);
+      path10 = join(dir, basename(file, ext), "index" + ext);
+      stat = tryStat(path10);
       if (stat && stat.isFile()) {
-        return path13;
+        return path10;
       }
     };
-    function tryStat(path13) {
-      debug('stat "%s"', path13);
+    function tryStat(path10) {
+      debug('stat "%s"', path10);
       try {
-        return fs9.statSync(path13);
+        return fs9.statSync(path10);
       } catch (e) {
         return void 0;
       }
@@ -21209,7 +21209,7 @@ var require_types = __commonJS({
 // node_modules/mime/mime.js
 var require_mime = __commonJS({
   "node_modules/mime/mime.js"(exports2, module2) {
-    var path12 = require("path");
+    var path9 = require("path");
     var fs9 = require("fs");
     function Mime() {
       this.types = /* @__PURE__ */ Object.create(null);
@@ -21239,8 +21239,8 @@ var require_mime = __commonJS({
       this.define(map);
       this._loading = null;
     };
-    Mime.prototype.lookup = function(path13, fallback) {
-      var ext = path13.replace(/^.*[\.\/\\]/, "").toLowerCase();
+    Mime.prototype.lookup = function(path10, fallback) {
+      var ext = path10.replace(/^.*[\.\/\\]/, "").toLowerCase();
       return this.types[ext] || fallback || this.default_type;
     };
     Mime.prototype.extension = function(mimeType) {
@@ -21474,28 +21474,28 @@ var require_send = __commonJS({
     var ms = require_ms5();
     var onFinished = require_on_finished();
     var parseRange = require_range_parser();
-    var path12 = require("path");
+    var path9 = require("path");
     var statuses = require_statuses();
     var Stream = require("stream");
     var util = require("util");
-    var extname = path12.extname;
-    var join = path12.join;
-    var normalize = path12.normalize;
-    var resolve = path12.resolve;
-    var sep = path12.sep;
+    var extname = path9.extname;
+    var join = path9.join;
+    var normalize = path9.normalize;
+    var resolve = path9.resolve;
+    var sep = path9.sep;
     var BYTES_RANGE_REGEXP = /^ *bytes=/;
     var MAX_MAXAGE = 60 * 60 * 24 * 365 * 1e3;
     var UP_PATH_REGEXP = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
     module2.exports = send;
     module2.exports.mime = mime;
-    function send(req, path13, options) {
-      return new SendStream(req, path13, options);
+    function send(req, path10, options) {
+      return new SendStream(req, path10, options);
     }
-    function SendStream(req, path13, options) {
+    function SendStream(req, path10, options) {
       Stream.call(this);
       var opts = options || {};
       this.options = opts;
-      this.path = path13;
+      this.path = path10;
       this.req = req;
       this._acceptRanges = opts.acceptRanges !== void 0 ? Boolean(opts.acceptRanges) : true;
       this._cacheControl = opts.cacheControl !== void 0 ? Boolean(opts.cacheControl) : true;
@@ -21541,8 +21541,8 @@ var require_send = __commonJS({
       this._index = index2;
       return this;
     }, "send.index: pass index as option");
-    SendStream.prototype.root = function root(path13) {
-      this._root = resolve(String(path13));
+    SendStream.prototype.root = function root(path10) {
+      this._root = resolve(String(path10));
       debug("root %s", this._root);
       return this;
     };
@@ -21655,10 +21655,10 @@ var require_send = __commonJS({
       var lastModified = this.res.getHeader("Last-Modified");
       return parseHttpDate(lastModified) <= parseHttpDate(ifRange);
     };
-    SendStream.prototype.redirect = function redirect(path13) {
+    SendStream.prototype.redirect = function redirect(path10) {
       var res = this.res;
       if (hasListeners(this, "directory")) {
-        this.emit("directory", res, path13);
+        this.emit("directory", res, path10);
         return;
       }
       if (this.hasTrailingSlash()) {
@@ -21678,42 +21678,42 @@ var require_send = __commonJS({
     SendStream.prototype.pipe = function pipe(res) {
       var root = this._root;
       this.res = res;
-      var path13 = decode2(this.path);
-      if (path13 === -1) {
+      var path10 = decode2(this.path);
+      if (path10 === -1) {
         this.error(400);
         return res;
       }
-      if (~path13.indexOf("\0")) {
+      if (~path10.indexOf("\0")) {
         this.error(400);
         return res;
       }
       var parts;
       if (root !== null) {
-        if (path13) {
-          path13 = normalize("." + sep + path13);
+        if (path10) {
+          path10 = normalize("." + sep + path10);
         }
-        if (UP_PATH_REGEXP.test(path13)) {
-          debug('malicious path "%s"', path13);
+        if (UP_PATH_REGEXP.test(path10)) {
+          debug('malicious path "%s"', path10);
           this.error(403);
           return res;
         }
-        parts = path13.split(sep);
-        path13 = normalize(join(root, path13));
+        parts = path10.split(sep);
+        path10 = normalize(join(root, path10));
       } else {
-        if (UP_PATH_REGEXP.test(path13)) {
-          debug('malicious path "%s"', path13);
+        if (UP_PATH_REGEXP.test(path10)) {
+          debug('malicious path "%s"', path10);
           this.error(403);
           return res;
         }
-        parts = normalize(path13).split(sep);
-        path13 = resolve(path13);
+        parts = normalize(path10).split(sep);
+        path10 = resolve(path10);
       }
       if (containsDotFile(parts)) {
         var access = this._dotfiles;
         if (access === void 0) {
           access = parts[parts.length - 1][0] === "." ? this._hidden ? "allow" : "ignore" : "allow";
         }
-        debug('%s dotfile "%s"', access, path13);
+        debug('%s dotfile "%s"', access, path10);
         switch (access) {
           case "allow":
             break;
@@ -21727,13 +21727,13 @@ var require_send = __commonJS({
         }
       }
       if (this._index.length && this.hasTrailingSlash()) {
-        this.sendIndex(path13);
+        this.sendIndex(path10);
         return res;
       }
-      this.sendFile(path13);
+      this.sendFile(path10);
       return res;
     };
-    SendStream.prototype.send = function send2(path13, stat) {
+    SendStream.prototype.send = function send2(path10, stat) {
       var len = stat.size;
       var options = this.options;
       var opts = {};
@@ -21745,9 +21745,9 @@ var require_send = __commonJS({
         this.headersAlreadySent();
         return;
       }
-      debug('pipe "%s"', path13);
-      this.setHeader(path13, stat);
-      this.type(path13);
+      debug('pipe "%s"', path10);
+      this.setHeader(path10, stat);
+      this.type(path10);
       if (this.isConditionalGET()) {
         if (this.isPreconditionFailure()) {
           this.error(412);
@@ -21796,26 +21796,26 @@ var require_send = __commonJS({
         res.end();
         return;
       }
-      this.stream(path13, opts);
+      this.stream(path10, opts);
     };
-    SendStream.prototype.sendFile = function sendFile(path13) {
+    SendStream.prototype.sendFile = function sendFile(path10) {
       var i = 0;
       var self2 = this;
-      debug('stat "%s"', path13);
-      fs9.stat(path13, function onstat(err, stat) {
-        if (err && err.code === "ENOENT" && !extname(path13) && path13[path13.length - 1] !== sep) {
+      debug('stat "%s"', path10);
+      fs9.stat(path10, function onstat(err, stat) {
+        if (err && err.code === "ENOENT" && !extname(path10) && path10[path10.length - 1] !== sep) {
           return next(err);
         }
         if (err) return self2.onStatError(err);
-        if (stat.isDirectory()) return self2.redirect(path13);
-        self2.emit("file", path13, stat);
-        self2.send(path13, stat);
+        if (stat.isDirectory()) return self2.redirect(path10);
+        self2.emit("file", path10, stat);
+        self2.send(path10, stat);
       });
       function next(err) {
         if (self2._extensions.length <= i) {
           return err ? self2.onStatError(err) : self2.error(404);
         }
-        var p = path13 + "." + self2._extensions[i++];
+        var p = path10 + "." + self2._extensions[i++];
         debug('stat "%s"', p);
         fs9.stat(p, function(err2, stat) {
           if (err2) return next(err2);
@@ -21825,7 +21825,7 @@ var require_send = __commonJS({
         });
       }
     };
-    SendStream.prototype.sendIndex = function sendIndex(path13) {
+    SendStream.prototype.sendIndex = function sendIndex(path10) {
       var i = -1;
       var self2 = this;
       function next(err) {
@@ -21833,7 +21833,7 @@ var require_send = __commonJS({
           if (err) return self2.onStatError(err);
           return self2.error(404);
         }
-        var p = join(path13, self2._index[i]);
+        var p = join(path10, self2._index[i]);
         debug('stat "%s"', p);
         fs9.stat(p, function(err2, stat) {
           if (err2) return next(err2);
@@ -21844,10 +21844,10 @@ var require_send = __commonJS({
       }
       next();
     };
-    SendStream.prototype.stream = function stream(path13, options) {
+    SendStream.prototype.stream = function stream(path10, options) {
       var self2 = this;
       var res = this.res;
-      var stream2 = fs9.createReadStream(path13, options);
+      var stream2 = fs9.createReadStream(path10, options);
       this.emit("stream", stream2);
       stream2.pipe(res);
       function cleanup() {
@@ -21862,10 +21862,10 @@ var require_send = __commonJS({
         self2.emit("end");
       });
     };
-    SendStream.prototype.type = function type(path13) {
+    SendStream.prototype.type = function type(path10) {
       var res = this.res;
       if (res.getHeader("Content-Type")) return;
-      var type2 = mime.lookup(path13);
+      var type2 = mime.lookup(path10);
       if (!type2) {
         debug("no content-type");
         return;
@@ -21874,9 +21874,9 @@ var require_send = __commonJS({
       debug("content-type %s", type2);
       res.setHeader("Content-Type", type2 + (charset ? "; charset=" + charset : ""));
     };
-    SendStream.prototype.setHeader = function setHeader(path13, stat) {
+    SendStream.prototype.setHeader = function setHeader(path10, stat) {
       var res = this.res;
-      this.emit("headers", res, path13, stat);
+      this.emit("headers", res, path10, stat);
       if (this._acceptRanges && !res.getHeader("Accept-Ranges")) {
         debug("accept ranges");
         res.setHeader("Accept-Ranges", "bytes");
@@ -21935,9 +21935,9 @@ var require_send = __commonJS({
       }
       return err instanceof Error ? createError(status, err, { expose: false }) : createError(status, err);
     }
-    function decode2(path13) {
+    function decode2(path10) {
       try {
-        return decodeURIComponent(path13);
+        return decodeURIComponent(path10);
       } catch (err) {
         return -1;
       }
@@ -22862,10 +22862,10 @@ var require_utils2 = __commonJS({
     var querystring = require("querystring");
     exports2.etag = createETagGenerator({ weak: false });
     exports2.wetag = createETagGenerator({ weak: true });
-    exports2.isAbsolute = function(path12) {
-      if ("/" === path12[0]) return true;
-      if (":" === path12[1] && ("\\" === path12[2] || "/" === path12[2])) return true;
-      if ("\\\\" === path12.substring(0, 2)) return true;
+    exports2.isAbsolute = function(path9) {
+      if ("/" === path9[0]) return true;
+      if (":" === path9[1] && ("\\" === path9[2] || "/" === path9[2])) return true;
+      if ("\\\\" === path9.substring(0, 2)) return true;
     };
     exports2.flatten = deprecate.function(
       flatten,
@@ -23077,7 +23077,7 @@ var require_application = __commonJS({
     };
     app.use = function use(fn) {
       var offset = 0;
-      var path12 = "/";
+      var path9 = "/";
       if (typeof fn !== "function") {
         var arg = fn;
         while (Array.isArray(arg) && arg.length !== 0) {
@@ -23085,7 +23085,7 @@ var require_application = __commonJS({
         }
         if (typeof arg !== "function") {
           offset = 1;
-          path12 = fn;
+          path9 = fn;
         }
       }
       var fns = flatten(slice.call(arguments, offset));
@@ -23096,12 +23096,12 @@ var require_application = __commonJS({
       var router = this._router;
       fns.forEach(function(fn2) {
         if (!fn2 || !fn2.handle || !fn2.set) {
-          return router.use(path12, fn2);
+          return router.use(path9, fn2);
         }
-        debug(".use app under %s", path12);
-        fn2.mountpath = path12;
+        debug(".use app under %s", path9);
+        fn2.mountpath = path9;
         fn2.parent = this;
-        router.use(path12, function mounted_app(req, res, next) {
+        router.use(path9, function mounted_app(req, res, next) {
           var orig = req.app;
           fn2.handle(req, res, function(err) {
             setPrototypeOf(req, orig.request);
@@ -23113,9 +23113,9 @@ var require_application = __commonJS({
       }, this);
       return this;
     };
-    app.route = function route(path12) {
+    app.route = function route(path9) {
       this.lazyrouter();
-      return this._router.route(path12);
+      return this._router.route(path9);
     };
     app.engine = function engine(ext, fn) {
       if (typeof fn !== "function") {
@@ -23166,7 +23166,7 @@ var require_application = __commonJS({
       }
       return this;
     };
-    app.path = function path12() {
+    app.path = function path9() {
       return this.parent ? this.parent.path() + this.mountpath : "";
     };
     app.enabled = function enabled(setting) {
@@ -23182,19 +23182,19 @@ var require_application = __commonJS({
       return this.set(setting, false);
     };
     methods.forEach(function(method) {
-      app[method] = function(path12) {
+      app[method] = function(path9) {
         if (method === "get" && arguments.length === 1) {
-          return this.set(path12);
+          return this.set(path9);
         }
         this.lazyrouter();
-        var route = this._router.route(path12);
+        var route = this._router.route(path9);
         route[method].apply(route, slice.call(arguments, 1));
         return this;
       };
     });
-    app.all = function all(path12) {
+    app.all = function all(path9) {
       this.lazyrouter();
-      var route = this._router.route(path12);
+      var route = this._router.route(path9);
       var args = slice.call(arguments, 1);
       for (var i = 0; i < methods.length; i++) {
         route[methods[i]].apply(route, args);
@@ -23953,7 +23953,7 @@ var require_request = __commonJS({
       var subdomains2 = !isIP(hostname) ? hostname.split(".").reverse() : [hostname];
       return subdomains2.slice(offset);
     });
-    defineGetter(req, "path", function path12() {
+    defineGetter(req, "path", function path9() {
       return parse(this).pathname;
     });
     defineGetter(req, "hostname", function hostname() {
@@ -24275,7 +24275,7 @@ var require_response = __commonJS({
     var http = require("http");
     var isAbsolute = require_utils2().isAbsolute;
     var onFinished = require_on_finished();
-    var path12 = require("path");
+    var path9 = require("path");
     var statuses = require_statuses();
     var merge = require_utils_merge();
     var sign = require_cookie_signature().sign;
@@ -24284,9 +24284,9 @@ var require_response = __commonJS({
     var setCharset = require_utils2().setCharset;
     var cookie = require_cookie();
     var send = require_send();
-    var extname = path12.extname;
+    var extname = path9.extname;
     var mime = send.mime;
-    var resolve = path12.resolve;
+    var resolve = path9.resolve;
     var vary = require_vary();
     var res = Object.create(http.ServerResponse.prototype);
     module2.exports = res;
@@ -24463,26 +24463,26 @@ var require_response = __commonJS({
       this.type("txt");
       return this.send(body);
     };
-    res.sendFile = function sendFile(path13, options, callback) {
+    res.sendFile = function sendFile(path10, options, callback) {
       var done = callback;
       var req = this.req;
       var res2 = this;
       var next = req.next;
       var opts = options || {};
-      if (!path13) {
+      if (!path10) {
         throw new TypeError("path argument is required to res.sendFile");
       }
-      if (typeof path13 !== "string") {
+      if (typeof path10 !== "string") {
         throw new TypeError("path must be a string to res.sendFile");
       }
       if (typeof options === "function") {
         done = options;
         opts = {};
       }
-      if (!opts.root && !isAbsolute(path13)) {
+      if (!opts.root && !isAbsolute(path10)) {
         throw new TypeError("path must be absolute or specify root to res.sendFile");
       }
-      var pathname = encodeURI(path13);
+      var pathname = encodeURI(path10);
       var file = send(req, pathname, opts);
       sendfile(res2, file, opts, function(err) {
         if (done) return done(err);
@@ -24492,7 +24492,7 @@ var require_response = __commonJS({
         }
       });
     };
-    res.sendfile = function(path13, options, callback) {
+    res.sendfile = function(path10, options, callback) {
       var done = callback;
       var req = this.req;
       var res2 = this;
@@ -24502,7 +24502,7 @@ var require_response = __commonJS({
         done = options;
         opts = {};
       }
-      var file = send(req, path13, opts);
+      var file = send(req, path10, opts);
       sendfile(res2, file, opts, function(err) {
         if (done) return done(err);
         if (err && err.code === "EISDIR") return next();
@@ -24515,7 +24515,7 @@ var require_response = __commonJS({
       res.sendfile,
       "res.sendfile: Use res.sendFile instead"
     );
-    res.download = function download(path13, filename, options, callback) {
+    res.download = function download(path10, filename, options, callback) {
       var done = callback;
       var name = filename;
       var opts = options || null;
@@ -24532,7 +24532,7 @@ var require_response = __commonJS({
         opts = filename;
       }
       var headers = {
-        "Content-Disposition": contentDisposition(name || path13)
+        "Content-Disposition": contentDisposition(name || path10)
       };
       if (opts && opts.headers) {
         var keys = Object.keys(opts.headers);
@@ -24545,7 +24545,7 @@ var require_response = __commonJS({
       }
       opts = Object.create(opts);
       opts.headers = headers;
-      var fullPath = !opts.root ? resolve(path13) : path13;
+      var fullPath = !opts.root ? resolve(path10) : path10;
       return this.sendFile(fullPath, opts, done);
     };
     res.contentType = res.type = function contentType(type) {
@@ -24846,11 +24846,11 @@ var require_serve_static = __commonJS({
         }
         var forwardError = !fallthrough;
         var originalUrl = parseUrl.original(req);
-        var path12 = parseUrl(req).pathname;
-        if (path12 === "/" && originalUrl.pathname.substr(-1) !== "/") {
-          path12 = "";
+        var path9 = parseUrl(req).pathname;
+        if (path9 === "/" && originalUrl.pathname.substr(-1) !== "/") {
+          path9 = "";
         }
-        var stream = send(req, path12, opts);
+        var stream = send(req, path9, opts);
         stream.on("directory", onDirectory);
         if (setHeaders) {
           stream.on("headers", setHeaders);
@@ -29432,10 +29432,10 @@ var require_segments = __commonJS({
       const segs = getSegmentsFromString(data, Utils.isKanjiModeEnabled());
       const nodes = buildNodes(segs);
       const graph = buildGraph(nodes, version);
-      const path12 = dijkstra.find_path(graph.map, "start", "end");
+      const path9 = dijkstra.find_path(graph.map, "start", "end");
       const optimizedSegs = [];
-      for (let i = 1; i < path12.length - 1; i++) {
-        optimizedSegs.push(graph.table[path12[i]].node);
+      for (let i = 1; i < path9.length - 1; i++) {
+        optimizedSegs.push(graph.table[path9[i]].node);
       }
       return exports2.fromArray(mergeSegments(optimizedSegs));
     };
@@ -31912,7 +31912,7 @@ var require_png2 = __commonJS({
       });
       png.pack();
     };
-    exports2.renderToFile = function renderToFile(path12, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
@@ -31923,7 +31923,7 @@ var require_png2 = __commonJS({
         called = true;
         cb.apply(null, args);
       };
-      const stream = fs9.createWriteStream(path12);
+      const stream = fs9.createWriteStream(path9);
       stream.on("error", done);
       stream.on("close", done);
       exports2.renderToFileStream(stream, qrData, options);
@@ -31985,14 +31985,14 @@ var require_utf8 = __commonJS({
       }
       return output;
     };
-    exports2.renderToFile = function renderToFile(path12, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
       }
       const fs9 = require("fs");
       const utf8 = exports2.render(qrData, options);
-      fs9.writeFile(path12, utf8, cb);
+      fs9.writeFile(path9, utf8, cb);
     };
   }
 });
@@ -32113,7 +32113,7 @@ var require_svg_tag = __commonJS({
       return str;
     }
     function qrToPath(data, size, margin) {
-      let path12 = "";
+      let path9 = "";
       let moveBy = 0;
       let newRow = false;
       let lineLength = 0;
@@ -32124,19 +32124,19 @@ var require_svg_tag = __commonJS({
         if (data[i]) {
           lineLength++;
           if (!(i > 0 && col > 0 && data[i - 1])) {
-            path12 += newRow ? svgCmd("M", col + margin, 0.5 + row + margin) : svgCmd("m", moveBy, 0);
+            path9 += newRow ? svgCmd("M", col + margin, 0.5 + row + margin) : svgCmd("m", moveBy, 0);
             moveBy = 0;
             newRow = false;
           }
           if (!(col + 1 < size && data[i + 1])) {
-            path12 += svgCmd("h", lineLength);
+            path9 += svgCmd("h", lineLength);
             lineLength = 0;
           }
         } else {
           moveBy++;
         }
       }
-      return path12;
+      return path9;
     }
     exports2.render = function render(qrData, options, cb) {
       const opts = Utils.getOptions(options);
@@ -32144,10 +32144,10 @@ var require_svg_tag = __commonJS({
       const data = qrData.modules.data;
       const qrcodesize = size + opts.margin * 2;
       const bg = !opts.color.light.a ? "" : "<path " + getColorAttrib(opts.color.light, "fill") + ' d="M0 0h' + qrcodesize + "v" + qrcodesize + 'H0z"/>';
-      const path12 = "<path " + getColorAttrib(opts.color.dark, "stroke") + ' d="' + qrToPath(data, size, opts.margin) + '"/>';
+      const path9 = "<path " + getColorAttrib(opts.color.dark, "stroke") + ' d="' + qrToPath(data, size, opts.margin) + '"/>';
       const viewBox = 'viewBox="0 0 ' + qrcodesize + " " + qrcodesize + '"';
       const width = !opts.width ? "" : 'width="' + opts.width + '" height="' + opts.width + '" ';
-      const svgTag = '<svg xmlns="http://www.w3.org/2000/svg" ' + width + viewBox + ' shape-rendering="crispEdges">' + bg + path12 + "</svg>\n";
+      const svgTag = '<svg xmlns="http://www.w3.org/2000/svg" ' + width + viewBox + ' shape-rendering="crispEdges">' + bg + path9 + "</svg>\n";
       if (typeof cb === "function") {
         cb(null, svgTag);
       }
@@ -32161,7 +32161,7 @@ var require_svg = __commonJS({
   "node_modules/qrcode/lib/renderer/svg.js"(exports2) {
     var svgTagRenderer = require_svg_tag();
     exports2.render = svgTagRenderer.render;
-    exports2.renderToFile = function renderToFile(path12, qrData, options, cb) {
+    exports2.renderToFile = function renderToFile(path9, qrData, options, cb) {
       if (typeof cb === "undefined") {
         cb = options;
         options = void 0;
@@ -32169,7 +32169,7 @@ var require_svg = __commonJS({
       const fs9 = require("fs");
       const svgTag = exports2.render(qrData, options);
       const xmlStr = '<?xml version="1.0" encoding="utf-8"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">' + svgTag;
-      fs9.writeFile(path12, xmlStr, cb);
+      fs9.writeFile(path9, xmlStr, cb);
     };
   }
 });
@@ -32327,8 +32327,8 @@ var require_server = __commonJS({
         cb
       };
     }
-    function getTypeFromFilename(path12) {
-      return path12.slice((path12.lastIndexOf(".") - 1 >>> 0) + 2).toLowerCase();
+    function getTypeFromFilename(path9) {
+      return path9.slice((path9.lastIndexOf(".") - 1 >>> 0) + 2).toLowerCase();
     }
     function getRendererFromType(type) {
       switch (type) {
@@ -32392,17 +32392,17 @@ var require_server = __commonJS({
       const renderer = getRendererFromType(params.opts.type);
       return render(renderer.renderToBuffer, text, params);
     };
-    exports2.toFile = function toFile(path12, text, opts, cb) {
-      if (typeof path12 !== "string" || !(typeof text === "string" || typeof text === "object")) {
+    exports2.toFile = function toFile(path9, text, opts, cb) {
+      if (typeof path9 !== "string" || !(typeof text === "string" || typeof text === "object")) {
         throw new Error("Invalid argument");
       }
       if (arguments.length < 3 && !canPromise()) {
         throw new Error("Too few arguments provided");
       }
       const params = checkParams(text, opts, cb);
-      const type = params.opts.type || getTypeFromFilename(path12);
+      const type = params.opts.type || getTypeFromFilename(path9);
       const renderer = getRendererFromType(type);
-      const renderToFile = renderer.renderToFile.bind(null, path12);
+      const renderToFile = renderer.renderToFile.bind(null, path9);
       return render(renderToFile, text, params);
     };
     exports2.toFileStream = function toFileStream(stream, text, opts) {
@@ -32446,7 +32446,7 @@ module.exports = __toCommonJS(vercelHandler_exports);
 // server/app.ts
 var import_node_crypto16 = __toESM(require("node:crypto"), 1);
 var import_node_fs8 = __toESM(require("node:fs"), 1);
-var import_node_path11 = __toESM(require("node:path"), 1);
+var import_node_path8 = __toESM(require("node:path"), 1);
 var import_express3 = __toESM(require_express2(), 1);
 
 // server/crypto.ts
@@ -39067,7 +39067,14 @@ function logSafeFirestoreSyncError(context, err) {
   if (code === "FIRESTORE_UNCONFIGURED" && !isFirebaseAdminActive()) {
     return;
   }
-  const safeMsg = redactSensitiveErrorText(err instanceof Error ? err.message : String(err));
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const safeMsg = rawMsg.replace(
+    /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/gi,
+    "[REDACTED_PEM_KEY]"
+  ).replace(
+    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
+    "$1[REDACTED]"
+  );
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
 var FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8e3;
@@ -39606,13 +39613,32 @@ async function consumeOtpChallengeInFirebase(challengeId, errorStatusCode = 400)
 }
 async function syncSecurityLogToFirebase(log) {
   if (isTestRuntimeWithoutEmulator()) return;
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  const key = `log_${String(log.id).padStart(8, "0")}_${Date.now().toString(36)}`;
+  const firestore = await requireAdminFirestore("security log sync");
+  const key = sanitizeKey(
+    `log_${String(log.id).padStart(8, "0")}_${Date.now().toString(36)}`
+  );
+  if (typeof firestore.collection !== "function") {
+    throw new FirestorePersistenceError(
+      "Firestore Admin SDK API mismatch on auth_audit_logs write: firestore.collection is not a function.",
+      500,
+      "FIRESTORE_API_MISMATCH"
+    );
+  }
+  const docRef = firestore.collection("auth_audit_logs").doc(key);
+  if (!docRef || typeof docRef.set !== "function") {
+    throw new FirestorePersistenceError(
+      "Firestore Admin SDK API mismatch on auth_audit_logs write: firestore.collection(...).doc(...).set is not a function.",
+      500,
+      "FIRESTORE_API_MISMATCH"
+    );
+  }
+  const payload = stripUndefinedDeep(
+    structuredClone(log)
+  );
   try {
-    await firestore.collection("auth_audit_logs").doc(key).set(log);
+    await docRef.set(payload);
   } catch (err) {
-    console.warn("[Firestore security log sync error]", err instanceof Error ? err.message : String(err));
+    throw formatAdminFirestoreError(`auth_audit_logs/${key}`, err);
   }
 }
 var quotaTxChain = Promise.resolve();
@@ -39665,20 +39691,30 @@ async function runGlobalDeviceQuotaTransaction(params) {
   };
   try {
     let finalResult;
-    const executeBody = async (txGet, txSet) => {
+    const executeBody = async (txGet, txSet, txDelete) => {
       params.registeredDevicesMap.clear();
       for (const [k, v] of initialDevicesBackup) {
         params.registeredDevicesMap.set(k, structuredClone(v));
       }
       const { version } = await hydrateFromTx(txGet);
-      const beforeKeys = /* @__PURE__ */ new Map();
+      const beforeEntries = /* @__PURE__ */ new Map();
       for (const [k, v] of params.registeredDevicesMap.entries()) {
-        beforeKeys.set(k, JSON.stringify(v));
+        beforeEntries.set(k, {
+          serialized: JSON.stringify(v),
+          userId: String(v.userId),
+          deviceId: String(v.deviceId)
+        });
       }
       const outcome = params.mutate();
       finalResult = outcome.result;
       if (!outcome.shouldPersist) {
         return;
+      }
+      for (const [k, prevMeta] of beforeEntries.entries()) {
+        if (!params.registeredDevicesMap.has(k)) {
+          const removedDocId = sanitizeKey(`${prevMeta.userId}_${prevMeta.deviceId}`);
+          txDelete(devicesCol.doc(removedDocId));
+        }
       }
       const nextDevicesIndex = {};
       const approvedIds = /* @__PURE__ */ new Set();
@@ -39688,7 +39724,7 @@ async function runGlobalDeviceQuotaTransaction(params) {
         if (cleanDev.verificationStatus === "TRUSTED") {
           approvedIds.add(String(cleanDev.deviceId));
         }
-        if (beforeKeys.get(k) !== JSON.stringify(v)) {
+        if (beforeEntries.get(k)?.serialized !== JSON.stringify(v)) {
           const docId = sanitizeKey(`${String(cleanDev.userId)}_${String(cleanDev.deviceId)}`);
           txSet(devicesCol.doc(docId), cleanDev);
         }
@@ -39741,6 +39777,13 @@ async function runGlobalDeviceQuotaTransaction(params) {
           (ref, data, opts) => {
             if (opts?.merge) tx.set(ref, data, { merge: true });
             else tx.set(ref, data);
+          },
+          (ref) => {
+            if (typeof tx.delete === "function") {
+              tx.delete(ref);
+            } else if (typeof ref.delete === "function") {
+              void ref.delete();
+            }
           }
         );
       });
@@ -39750,6 +39793,11 @@ async function runGlobalDeviceQuotaTransaction(params) {
         (ref) => ref.get(),
         (ref, data, opts) => {
           pendingWrites.push(() => opts?.merge ? ref.set(data, { merge: true }) : ref.set(data));
+        },
+        (ref) => {
+          if (typeof ref.delete === "function") {
+            pendingWrites.push(() => ref.delete());
+          }
         }
       );
       await Promise.all(pendingWrites.map((fn) => fn()));
@@ -41430,6 +41478,9 @@ var SecurityStore = class {
     this.otpStep1Cooldowns = /* @__PURE__ */ new Map();
     this.registrationRequests = [];
     this.securityLogs = [];
+    this.pendingSecurityLogSyncs = /* @__PURE__ */ new Set();
+    this.lastSecurityLogSyncError = null;
+    this.failedSecurityLogSyncCount = 0;
     this.auditLogs = [];
     this.permissionHistory = [];
     this.rateLimitBuckets = /* @__PURE__ */ new Map();
@@ -42346,14 +42397,43 @@ var SecurityStore = class {
     };
     this.securityLogs.unshift(record);
     if (!opts?.skipFirebaseSync) {
-      void syncSecurityLogToFirebase(record).catch((err) => {
-        console.error(
-          "[Firestore Sync Warning] securityLogs write:",
-          err instanceof Error ? err.message : String(err)
-        );
+      const syncPromise = syncSecurityLogToFirebase(record).catch((err) => {
+        this.failedSecurityLogSyncCount += 1;
+        this.lastSecurityLogSyncError = err instanceof Error ? err.message : String(err);
+        logSafeFirestoreSyncError("auth_audit_logs", err);
+        throw err;
       });
+      const tracked = syncPromise.finally(() => {
+        this.pendingSecurityLogSyncs.delete(tracked);
+      });
+      tracked.catch(() => {
+      });
+      this.pendingSecurityLogSyncs.add(tracked);
     }
     return record;
+  }
+  async addSecurityLogAndSync(entry) {
+    const record = this.addSecurityLog(entry, { skipFirebaseSync: true });
+    try {
+      await syncSecurityLogToFirebase(record);
+      return record;
+    } catch (err) {
+      this.failedSecurityLogSyncCount += 1;
+      this.lastSecurityLogSyncError = err instanceof Error ? err.message : String(err);
+      logSafeFirestoreSyncError("auth_audit_logs", err);
+      throw err;
+    }
+  }
+  async flushSecurityLogSyncs() {
+    const pending = Array.from(this.pendingSecurityLogSyncs);
+    if (pending.length === 0) return;
+    const results = await Promise.allSettled(pending);
+    const firstRejected = results.find(
+      (r) => r.status === "rejected"
+    );
+    if (firstRejected) {
+      throw firstRejected.reason;
+    }
   }
   addAuditLog(entry) {
     const record = {
@@ -47877,7 +47957,8 @@ function registerAuthRoutes(deps) {
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
-      return apiError2(res, `${fallbackMessage} (${safeDetail})`, 500);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      return apiError2(res, `${fallbackMessage} (${safeDetail})`, status);
     }
     return void 0;
   };
@@ -48314,7 +48395,7 @@ function registerAuthRoutes(deps) {
         remoteIp: getClientIp2(req)
       });
       if (!captchaCheck.valid) {
-        store.addSecurityLog({
+        await store.addSecurityLogAndSync({
           actorUserId: user.userId,
           eventType: "CAPTCHA_FAILED",
           result: "FAILURE",
@@ -48477,7 +48558,7 @@ function registerAuthRoutes(deps) {
         deviceId: devMeta.deviceId,
         verifiedAt: null
       });
-      store.addSecurityLog({
+      await store.addSecurityLogAndSync({
         actorUserId: user.userId,
         eventType: "OTP_SENT",
         result: "SUCCESS",
@@ -54755,12 +54836,12 @@ function safeAsyncHandler(handler2) {
     });
   };
 }
-function resolveErpMutationTopics(method, path12) {
+function resolveErpMutationTopics(method, path9) {
   const m = method.toUpperCase();
   if (m !== "POST" && m !== "PUT" && m !== "PATCH" && m !== "DELETE") {
     return [];
   }
-  const cleanPath = path12.split("?")[0];
+  const cleanPath = path9.split("?")[0];
   if (cleanPath === "/customers/reserve-id" || cleanPath === "/applications/check-duplicate" || cleanPath.startsWith("/storage/")) {
     return [];
   }
@@ -61621,13 +61702,10 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
 
 // server/appointmentRoutes.ts
 var import_node_crypto12 = __toESM(require("node:crypto"), 1);
-var import_node_module3 = require("node:module");
-var import_node_path4 = __toESM(require("node:path"), 1);
 var import_qrcode2 = __toESM(require_lib3(), 1);
 
 // server/reports/pdfExportService.ts
 var import_node_fs3 = __toESM(require("node:fs"), 1);
-var import_node_module2 = require("node:module");
 var import_node_path3 = __toESM(require("node:path"), 1);
 
 // server/finance/accountingEngine.ts
@@ -61996,10 +62074,10 @@ function splitLoanEmi(outstandingPrincipal, annualRatePct, emiAmount) {
 
 // server/cscStore.ts
 var FORBIDDEN_FIELD_REGEX = /^(otp|aadhaar_?otp|upi_?pin|atm_?pin|pin|cvv|card_?cvv|bank_?password|netbanking_?password|mpin)$/i;
-function assertNoForbiddenSensitiveFields(payload, path12 = "body") {
+function assertNoForbiddenSensitiveFields(payload, path9 = "body") {
   if (!payload || typeof payload !== "object") return;
   if (Array.isArray(payload)) {
-    payload.forEach((item, idx) => assertNoForbiddenSensitiveFields(item, `${path12}[${idx}]`));
+    payload.forEach((item, idx) => assertNoForbiddenSensitiveFields(item, `${path9}[${idx}]`));
     return;
   }
   for (const [k, v] of Object.entries(payload)) {
@@ -62009,7 +62087,7 @@ function assertNoForbiddenSensitiveFields(payload, path12 = "body") {
       );
     }
     if (v && typeof v === "object") {
-      assertNoForbiddenSensitiveFields(v, `${path12}.${k}`);
+      assertNoForbiddenSensitiveFields(v, `${path9}.${k}`);
     }
   }
 }
@@ -67413,15 +67491,7 @@ async function generatePdfBuffer(datasets, company, options = {}) {
       documentAssembly: false
     };
   }
-  let PDFDocument;
-  try {
-    const mod = await import("pdfkit");
-    PDFDocument = mod.default ?? mod;
-  } catch {
-    const reqFromCwd = (0, import_node_module2.createRequire)(import_node_path3.default.resolve(process.cwd(), "package.json"));
-    const mod = reqFromCwd("pdfkit");
-    PDFDocument = mod.default ?? mod;
-  }
+  const { default: PDFDocument } = await import("pdfkit");
   const doc = new PDFDocument(docOptions);
   if (hasLatin) {
     doc.registerFont("LatinRegular", FONT_LATIN_REGULAR);
@@ -68163,15 +68233,7 @@ function getNextAvailableDates(erp, startDate, now = /* @__PURE__ */ new Date(),
   return out;
 }
 async function generateAppointmentSlipPdfBuffer(record, p3) {
-  let PDFDocument;
-  try {
-    const mod = await import("pdfkit");
-    PDFDocument = mod.default ?? mod;
-  } catch {
-    const reqFromCwd = (0, import_node_module3.createRequire)(import_node_path4.default.resolve(process.cwd(), "package.json"));
-    const mod = reqFromCwd("pdfkit");
-    PDFDocument = mod.default ?? mod;
-  }
+  const { default: PDFDocument } = await import("pdfkit");
   const slip = buildConfirmationSlip(record, p3);
   const qrBuffer = await import_qrcode2.default.toBuffer(slip.qrPayload, {
     width: 140,
@@ -68273,6 +68335,22 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         `Forbidden: ${actor.role} lacks appointments.${perm} permission.`,
         403
       );
+    }
+    return next();
+  };
+  const hasPrivilegedAppointmentControl = (actor) => securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "appointments", "MANAGE") || securityStore.hasPermission(actor, "appointments", "APPROVE") || securityStore.hasPermission(actor, "appointments", "ASSIGN");
+  const canManageAppointmentRecord = (actor, record) => {
+    if (hasPrivilegedAppointmentControl(actor)) return true;
+    if (record.assignedStaffId) {
+      return record.assignedStaffId === actor.userId;
+    }
+    return record.createdBy === actor.userId;
+  };
+  const requireAppointmentAssignPerm = (req, res, next) => {
+    const actor = req.authUser;
+    if (!actor) return fail3(res, "Unauthorized.", 401);
+    if (!hasPrivilegedAppointmentControl(actor)) {
+      return fail3(res, `Forbidden: ${actor.role} lacks appointments.ASSIGN permission.`, 403);
     }
     return next();
   };
@@ -69476,6 +69554,13 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (slotMins < 0) {
       return fail3(res, "Valid slot start time (HH:mm) is required.", 400);
     }
+    if (assignedStaffId && assignedStaffId !== actor.userId && !hasPrivilegedAppointmentControl(actor)) {
+      return fail3(
+        res,
+        "Forbidden: assigning an appointment to another user requires appointments.ASSIGN permission.",
+        403
+      );
+    }
     if (capacityOverride) {
       if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
         return fail3(res, "Forbidden: capacity override requires Master Admin or settings.EDIT permission.", 403);
@@ -69674,6 +69759,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       if (!record2) {
         return { errorStatus: 404, errorMessage: "Appointment not found." };
       }
+      if (!canManageAppointmentRecord(actor, record2)) {
+        return {
+          errorStatus: 403,
+          errorMessage: "Forbidden: you can only modify appointments assigned to you or created by you."
+        };
+      }
       const prevRecordSnapshot = {
         ...record2,
         auditHistory: [...record2.auditHistory]
@@ -69776,6 +69867,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       let nextStaffName = record2.assignedStaffName ?? null;
       if (req.body?.assignedStaffId !== void 0) {
         const cleanStaff = sanitizeText(String(req.body.assignedStaffId || "")) || null;
+        if (cleanStaff !== (record2.assignedStaffId ?? null) && !hasPrivilegedAppointmentControl(actor)) {
+          return {
+            errorStatus: 403,
+            errorMessage: "Forbidden: modifying staff assignment requires appointments.ASSIGN permission."
+          };
+        }
         if (cleanStaff) {
           const staffUser = securityStore.findUserByUserId(cleanStaff);
           if (!staffUser) {
@@ -69789,6 +69886,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         }
       }
       const nextCounterCode = req.body?.assignedCounterCode !== void 0 ? sanitizeText(String(req.body.assignedCounterCode || "")) || null : record2.assignedCounterCode ?? null;
+      if (req.body?.assignedCounterCode !== void 0 && nextCounterCode !== (record2.assignedCounterCode ?? null) && !hasPrivilegedAppointmentControl(actor)) {
+        return {
+          errorStatus: 403,
+          errorMessage: "Forbidden: modifying counter assignment requires appointments.ASSIGN permission."
+        };
+      }
       const changedFields = [];
       if (nextCustomerName !== record2.customerName) changedFields.push("customerName");
       if (nextMobileCheck.mobile !== record2.mobile) changedFields.push("mobile");
@@ -69883,6 +69986,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       );
       if (!record2) {
         return { errorStatus: 404, errorMessage: "Appointment not found." };
+      }
+      if (!canManageAppointmentRecord(actor, record2)) {
+        return {
+          errorStatus: 403,
+          errorMessage: "Forbidden: you can only reschedule appointments assigned to you or created by you."
+        };
       }
       if (record2.status === "Completed" || record2.status === "Cancelled") {
         return {
@@ -70023,8 +70132,17 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (!allowedTargets.includes(targetStatus)) {
       return fail3(res, "Invalid target appointment status.", 400);
     }
-    if (targetStatus === "Cancelled" && (!reason || reason.length < 3)) {
-      return fail3(res, "Cancellation requires a reason (minimum 3 characters).", 422);
+    if (targetStatus === "Cancelled") {
+      if (!securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "appointments", "REJECT") && !securityStore.hasPermission(actor, "appointments", "APPROVE") && !securityStore.hasPermission(actor, "appointments", "MANAGE")) {
+        return fail3(
+          res,
+          `Forbidden: ${actor.role} lacks appointments.REJECT or appointments.APPROVE permission to cancel appointments.`,
+          403
+        );
+      }
+      if (!reason || reason.length < 3) {
+        return fail3(res, "Cancellation requires a reason (minimum 3 characters).", 422);
+      }
     }
     const result = await erp.runAppointmentAtomic(async () => {
       const record2 = erp.appointments.find(
@@ -70032,6 +70150,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       );
       if (!record2) {
         return { errorStatus: 404, errorMessage: "Appointment not found." };
+      }
+      if (!canManageAppointmentRecord(actor, record2)) {
+        return {
+          errorStatus: 403,
+          errorMessage: "Forbidden: you can only update status for appointments assigned to you or created by you."
+        };
       }
       if (record2.status === "Cancelled" && targetStatus !== "Cancelled") {
         return { errorStatus: 400, errorMessage: "Cancelled appointments cannot be reopened. Create a new booking instead." };
@@ -70090,7 +70214,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       `Appointment ${record.appointmentId} marked as ${record.status}.`
     );
   });
-  app.patch("/api/appointments/:appointmentId/assign", requireAuth, requireAppointmentPerm("EDIT"), async (req, res) => {
+  app.patch("/api/appointments/:appointmentId/assign", requireAuth, requireAppointmentAssignPerm, async (req, res) => {
     const actor = req.authUser;
     const appointmentId = sanitizeText(String(req.params.appointmentId || "")).toUpperCase();
     const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || "")) || null;
@@ -73687,7 +73811,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
 
 // server/reports/reportStore.ts
 var import_node_fs4 = __toESM(require("node:fs"), 1);
-var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_path4 = __toESM(require("node:path"), 1);
 var import_node_crypto13 = __toESM(require("node:crypto"), 1);
 var MAX_REPORT_ARCHIVE_BLOB_BYTES = 35e5;
 var ReportStore = class {
@@ -73899,7 +74023,7 @@ var ReportStore = class {
       this.ensureArchiveDir();
       try {
         if (import_node_fs4.default.existsSync(this.archiveDir)) {
-          import_node_fs4.default.writeFileSync(import_node_path5.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
+          import_node_fs4.default.writeFileSync(import_node_path4.default.join(this.archiveDir, storageFileName), encryptedBlob, "utf8");
         }
       } catch {
       }
@@ -73940,7 +74064,7 @@ var ReportStore = class {
   readArchivedFileBuffer(archive) {
     let encrypted = this.encryptedArchiveBlobs.get(archive.storageFileName);
     if (!encrypted && this.archiveDir) {
-      const fullPath = import_node_path5.default.join(this.archiveDir, archive.storageFileName);
+      const fullPath = import_node_path4.default.join(this.archiveDir, archive.storageFileName);
       if (import_node_fs4.default.existsSync(fullPath)) {
         encrypted = import_node_fs4.default.readFileSync(fullPath, "utf8");
       }
@@ -74033,8 +74157,6 @@ var ReportStore = class {
 };
 
 // server/reports/excelExportService.ts
-var import_node_module4 = require("node:module");
-var import_node_path6 = __toESM(require("node:path"), 1);
 function sanitizeCsvCell(value) {
   const raw = value === null || value === void 0 ? "" : String(value);
   const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
@@ -74075,15 +74197,7 @@ function getExcelColLetter(colIndex1Based) {
 }
 async function generateExcelBuffer(dataset, company, options = {}) {
   validateDatasetForExport(dataset);
-  let ExcelJS;
-  try {
-    const mod = await import("exceljs");
-    ExcelJS = mod.default?.Workbook ? mod.default : mod;
-  } catch {
-    const reqFromCwd = (0, import_node_module4.createRequire)(import_node_path6.default.resolve(process.cwd(), "package.json"));
-    const mod = reqFromCwd("exceljs");
-    ExcelJS = mod.default?.Workbook ? mod.default : mod;
-  }
+  const { default: ExcelJS } = await import("exceljs");
   const wb = new ExcelJS.Workbook();
   wb.creator = company.companyName || "MUN COMPUTER BUSINESS MANAGER";
   wb.created = /* @__PURE__ */ new Date();
@@ -75612,7 +75726,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
 
 // server/phase08/phase08Store.ts
 var import_node_fs5 = __toESM(require("node:fs"), 1);
-var import_node_path7 = __toESM(require("node:path"), 1);
+var import_node_path5 = __toESM(require("node:path"), 1);
 var import_node_crypto14 = __toESM(require("node:crypto"), 1);
 var APP_BOOT_TIME = Date.now();
 function createFirestoreDistributedLockAdapter() {
@@ -76150,6 +76264,36 @@ var Phase08Store = class _Phase08Store {
     }
     return { updatedDevices: matchingDevices, revokedSessions };
   }
+  removePhysicalDevice(params) {
+    const mapKey = `${params.userId}:${params.deviceId}`;
+    const existing = this.registeredDevices.get(mapKey);
+    if (!existing) {
+      return null;
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const removedDevice = structuredClone(existing);
+    this.appendDeviceHistory(removedDevice, {
+      action: "REMOVED",
+      actorUserId: params.actorUserId,
+      reason: sanitizeText(params.reason || "Device removed by Master Admin"),
+      timestamp: now
+    });
+    this.registeredDevices.delete(mapKey);
+    const revokedSessions = [];
+    for (const [tokenHashKey, s2] of this.securityStore.sessions.entries()) {
+      if (s2.userId === existing.userId && s2.deviceId === existing.deviceId && s2.status === "ACTIVE") {
+        s2.status = "REVOKED";
+        this.securityStore.revokedTokenHashes.add(tokenHashKey);
+        if (s2.tokenHash) this.securityStore.revokedTokenHashes.add(s2.tokenHash);
+        revokedSessions.push(s2);
+      }
+    }
+    return {
+      removedDevice,
+      revokedSessions,
+      summary: this.getGlobalApprovedDevicesSummary()
+    };
+  }
   approveOrRecoverDevice(params) {
     const dev = params.device;
     const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -76535,7 +76679,7 @@ var Phase08Store = class _Phase08Store {
       }
       const okDir = this.ensureDir(this.primaryBackupDir);
       if (okDir && this.primaryBackupDir) {
-        primaryPath = import_node_path7.default.join(this.primaryBackupDir, `${backupCode}.enc.json`);
+        primaryPath = import_node_path5.default.join(this.primaryBackupDir, `${backupCode}.enc.json`);
         import_node_fs5.default.writeFileSync(primaryPath, serializedBundle, "utf8");
       }
       this.encryptedBackupPayloads.set(backupCode, serializedBundle);
@@ -76564,7 +76708,7 @@ var Phase08Store = class _Phase08Store {
     try {
       const okSec = this.ensureDir(this.secondaryBackupDir);
       if (okSec && this.secondaryBackupDir) {
-        secondaryPath = import_node_path7.default.join(this.secondaryBackupDir, `${backupCode}.enc.json`);
+        secondaryPath = import_node_path5.default.join(this.secondaryBackupDir, `${backupCode}.enc.json`);
         import_node_fs5.default.writeFileSync(secondaryPath, serializedBundle, "utf8");
       }
       const secLoc = this.storageLocations.find((s2) => s2.storageCode === "SECONDARY_STORAGE");
@@ -77632,14 +77776,14 @@ var Phase08Store = class _Phase08Store {
     const overallStatus = openCriticalAlerts > 0 ? "CRITICAL" : usagePct > 85 || !lastSuccess ? "WARNING" : "HEALTHY";
     let pkgVersion = "1.1.0";
     try {
-      const distManifestPath = import_node_path7.default.resolve(process.cwd(), "dist", "version.json");
+      const distManifestPath = import_node_path5.default.resolve(process.cwd(), "dist", "version.json");
       if (import_node_fs5.default.existsSync(distManifestPath)) {
         const manifest = JSON.parse(import_node_fs5.default.readFileSync(distManifestPath, "utf8"));
         if (manifest.version) {
           pkgVersion = manifest.version;
         }
       } else {
-        const pkg = JSON.parse(import_node_fs5.default.readFileSync(import_node_path7.default.resolve(process.cwd(), "package.json"), "utf8"));
+        const pkg = JSON.parse(import_node_fs5.default.readFileSync(import_node_path5.default.resolve(process.cwd(), "package.json"), "utf8"));
         if (pkg.version && pkg.version !== "0.0.0") pkgVersion = pkg.version;
       }
     } catch {
@@ -78328,15 +78472,18 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     });
   };
   const resolveTargetDevice = (deviceId, targetUserId) => {
-    if (targetUserId) {
-      const exact = Array.from(p8.registeredDevices.values()).find(
-        (d) => d.deviceId === deviceId && d.userId === targetUserId
-      );
-      return exact ? { kind: "FOUND", device: exact } : { kind: "NOT_FOUND" };
+    const matches = Array.from(p8.registeredDevices.values()).filter(
+      (d) => d.deviceId === deviceId && (!targetUserId || d.userId === targetUserId)
+    );
+    if (matches.length === 0) {
+      return { kind: "NOT_FOUND" };
     }
-    const matches = Array.from(p8.registeredDevices.values()).filter((d) => d.deviceId === deviceId);
-    if (matches.length === 0) return { kind: "NOT_FOUND" };
-    if (matches.length > 1) return { kind: "AMBIGUOUS" };
+    if (matches.length > 1 && !targetUserId) {
+      return {
+        kind: "AMBIGUOUS",
+        userIds: Array.from(new Set(matches.map((m) => m.userId)))
+      };
+    }
     return { kind: "FOUND", device: matches[0] };
   };
   const handleApproveDevice = async (req, res) => {
@@ -78355,14 +78502,17 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (lookup.kind === "NOT_FOUND") {
+            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (resolved.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
-            if (lookup.kind === "AMBIGUOUS") {
-              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            if (resolved.kind === "AMBIGUOUS") {
+              return {
+                result: { kind: "AMBIGUOUS", userIds: resolved.userIds },
+                shouldPersist: false
+              };
             }
-            const device2 = lookup.device;
+            const device2 = resolved.device;
             const beforeStatus = device2.verificationStatus;
             const outcome2 = p8.approveOrRecoverDevice({
               device: device2,
@@ -78445,8 +78595,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "AMBIGUOUS") {
         return res.status(409).json({
           success: false,
-          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
-          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
+          data: { code: "DEVICE_USER_ID_REQUIRED", userIds: txOutcome.result.userIds },
           meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
         });
       }
@@ -78488,14 +78638,17 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (lookup.kind === "NOT_FOUND") {
+            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (resolved.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
-            if (lookup.kind === "AMBIGUOUS") {
-              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            if (resolved.kind === "AMBIGUOUS") {
+              return {
+                result: { kind: "AMBIGUOUS", userIds: resolved.userIds },
+                shouldPersist: false
+              };
             }
-            const device = lookup.device;
+            const device = resolved.device;
             const beforeStatus = device.verificationStatus;
             if (beforeStatus === "REVOKED" || beforeStatus === "SUSPICIOUS") {
               return {
@@ -78509,7 +78662,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
             }
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
-              userId: targetUserId || void 0,
+              userId: device.userId,
               actorUserId: actor.userId,
               reason: reason || "Rejected by Master Admin",
               markSuspicious: false
@@ -78582,8 +78735,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "AMBIGUOUS") {
         return res.status(409).json({
           success: false,
-          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
-          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
+          data: { code: "DEVICE_USER_ID_REQUIRED", userIds: txOutcome.result.userIds },
           meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
         });
       }
@@ -78626,14 +78779,17 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (lookup.kind === "NOT_FOUND") {
+            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (resolved.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
-            if (lookup.kind === "AMBIGUOUS") {
-              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            if (resolved.kind === "AMBIGUOUS") {
+              return {
+                result: { kind: "AMBIGUOUS", userIds: resolved.userIds },
+                shouldPersist: false
+              };
             }
-            const device2 = lookup.device;
+            const device2 = resolved.device;
             const beforeStatus = device2.verificationStatus;
             const outcome2 = p8.approveOrRecoverDevice({
               device: device2,
@@ -78721,8 +78877,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "AMBIGUOUS") {
         return res.status(409).json({
           success: false,
-          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
-          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
+          data: { code: "DEVICE_USER_ID_REQUIRED", userIds: txOutcome.result.userIds },
           meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
         });
       }
@@ -78762,18 +78918,21 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (lookup.kind === "NOT_FOUND") {
+            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (resolved.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
-            if (lookup.kind === "AMBIGUOUS") {
-              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            if (resolved.kind === "AMBIGUOUS") {
+              return {
+                result: { kind: "AMBIGUOUS", userIds: resolved.userIds },
+                shouldPersist: false
+              };
             }
-            const device = lookup.device;
+            const device = resolved.device;
             const beforeStatus = device.verificationStatus;
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
-              userId: targetUserId || void 0,
+              userId: device.userId,
               actorUserId: actor.userId,
               reason,
               markSuspicious: true
@@ -78840,8 +78999,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "AMBIGUOUS") {
         return res.status(409).json({
           success: false,
-          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
-          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
+          data: { code: "DEVICE_USER_ID_REQUIRED", userIds: txOutcome.result.userIds },
           meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
         });
       }
@@ -78868,18 +79027,21 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const lookup = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (lookup.kind === "NOT_FOUND") {
+            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (resolved.kind === "NOT_FOUND") {
               return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
             }
-            if (lookup.kind === "AMBIGUOUS") {
-              return { result: { kind: "AMBIGUOUS" }, shouldPersist: false };
+            if (resolved.kind === "AMBIGUOUS") {
+              return {
+                result: { kind: "AMBIGUOUS", userIds: resolved.userIds },
+                shouldPersist: false
+              };
             }
-            const device = lookup.device;
+            const device = resolved.device;
             const beforeStatus = device.verificationStatus;
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
-              userId: targetUserId || void 0,
+              userId: device.userId,
               actorUserId: actor.userId,
               reason,
               markSuspicious: false
@@ -78939,8 +79101,8 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
       if (txOutcome.result.kind === "AMBIGUOUS") {
         return res.status(409).json({
           success: false,
-          message: "Multiple accounts share this physical deviceId; explicit userId is required.",
-          data: { code: "DEVICE_USER_ID_REQUIRED" },
+          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
+          data: { code: "DEVICE_USER_ID_REQUIRED", userIds: txOutcome.result.userIds },
           meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
         });
       }
@@ -78949,6 +79111,127 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
         res,
         { device: txOutcome.result.device, revokedSessions: txOutcome.result.revokedSessions.length },
         "Device revoked."
+      );
+    });
+  });
+  router.delete("/devices/:deviceId", requireAuth, requireMasterAdmin, async (req, res) => {
+    return withOperationLock("phase08_global_device_quota", async () => {
+      const actor = req.authUser;
+      const rawUserId = typeof req.body?.userId === "string" ? req.body.userId : typeof req.query?.userId === "string" ? req.query.userId : "";
+      const targetUserId = rawUserId.trim();
+      const rawReason = typeof req.body?.reason === "string" ? req.body.reason : typeof req.query?.reason === "string" ? req.query.reason : "Removed by Master Admin";
+      const reason = sanitizeText(rawReason || "Removed by Master Admin");
+      const clientIp = getClientIp(req);
+      const userAgent = String(req.headers["user-agent"] || "Client").slice(0, 120);
+      const snap = snapshotDeviceMutationState();
+      let txOutcome;
+      try {
+        txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `phase08 remove device (${req.params.deviceId})`,
+          registeredDevicesMap: deviceQuotaMap,
+          mutate: () => {
+            restoreDeviceMutationState(snap, false);
+            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
+            if (resolved.kind === "NOT_FOUND") {
+              return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
+            }
+            if (resolved.kind === "AMBIGUOUS") {
+              return {
+                result: { kind: "AMBIGUOUS", userIds: resolved.userIds },
+                shouldPersist: false
+              };
+            }
+            const device = resolved.device;
+            const beforeStatus = device.verificationStatus;
+            const outcome = p8.removePhysicalDevice({
+              deviceId: device.deviceId,
+              userId: device.userId,
+              actorUserId: actor.userId,
+              reason
+            });
+            if (!outcome) {
+              return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
+            }
+            const auditRec = p8.recordBeforeAfterAudit({
+              userId: actor.userId,
+              userRole: actor.role,
+              actionType: "REMOVE_DEVICE",
+              module: "device_monitoring",
+              recordId: `${device.userId}:${device.deviceId}`,
+              beforeValues: { verificationStatus: beforeStatus, deviceId: device.deviceId, userId: device.userId },
+              afterValues: {
+                removed: true,
+                revokedSessions: outcome.revokedSessions.length,
+                approvedDeviceCount: outcome.summary.approvedDeviceCount,
+                maxApprovedDevices: outcome.summary.maxApprovedDevices,
+                reason
+              },
+              ipAddress: clientIp,
+              deviceInfo: userAgent,
+              actionResult: "SUCCESS"
+            });
+            const secLog = securityStore.addSecurityLog(
+              {
+                actorUserId: actor.userId,
+                targetUserId: device.userId,
+                eventType: "SESSION_REVOKED",
+                result: "SUCCESS",
+                ipAddress: clientIp,
+                deviceInfo: userAgent,
+                summary: `Master Admin ${actor.userId} removed device ${device.deviceId} for ${device.userId} (${outcome.revokedSessions.length} active session(s) terminated).`
+              },
+              { skipFirebaseSync: true }
+            );
+            return {
+              result: {
+                kind: "REMOVED_OK",
+                removedDevice: outcome.removedDevice,
+                revokedSessions: outcome.revokedSessions,
+                quota: outcome.summary
+              },
+              shouldPersist: true,
+              auditRecords: [auditRec],
+              securityLogs: [secLog],
+              revokedSessions: outcome.revokedSessions
+            };
+          }
+        });
+        if (txOutcome.result.kind === "REMOVED_OK") {
+          await commitFallbackDeviceStateIfNeeded(
+            txOutcome.usedFirestoreTx,
+            `phase08 remove device (${txOutcome.result.removedDevice.deviceId})`,
+            txOutcome.result.revokedSessions
+          );
+        }
+      } catch (err) {
+        restoreDeviceMutationState(snap, true);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist device removal to Cloud Firestore.",
+          status
+        );
+      }
+      if (txOutcome.result.kind === "NOT_FOUND") {
+        return apiFail2(res, "Registered device not found.", 404);
+      }
+      if (txOutcome.result.kind === "AMBIGUOUS") {
+        return res.status(409).json({
+          success: false,
+          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
+          data: { code: "DEVICE_USER_ID_REQUIRED", userIds: txOutcome.result.userIds },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      persistSecurityState?.();
+      return apiOk2(
+        res,
+        {
+          removedDevice: txOutcome.result.removedDevice,
+          revokedSessions: txOutcome.result.revokedSessions.length,
+          quota: txOutcome.result.quota
+        },
+        `Device ${txOutcome.result.removedDevice.deviceId} removed cleanly (${txOutcome.result.quota.approvedDeviceCount}/${txOutcome.result.quota.maxApprovedDevices} slots used).`
       );
     });
   });
@@ -79929,7 +80212,7 @@ var import_node_crypto15 = __toESM(require("node:crypto"), 1);
 
 // server/backup/backupMetadataStore.ts
 var import_node_fs6 = __toESM(require("node:fs"), 1);
-var import_node_path8 = __toESM(require("node:path"), 1);
+var import_node_path6 = __toESM(require("node:path"), 1);
 var SENSITIVE_KEY_PATTERN = /(api[_-]?key|secret|token|password|private[_-]?key|credential|auth[_-]?header|service[_-]?account)/i;
 function stripSensitiveBackupFields(input) {
   if (Array.isArray(input)) {
@@ -80033,7 +80316,7 @@ var BackupMetadataStore = class {
   }
   persistToDisk() {
     if (!this.persistencePath) return;
-    const dir = import_node_path8.default.dirname(this.persistencePath);
+    const dir = import_node_path6.default.dirname(this.persistencePath);
     if (!import_node_fs6.default.existsSync(dir)) {
       import_node_fs6.default.mkdirSync(dir, { recursive: true });
     }
@@ -82141,7 +82424,7 @@ function registerFirebaseBackupRoutes(app, requireAuth, orchestrator = new Backu
 // server/phase09/qaRunner.ts
 var import_node_fs7 = __toESM(require("node:fs"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
-var import_node_path9 = __toESM(require("node:path"), 1);
+var import_node_path7 = __toESM(require("node:path"), 1);
 var import_strict = __toESM(require("node:assert/strict"), 1);
 function buildIsolatedSandbox() {
   const s2 = new SecurityStore({ maxFailedAttempts: 5, lockDurationMs: 18e4 });
@@ -82149,10 +82432,10 @@ function buildIsolatedSandbox() {
   const erp = new ErpStore(s2, p3);
   const fin = new FinanceStore(s2, p3, erp);
   const rep = new ReportStore();
-  const tmpRoot = import_node_fs7.default.mkdtempSync(import_node_path9.default.join(import_node_os.default.tmpdir(), "mun-qa-sandbox-"));
+  const tmpRoot = import_node_fs7.default.mkdtempSync(import_node_path7.default.join(import_node_os.default.tmpdir(), "mun-qa-sandbox-"));
   const p8 = new Phase08Store(s2, p3, erp, fin, rep, {
-    primaryBackupDir: import_node_path9.default.join(tmpRoot, "primary"),
-    secondaryBackupDir: import_node_path9.default.join(tmpRoot, "secondary")
+    primaryBackupDir: import_node_path7.default.join(tmpRoot, "primary"),
+    secondaryBackupDir: import_node_path7.default.join(tmpRoot, "secondary")
   });
   const engine = new ReportDataEngine(s2, p3, erp, fin, rep);
   const admin = s2.findUserByUserId("MC2627110001");
@@ -82527,7 +82810,7 @@ async function runAutomatedCaseByKey(automationKey, live) {
         const smsCfg = live.phase08Store.isOtpChannelConfigured("SMS");
         const emailCfg = live.phase08Store.isOtpChannelConfigured("EMAIL");
         const waCfg = live.phase08Store.isOtpChannelConfigured("WHATSAPP");
-        const pkg = JSON.parse(import_node_fs7.default.readFileSync(import_node_path9.default.resolve(process.cwd(), "package.json"), "utf8"));
+        const pkg = JSON.parse(import_node_fs7.default.readFileSync(import_node_path7.default.resolve(process.cwd(), "package.json"), "utf8"));
         const usesFirebase = Boolean(pkg.dependencies?.firebase || pkg.dependencies?.["firebase-admin"]);
         return {
           passed: true,
@@ -82536,11 +82819,11 @@ async function runAutomatedCaseByKey(automationKey, live) {
         };
       }
       case "INT_DB_MIGRATION_SCHEMAS": {
-        const migDir = import_node_path9.default.resolve(process.cwd(), "database", "migrations");
+        const migDir = import_node_path7.default.resolve(process.cwd(), "database", "migrations");
         const files = import_node_fs7.default.readdirSync(migDir).filter((f) => f.endsWith(".sql")).sort();
         import_strict.default.ok(files.includes("007_phase08_security_backup_dr.sql"));
         import_strict.default.ok(files.includes("008_phase09_qa_release.sql"));
-        const sql08 = import_node_fs7.default.readFileSync(import_node_path9.default.join(migDir, "008_phase09_qa_release.sql"), "utf8");
+        const sql08 = import_node_fs7.default.readFileSync(import_node_path7.default.join(migDir, "008_phase09_qa_release.sql"), "utf8");
         for (const tbl of ["qa_test_suites", "qa_test_cases", "qa_bug_reports", "qa_financial_reconciliation", "qa_release_approvals"]) {
           import_strict.default.ok(sql08.includes(tbl), `Missing ${tbl}`);
         }
@@ -83051,10 +83334,10 @@ async function runIsolatedBackupRestoreDrill(drillScope, scheduleTested, actorUs
   }
 }
 function verifyBuildArtifactsOnDisk() {
-  const pkgPath = import_node_path9.default.resolve(process.cwd(), "package.json");
-  const tsConfigPath = import_node_path9.default.resolve(process.cwd(), "tsconfig.json");
-  const distDir = import_node_path9.default.resolve(process.cwd(), "dist");
-  const ciWorkflow = import_node_path9.default.resolve(process.cwd(), ".github", "workflows", "ci-cd-qa.yml");
+  const pkgPath = import_node_path7.default.resolve(process.cwd(), "package.json");
+  const tsConfigPath = import_node_path7.default.resolve(process.cwd(), "tsconfig.json");
+  const distDir = import_node_path7.default.resolve(process.cwd(), "dist");
+  const ciWorkflow = import_node_path7.default.resolve(process.cwd(), ".github", "workflows", "ci-cd-qa.yml");
   return import_node_fs7.default.existsSync(pkgPath) && import_node_fs7.default.existsSync(tsConfigPath) && (import_node_fs7.default.existsSync(distDir) || import_node_fs7.default.existsSync(ciWorkflow));
 }
 
@@ -84139,8 +84422,6 @@ var QaStore = class {
 var import_express2 = __toESM(require_express2(), 1);
 
 // server/phase09/qaReportExporters.ts
-var import_node_module5 = require("node:module");
-var import_node_path10 = __toESM(require("node:path"), 1);
 function safeExcelValue(val) {
   if (val === null || val === void 0) return "";
   if (typeof val === "number" || typeof val === "boolean") return val;
@@ -84462,15 +84743,7 @@ function addStyledSheet(wb, sheetName, bannerTitle, headers, rows) {
   });
 }
 async function generateQaExcelWorkbook(qaStore, company, actorUserId, language = "en") {
-  let ExcelJS;
-  try {
-    const mod = await import("exceljs");
-    ExcelJS = mod.default?.Workbook ? mod.default : mod;
-  } catch {
-    const reqFromCwd = (0, import_node_module5.createRequire)(import_node_path10.default.resolve(process.cwd(), "package.json"));
-    const mod = reqFromCwd("exceljs");
-    ExcelJS = mod.default?.Workbook ? mod.default : mod;
-  }
+  const { default: ExcelJS } = await import("exceljs");
   const wb = new ExcelJS.Workbook();
   wb.creator = company.companyName || "MUN COMPUTER BUSINESS MANAGER";
   wb.created = /* @__PURE__ */ new Date();
@@ -88274,7 +88547,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     ]);
   };
   const readLiveBuildManifest = () => {
-    const manifestPath = import_node_path11.default.resolve(process.cwd(), "dist", "version.json");
+    const manifestPath = import_node_path8.default.resolve(process.cwd(), "dist", "version.json");
     try {
       if (import_node_fs8.default.existsSync(manifestPath)) {
         const parsed = JSON.parse(import_node_fs8.default.readFileSync(manifestPath, "utf8"));
@@ -88293,7 +88566,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     let baseVersion = "1.1.0";
     try {
       const pkg = JSON.parse(
-        import_node_fs8.default.readFileSync(import_node_path11.default.resolve(process.cwd(), "package.json"), "utf8")
+        import_node_fs8.default.readFileSync(import_node_path8.default.resolve(process.cwd(), "package.json"), "utf8")
       );
       if (pkg.version && pkg.version !== "0.0.0") {
         baseVersion = pkg.version;
@@ -88320,7 +88593,7 @@ function createApp(store = new SecurityStore(), options = {}) {
     let appletProjectId = "";
     let appletDbId = "(default)";
     try {
-      const cfgPath = import_node_path11.default.resolve(process.cwd(), "firebase-applet-config.json");
+      const cfgPath = import_node_path8.default.resolve(process.cwd(), "firebase-applet-config.json");
       if (import_node_fs8.default.existsSync(cfgPath)) {
         const parsed = JSON.parse(import_node_fs8.default.readFileSync(cfgPath, "utf8"));
         appletProjectId = String(parsed.projectId || "").trim();

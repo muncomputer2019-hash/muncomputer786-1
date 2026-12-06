@@ -1,6 +1,4 @@
-import { createRequire } from 'node:module';
-import path from 'node:path';
-import type ExcelJSNamespace from 'exceljs';
+import type ExcelJS from 'exceljs';
 import { CompanyProfileSettings } from '../phase03Types.js';
 import { generatePdfBuffer } from '../reports/pdfExportService.js';
 import { deriveFyCode } from '../finance/accountingEngine.js';
@@ -327,7 +325,7 @@ export async function generateQaPdfReport(
 }
 
 function addStyledSheet(
-  wb: ExcelJSNamespace.Workbook,
+  wb: ExcelJS.Workbook,
   sheetName: string,
   bannerTitle: string,
   headers: string[],
@@ -380,19 +378,7 @@ export async function generateQaExcelWorkbook(
   actorUserId: string,
   language: 'en' | 'bn' = 'en'
 ): Promise<Buffer> {
-  let ExcelJS: typeof ExcelJSNamespace;
-  try {
-    const mod = (await import('exceljs')) as unknown as typeof ExcelJSNamespace & {
-      default?: typeof ExcelJSNamespace;
-    };
-    ExcelJS = mod.default?.Workbook ? mod.default : mod;
-  } catch {
-    const reqFromCwd = createRequire(path.resolve(process.cwd(), 'package.json'));
-    const mod = reqFromCwd('exceljs') as typeof ExcelJSNamespace & {
-      default?: typeof ExcelJSNamespace;
-    };
-    ExcelJS = mod.default?.Workbook ? mod.default : mod;
-  }
+  const { default: ExcelJS } = await import('exceljs');
   const wb = new ExcelJS.Workbook();
   wb.creator = company.companyName || 'MUN COMPUTER BUSINESS MANAGER';
   wb.created = new Date();

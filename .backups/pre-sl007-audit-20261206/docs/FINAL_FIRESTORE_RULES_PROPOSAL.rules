@@ -1,0 +1,86 @@
+// ============================================================================
+// MUN COMPUTER ERP — FINAL PROPOSED FIRESTORE SECURITY RULES (PROPOSAL ONLY)
+// Project ID: appmuncomputerorg | Database: (default)
+// Note: This proposal file is for audit review only. Production firestore.rules untouched.
+// ============================================================================
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null &&
+        (!('firebase' in request.auth.token) ||
+         !('sign_in_provider' in request.auth.token.firebase) ||
+         request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == '1ftA1pw2Q5b1wxciGoSsNUqQPmF2' ||
+        (
+          request.auth.token.email_verified == true &&
+          'email' in request.auth.token &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() in [
+            'mamunreja482@gmail.com',
+            'muncomputer2019@gmail.com',
+            'muncomputer786@gmail.com',
+            'mamunreja335@gmail.com',
+            'mamunreja324@gmail.com',
+            'maishamart514@gmail.com',
+            'mamunreja05@gmail.com',
+            'mamunreja861@gmail.com',
+            'sarminakhatun482@gmail.com'
+          ]
+        )
+      );
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'ADMIN');
+    }
+
+    function isManager() {
+      return isAdmin() ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role == 'MANAGER');
+    }
+
+    function isActiveTeamMember() {
+      return isAdmin() ||
+        (hasUserDoc() && userData().status == 'ACTIVE' && userData().role in ['ADMIN', 'MANAGER', 'STAFF', 'AUDITOR']);
+    }
+
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /users/{userId} {
+      allow get, list: if isSignedIn() && (request.auth.uid == userId || isActiveTeamMember());
+      allow create, update: if isSignedIn() && (isAdmin() || request.auth.uid == userId);
+      allow delete: if isAdmin();
+    }
+
+    match /customers/{customerId} {
+      allow read, write: if isSignedIn() && isActiveTeamMember();
+    }
+
+    match /notifications/{notificationId} {
+      allow get, list: if isSignedIn();
+      allow update: if isSignedIn() && resource.data.recipientUid == request.auth.uid;
+    }
+  }
+}

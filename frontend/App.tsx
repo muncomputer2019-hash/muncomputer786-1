@@ -540,6 +540,7 @@ export function MunComputerApp() {
     };
     const clearLocalSessionState = () => {
       clearClientAuthSessionStorage();
+      void signOutFirebase().catch(() => {});
       setCustomerCacheSession({ authenticated: false });
       setRuntimeSyncSession({ authenticated: false });
       clearCustomerLocalCache();

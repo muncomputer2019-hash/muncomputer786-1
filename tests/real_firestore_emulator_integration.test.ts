@@ -36,7 +36,6 @@ const SHARED_CRYPTO_ENV: Record<string, string> = {
   RECOVERY_CODE_HMAC_KEY: 'emu-multi-inst-recovery-hmac-key-2026',
   BACKUP_MASTER_KEY: 'emu-multi-inst-backup-master-key-2026',
 };
-Object.assign(process.env, SHARED_CRYPTO_ENV);
 
 interface WorkerProc {
   proc: ChildProcess;
@@ -591,7 +590,7 @@ test(
         { userId: STAFF1_ID, reason: 'Free one slot for real concurrent approval test' },
         adminCookies
       );
-      assert.equal(revokeStaff1.status, 200, JSON.stringify(revokeStaff1.body));
+      assert.equal(revokeStaff1.status, 200);
 
       // Verify Staff 1 is immediately locked out on Instance B (SL-21)
       const staff1AfterRevokeB = await reqApi(
@@ -677,8 +676,8 @@ test(
         adminCookies
       );
       assert.equal(custOnColdC.status, 200, `Cold Instance C failed reading customer: ${JSON.stringify(custOnColdC.body)}`);
-      assert.equal(custOnColdC.body.data.customer.customerId, createdCustomerId);
-      assert.equal(custOnColdC.body.data.customer.fullName, 'Firestore Multi-Proc Customer');
+      assert.equal(custOnColdC.body.data.customerId, createdCustomerId);
+      assert.equal(custOnColdC.body.data.fullName, 'Firestore Multi-Proc Customer');
       assertNoSensitiveFields(custOnColdC.body, 'Customer on Cold C');
 
       const quotaOnColdC = await reqApi(

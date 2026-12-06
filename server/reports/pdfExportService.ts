@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import type PDFKit from 'pdfkit';
 import { CompanyProfileSettings } from '../phase03Types.js';
@@ -157,15 +156,7 @@ export async function generatePdfBuffer(
     };
   }
 
-  let PDFDocument: typeof PDFKit;
-  try {
-    const mod = await import('pdfkit');
-    PDFDocument = ((mod as unknown as { default?: typeof PDFKit }).default ?? mod) as unknown as typeof PDFKit;
-  } catch {
-    const reqFromCwd = createRequire(path.resolve(process.cwd(), 'package.json'));
-    const mod = reqFromCwd('pdfkit') as typeof PDFKit & { default?: typeof PDFKit };
-    PDFDocument = (mod.default ?? mod) as unknown as typeof PDFKit;
-  }
+  const { default: PDFDocument } = await import('pdfkit');
   const doc = new PDFDocument(docOptions);
 
   if (hasLatin) {

@@ -236,7 +236,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
-      return apiError(res, `${fallbackMessage} (${safeDetail})`, 500);
+      const status = err instanceof FirestorePersistenceError ? err.statusCode : 500;
+      return apiError(res, `${fallbackMessage} (${safeDetail})`, status);
     }
     return undefined;
   };
@@ -756,7 +757,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
 
       if (!captchaCheck.valid) {
-        store.addSecurityLog({
+        await store.addSecurityLogAndSync({
           actorUserId: user.userId,
           eventType: 'CAPTCHA_FAILED',
           result: 'FAILURE',
@@ -933,7 +934,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
 
       // Never log OTP plaintext
-      store.addSecurityLog({
+      await store.addSecurityLogAndSync({
         actorUserId: user.userId,
         eventType: 'OTP_SENT',
         result: 'SUCCESS',

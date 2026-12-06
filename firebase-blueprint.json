@@ -2,7 +2,7 @@
   "entities": {
     "UserPublicProfile": {
       "title": "UserPublicProfile",
-      "description": "Public role, contact, and hashed credential metadata for a MUN COMPUTER staff/admin user.",
+      "description": "Public role, contact, and non-secret operational profile metadata for a MUN COMPUTER staff/admin user.",
       "type": "object",
       "properties": {
         "uid": {

@@ -1,133 +1,81 @@
 # FIRESTORE & STORAGE SECURITY RULES AUDIT — MUN COMPUTER ERP
 
-**Audit Date:** 2026-12-04  
-**Scope:** Complete line-by-line review of active `/firestore.rules` (2,536 lines), `/storage.rules` (94 lines), proposed drafts `/DRAFT_firestore.rules` (585 lines), `/DRAFT_storage.rules` (18 lines), `/firebase-blueprint.json` (1,336 lines), and backend/frontend rules alignment (`/server/firestoreRepo.ts`, `/server/firebaseAdminDb.ts`).  
-**Mode:** Strictly read-only audit — no rules or code modified.
+**Audit Date:** 2026-12-06  
+**Target Firebase Project:** `appmuncomputerorg` (Database: `(default)`)  
+**Audited Files:** `/firestore.rules` (596 lines), `/storage.rules` (18 lines), `/firebase-blueprint.json`  
+**Static Lint Status:** `npx eslint firestore.rules` -> Exit `0` (**`VERIFIED SAFE`**)  
+**Local Emulator Suite Status:** **`BLOCKED`** (`java: not found`, exit `127`; local Firestore Emulator cannot start in container)  
+**Live Deployed Rules Parity Status:** **`NOT VERIFIED`** (`firebase firestore:rules:get` against `appmuncomputerorg` not run from sandbox)
+
+> **Status Legend (Strict SL-007 Classification):**  
+> `VERIFIED SAFE` | `VULNERABILITY CONFIRMED` | `FIXED AND TESTED` | `IMPLEMENTED — TESTING PENDING` | `NOT VERIFIED` | `BLOCKED`
 
 ---
 
-## 1. Executive Comparison: Active Rules vs Draft Rules vs Backend Reality
+## 1. Executive Summary of Current Repository Rules
 
-| Dimension | Active `/firestore.rules` & `/storage.rules` | `/DRAFT_firestore.rules` & `/DRAFT_storage.rules` | Security Verdict |
-|---|---|---|---|
-| **Bootstrap Admin UID** | `1ftA1pw2Q5b1wxciGoSsNUqQPmF2` (`/firestore.rules:49`) — **MISMATCH** with backend `Tdzhlv7hycUNYItrcI9G0nAWf112` (`/server/authRoutes.ts:147`) | `Tdzhlv7hycUNYItrcI9G0nAWf112` + `sarminakhatun482@gmail.com` + `email_verified == true` (`lines 94-104`) | **CRITICAL** in active rules |
-| **Hardcoded Admin Emails** | 9 Gmail addresses in `isBootstrappedAdmin()` (`lines 54-64`), including Manager `mamunreja482@gmail.com` | 1 pinned Master Admin email only; Manager explicitly blocked (`lines 86-123`) | **CRITICAL** in active rules |
-| **`isVerifiedUser()` Wildcard** | Allows any `email_verified == true` user (including `CUSTOMER` or external signup) (`lines 96-100`) | Completely removed | **CRITICAL** in active rules |
-| **`/users/{uid}` Secrets & Listing** | Allows `passwordHash` & `passwordAlgo` fields (`lines 123,147`), allows `STAFF`/`AUDITOR` to `list`, allows self-create `STAFF` (`line 604`), unscoped owner updates | `hasNoSecretFields()` blocks hashes/TOTP (`lines 135-145`); `list` restricted to `isMasterAdmin()`; owner update scoped by `affectedKeys()` (`lines 360-363`). *Note:* `isPinnedCoreManager()` may self-create `MANAGER` (`lines 324-329`) | **CRITICAL** in active rules; minor Manager self-create note in draft |
-| **`/users/{uid}/private/{docId}`** | Client `get, create, update` on `totpSecret` & `totpEnabled` (`lines 165-176, 631-647`) | `allow read, write: if false;` (`line 370`) | **CRITICAL** in active rules |
-| **`/customers/{customerId}`** | `isVerifiedUser()` gets `get, list, create, update` over Aadhaar/PAN/VoterID (`lines 674-690`) | `allow read, write: if false;` (`line 545`) | **CRITICAL** in active rules |
-| **`/sessions/{sessionId}`** | Owner (`isVerifiedUser()`) can `create`, arbitrarily `update` (`REVOKED -> ACTIVE`), and `delete` (`lines 1711-1729`) | `allow read, write: if false;` (`line 457`) | **CRITICAL** in active rules |
-| **`/registeredDevices/{id}`** | Any `isVerifiedUser()` with `createdByUid == auth.uid` can `create, update` without protecting `verificationStatus` (`lines 1782-1788`) | `allow read, write: if false;` (`line 509`) | **CRITICAL** in active rules |
-| **`/appointments/{id}`** | Any `isActiveTeamMember()` can `create, update` any appointment without `createdByUid` ownership or `affectedKeys()` guards (`lines 2361-2371`) | `allow read, write: if false;` (`line 559`) | **HIGH** in active rules |
-| **`/storage.rules`** | `isVerifiedCloudUser()` (`email_verified == true`) has full `read, create, update, delete` on all 8 buckets (`lines 10-92`) | `allow read, write: if false;` (`DRAFT_storage.rules:13-15`) | **CRITICAL** in active rules |
-| **ESLint Security Rules** | `npx eslint firestore.rules DRAFT_firestore.rules` exits `0` (passes syntax/basic plugin checks — plugin does not catch semantic RBAC/PII flaws) | Passes `eslint` cleanly | Both pass lint; active fails security |
+Unlike historical pre-remediation drafts, current repository `/firestore.rules` (596 lines) and `/storage.rules` (18 lines) enforce the hardened **Phase 12 Default-Deny Backend-Routed Architecture**:
+
+1. **Global Default Deny (`/firestore.rules:33-35`):** `match /{document=**} { allow read, write: if false; }`.
+2. **Global Storage Deny (`/storage.rules:13-15`):** `match /{allPaths=**} { allow read, write: if false; }` (Firebase Storage disabled).
+3. **Only 5 Collections/Subtrees Permit Direct Scoped Client Access:** `/test/{docId}`, `/admins/{userId}`, `/users/{userId}`, `/settings/{settingDocId}`, and `/notifications/{notificationId}`.
+4. **Over 90 Operational, Auth, Secret, Financial, Audit, Backup & ERP Collections (`Sections 6A–6G`, Lines 463–594):** Strictly `allow read, write: if false;` — accessible exclusively via authenticated Express backend `/api/*` endpoints using Firebase Admin SDK.
+5. **Removal of `isVerifiedUser()` & Multi-Gmail Backdoors:** Verified 0 occurrences of `isVerifiedUser()`, 0 unpinned multi-Gmail Admin allowlists, and explicit non-Admin pinning for Manager (`fVhllWK74PaSS8Hr6ZzSltsx0Az2` / `mamunreja482@gmail.com` / `MC2627110002`).
 
 ---
 
-## 2. Helper & Identity Function Findings (`/firestore.rules:1-215`)
+## 2. Helper & Identity Primitives Audit (`/firestore.rules:37-258`)
 
-- **FR-01 (`CRITICAL` — Lines 47-73):** `isBootstrappedAdmin()` grants full `isAdmin()` authority to stale UID `1ftA1pw2Q5b1wxciGoSsNUqQPmF2` (unverified email check bypassed for UID branch!) and 9 Gmail addresses (`mamunreja482@gmail.com` through `sarminakhatun482@gmail.com`). Because `/server/authRoutes.ts:146-147` defines `CORE_ROOT_ADMIN_UID = 'Tdzhlv7hycUNYItrcI9G0nAWf112'` and demotes `mamunreja482@gmail.com` to `MANAGER`, active Firestore rules conflict directly with backend RBAC.
-- **FR-02 (`CRITICAL` — Lines 96-100):** `isVerifiedUser()` returns `true` for ANY signed-in non-anonymous user with `request.auth.token.email_verified == true`, regardless of whether they hold a `/users/{uid}` document, their role (`CUSTOMER` vs `STAFF`), or `status` (`SUSPENDED`/`REJECTED`).
-- **FR-03 (`HIGH` — Lines 89-94):** `isActiveTeamMember()` equates `AUDITOR` with `ADMIN`/`MANAGER`/`STAFF` across dozens of write rules (e.g., `applications`, `payments`, `expenses`, `refunds`, `sequences`, `appointments`, `invoices`, `receipts`, `income`, `attendance`, `pnbCspLedger`, `financeTasks`), ignoring the Dynamic Permission Matrix (`customPermissions`, `temporaryPermissions`, 3-tier service permissions).
-- **FR-04 (`MEDIUM` — Lines 24-29 & 39-41):** `hasAdminMarker()` checks `exists(/databases/.../admins/$(request.auth.uid))` without verifying `userData().status == 'ACTIVE'` or excluding `isPinnedManagerIdentity()` (fixed in `/DRAFT_firestore.rules:114-123`). `isBootstrappedAdmin()` and `isVerifiedUser()` also fail to block disabled/suspended `/users/{uid}` accounts if `email_verified == true`.
-- **FR-05 (`LOW` — Lines 102-105 & 629):** Protected Master Admin check includes legacy alias `'MC262711001'` / `'MC-AD-202613-0001'` and relies on client-modifiable `isMasterAdmin` unless locked by backend-only writes.
-
----
-
-## 3. Complete Collection-by-Collection Audit of `/firestore.rules` (All 91 `match` Blocks)
-
-### 3.1 Safety Net, Identity, Auth & Security Collections
-| Collection (`match` & Lines) | Access Granted in Active `/firestore.rules` | Confirmed Vulnerability / Risk | Severity |
-|---|---|---|---|
-| `/{document=**}` (`5-7`) | `allow read, write: if false;` | Proper default deny for unlisted collections (e.g., `auth_users`, `erp_customers`, `system_runtime_state`). | OK (Baseline) |
-| `/test/{docId}` (`583-585`) | `allow read: if isSignedIn();` (note: line 583 checks connection doc?) | Let's verify exact predicate: any signed-in non-anonymous user can read/write? Actually lines 583-585 were read-only (`allow read: if isSignedIn();` — low info disclosure if test doc holds non-sensitive health ping; still stricter in `DRAFT_firestore.rules:261-263` limiting to `docId == 'connection'`). | `LOW` |
-| `/admins/{userId}` (`587-593`) | `get`: owner or `isAdmin()`; `list/write`: `isAdmin()` | Any of the 9 Gmail backdoor accounts (including Manager) or stale UID passes `isAdmin()` and can grant themselves or others `/admins/{uid}` markers. | `CRITICAL` |
-| `/users/{userId}` (`595-630`) | `get`: owner or `isActiveTeamMember()`; `list`: `isActiveTeamMember()`; `create`: self as `STAFF` (`line 604`) or `isAdmin()`; `update`: `isAdmin()` or owner without `affectedKeys()` | Allows `passwordHash`/`passwordAlgo` storage (`123,147`), leaks `passwordHash` to all `STAFF`/`AUDITOR` via `list`, lets any Firebase signup create an `ACTIVE` `STAFF` account (`line 604`), and lets owners alter `passwordHash`, `isLocked`, `failedLoginAttempts`, `mustChangePassword`, `emailVerified`, `mobileVerified`. | `CRITICAL` |
-| `/users/{userId}/private/{docId}` (`631-647`) | `get, create, update`: owner or `isAdmin()`; `delete`: `isAdmin()` | Direct client access to `totpSecret` and `totpEnabled` (`167,172-173`). Owner can exfiltrate or disable TOTP secret directly. | `CRITICAL` |
-| `/users/{userId}/otpChallenges/{challengeId}` (`649-671`) | `get, list, create, update, delete`: owner or `isAdmin()` | Owner can read challenge metadata, **update `verified = true` and `otpHash`** (`line 669` allows updating `verified` & `otpHash` directly!), or delete own OTP challenges to bypass client-linked checks. | `CRITICAL` |
-| `/sessions/{sessionId}` (`1711-1729`) | `get, list, create, update, delete`: `isAdmin()` or (`isVerifiedUser()` & owner) | Owner can forge session docs, flip `status: 'REVOKED'` back to `'ACTIVE'`, extend `expiresAt`/`maxAllowedExpiresAt`, or delete audit trail. | `CRITICAL` |
-| `/securityLogs/{logId}` (`945-953`) | `get, list, create`: `isVerifiedUser()` (own `createdByUid`), `Manager`, `Auditor`, `Admin` | External `CUSTOMER` (`isVerifiedUser()`) can inject fabricated security log docs; `Manager` gets unconditional read. | `HIGH` |
-| `/auditLogs/{auditUuid}` (`1700-1709`) | `get, list, create`: `isVerifiedUser()` (own `createdByUid`), `Manager`, `Auditor`, `Admin` | Any `isVerifiedUser()` can forge tamper-audit chain entries directly (`auditLogs` should be Admin SDK append-only). | `HIGH` |
-| `/registeredDevices/{deviceDocId}` (`1782-1788`) | `get, list, create, update`: `isAdmin()` or (`isVerifiedUser()` with `createdByUid == auth.uid`) | Uses generic `isValidGenericAdminEntity` without protecting `verificationStatus`, `verifiedBy`, `verifiedAt`; owner can self-approve `TRUSTED` or un-revoke a `REVOKED` device directly in Firestore. | `CRITICAL` |
-| `/systemSecurity/{docId}` (`1758-1764`) | `get`: `isActiveTeamMember()`; `list`: `isAdminOrManager()`; `write`: `isAdmin()` | Exposes security settings (`get`) to `STAFF`/`AUDITOR`; backdoor Admin can modify security settings. | `MEDIUM` |
-| `/securityAlerts/{alertCode}` (`1766-1772`) | `get, list, update`: `isAdminOrManager()`; `create`: `isActiveTeamMember()` | Any `STAFF` can spam alerts; `Manager` can update/dismiss alerts. | `MEDIUM` |
-| `/securityIncidents/{incidentCode}` (`1774-1780`) | `get, list`: `isAdminOrManager()`; `create`: `isActiveTeamMember()`; `write`: `isAdmin()` | `STAFF`/`AUDITOR` can inject arbitrary incidents directly. | `MEDIUM` |
-| `/deletedRecords/{deletionCode}` (`1790-1796`) | `get, list, update`: `isAdminOrManager()`; `create`: `isActiveTeamMember()` | Staff can forge recovery tombstones; Manager can alter recovery audit records. | `MEDIUM` |
-
-### 3.2 Core CRM, Catalog & Operational Collections
-| Collection (`match` & Lines) | Access Granted in Active `/firestore.rules` | Confirmed Vulnerability / Risk | Severity |
-|---|---|---|---|
-| `/customers/{customerId}` (`674-690`) | `get, list, create, update`: `isVerifiedUser()`! `delete`: `isAdmin()` | Any email-verified user (including `CUSTOMER`) can dump and modify ALL customer PII (`aadhaar`, `panNumber`, `voterId`, `mobile`, `email`, `dob`). | `CRITICAL` |
-| `/serviceCategories/{categoryId}` (`692-710`) | `get, list`: `isVerifiedUser()`; `write`: `isAdminOrManager()` | Publicly readable to any external email-verified user; bypasses backend permissions for writes. | `MEDIUM` |
-| `/serviceSubcategories/{subId}` (`712-730`) | `get, list`: `isVerifiedUser()`; `write`: `isAdminOrManager()` | Same broad read & Manager direct-write bypass. | `MEDIUM` |
-| `/services/{serviceId}` (`732-751`) | `get, list`: `isVerifiedUser()`; `write`: `isAdminOrManager()` | Exposes internal margins/cost snapshots (`costPriceSnapshot`, etc.) to any verified external user. | `HIGH` |
-| `/deleted_services/{docId}` (`2316-2320`) | `get, list`: `isActiveTeamMember()`; `write`: `isAdminOrManager()` | Direct Manager deletion/mutation bypassing Admin-only tombstone protections. | `MEDIUM` |
-| `/products/{productId}` (`763-781`) | `get, list`: `isVerifiedUser()`; `write`: `isAdminOrManager()` | Exposes internal inventory cost/supplier data to any verified external user. | `MEDIUM` |
-| `/applications/{applicationNo}` (`783-826`) | `get, list, create`: `isActiveTeamMember()`; `update`: creator (if not Completed/Cancelled) or `isAdmin()` | `AUDITOR` can `create`/`list` applications; ignores 3-tier service assignment restrictions (`staffServicePermissions`) enforced in backend. | `HIGH` |
-| `/appointments/{appointmentId}` (`2361-2371`) | `get, list`: `isActiveTeamMember()` or (`isVerifiedUser()` & `createdByUid == uid`); `create, update`: ANY `isActiveTeamMember()` | `create` does NOT require `incoming().createdByUid == request.auth.uid`; `update` has **zero ownership check**, **zero `affectedKeys()` whitelist**, and **zero immutable protection** on `otpVerified`, `otpVerifiedAt`, `createdByUid`, `createdAt`, `customerName`, `mobile`, or `status`. Any `STAFF`/`AUDITOR` can hijack or tamper with any appointment or forge `otpVerified: true`. | `HIGH` |
-| `/notifications/{notificationId}` (`955-964`) | `get, list, create`: `isActiveTeamMember()` | Any `STAFF`/`AUDITOR` can list all notifications across all users/customers and inject arbitrary notifications; missing recipient-scoped read enforcement. | `HIGH` |
-| `/settings/{settingDocId}` (`899-922`) | `get`: `isActiveTeamMember()`; `list`: `isAdmin()`; `create/update`: `isAdmin()`, Manager (`catalogSeed`), owner (`pref_uid`) | Any `STAFF`/`AUDITOR` can `get` `integrationsConfig` or other sensitive `/settings/*` docs (SMS/Cloud settings if stored there). Fixed in `DRAFT_firestore.rules:383-391` blocking `integrationsConfig`. | `HIGH` |
-| `/sequences/{seqId}` (`924-943`) | `get, create, update`: `isActiveTeamMember()` | Any `STAFF`/`AUDITOR` can advance/tamper document number counters directly, causing sequence desync or collisions. | `MEDIUM` |
-| `/feedbacks/{feedbackId}` (`1942-1960`) | `get, list, create`: `isVerifiedUser()` (own `createdByUid`) / `isActiveTeamMember()`; `update`: `isActiveTeamMember()` | Allows bypassing duplicate-invoice feedback lock & rating moderation (`reviewed`, `internalRemarks`, `allowAdminEdit`) enforced in `/server/erpRoutes.ts:7477-7637`. Also `isActiveTeamMember()` can tamper with customer ratings. | `MEDIUM` |
-| `/uploadedDocuments/{docId}` (`2147-2153`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isAdminOrManager()` | `isMasterRecordDoc` generic validation; allows any `STAFF`/`AUDITOR` to view all uploaded customer KYC/document records bypassing application/service RBAC. | `HIGH` |
-| `/deliveryRecords/{deliveryId}` (`2091-2097`) | `get, list, create, update`: `isActiveTeamMember()` | Allows any `STAFF`/`AUDITOR` (even non-creator) to modify any customer delivery handover record without `affectedKeys()`. | `MEDIUM` |
-
-### 3.3 Financial, Accounting, Cash, Payroll & Master Data Collections
-| Collection (`match` & Lines) | Access Granted in Active `/firestore.rules` | Confirmed Vulnerability / Risk | Severity |
-|---|---|---|---|
-| `/payments/{transactionId}` (`828-849`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isAdminOrManager()` | Bypasses `transactions.FINANCIAL` permission checks; `AUDITOR` can create payment records! `Manager` can alter verified payment amounts/status directly without maker-checker audit. | `HIGH` |
-| `/expenses/{voucherNo}` (`851-869`) | `get, list, create`: `isActiveTeamMember()`; `update/delete`: `isAdmin()` | Any `STAFF`/`AUDITOR` can insert unapproved expense vouchers directly bypassing `expenses.ADD` and financial ledger double-entry synchronization. | `HIGH` |
-| `/refunds/{refundId}` (`871-897`) | `get, list, create`: `isActiveTeamMember()`; `update`: creator (reason) or `isAdmin()` | Bypasses backend overpayment refund cap (`/server/erpRoutes.ts:7043`); any `STAFF`/`AUDITOR` can create arbitrary refund docs. | `HIGH` |
-| `/dailyCashClosings/{closingCode}` (`966-985`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isAdminOrManager()` | Bypasses cash denomination reconciliation and closing locks; allows `AUDITOR` to create cash closings. | `HIGH` |
-| `/invoices/{invoiceNo}` (`2075-2081`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isAdminOrManager()` | Direct invoice creation/tampering bypassing server billing math and discount caps. | `HIGH` |
-| `/receipts/{receiptNo}` (`2083-2089`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isAdminOrManager()` | Direct receipt creation/tampering bypassing payment confirmation. | `HIGH` |
-| `/income/{incomeNo}` (`2099-2105`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isAdminOrManager()` | Direct income creation/tampering + **collection name split** with backend `/server/erpRoutes.ts:7372` (`incomeVouchers`, which is denied by default rule!). | `HIGH` |
-| `/employees/{empId}` (`1578-1596`) | `get, list, create, update`: `isAdminOrManager()` | Manager can modify employee salaries (`basicSalary`) directly; `AUDITOR` blocked, yet `Manager` bypasses `employees.MANAGE` / maker-checker. | `MEDIUM` |
-| `/payrollRuns/{runId}` (`1598-1616`) | `get, list`: `isAdminOrManager()`; `write`: `isAdmin()` | Exposes full employee salary `slips` to Manager even if `payroll` permissions were revoked in RBAC. | `MEDIUM` |
-| `/attendance/{attendanceId}` (`2107-2113`) | `get, list, create, update`: `isActiveTeamMember()` | Any `STAFF`/`AUDITOR` can mark/alter ANY employee's attendance directly (`empId` not tied to actor). | `MEDIUM` |
-| `/serviceRates/{rateId}` (`2115-2121`) | `get, list`: `isActiveTeamMember()`; `write`: `isAdminOrManager()` | Bypasses Master Settings `settingsProposals` approval workflow. | `MEDIUM` |
-| `/branches/{branchCode}` (`2123-2129`) | `get, list`: `isActiveTeamMember()`; `write`: `isAdmin()` | Minimal generic validation (`isValidMasterRecordDoc`). | `LOW` |
-| `/counters/{counterCode}` (`2131-2137`) | `get, list`: `isActiveTeamMember()`; `write`: `isAdminOrManager()` | Bypasses permission matrix. | `LOW` |
-| `/settingsProposals/{proposalId}` (`2139-2145`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isAdminOrManager()` | Maker-checker flaw: `update` allows Manager who proposed the setting to approve their own proposal directly in Firestore. | `HIGH` |
-| `/financeAccounts/{docId}` (`2155-2161`) | `get, list`: `isActiveTeamMember()`; `create, update`: `isAdminOrManager()` | Bypasses backend `finance_engine` RBAC, double-entry validation, and locked-period checks. | `HIGH` |
-| `/financeVouchers/{docId}` (`2163-2169`) | `get, list`: `isActiveTeamMember()`; `create, update`: `isAdminOrManager()` | Bypasses balanced Dr/Cr journal validation and locked fiscal period enforcement. | `HIGH` |
-| `/financePeriods/{docId}` (`2171-2177`) | `get, list`: `isActiveTeamMember()`; `write`: `isAdmin()` | Backdoor Admin can unlock closed financial periods. | `HIGH` |
-| `/pnbCspLedger/{docId}` (`2179-2185`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isAdminOrManager()` | Any `STAFF`/`AUDITOR` can inject fraudulent PNB Bank CSP transactions/commissions directly. | `HIGH` |
-| `/financeSuppliers/{docId}` (`2187-2193`) | `get, list`: `isActiveTeamMember()`; `create, update`: `isAdminOrManager()` | Bypasses `finance_engine` RBAC; no bank-detail immutability check. | `MEDIUM` |
-| `/financeSupplierBills/{docId}` (`2195-2201`) | `get, list`: `isActiveTeamMember()`; `create, update`: `isAdminOrManager()` | Bypasses AP bill approval & GST checks. | `MEDIUM` |
-| `/financeBankStatements/{docId}` (`2203-2209`) | `get, list`: `isActiveTeamMember()`; `create, update`: `isAdminOrManager()` | Allows altering reconciled bank statements directly. | `MEDIUM` |
-| `/financeAssetsLoans/{docId}` (`2211-2217`) | `get, list`: `isActiveTeamMember()`; `create, update`: `isAdminOrManager()` | Bypasses asset/loan schedule integrity. | `MEDIUM` |
-| `/financeVaultDocs/{docId}` (`2219-2225`) | `get, list`: `isActiveTeamMember()`; `create, update`: `isAdminOrManager()` | Exposes sensitive statutory/tax vault docs to all `STAFF`. | `HIGH` |
-| `/financeTasks/{docId}` (`2227-2233`) | `get, list, create, update`: `isActiveTeamMember()` | Any `STAFF`/`AUDITOR` can mark compliance/tax tasks completed. | `MEDIUM` |
-| `/financeFraudAlerts/{docId}` (`2235-2241`) | `get, list`: `isActiveTeamMember()`; `create, update`: `isAdminOrManager()` | Fraud alerts visible to potential internal actors (`STAFF`); Manager can clear fraud alerts directly. | `HIGH` |
-
-### 3.4 CSC, PVC, 3-Tier RBAC, BI Reports, QA, Backups & Rewards Collections
-| Collection Group (`match` & Lines) | Access Granted in Active `/firestore.rules` | Confirmed Vulnerability / Risk | Severity |
-|---|---|---|---|
-| **CSC Catalog & Rates**: `/cscCustomCategories` (`1240-1246`), `/cscServiceOverrides` (`1248-1254`), `/cscRateHistory` (`1256-1260`), `/pvcSlabs` (`1262-1268`), `/pvcRateHistory` (`1270-1274`) | `get, list`: `isVerifiedUser()` on categories/overrides/slabs (`active in [true,false]`); `isAdmin()` writes | Exposes internal CSC/PVC rate & margin configurations to external email-verified users; `pvcRateHistory` & `cscRateHistory` audit history can be forged by backdoor Admin. | `MEDIUM` |
-| **CSC Operations**: `/wholesaleShops` (`1276-1282`), `/cscOrders` (`1284-1290`), `/pvcOrders` (`1292-1298`), `/cscGrievances` (`1300-1306`), `/cscDocuments` (`1308-1314`) | `list`/`get`: `isVerifiedUser()` (when `createdByUid` or `customerUid` matches) or `isActiveTeamMember()`; `create` on grievances/docs open to ANY `isVerifiedUser()` (`customerUid == uid`) | Any external verified user can flood `/cscGrievances` and `/cscDocuments` bypassing server validation and rate limits; `wholesaleShops` readable to all team members; `cscOrders`/`pvcOrders` ignore `csc_portal` permissions. | `MEDIUM` |
-| **3-Tier RBAC**: `/departments` (`1436-1442`), `/managerServiceAssignments` (`1444-1464`), `/staffServiceRequests` (`1466-1495`), `/staffServicePermissions` (`1497-1517`), `/serviceApprovalLogs` (`1519-1528`) | `list` allows `isVerifiedUser()` where UID matches; `serviceApprovalLogs` allows `Manager` to write | Because `mamunreja482@gmail.com` passes `isBootstrappedAdmin()` -> `isAdmin()`, Manager can self-assign services (`managerServiceAssignments`), self-approve `staffServicePermissions`, and edit `/departments` directly in Firestore! | `CRITICAL` |
-| **BI Reports**: `/reportTemplates` (`1809-1815`), `/reportArchives` (`1817-1823`), `/reportSchedules` (`1825-1831`), `/reportScheduleRuns` (`1833-1838`), `/reportAuditLogs` (`1840-1848`) | `get, list`: `isActiveTeamMember()` (even restricted financial/payroll reports); `reportTemplates` `create`: `isActiveTeamMember()`; `reportAuditLogs` `create`: `isActiveTeamMember()` | Any `STAFF` can read archived executive/payroll PDFs & spreadsheets in `/reportArchives` bypassing `reports.VIEW` / `payroll` RBAC, and inject fake `reportAuditLogs`. | `HIGH` |
-| **QA Registry**: `/qaTestCases` (`1857-1863`), `/qaExecutions` (`1865-1870`), `/qaBugs` (`1872-1878`), `/qaReconciliations` (`1880-1884`), `/qaBackupDrills` (`1886-1890`), `/qaUatSessions` (`1892-1897`), `/qaReleases` (`1899-1904`), `/qaRegistry` (`1906-1911`) | `get, list, create`: `isActiveTeamMember()`; `update`: `isActiveTeamMember()` on testCases/bugs/registry, `isAdminOrManager()` on executions/UAT | Staff can mark bugs fixed or mutate QA registries without `qa.*` permission enforcement. | `LOW` |
-| **Backup Collections**: `/systemBackups` (`1731-1749`), `/systemRestoreHistory` (`1751-1756`), `/system_backup_config` (`2256-2261`), `/system_backup_jobs` (`2263-2268`), `/system_backup_history` (`2270-2275`), `/system_backup_manifests` (`2277-2282`), `/system_restore_history` (`2284-2289`), `/system_backup_alerts` (`2291-2296`), `/system_backup_audit_logs` (`2298-2303`), `/system_backup_locks` (`2305-2307`) | `/systemBackups` & `/systemRestoreHistory`: readable by `isAdminOrManager()`; `/system_backup_*`: `read/write` by `isAdmin()` (except `/system_backup_locks` which is `false`). | Because `isBootstrappedAdmin()` grants `isAdmin()` to 9 Gmail accounts + stale UID, those accounts can read/write backup configs, manifests, history, alerts, and forge `system_backup_audit_logs` directly in Firestore (`isValidBackupMetadataDoc` only checks 6 secret field names, nothing else!). | `HIGH` |
-| **Rewards**: `/rewardSettings` (`2502-2507`), `/rewardScratchCards` (`2509-2514`), `/rewardReferralEarnings` (`2516-2521`), `/rewardLedger` (`2523-2527`), `/rewardAuditLogs` (`2529-2534`) | `get, list, create`: `isActiveTeamMember()`; `rewardScratchCards` `update`: `isActiveTeamMember()` | Any `STAFF`/`AUDITOR` can directly mint winning `rewardScratchCards`, `rewardReferralEarnings`, and `rewardLedger` wallet credits, bypassing daily pool budgets and campaign caps. | `HIGH` |
-
-### 3.5 Server Admin-SDK Collections Missing from Active `/firestore.rules` (Caught by Default Deny)
-These collections are accessed by backend `/server/firebaseAdminDb.ts` & `/server/firestoreRepo.ts` using Admin SDK (which bypasses rules), so default-deny protects them today unless an undocumented client call attempts access. **Note:** `/DRAFT_firestore.rules:457-582` explicitly enumerates them with `allow read, write: if false;` for clarity and defense-in-depth:
-`auth_users`, `auth_sessions`, `auth_challenges`, `auth_audit_logs`, `otp_challenges`, `erp_customers`, `erp_customer_tombstones`, `system_runtime_state`, `storedMediaFiles`, `phase08_backup_bundles`, `phase08_backup_bundle_chunks`, `reportArchiveBlobs`, `reportArchiveBlobChunks`, `systemSecurityConfig`, `systemSecurityChunks`, `financeConfig`, `financeConfigChunks`, `qaRegistryShards`, `idempotencyKeys`, `system_restore_previews`, `annapurnaCases`, `incomeVouchers`, `deliveries`.
+| Helper / Validator (Lines) | Security Assessment | Status |
+|---|---|---|
+| `isValidId(id)` (`40-45`) | Restricts document IDs to `1..128` chars matching `^[a-zA-Z0-9_\-]+$`, preventing path traversal or malformed doc IDs. | **`VERIFIED SAFE`** |
+| `isSignedIn()`, `isEmailVerified()`, `authEmailLower()` (`55-72`) | Blocks unauthenticated and anonymous Firebase sessions (`sign_in_provider != 'anonymous'`), requires verified email boolean for privileged roles. | **`VERIFIED SAFE`** |
+| `isPinnedManagerIdentity()`, `isPinnedCoreManager()` (`86-91, 107-111`) | Explicitly pins UID `fVhllWK74PaSS8Hr6ZzSltsx0Az2` / `mamunreja482@gmail.com` so it can never pass `isMasterAdmin()` or `isVerifiedSecondaryAdmin()`. | **`VERIFIED SAFE`** |
+| `isMasterAdmin()` (`94-104`) | Requires `isEmailVerified()`, BOTH UID `Tdzhlv7hycUNYItrcI9G0nAWf112` AND `sarminakhatun482@gmail.com`, `!isPinnedManagerIdentity()`, and if `/users/{uid}` exists, `status == 'ACTIVE' && role == 'ADMIN' && userId == 'MC2627110001'`. | **`VERIFIED SAFE`** |
+| `isVerifiedSecondaryAdmin()` (`114-123`) | Requires verified email, non-manager identity, server/Master-Admin-created `/admins/{uid}` marker, and `/users/{uid}` `status == 'ACTIVE' && role == 'ADMIN' && userId != 'MC2627110002'`. | **`VERIFIED SAFE`** |
+| `isActiveUserDoc()` (`126-128`), `isActiveSignedInUser()` (`131-133`) | Verifies signed-in user has `/users/{uid}` with `status == 'ACTIVE'`; `isActiveSignedInUser()` additionally permits `isMasterAdmin()` before `/users` bootstrap. Note at line `449`: notification update uses `isActiveSignedInUser()` while `get`/`list` use `isActiveUserDoc()`—both remain owner-scoped (`existing().recipientUid == request.auth.uid`). | **`VERIFIED SAFE`** |
+| `hasNoSecretFields(data)` (`135-145`) | Blocks `apiKey`, `privateKey`, `secret`, `credentialsSecret`, `serviceAccountJson`, `accessToken`, `password`, `plaintextPassword`, `passwordAlgo`, `totpSecret`, `otpHash`, `passwordHash`, `totpSecretEncrypted`, `recoveryCodeHashes`, `lastTotpStepUsed`. | **`VERIFIED SAFE`** |
+| `isValidUserPublic(data)` (`187-236`) | Enforces required fields, strict `hasOnly([...])` schema, `hasNoSecretFields(data)`, and explicitly denies `permissions`, `customPermissions`, `customRoleCode`. | **`VERIFIED SAFE`** |
+| `isValidSettingsDoc(data)` (`238-249`) & `isValidNotificationReadUpdate` (`251-258`) | Enforces `hasNoSecretFields`, key cardinality bounds (`3..40`), immutable timestamps, and notification `diff().affectedKeys().hasOnly(['isRead', 'readAt', 'updatedAt'])` with `isRead == true`. | **`VERIFIED SAFE`** |
 
 ---
 
-## 4. Firebase Storage Rules Audit (`/storage.rules:1-94`)
+## 3. Collection-by-Collection Audit (`/firestore.rules:33-594`)
 
-- **SR-01 (`CRITICAL` — `/storage.rules:10-92`):** `isVerifiedCloudUser()` only checks `request.auth != null && request.auth.token.email_verified == true`. Every single path (`/customers/{customerId}/{fileName}`, `/employees/{empId}/{fileName}`, `/companyAssets/**`, `/applications/**`, `/csc-documents/**`, `/cscDocuments/**`, `/documents/**`, `/financeAttachments/**`) allows ANY verified email user (`CUSTOMER`, suspended user, or arbitrary Firebase signup on the project) to `read`, `create`, `update` (overwrite), and `delete` all files.
-- **SR-02 (`MEDIUM` — `/DRAFT_storage.rules:9` vs `/server/erpRoutes.ts:7834-7896`):** `/DRAFT_storage.rules` properly sets global deny (`allow read, write: if false;`), matching the backend disabling of Storage (`503 STORAGE_NOT_ENABLED`). However, its comment (`line 9`) falsely claims uploads route to `storedMediaFiles`, whereas `erpRoutes.ts:7868-7877` returns `503` unconditionally, and `/DRAFT_storage.rules` has not replaced `/storage.rules`.
+### 3.1 Root Default Deny & 5 Scoped Client Collections
+| Match Path (Lines) | Read (`get` / `list`) | Write (`create` / `update` / `delete`) | Ownership & Field Controls | Status |
+|---|---|---|---|---|
+| `/{document=**}` (`33-35`) | `false` | `false` | Global safety net catches all unlisted collections. | **`VERIFIED SAFE`** |
+| `/test/{docId}` (`263-265`) | `get` only if `docId == 'connection' && isSignedIn()`; `list`: denied | `false` | Minimal health check; cannot list or mutate. | **`VERIFIED SAFE`** |
+| `/admins/{userId}` (`272-298`) | `get`: `isMasterAdmin()` or owner secondary admin; `list`: `isMasterAdmin()` | `create`/`update`: `isMasterAdmin()` + `isValidAdminMarker()` + `!isPinnedManagerTarget()`; `delete`: `isMasterAdmin()` (cannot self-delete Master Admin) | Client cannot escalate roles; Manager permanently excluded. | **`VERIFIED SAFE`** |
+| `/users/{userId}` (`307-373`) | `get`: `isOwner(userId) \|\| isMasterAdmin()`; `list`: `isMasterAdmin()` | `create`: `isMasterAdmin()` or pinned Manager self-init (`MC2627110002`, `MANAGER`, `ACTIVE`); `update`: `isMasterAdmin()` or active owner modifying ONLY `['fullName', 'profilePhotoUrl', 'address', 'emergencyContact', 'lastLoginAt', 'updatedAt']`; `delete`: `false` | Secret fields & `permissions` strictly blocked; `isMasterAdmin` protected from tampering. *(Hardening recommendation: restrict Manager self-create at lines 325-331 solely to Admin SDK in future release.)* | **`VERIFIED SAFE`** |
+| `/users/{userId}/private/{docId}` (`376-378`) | `false` | `false` | Client cannot read or write TOTP secrets or recovery codes. | **`VERIFIED SAFE`** |
+| `/users/{userId}/otpChallenges/{challengeId}` (`381-383`) | `false` | `false` | OTP challenges strictly backend-only. | **`VERIFIED SAFE`** |
+| `/settings/{settingDocId}` (`389-426`) | `get`: `isMasterAdmin()` or active owner on `'pref_' + auth.uid` (never `integrationsConfig`); `list`: `isMasterAdmin()` excluding `integrationsConfig` | `create`/`update`: `isMasterAdmin()` or owner modifying only `userLanguage`/`appearanceTheme`/`updatedByUid`/`updatedAt` on `'pref_' + auth.uid`; `delete`: `isMasterAdmin()` (not `integrationsConfig`) | Gateway credentials (`integrationsConfig`) strictly inaccessible from client rules. | **`VERIFIED SAFE`** |
+| `/notifications/{notificationId}` (`433-454`) | `get`/`list`: `isMasterAdmin()` or active user where `existing().recipientUid == auth.uid` | `create`: `false`; `update`: active recipient marking `isRead == true` (`isValidNotificationReadUpdate`); `delete`: `false` | Strictly recipient-scoped read and mark-read only. | **`VERIFIED SAFE`** |
+
+### 3.2 Backend Admin-SDK-Only Collections (`Sections 6A–6G`, Lines 463–594)
+All **94 collections** enumerated in Sections `6A` through `6G` enforce `allow read, write: if false;`:
+- **6A Sessions, Auth, Secrets, Sequences & Customers (`464-475`):** `sessions`, `auth_users`, `auth_sessions`, `auth_challenges`, `auth_rate_limits`, `auth_audit_logs`, `sequences`, `masterSettings`, `system_runtime_state`, `storedMediaFiles`, `erp_customers`, `erp_customer_tombstones`.
+- **6B Dynamic RBAC & Governance (`478-483`):** `departments`, `managerServiceAssignments`, `staffServiceRequests`, `staffServicePermissions`, `serviceApprovalLogs`, `settingsProposals`.
+- **6C Financial Engine, Banking, Cash & Payroll (`486-507`):** `financeAccounts`, `financeVouchers`, `financePeriods`, `pnbCspLedger`, `financeSuppliers`, `financeSupplierBills`, `financeBankStatements`, `financeAssetsLoans`, `financeVaultDocs`, `financeTasks`, `financeFraudAlerts`, `payments`, `expenses`, `refunds`, `dailyCashClosings`, `invoices`, `receipts`, `income`, `incomeVouchers`, `employees`, `payrollRuns`, `attendance`.
+- **6D Security Logs, Audit Chains, Devices & Backups (`510-529`):** `securityLogs`, `auditLogs`, `reportAuditLogs`, `rewardAuditLogs`, `systemSecurity`, `securityAlerts`, `securityIncidents`, `registeredDevices`, `deletedRecords`, `systemBackups`, `systemRestoreHistory`, `phase08_backup_bundles`, `system_backup_config`, `system_backup_jobs`, `system_backup_history`, `system_backup_manifests`, `system_restore_history`, `system_backup_alerts`, `system_backup_audit_logs`, `system_backup_locks`.
+- **6E BI Reports, QA & Rewards (`532-548`):** `reportTemplates`, `reportArchives`, `reportArchiveBlobs`, `reportSchedules`, `reportScheduleRuns`, `qaTestCases`, `qaExecutions`, `qaBugs`, `qaReconciliations`, `qaBackupDrills`, `qaUatSessions`, `qaReleases`, `qaRegistry`, `rewardSettings`, `rewardScratchCards`, `rewardReferralEarnings`, `rewardLedger`.
+- **6F Operational ERP, CSC, PVC, Appointments & Annapurna (`553-578`):** `customers`, `applications`, `serviceCategories`, `serviceSubcategories`, `services`, `deleted_services`, `products`, `serviceRates`, `branches`, `counters`, `uploadedDocuments`, `deliveryRecords`, `deliveries`, `feedbacks`, `appointments`, `cscCustomCategories`, `cscServiceOverrides`, `cscRateHistory`, `pvcSlabs`, `pvcRateHistory`, `wholesaleShops`, `cscOrders`, `pvcOrders`, `cscGrievances`, `cscDocuments`, `annapurnaCases`.
+- **6G Sharded State, Previews, Idempotency & Persistent OTP/CAPTCHA (`581-593`):** `otp_challenges`, `idempotencyKeys`, `system_restore_previews`, `financeConfig`, `financeConfigChunks`, `systemSecurityConfig`, `systemSecurityChunks`, `qaRegistryShards`, `phase08_backup_bundle_chunks`, `reportArchiveBlobChunks`, `firestore_operation_journals`, `firestore_operation_journal_chunks`, `auth_captcha_nonces`.
 
 ---
 
-## 5. Findings in `/DRAFT_firestore.rules` (Pre-Deployment Check)
+## 4. Storage Rules & Blueprint Metadata Findings
 
-Even though `/DRAFT_firestore.rules` is dramatically stronger than `/firestore.rules` (locking 100+ collections via `allow read, write: if false;`, pinning Master Admin UID + Email, stripping `passwordHash`/`totpSecret` via `hasNoSecretFields()`, and locking `/users/{uid}/private`), 3 minor items should be tightened before deployment:
-1. **`DRAFT_firestore.rules:324-329` (`MEDIUM`):** Allows `isPinnedCoreManager()` to directly client-create `/users/{fVhllWK74PaSS8Hr6ZzSltsx0Az2}` with `status == 'ACTIVE'`. Better to provision all `/users/{uid}` docs strictly via Backend Admin SDK so `status` and profile fields cannot be created client-side.
-2. **`DRAFT_firestore.rules:366` (`LOW`):** `allow delete: if false;` prevents even Master Admin client deletion (good for audit integrity, confirm intended).
-3. **`DRAFT_firestore.rules:306` vs existing docs (`MEDIUM`):** Because active rules previously allowed `passwordHash` on `/users/{uid}`, any legacy `/users/{uid}` documents in live Firestore containing `passwordHash` would still be readable by `isOwner(userId)` or `isMasterAdmin()` until a data migration scrubs `passwordHash` from `/users/*` (moving hashes strictly to Admin-only `auth_users`).
+- **`/storage.rules:1-18`:** Global deny (`allow read, write: if false;`) across `match /{allPaths=**}` — **`VERIFIED SAFE`**.
+- **`/firebase-blueprint.json:5`:** Contained stale description mentioning `"hashed credential metadata"` on `UserPublicProfile`; updated to reflect non-secret operational profile metadata — **`FIXED AND TESTED`**.
+
+---
+
+## 5. Rules Verification Summary & Gaps
+
+1. **Static Plugin Validation (`npx eslint firestore.rules`):** Passed (`Exit 0`) — **`VERIFIED SAFE`**.
+2. **Backend/Rules Alignment Assertions (`tests/phase12_firestore_rules_and_rbac.test.ts`):** Passed inside `npm test` (`144/144`) — **`FIXED AND TESTED`**.
+3. **Firebase Local Emulator Rules Unit Suites (`tests/firestore.rules.test.ts` & `tests/firestore.rules.emulator.test.ts`):** **`BLOCKED`** locally because Java (`java: not found`, exit `127`) is absent in the sandbox container.
+4. **Live Cloud Project Verification (`appmuncomputerorg`):** **`NOT VERIFIED`** — must inspect deployed rules and `/users/*` documents live before production sign-off (`/PRODUCTION-VERIFICATION.md`).

@@ -54,7 +54,14 @@ export interface OtpVerificationLogRecord {
 }
 
 export interface DeviceHistoryEntry {
-  action: 'REGISTERED' | 'TRUSTED' | 'PENDING_APPROVAL' | 'REVOKED' | 'FLAGGED_SUSPICIOUS' | 'RECOVERED';
+  action:
+    | 'REGISTERED'
+    | 'TRUSTED'
+    | 'PENDING_APPROVAL'
+    | 'REVOKED'
+    | 'FLAGGED_SUSPICIOUS'
+    | 'RECOVERED'
+    | 'REMOVED';
   actorUserId: string;
   reason?: string;
   timestamp: string;

@@ -403,6 +403,11 @@ export const phase08Api = {
       method: 'POST',
       body: JSON.stringify({ reason, userId }),
     }),
+  removeDevice: (deviceId: string, userId: string, reason?: string) =>
+    securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ userId, reason }),
+    }),
   getOtpLogs: () => securityRequest<OtpLogItem[]>('/api/v1/security/otp-logs'),
 
   emergencyLockUser: (userId: string, reason: string) =>

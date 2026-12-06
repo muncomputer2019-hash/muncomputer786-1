@@ -744,6 +744,9 @@ export function createApp(
     }
     if (p === '/api/public/appointments/otp/send') return 'public_appointment_otp';
     if (p === '/api/public/appointments/otp/verify') return 'public_appointment_otp_verify';
+    if (/^\/api\/public\/customers\/verify\/[^/]+\/otp\/send$/.test(p)) return 'public_customer_otp';
+    if (/^\/api\/public\/customers\/verify\/[^/]+\/reveal$/.test(p)) return 'public_customer_otp_verify';
+    if (/^\/api\/public\/customers\/verify\/[^/]+$/.test(p)) return 'public_customer_verify';
     return 'auth_login';
   };
 
@@ -3882,7 +3885,23 @@ export function createApp(
   // ==========================================================================
   // ENTERPRISE ERP Q1-51: CUSTOMERS CRM, SERVICES/FORMS, WORKFLOWS & FINANCE
   // ==========================================================================
-  registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore);
+  registerErpRoutes(
+    app,
+    store,
+    phase03Store,
+    erpStore,
+    requireAuth,
+    financeStore,
+    cscStore,
+    {
+      enableRateLimit,
+      rateLimitBackend: options.rateLimitBackend,
+      resolveOptionalUser: (req) => {
+        const resolved = resolveSessionFromRequest(req);
+        return resolved.ok ? resolved.user : null;
+      },
+    }
+  );
   registerRewardsRoutes(
     app,
     store,

@@ -623,7 +623,11 @@ export class ErpStore {
     return item;
   }
 
-  public sanitizePublicCustomer(c: ErpCustomer, includeUnmaskedAadhaar = false) {
+  public sanitizePublicCustomer(
+    c: ErpCustomer,
+    includeUnmaskedAadhaar = false,
+    opts?: { maskSensitiveIds?: boolean }
+  ) {
     const isSafeUrl = (u: unknown): u is string =>
       typeof u === 'string' &&
       (/^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(u));
@@ -637,8 +641,27 @@ export class ErpStore {
       typeof base.photoNicVerified === 'boolean'
         ? base.photoNicVerified
         : Boolean(safeDownloadUrl);
+    const maskSensitive = Boolean(opts?.maskSensitiveIds);
+    const rawPan = String(base.panNumber || base.pan || '').trim().toUpperCase();
+    const maskedPan =
+      maskSensitive && rawPan
+        ? rawPan.length >= 5
+          ? `XXXXX${rawPan.slice(-4)}`
+          : 'XXXXX'
+        : base.panNumber;
+    const rawVoter = String(base.voterId || '').trim().toUpperCase();
+    const maskedVoter =
+      maskSensitive && rawVoter
+        ? rawVoter.length >= 4
+          ? `XXXX${rawVoter.slice(-4)}`
+          : 'XXXX'
+        : base.voterId;
     return {
       ...base,
+      panNumber: maskedPan,
+      pan: maskedPan,
+      voterId: maskedVoter,
+      portalUid: maskSensitive ? undefined : base.portalUid,
       referenceNo: base.referenceNo || (base.customerId ? `MCR-${base.customerId.replace(/^MCC-/, '')}` : undefined),
       referralCode:
         base.referralCode || (base.customerId ? `REF-${base.customerId.replace(/^MCC-/, '')}` : undefined),
@@ -661,7 +684,9 @@ export class ErpStore {
       aadhaarEncrypted: undefined,
       aadhaarMasked: base.aadhaarLast4 ? `XXXX-XXXX-${base.aadhaarLast4}` : undefined,
       aadhaarUnmasked:
-        includeUnmaskedAadhaar && base.aadhaarLast4 ? `XXXX-XXXX-${base.aadhaarLast4} (Protected Vault)` : undefined,
+        !maskSensitive && includeUnmaskedAadhaar && base.aadhaarLast4
+          ? `XXXX-XXXX-${base.aadhaarLast4} (Protected Vault)`
+          : undefined,
     };
   }
 

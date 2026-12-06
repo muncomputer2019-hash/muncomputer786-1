@@ -2,10 +2,7 @@ import assert from 'node:assert/strict';
 import * as OTPAuth from 'otpauth';
 import { SecurityStore } from '../server/securityStore';
 import { decryptTotpSecret, hashPassword, hmacOtp } from '../server/crypto';
-import {
-  refreshUserRecordFromFirebase,
-  syncUserRecordToFirebase,
-} from '../server/firebaseAdminDb';
+import { getFirestoreTestAdapter } from '../server/firebaseAdminDb';
 import type { RoleName, ServerUser } from '../server/types';
 
 const secretCache = new WeakMap<SecurityStore, Map<string, string>>();
@@ -186,17 +183,31 @@ export async function performFourLayerLogin(
   const secret = storeSecrets.get(canonicalUserId);
   assert.ok(secret, `Expected TOTP secret to be cached for ${canonicalUserId}`);
 
-  // Reset lastTotpStepUsed in tests (including active shared test Firestore) so helper logins within a 30s window succeed cleanly
-  const refreshedUser = (await refreshUserRecordFromFirebase(store, canonicalUserId)) || userObj;
-  if (refreshedUser) {
-    refreshedUser.lastTotpStepUsed = undefined;
-    if (userObj && userObj !== refreshedUser) {
-      userObj.lastTotpStepUsed = undefined;
-    }
-    try {
-      await syncUserRecordToFirebase(refreshedUser);
-    } catch {
-      // Ignore if suite does not configure writable Firestore persistence
+  // Reset lastTotpStepUsed in tests so multiple logins within 30s window succeed cleanly
+  if (userObj) {
+    userObj.lastTotpStepUsed = undefined;
+    const fsAdapter = getFirestoreTestAdapter() as
+      | {
+          collection?: (name: string) => {
+            doc: (id: string) => {
+              get?: () => Promise<{ exists: boolean }>;
+              set?: (data: Record<string, unknown>, opts?: { merge?: boolean }) => Promise<void>;
+            };
+          };
+        }
+      | null;
+    if (fsAdapter && typeof fsAdapter.collection === 'function') {
+      try {
+        const userDocRef = fsAdapter.collection('auth_users').doc(canonicalUserId);
+        if (typeof userDocRef?.get === 'function' && typeof userDocRef?.set === 'function') {
+          const snap = await userDocRef.get();
+          if (snap?.exists) {
+            await userDocRef.set({ lastTotpStepUsed: null }, { merge: true });
+          }
+        }
+      } catch {
+        // Ignore test adapter reset errors
+      }
     }
   }
 

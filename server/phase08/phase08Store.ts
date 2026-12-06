@@ -534,7 +534,14 @@ export class Phase08Store {
   private appendDeviceHistory(
     device: RegisteredDeviceRecord,
     entry: {
-      action: 'REGISTERED' | 'TRUSTED' | 'PENDING_APPROVAL' | 'REVOKED' | 'FLAGGED_SUSPICIOUS' | 'RECOVERED';
+      action:
+        | 'REGISTERED'
+        | 'TRUSTED'
+        | 'PENDING_APPROVAL'
+        | 'REVOKED'
+        | 'FLAGGED_SUSPICIOUS'
+        | 'RECOVERED'
+        | 'REMOVED';
       actorUserId: string;
       reason?: string;
       timestamp?: string;
@@ -741,6 +748,50 @@ export class Phase08Store {
       }
     }
     return { updatedDevices: matchingDevices, revokedSessions };
+  }
+
+  public removePhysicalDevice(params: {
+    deviceId: string;
+    userId: string;
+    actorUserId: string;
+    reason?: string;
+  }): {
+    removedDevice: RegisteredDeviceRecord;
+    revokedSessions: import('../types.js').ServerSession[];
+    summary: ReturnType<Phase08Store['getGlobalApprovedDevicesSummary']>;
+  } | null {
+    const mapKey = `${params.userId}:${params.deviceId}`;
+    const existing = this.registeredDevices.get(mapKey);
+    if (!existing) {
+      return null;
+    }
+    const now = new Date().toISOString();
+    const removedDevice = structuredClone(existing);
+    this.appendDeviceHistory(removedDevice, {
+      action: 'REMOVED',
+      actorUserId: params.actorUserId,
+      reason: sanitizeText(params.reason || 'Device removed by Master Admin'),
+      timestamp: now,
+    });
+    this.registeredDevices.delete(mapKey);
+
+    // Revoke ONLY active sessions bound to this exact (userId, deviceId) pair;
+    // other approved devices and their sessions remain untouched.
+    const revokedSessions: import('../types.js').ServerSession[] = [];
+    for (const [tokenHashKey, s] of this.securityStore.sessions.entries()) {
+      if (s.userId === existing.userId && s.deviceId === existing.deviceId && s.status === 'ACTIVE') {
+        s.status = 'REVOKED';
+        this.securityStore.revokedTokenHashes.add(tokenHashKey);
+        if (s.tokenHash) this.securityStore.revokedTokenHashes.add(s.tokenHash);
+        revokedSessions.push(s);
+      }
+    }
+
+    return {
+      removedDevice,
+      revokedSessions,
+      summary: this.getGlobalApprovedDevicesSummary(),
+    };
   }
 
   public approveOrRecoverDevice(params: {

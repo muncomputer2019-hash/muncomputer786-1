@@ -1,52 +1,53 @@
 # SECURITY REMEDIATION PLAN — MUN COMPUTER ERP
 
-**Audit Date:** 2026-12-04  
-**Scope:** Prioritized Action Plan Based Strictly on Verified Audit Findings (**Audit Only — No Code Changed**)  
-**Reference Reports:** `/CRITICAL-VULNERABILITIES.md`, `/FIRESTORE-RULES-FINDINGS.md`, `/SL007-DEEP-SECURITY-AUDIT.md`, `/SECURITY-TEST-RESULTS.md`
+**Plan Date:** 2026-12-06  
+**Baseline:** `/SL007-DEEP-SECURITY-AUDIT.md` & `/FIRESTORE-RULES-FINDINGS.md`  
+**Pre-Remediation Backup:** `/.backups/pre-sl007-audit-20261206/` (441 source files + `MANIFEST.sha256`)
+
+> **Status Legend (Strict SL-007 Classification):**  
+> `VERIFIED SAFE` | `VULNERABILITY CONFIRMED` | `FIXED AND TESTED` | `IMPLEMENTED — TESTING PENDING` | `NOT VERIFIED` | `BLOCKED`
 
 ---
 
-## Phase P0 — Immediate Containment & Emergency Blockers (Deploy Before Any Traffic)
+## 1. Non-Destructive Safety & Data Preservation Constraints
 
-| Priority | Finding(s) | Exact Target Files | Concrete Remediation Steps | Verification Gate |
+Before executing any code modification:
+- Created full pre-remediation backup in `/.backups/pre-sl007-audit-20261206/`.
+- Zero user/Admin accounts deleted or demoted automatically.
+- Zero existing customer, application, appointment, payment, or audit records deleted or truncated.
+- Existing working 4-layer authentication, ERP CRUD workflows, Staff appointment progression, and multi-tab shared-device logins preserved.
+
+---
+
+## 2. Risk-Ranked Remediation Execution Matrix
+
+| ID | Risk Level | SL-007 Scope | Target Files & Code Paths | Remediation Plan | Current Status |
+|---|---|---|---|---|---|
+| **REM-B1** | **HIGH** | CAPTCHA / Security Log Sync (`firestore.collection(...).doc(...).set is not a function`) | `/server/firebaseAdminDb.ts`, `/server/securityStore.ts`, `/server/authRoutes.ts` | 1. Guarantee `requireAdminFirestore('security log sync')` awaits `preloadFirebaseAdminModules()`.<br>2. Validate `firestore.collection` & `docRef.set` functions before writing (`500 FIRESTORE_API_MISMATCH`).<br>3. Strip `undefined` recursively via `stripUndefinedDeep()` and redact multi-line PEM private keys in `logSafeFirestoreSyncError()`.<br>4. Track sync promises & await `addSecurityLogAndSync()` in `/api/auth/verify-captcha` so log sync errors never get silently dropped. | **`FIXED AND TESTED`** |
+| **REM-A5** | **HIGH** | Appointment Ownership, Assignment & Cancellation RBAC | `/server/appointmentRoutes.ts` | 1. Introduce `hasPrivilegedAppointmentControl`, `canManageAppointmentRecord`, and `requireAppointmentAssignPerm`.<br>2. Enforce ownership (`assignedStaffId === actor.userId` or creator on unassigned records) on `PUT`, `PATCH /reschedule`, and `PATCH /status`.<br>3. Block non-privileged `STAFF` from setting/changing `assignedStaffId` or `assignedCounterCode` (`403`) on `POST`/`PUT` and `PATCH /assign`.<br>4. Require `appointments.REJECT`/`APPROVE`/`MANAGE`/Master Admin to set `Cancelled` (`403`). | **`FIXED AND TESTED`** |
+| **REM-D1** | **HIGH** | Global 3-Device Cap Disambiguation & Admin-Only Removal | `/server/phase08/phase08Types.ts`, `/server/phase08/phase08Store.ts`, `/server/phase08/phase08Routes.ts`, `/server/firebaseAdminDb.ts`, `/frontend/services/phase08Api.ts`, `/frontend/pages/security/DeviceMonitoringPage.tsx` | 1. Require `userId` (`409 DEVICE_USER_ID_REQUIRED`) when multiple users bind the same `deviceId`.<br>2. Implement `Phase08Store.removePhysicalDevice()` + Master-Admin-only `DELETE /api/v1/security/devices/:deviceId` (and `/api/security/devices/:deviceId`) wrapped in `runGlobalDeviceQuotaTransaction()`.<br>3. Delete `registeredDevices/{userId}_{deviceId}` inside atomic transactions and revoke **only** sessions matching that `(userId, deviceId)` so other approved devices and multi-tab sessions remain connected.<br>4. Expose Admin-only `Remove` UI button alongside `Revoke`. | **`FIXED AND TESTED`** |
+| **REM-A4** | **MEDIUM** | Multi-Tab Cross-Tab Logout Cleanup | `/frontend/App.tsx` | Ensure `clearLocalSessionState()` calls `void signOutFirebase().catch(() => {});` on cross-tab `LOGOUT` while keeping shared-device multi-tab sessions alive. | **`FIXED AND TESTED`** |
+| **REM-A1** | **LOW** | Stale Blueprint Schema Documentation | `/firebase-blueprint.json` | Update `UserPublicProfile` description (`:5`) to remove obsolete `"hashed credential metadata"` reference. | **`FIXED AND TESTED`** |
+| **REM-HYG** | **MEDIUM** | NPM Lockfile Parity & Multi-Instance TOTP Test Isolation | `/package-lock.json`, `/tests/testAuthHelper.ts`, `/tests/sl007_audit_remediation.test.ts`, `/package.json` | 1. Generate `package-lock.json` cleanly and remove stale root `bun.lock` (preserved in backup).<br>2. Reset `lastTotpStepUsed` inside `fsAdapter` `auth_users` during `performFourLayerLogin` setup so `DA-P1-5` runs reliably within 30s windows.<br>3. Add `tests/sl007_audit_remediation.test.ts` to `npm test`. | **`FIXED AND TESTED`** |
+| **REM-A6** | **MEDIUM** | Bootstrapped Admin Legacy Aliases & Live Firestore Verification | `/server/securityStore.ts`, `/server/app.ts`, `/frontend/services/*` | Owner-approval-gated migration plan (Section 3 below); **zero** accounts altered automatically. | **`NOT VERIFIED`** *(Owner approval pending)* |
+| **REM-EMU** | **MEDIUM** | Local Java Firestore Emulator & Live Rules Parity | CI / Live Environment (`appmuncomputerorg`) | Execute `tests/firestore.rules.test.ts` & `tests/firestore.rules.emulator.test.ts` under OpenJDK and inspect live deployed rules/docs. | **`BLOCKED`** *(No Java in container)* / **`NOT VERIFIED`** *(Live project)* |
+
+---
+
+## 3. Section A.6 — Bootstrapped Admin Migration Plan (Owner Approval Required)
+
+No Admin account, legacy employee ID alias, or active Firestore record has been removed or altered automatically. Before deprecating legacy identifiers or scrubbing historical fields in production, the **Master Admin / System Owner** must explicitly approve each action below:
+
+### 3.1 Audited Bootstrapped Identities & Aliases
+| Identifier / Identity | Type | Current Mapping in Source | Proposed Action (Approval-Gated) | Risk Level |
 |---|---|---|---|---|
-| **P0.1** | `CRIT-01` | `/public/assets/aistudio/*.txt`, `Paste_November_*`, `/vite.config.ts`, `/.env.example`, `/server/fast2smsService.ts`, `/server/phase03Store.ts`, `/server/phase03Routes.ts`, `/server/app.ts` | 1. **Rotate** exposed `FAST2SMS_API_KEY` immediately in Fast2SMS dashboard.<br>2. Delete all `.txt` and `Paste_November_*` files from `/public/assets/aistudio/` and purge git history.<br>3. Remove all `VITE_FAST2SMS_*` env fallbacks; keep SMS config server-only.<br>4. Add pre-build CI guard blocking `.txt`/secret assets in `/public` and scanning `dist/`. | `ls public/assets/aistudio/*.txt` returns empty; bundle grep finds 0 SMS keys; `dist/assets/aistudio` has no `.txt`/text dumps. |
-| **P0.2** | `CRIT-02` | `/server/smsDefaults.ts`, `/server/captchaCrypto.ts`, `/server/crypto.ts`, `/server/phase08/phase08Crypto.ts` | 1. Delete `SEALED_DEFAULT_SMS_GATEWAY` & `'mun-computer-sms-gateway-seal-v1'` decryption from `/server/smsDefaults.ts`.<br>2. Fail closed on startup in `NODE_ENV=production` / Vercel when `SESSION_SECRET`, `JWT_SECRET`, `TOTP_ENCRYPTION_KEY`, or `BACKUP_MASTER_KEY` is missing or <32 bytes (eliminate `'mun-computer-phase02-dev-secret-key'` and `'mun-computer-phase08-backup-master-key-seed'`). | Production-mode boot test throws `FATAL_CONFIG_ERROR` without required secrets. |
-| **P0.3** | `CRIT-07`, `CRIT-08`, `CRIT-09`, `CRIT-10`, `CRIT-11`, `HIGH-07`, `HIGH-08` | `/firestore.rules`, `/storage.rules`, `/DRAFT_firestore.rules`, `/DRAFT_storage.rules` | 1. Tighten `/DRAFT_firestore.rules:324-329` (remove Manager self-create of `/users/{uid}` so all provisioning uses Admin SDK).<br>2. Scrub any legacy `passwordHash` / `totpSecret` fields from live Firestore `/users/*` & `/users/*/private/*` docs using an Admin SDK migration script.<br>3. Promote hardened `/DRAFT_firestore.rules` -> `/firestore.rules` and `/DRAFT_storage.rules` -> `/storage.rules`, then deploy via `firebase deploy --only firestore:rules,storage`. | Firebase Emulator Rules suite (`tests/firestore.rules.test.ts` & `.emulator.test.ts`) 100% pass; `mamunreja482@gmail.com` & stale UID denied admin ops; `CUSTOMER` denied `/customers`, `/sessions`, `/users/*/private`, `/storage`. |
-| **P0.4** | `CRIT-03`, `CRIT-04`, `CRIT-05` | `/server/authRoutes.ts`, `/frontend/pages/LoginPage.tsx`, `/frontend/services/usersFirestore.ts`, `/server/captchaService.ts`, `/server/firestoreRepo.ts` | 1. Disable or re-architect `POST /api/auth/firebase-session` so it NEVER mints a `sess1.` session (`reauthenticated: true`) without completing CAPTCHA, Fast2SMS OTP, TOTP verification, device approval checks, and `maxConcurrentSessions`.<br>2. Re-wire `LoginPage.tsx` to mandatory multi-layer backend auth (`/api/auth/login-credentials` -> CAPTCHA -> OTP -> TOTP) and remove password formula placeholder (`line 383`).<br>3. Delete `if (captchaId.startsWith('client-'))` bypass in `/server/captchaService.ts:134-139`.<br>4. Remove client-supplied `{ mobile, otp }` relay `/api/sms/send-login-otp` (`authRoutes.ts:3564-3690`); generate OTPs strictly server-side bound to registered user mobile & hashed `otpChallenges`. | Automated security suite confirms `client-` CAPTCHA returns `401`, `/api/auth/firebase-session` cannot bypass TOTP/OTP, and `/api/sms/send-login-otp` rejects arbitrary client OTPs. |
-| **P0.5** | `CRIT-06`, `HIGH-04` | `/server/phase08/phase08Store.ts`, `/server/phase08/phase08Routes.ts`, `/server/phase08/phase08Crypto.ts`, `/server/authRoutes.ts` | 1. Implement strict **Global Max 3 Approved Devices** across `ADMIN`, `MANAGER`, and `STAFF` in `registerOrTouchDevice` and `/devices/:deviceId/verify` (reject 4th `TRUSTED` device with `409`).<br>2. Remove non-Admin self-approval from `POST /api/security/devices/:deviceId/verify` (`requireSecurityAdmin` / Master Admin only; block self-trusting `SUSPICIOUS`/`REVOKED` devices).<br>3. Enforce device trust/revocation gate at every login & session refresh (`REVOKED` / `SUSPICIOUS` -> `403`).<br>4. Bind `deviceId` to server-signed HttpOnly device tokens instead of spoofable `User-Agent`/`x-device-name`; record real `beforeStatus` in `/revoke` audit logs. | Integration tests pass for global 3-device ceiling across roles, 403 on self-verify, 403 on revoked device login, and tamper-evident audit accuracy. |
+| UID `Tdzhlv7hycUNYItrcI9G0nAWf112` / Email `sarminakhatun482@gmail.com` / ID `MC2627110001` | Active Master Admin | Pinned canonical Master Admin (`firestore.rules:94-104`, `server/securityStore.ts:593-612`). | **RETAIN** permanently as sole bootstrapped Master Admin identity. | Low (Baseline) |
+| UID `fVhllWK74PaSS8Hr6ZzSltsx0Az2` / Email `mamunreja482@gmail.com` / ID `MC2627110002` | Active Core Manager | Pinned non-Admin `MANAGER`; blocked from `isMasterAdmin()` and `/admins` (`firestore.rules:86-91`, `server/securityStore.ts:614-664`). | **RETAIN** non-Admin pinning; periodically audit RBAC matrix only if role needs change. | Low (Hardened) |
+| Employee ID alias `MC262711001` (missing zero) | Legacy Master Admin ID alias | Normalized to `MC2627110001` and treated as Master Admin in `server/securityStore.ts:582, 817, 845`, `server/app.ts:3441`, `frontend/services/clientAuth.ts:202`, `frontend/services/cloudSync.ts:118`, `frontend/services/usersFirestore.ts:58`. | **OWNER APPROVAL GATE 1:** Audit `auth_audit_logs` & `auditLogs` in live Firestore (`appmuncomputerorg`) for any docs referencing `actorUserId == 'MC262711001'`; once confirmed zero active sessions rely on it, deprecate alias normalization behind an env flag first, then remove. | Medium |
+| Employee ID alias `MC-AD-202613-0001` | Legacy seeded Admin ID alias | Treated as Master Admin fallback in `server/securityStore.ts:584, 846` and referenced in `server/types.ts:98`. | **OWNER APPROVAL GATE 2:** Verify live `auth_users` and `registeredDevices` contain no active records keyed to `MC-AD-202613-0001` before removing fallback check. | Medium |
+| Any historical `passwordHash` / `totpSecret` fields on live `/users/{uid}` or `/users/{uid}/private/*` | Live Firestore Legacy Data Risk | Current `/firestore.rules` blocks writes and `users` listing by non-Master-Admin, but historical fields written under older rules must be checked in live DB. | **OWNER APPROVAL GATE 3:** Run read-only Admin SDK audit script on live `/users/*` & `/users/*/private/*`; on explicit owner sign-off after backup snapshot, delete legacy `passwordHash`/`totpSecret` fields from public `/users/*` while verifying hashes exist in `auth_users`. | High (Data Hygiene) |
 
----
-
-## Phase P1 — High-Priority Hardening (Complete Immediately After P0)
-
-| Priority | Finding(s) | Exact Target Files | Concrete Remediation Steps | Verification Gate |
-|---|---|---|---|---|
-| **P1.1** | `HIGH-03` | `/frontend/App.tsx`, `/frontend/services/usersFirestore.ts`, `/frontend/services/firebase.ts` | Call `await signOutFirebase()` on logout in BOTH the initiating tab (`performLogout`) AND peer tabs handling `BroadcastChannel('mun_auth_sync')` `LOGOUT`. Add a `window` `'storage'` event fallback (`mun_auth_sync_event`) so browsers/contexts without `BroadcastChannel` propagate logout & prevent IndexedDB re-login on refresh. | Multi-tab Playwright test confirms Tab B clears React state + Firebase IndexedDB and stays logged out on refresh. |
-| **P1.2** | `HIGH-02` | `/frontend/services/clientAuth.ts`, `/frontend/services/authTokenStorage.ts`, `/server/authRoutes.ts` | Remove legacy `clientAuth.ts` `localStorage`/`sessionStorage` storage of `totpSecret`, `recoveryCodeHashes`, and `otpHash`. Stop returning `accessToken` in JSON login responses (`authRoutes.ts:3540`) and rely exclusively on `HttpOnly` cookies + CSRF double-submit header. | Zero auth secrets or bearer session tokens present in `localStorage`/`sessionStorage` during active session. |
-| **P1.3** | `HIGH-05`, `HIGH-06` | `/server/firebaseAdminDb.ts`, `/server/securityStore.ts`, `/server/app.ts`, `/server/erpRoutes.ts`, `/server/firestoreRepo.ts` | 1. Update `syncSecurityLogToFirebase` (`firebaseAdminDb.ts:945-955`) to call `await requireAdminFirestore('security log write')` (`preloadFirebaseAdminModules()` awaited) and guard partial test mocks safely.<br>2. Ensure failed cold-hydration `503` abort does NOT mutate `auth_audit_logs` (`tests/phase12_part3_blockers.test.ts` subtest 5).<br>3. Fix `/api/auth/*` cold-start hydration/commit filter (`app.ts:568-573, 648-653`) so `'phase08'` commits (`registeredDevices`, `otpLogs`, `tamperAuditLogs`) are not dropped.<br>4. Align `'income'` vs `'incomeVouchers'` collection name across `erpRoutes.ts:7372`, `firestoreRepo.ts`, and rules. | `tests/phase12_part3_blockers.test.ts` 5/5 subtests pass cleanly without hanging or mutating `auth_audit_logs` on read faults. |
-| **P1.4** | `HIGH-01` | `/server/authRoutes.ts` | Perform dummy `verifyPassword` when `!user` in `POST /api/auth/login-credentials` (`line 538`) for constant-time auth failure response; eliminate default password generation from predictable `Serial+Mobile+YY` pattern in user creation flows (`useStandardDefaultPassword`). | Timing delta test shows <5% variance between non-existent User ID and wrong password. |
-| **P1.5** | `HIGH-09` | `/server/backup/backupRoutes.ts`, `/server/phase08/phase08Store.ts`, `/cloud-run-backup/server.ts` | 1. Change `requireBackupAdmin(..., false)` to `masterAdminOnly = true` on `/run`, `/:backupId/verify`, `/:backupId/manifest`, and `/retention/run` (or enforce `backups.MANAGE` + recent TOTP re-auth).<br>2. Encrypt `cloudCredentialEncrypted` properly via AES-256-GCM before persisting or exclude secrets from snapshots (`createFullBackupSnapshot`). | Non-Master-Admin calls to backup control routes return `403`; snapshot inspection finds zero plaintext cloud credentials. |
-
----
-
-## Phase P2 — Medium-Severity Fixes & Operational Resilience
-
-| Priority | Finding(s) | Exact Target Files | Concrete Remediation Steps | Verification Gate |
-|---|---|---|---|---|
-| **P2.1** | `MEDIUM-01` | `/frontend/pages/reports/ReportPrintModal.tsx` | Replace `styleEl.innerHTML = ...` (`line 121`) with `styleEl.textContent = ...` and strict CSS string/number validation. | Unit test passes with XSS-crafted `companyName` / `dataset.title`. |
-| **P2.2** | `MEDIUM-02`, `MEDIUM-03` | `/server/app.ts`, `/server/rateLimiter.ts` | Lower global `express.json` limit from `16mb` (`app.ts:391`) to `1mb` (apply higher limit only to authenticated attachment/backup endpoints). Enforce Firestore rate-limit backend in `NODE_ENV=production` without silent in-memory fallback. | >1MB payload on `/api/auth/*` returns `413`; missing rate-limit store returns `503`. |
-| **P2.3** | `MEDIUM-04` | `/server/backup/backupRoutes.ts`, `/server/finance/financeRoutes.ts` | Add `15s` `AbortController` timeout + `resp.ok` + non-JSON body handling in `tryForwardToCloudRun` (`backupRoutes.ts:63-85`); add explicit Admin opt-in setting and rate limit on `/api/finance/ai-assistant` (`financeRoutes.ts:2029`). | Cloud Run timeout/502 mock test returns clean 502/504 JSON without unhandled rejection. |
-| **P2.4** | `MEDIUM-05`, `HIGH-10` | `/server/persistence.ts`, `/tsconfig.json`, `/eslint.config.mjs`, `/.github/workflows/ci-cd-qa.yml`, `/tests/phase12_*.test.ts` | 1. Remove dead no-op disk persistence helpers (`persistence.ts`).<br>2. Generate and commit `package-lock.json`; remove `|| true` from `npm audit` in `ci-cd-qa.yml:47`; deploy TypeScript/ESLint rules over `server/`, `frontend/`, and `tests/`.<br>3. Fix broken `ErpStore` constructor args in `tests/phase12_cold_start.test.ts`, `tests/phase12_multi_instance.test.ts`, `tests/phase12_multi_user.test.ts` and unclosed timers in `tests/phase12_part3_blockers.test.ts`. | `npx tsc --noEmit`, `npx eslint .`, `npm audit --audit-level=high`, and full `tests/*.test.ts` pass cleanly with `0` hangs. |
-
----
-
-## Phase P3 — Post-Remediation Verification & Governance
-
-1. **Install Java / Firebase Local Emulator in CI** so `tests/firestore.rules.test.ts` and `tests/firestore.rules.emulator.test.ts` execute automatically on every PR modifying `firestore.rules` or `storage.rules`.
-2. **Add Missing Security Regression Suites** (detailed in `/SECURITY-TEST-RESULTS.md` Section 5):
-   - Global 3-device limit across Admin + Manager + Staff & denial of self-trust (`403`).
-   - Hard rejection of `client-` CAPTCHA, `/api/auth/firebase-session` MFA bypass, and arbitrary `{ mobile, otp }` SMS relay.
-   - Multi-tab logout IndexedDB cleanup verification.
-   - Public bundle secret scan (`dist/`).
-3. **Production Deployment Sign-Off Checklist:** Confirm rotated Fast2SMS keys, freshly provisioned production secrets (`SESSION_SECRET`, `TOTP_ENCRYPTION_KEY`, `BACKUP_MASTER_KEY`, `BACKUP_SERVICE_AUTH_TOKEN`), active rules hash matching repository `/firestore.rules` & `/storage.rules`, and zero PII/hash fields remaining in live `/users/*`.
+### 3.2 Mandatory Rollback & Sign-Off Protocol
+1. Capture a full Admin SDK Firestore export prior to running any migration script.
+2. Execute read-only dry-run audit reporting affected document IDs without mutating records.
+3. Require written sign-off from Owner (`MC2627110001`) before flipping `MC262711001` / `MC-AD-202613-0001` deprecation or scrubbing legacy `/users/*` fields.

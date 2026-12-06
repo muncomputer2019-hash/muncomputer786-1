@@ -25,7 +25,6 @@ import {
   isCustomerOtpConsentLocked,
 } from './erpStore.js';
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
-import { redactSensitiveErrorText } from './captchaCrypto.js';
 
 export const ENABLE_FIREBASE_STORAGE = false;
 
@@ -462,7 +461,16 @@ export function logSafeFirestoreSyncError(context: string, err: unknown): void {
   if (code === 'FIRESTORE_UNCONFIGURED' && !isFirebaseAdminActive()) {
     return;
   }
-  const safeMsg = redactSensitiveErrorText(err instanceof Error ? err.message : String(err));
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const safeMsg = rawMsg
+    .replace(
+      /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/gi,
+      '[REDACTED_PEM_KEY]'
+    )
+    .replace(
+      /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
+      '$1[REDACTED]'
+    );
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
 
@@ -1148,13 +1156,32 @@ export async function removeOtpChallengeFromFirebase(challengeId: string): Promi
 
 export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
-  const key = `log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`;
+  const firestore = await requireAdminFirestore('security log sync');
+  const key = sanitizeKey(
+    `log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`
+  );
+  if (typeof (firestore as unknown as { collection?: unknown }).collection !== 'function') {
+    throw new FirestorePersistenceError(
+      'Firestore Admin SDK API mismatch on auth_audit_logs write: firestore.collection is not a function.',
+      500,
+      'FIRESTORE_API_MISMATCH'
+    );
+  }
+  const docRef = firestore.collection('auth_audit_logs').doc(key);
+  if (!docRef || typeof (docRef as unknown as { set?: unknown }).set !== 'function') {
+    throw new FirestorePersistenceError(
+      'Firestore Admin SDK API mismatch on auth_audit_logs write: firestore.collection(...).doc(...).set is not a function.',
+      500,
+      'FIRESTORE_API_MISMATCH'
+    );
+  }
+  const payload = stripUndefinedDeep(
+    structuredClone(log as unknown as Record<string, unknown>)
+  ) as Record<string, unknown>;
   try {
-    await firestore.collection('auth_audit_logs').doc(key).set(log);
+    await docRef.set(payload);
   } catch (err) {
-    console.warn('[Firestore security log sync error]', err instanceof Error ? err.message : String(err));
+    throw formatAdminFirestoreError(`auth_audit_logs/${key}`, err);
   }
 }
 
@@ -1255,7 +1282,8 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
     let finalResult!: T;
     const executeBody = async (
       txGet: (ref: FirebaseFirestore.DocumentReference) => Promise<FirebaseFirestore.DocumentSnapshot>,
-      txSet: (ref: FirebaseFirestore.DocumentReference, data: Record<string, unknown>, opts?: { merge?: boolean }) => void
+      txSet: (ref: FirebaseFirestore.DocumentReference, data: Record<string, unknown>, opts?: { merge?: boolean }) => void,
+      txDelete: (ref: FirebaseFirestore.DocumentReference) => void
     ) => {
       // Restore attempt baseline on transaction retry
       params.registeredDevicesMap.clear();
@@ -1263,15 +1291,26 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
         params.registeredDevicesMap.set(k, structuredClone(v));
       }
       const { version } = await hydrateFromTx(txGet);
-      const beforeKeys = new Map<string, string>();
+      const beforeEntries = new Map<string, { serialized: string; userId: string; deviceId: string }>();
       for (const [k, v] of params.registeredDevicesMap.entries()) {
-        beforeKeys.set(k, JSON.stringify(v));
+        beforeEntries.set(k, {
+          serialized: JSON.stringify(v),
+          userId: String(v.userId),
+          deviceId: String(v.deviceId),
+        });
       }
 
       const outcome = params.mutate();
       finalResult = outcome.result;
       if (!outcome.shouldPersist) {
         return;
+      }
+
+      for (const [k, prevMeta] of beforeEntries.entries()) {
+        if (!params.registeredDevicesMap.has(k)) {
+          const removedDocId = sanitizeKey(`${prevMeta.userId}_${prevMeta.deviceId}`);
+          txDelete(devicesCol.doc(removedDocId));
+        }
       }
 
       const nextDevicesIndex: Record<string, GlobalDeviceQuotaRecordLike> = {};
@@ -1282,7 +1321,7 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
         if (cleanDev.verificationStatus === 'TRUSTED') {
           approvedIds.add(String(cleanDev.deviceId));
         }
-        if (beforeKeys.get(k) !== JSON.stringify(v)) {
+        if (beforeEntries.get(k)?.serialized !== JSON.stringify(v)) {
           const docId = sanitizeKey(`${String(cleanDev.userId)}_${String(cleanDev.deviceId)}`);
           txSet(devicesCol.doc(docId), cleanDev);
         }
@@ -1338,6 +1377,13 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
           (ref, data, opts) => {
             if (opts?.merge) tx.set(ref, data, { merge: true });
             else tx.set(ref, data);
+          },
+          (ref) => {
+            if (typeof (tx as unknown as { delete?: unknown }).delete === 'function') {
+              tx.delete(ref);
+            } else if (typeof (ref as unknown as { delete?: unknown }).delete === 'function') {
+              void ref.delete();
+            }
           }
         );
       });
@@ -1347,6 +1393,11 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
         (ref) => ref.get(),
         (ref, data, opts) => {
           pendingWrites.push(() => (opts?.merge ? ref.set(data, { merge: true }) : ref.set(data)));
+        },
+        (ref) => {
+          if (typeof (ref as unknown as { delete?: unknown }).delete === 'function') {
+            pendingWrites.push(() => ref.delete());
+          }
         }
       );
       await Promise.all(pendingWrites.map((fn) => fn()));
