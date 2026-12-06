@@ -6,10 +6,11 @@ import {
   getPreviousServerSecrets,
   getServerSecret,
   hmacOtp,
+  redactSensitiveErrorText,
   verifyTimingSafeHex,
 } from './captchaCrypto.js';
 
-export { generateCaptchaChallenge, generateToken, hmacOtp, verifyTimingSafeHex };
+export { generateCaptchaChallenge, generateToken, hmacOtp, redactSensitiveErrorText, verifyTimingSafeHex };
 
 const BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);

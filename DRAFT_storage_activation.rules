@@ -255,7 +255,8 @@ service firebase.storage {
           (isStaffOperator() && customerRecordExists(customerId) &&
             ('createdByUid' in customerRecord(customerId) && customerRecord(customerId).createdByUid == request.auth.uid))
         );
-      allow create: if isValidId(customerId) &&
+      allow create: if (resource == null || isAdmin() || isManager()) &&
+        isValidId(customerId) &&
         isValidImageFileName(fileName) &&
         isValidImageUpload() &&
         hasValidOwnerMetadata(customerId) &&
@@ -290,7 +291,8 @@ service firebase.storage {
           isVerifiedCustomerOwner(customerId) ||
           (isStaffOperator() && customerRecordExists(customerId))
         );
-      allow create: if isValidId(customerId) &&
+      allow create: if resource == null &&
+        isValidId(customerId) &&
         isValidId(orderId) &&
         isValidFileName(fileName) &&
         isValidDocumentUpload() &&
@@ -323,7 +325,8 @@ service firebase.storage {
           isApplicationAssignedToStaff(applicationNo) ||
           isVerifiedCustomerOwner(customerId)
         );
-      allow create: if isValidId(customerId) &&
+      allow create: if (resource == null || isAdmin() || isManager()) &&
+        isValidId(customerId) &&
         isValidId(applicationNo) &&
         isValidFileName(fileName) &&
         isValidDocumentUpload() &&
@@ -358,7 +361,8 @@ service firebase.storage {
       allow get: if isValidId(recordId) &&
         isValidFileName(fileName) &&
         (isAdmin() || isManager() || isAuditor());
-      allow create: if isValidId(recordId) &&
+      allow create: if resource == null &&
+        isValidId(recordId) &&
         isValidFileName(fileName) &&
         isValidFinanceAttachmentUpload() &&
         hasValidStaffMetadata() &&
@@ -403,7 +407,8 @@ service firebase.storage {
       allow get: if isValidId(category) &&
         isValidFileName(fileName) &&
         (isAdmin() || isManager() || isAuditor());
-      allow create: if isValidId(category) &&
+      allow create: if resource == null &&
+        isValidId(category) &&
         isValidFileName(fileName) &&
         isValidDocumentUpload() &&
         hasValidStaffMetadata() &&

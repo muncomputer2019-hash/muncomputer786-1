@@ -19,7 +19,6 @@ export function getServerSecret(): string {
   const configured = (
     process.env.SESSION_SECRET ||
     process.env.JWT_SECRET ||
-    process.env.TOTP_ENCRYPTION_KEY ||
     ''
   ).trim();
   if (configured) {
@@ -34,6 +33,17 @@ export function getServerSecret(): string {
   throw new Error(
     'Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables.'
   );
+}
+
+/**
+ * Redacts Bearer tokens, PEM private keys, and sensitive credential assignments before logging.
+ */
+export function redactSensitiveErrorText(raw: unknown): string {
+  const str = raw instanceof Error ? raw.message : String(raw ?? '');
+  return str
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/("?(?:private_key|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, '$1[REDACTED]');
 }
 
 /**

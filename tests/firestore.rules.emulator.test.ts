@@ -359,6 +359,13 @@ test('1. Identities, Role Personas & Connection Health Probe across all 6 roles 
       })
     )
   );
+  await assertSucceeds(
+    updateDoc(doc(ctx.masterAdmin.firestore(), 'users', 'emp_uid_02'), {
+      designation: 'Senior Counter Operator',
+      departmentCode: 'FIN',
+      updatedAt: serverTimestamp(),
+    })
+  );
 });
 
 test('2. Manager/Admin Separation, Owner-Only Access, Immutable Fields & Role Escalation Prevention', async () => {

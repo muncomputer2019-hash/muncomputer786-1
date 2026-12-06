@@ -576,6 +576,8 @@ export async function restoreActiveFirestoreSession(): Promise<VerifiedFirestore
 export async function revokeActiveFirestoreSession(): Promise<void> {
   await securityRequest('/api/auth/logout', {
     method: 'POST',
+    body: '{}',
+    timeoutMs: 2500,
     suppressNetworkErrorLog: true,
   }).catch(() => {});
   setAuthToken(null);

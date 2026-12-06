@@ -1142,14 +1142,7 @@ export function MunComputerApp() {
       setLoggingOut(true);
 
       try {
-        await Promise.allSettled([
-          revokeActiveFirestoreSession(),
-          securityRequest('/api/auth/logout', {
-            method: 'POST',
-            body: '{}',
-            timeoutMs: 2500,
-          }),
-        ]);
+        await revokeActiveFirestoreSession();
       } finally {
         clearClientAuthSessionStorage();
         setCustomerCacheSession({ authenticated: false });

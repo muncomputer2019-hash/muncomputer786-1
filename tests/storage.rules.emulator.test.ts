@@ -29,7 +29,7 @@
  *    19. Unauthorized delete denied
  *    20. Disallowed MIME type, executable extension, and >size cap denied
  */
-import test, { before, after } from 'node:test';
+import test, { describe, before, after } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -75,31 +75,34 @@ function parseHostPort(envVal: string | undefined, defaultHost: string, defaultP
   return { host: host || defaultHost, port: Number(portStr) || defaultPort };
 }
 
-test('Part A — Active storage.rules enforces global deny-all while Storage is disabled', async () => {
-  const fsHp = parseHostPort(process.env.FIRESTORE_EMULATOR_HOST, '127.0.0.1', 8080);
-  const stHp = parseHostPort(process.env.FIREBASE_STORAGE_EMULATOR_HOST, '127.0.0.1', 9199);
+describe('Part A — Active storage.rules global deny-all enforcement', () => {
+  test('Active storage.rules enforces global deny-all while Storage is disabled', async () => {
+    const fsHp = parseHostPort(process.env.FIRESTORE_EMULATOR_HOST, '127.0.0.1', 8080);
+    const stHp = parseHostPort(process.env.FIREBASE_STORAGE_EMULATOR_HOST, '127.0.0.1', 9199);
 
-  const env = await initializeTestEnvironment({
-    projectId: `${PROJECT_ID}-denyall`,
-    firestore: { host: fsHp.host, port: fsHp.port, rules: FIRESTORE_RULES },
-    storage: { host: stHp.host, port: stHp.port, rules: ACTIVE_STORAGE_RULES },
+    const env = await initializeTestEnvironment({
+      projectId: PROJECT_ID,
+      firestore: { host: fsHp.host, port: fsHp.port, rules: FIRESTORE_RULES },
+      storage: { host: stHp.host, port: stHp.port, rules: ACTIVE_STORAGE_RULES },
+    });
+
+    try {
+      const anonStorage = env.unauthenticatedContext().storage();
+      const adminStorage = env
+        .authenticatedContext(MASTER_UID, { email: MASTER_EMAIL, email_verified: true })
+        .storage();
+
+      await assertFails(uploadBytes(ref(anonStorage, 'customers/MCC-1/photo.png'), TINY_PNG, { contentType: 'image/png' }));
+      await assertFails(uploadBytes(ref(adminStorage, 'customers/MCC-1/photo.png'), TINY_PNG, { contentType: 'image/png' }));
+      await assertFails(getBytes(ref(adminStorage, 'customers/MCC-1/photo.png')));
+      await assertFails(listAll(ref(adminStorage, 'customers')));
+    } finally {
+      await env.cleanup();
+    }
   });
-
-  try {
-    const anonStorage = env.unauthenticatedContext().storage();
-    const adminStorage = env
-      .authenticatedContext(MASTER_UID, { email: MASTER_EMAIL, email_verified: true })
-      .storage();
-
-    await assertFails(uploadBytes(ref(anonStorage, 'customers/MCC-1/photo.png'), TINY_PNG, { contentType: 'image/png' }));
-    await assertFails(uploadBytes(ref(adminStorage, 'customers/MCC-1/photo.png'), TINY_PNG, { contentType: 'image/png' }));
-    await assertFails(getBytes(ref(adminStorage, 'customers/MCC-1/photo.png')));
-    await assertFails(listAll(ref(adminStorage, 'customers')));
-  } finally {
-    await env.cleanup();
-  }
 });
 
+describe('Part B — Candidate DRAFT_storage_activation.rules SL-20 policy matrix', () => {
 let testEnv: RulesTestEnvironment;
 
 before(async () => {
@@ -426,4 +429,61 @@ test('SL-20 [20]: Disallowed file types, executable extensions, and oversized fi
       customMetadata: { uploadedByUid: CUST_A_UID, customerId: 'MCC-A' },
     })
   );
+  // SVG & JS extensions rejected even with image MIME or pdf MIME
+  await assertFails(
+    uploadBytes(ref(custA, 'customers/MCC-A/xss.svg'), new Uint8Array([60, 115, 118, 103, 62]), {
+      contentType: 'image/svg+xml',
+      customMetadata: { uploadedByUid: CUST_A_UID, customerId: 'MCC-A' },
+    })
+  );
+  await assertFails(
+    uploadBytes(ref(staffA, 'applications/MCC-A/APP-A-1/script.js'), TINY_PDF, {
+      contentType: 'application/javascript',
+      customMetadata: { uploadedByUid: STAFF_A_UID, customerId: 'MCC-A' },
+    })
+  );
 });
+
+test('SL-20 [Extra]: Anonymous auth denied, CSC cross-tenant isolated, Manager delete denied on all paths', async () => {
+  const anonProvider = testEnv
+    .authenticatedContext('anon-provider-uid', { firebase: { sign_in_provider: 'anonymous' } })
+    .storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
+  const custB = testEnv.authenticatedContext(CUST_B_UID).storage();
+  const manager = testEnv
+    .authenticatedContext(MANAGER_UID, { email: MANAGER_EMAIL, email_verified: true })
+    .storage();
+
+  await assertFails(
+    uploadBytes(ref(anonProvider, 'customers/MCC-A/anon_tok.png'), TINY_PNG, {
+      contentType: 'image/png',
+      customMetadata: { uploadedByUid: 'anon-provider-uid', customerId: 'MCC-A' },
+    })
+  );
+  await assertSucceeds(
+    uploadBytes(ref(custA, 'csc-documents/MCC-A/ORD-100/ration_card.pdf'), TINY_PDF, {
+      contentType: 'application/pdf',
+      customMetadata: { uploadedByUid: CUST_A_UID, customerId: 'MCC-A' },
+    })
+  );
+  await assertSucceeds(getBytes(ref(custA, 'csc-documents/MCC-A/ORD-100/ration_card.pdf')));
+  await assertFails(getBytes(ref(custB, 'csc-documents/MCC-A/ORD-100/ration_card.pdf')));
+  await assertFails(deleteObject(ref(manager, 'csc-documents/MCC-A/ORD-100/ration_card.pdf')));
+  // Immutable overwrite blocked on submitted CSC documents & applications (for Staff)
+  await assertFails(
+    uploadBytes(ref(custA, 'csc-documents/MCC-A/ORD-100/ration_card.pdf'), TINY_PDF, {
+      contentType: 'application/pdf',
+      customMetadata: { uploadedByUid: CUST_A_UID, customerId: 'MCC-A' },
+    })
+  );
+  const staffA = testEnv.authenticatedContext(STAFF_A_UID).storage();
+  await assertFails(
+    uploadBytes(ref(staffA, 'applications/MCC-A/APP-A-1/proof.pdf'), TINY_PDF, {
+      contentType: 'application/pdf',
+      customMetadata: { uploadedByUid: STAFF_A_UID, customerId: 'MCC-A' },
+    })
+  );
+});
+});
+
+

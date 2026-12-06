@@ -1368,6 +1368,307 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
   }
 }
 
+function applyFirestoreUserRecord(
+  target: { users: ServerUser[] },
+  rec: Partial<ServerUser>
+): ServerUser | undefined {
+  if (!rec || typeof rec.userId !== 'string' || !rec.userId.trim()) return undefined;
+  const upperId = rec.userId.toUpperCase();
+  if (
+    (upperId === 'MC2627110003' ||
+      upperId === 'MC2627110004' ||
+      upperId === 'MC2627110005') &&
+    (rec.createdBy === 'SYSTEM' || !rec.createdBy)
+  ) {
+    return undefined;
+  }
+  const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  if (existing) {
+    const seededHashes = new Set<string>([
+      '$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS',
+      '$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe',
+    ]);
+    const existingIsSeed = seededHashes.has(existing.passwordHash);
+    const existingChanged =
+      !existingIsSeed &&
+      (existing.passwordChanged === true ||
+        (!existing.mustChangePassword &&
+          !existing.passwordMigrationRequired &&
+          !existing.isFirstLogin));
+    const recIsSeed =
+      (typeof rec.passwordHash === 'string' && seededHashes.has(rec.passwordHash)) ||
+      ((Boolean(rec.mustChangePassword) ||
+        Boolean(rec.passwordMigrationRequired) ||
+        Boolean(rec.isFirstLogin)) &&
+        rec.passwordChanged !== true);
+    const recHasChangedPwd =
+      (typeof rec.passwordHash === 'string' &&
+        rec.passwordHash.length > 0 &&
+        !seededHashes.has(rec.passwordHash)) ||
+      rec.passwordChanged === true ||
+      (rec.mustChangePassword === false && rec.isFirstLogin === false);
+
+    const recPwdTime = Date.parse(String(rec.passwordChangedAt || ''));
+    const curPwdTime = Date.parse(String(existing.passwordChangedAt || ''));
+    const canOverwritePassword = existingChanged
+      ? !recIsSeed &&
+        (!Number.isFinite(curPwdTime) ||
+          (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime))
+      : recHasChangedPwd ||
+        !Number.isFinite(curPwdTime) ||
+        (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime);
+
+    if (canOverwritePassword) {
+      if (typeof rec.passwordHash === 'string' && rec.passwordHash) {
+        existing.passwordHash = rec.passwordHash;
+      }
+      if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
+      if (typeof rec.passwordChangedAt === 'string' && rec.passwordChangedAt) {
+        existing.passwordChangedAt = rec.passwordChangedAt;
+      }
+      if (typeof rec.mustChangePassword === 'boolean') {
+        existing.mustChangePassword = rec.mustChangePassword;
+      }
+      if (typeof rec.passwordMigrationRequired === 'boolean') {
+        existing.passwordMigrationRequired = rec.passwordMigrationRequired;
+      }
+      if (typeof rec.isFirstLogin === 'boolean') {
+        existing.isFirstLogin = rec.isFirstLogin;
+      }
+      if (typeof rec.passwordChanged === 'boolean') {
+        existing.passwordChanged = rec.passwordChanged;
+      }
+    }
+    if (typeof rec.totpEnabled === 'boolean') existing.totpEnabled = rec.totpEnabled;
+    if (typeof rec.totpSecretEncrypted === 'string') {
+      existing.totpSecretEncrypted = rec.totpSecretEncrypted || undefined;
+    }
+    if (typeof rec.totpEnrolledAt === 'string') {
+      existing.totpEnrolledAt = rec.totpEnrolledAt || undefined;
+    }
+    if (rec.lastTotpStepUsed !== undefined) {
+      existing.lastTotpStepUsed =
+        typeof rec.lastTotpStepUsed === 'number' ? rec.lastTotpStepUsed : undefined;
+    }
+    if (Array.isArray(rec.recoveryCodeHashes)) {
+      existing.recoveryCodeHashes = rec.recoveryCodeHashes;
+    }
+    if (rec.status) existing.status = rec.status;
+    const normalizedExistingMobile =
+      typeof rec.mobile === 'string'
+        ? rec.mobile.trim()
+        : typeof rec.mobile === 'number'
+          ? String(rec.mobile).trim()
+          : '';
+    if (normalizedExistingMobile && !existing.mobile) {
+      existing.mobile = normalizedExistingMobile;
+    }
+    if (typeof rec.firebaseUid === 'string' && rec.firebaseUid && !existing.firebaseUid) {
+      existing.firebaseUid = rec.firebaseUid;
+    }
+    if (typeof rec.mobileVerified === 'boolean') existing.mobileVerified = rec.mobileVerified;
+    if (typeof rec.emailVerified === 'boolean') existing.emailVerified = rec.emailVerified;
+    if (typeof rec.failedLoginAttempts === 'number') {
+      existing.failedLoginAttempts = rec.failedLoginAttempts;
+    }
+    if (rec.lockedUntil !== undefined) {
+      existing.lockedUntil = rec.lockedUntil ?? null;
+    }
+    if (rec.customPermissions && typeof rec.customPermissions === 'object') {
+      existing.customPermissions = rec.customPermissions;
+    }
+    if (typeof rec.customRoleCode === 'string') {
+      existing.customRoleCode = rec.customRoleCode || undefined;
+    }
+    if (typeof rec.designation === 'string' && rec.designation) {
+      existing.designation = rec.designation;
+    }
+    if (typeof rec.departmentCode === 'string' && rec.departmentCode) {
+      existing.departmentCode = rec.departmentCode;
+    }
+    if (typeof rec.joiningDate === 'string' && rec.joiningDate) {
+      existing.joiningDate = rec.joiningDate;
+    }
+    if (typeof rec.branch === 'string' && rec.branch) {
+      existing.branch = rec.branch;
+    }
+    if (typeof rec.emergencyContact === 'string' && rec.emergencyContact) {
+      existing.emergencyContact = rec.emergencyContact;
+    }
+    if (typeof rec.aadhaarEncrypted === 'string' && rec.aadhaarEncrypted) {
+      existing.aadhaarEncrypted = rec.aadhaarEncrypted;
+    }
+    if (typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4) {
+      existing.aadhaarLast4 = rec.aadhaarLast4;
+    }
+    if (typeof rec.createdAt === 'string' && rec.createdAt) {
+      existing.createdAt = rec.createdAt;
+    }
+    if (typeof rec.updatedAt === 'string' && rec.updatedAt) {
+      existing.updatedAt = rec.updatedAt;
+    }
+    if (
+      !canOverwritePassword &&
+      existingIsSeed &&
+      recIsSeed &&
+      typeof rec.passwordChangedAt === 'string' &&
+      rec.passwordChangedAt
+    ) {
+      existing.passwordChangedAt = rec.passwordChangedAt;
+    }
+    // Enforce single designated Admin (MC2627110001: SARMINA KHATUN) and Manager (MC2627110002: MAMUN REJA)
+    if (upperId === 'MC2627110001') {
+      existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
+      existing.role = 'ADMIN';
+      existing.isMasterAdmin = true;
+      existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
+      existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+      existing.address = SINGLE_DESIGNATED_ADDRESS;
+      existing.status = 'ACTIVE';
+    } else if (upperId === 'MC2627110002') {
+      existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
+      existing.role = 'MANAGER';
+      existing.isMasterAdmin = false;
+      existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
+      existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+      existing.address = SINGLE_DESIGNATED_ADDRESS;
+      existing.status = 'ACTIVE';
+    }
+    return existing;
+  }
+
+  if (
+    typeof rec.passwordHash === 'string' &&
+    rec.passwordHash &&
+    typeof rec.role === 'string' &&
+    typeof rec.fullName === 'string'
+  ) {
+    const normalizedMobile =
+      typeof rec.mobile === 'string'
+        ? rec.mobile.trim()
+        : typeof rec.mobile === 'number'
+          ? String(rec.mobile).trim()
+          : '';
+    const isCoreAdmin = upperId === 'MC2627110001';
+    const isCoreManager = upperId === 'MC2627110002';
+    const rawEmail = typeof rec.email === 'string' ? rec.email.trim() : '';
+    const pushed: ServerUser = {
+      id: Number(rec.id || target.users.length + 1),
+      userId: isCoreAdmin ? 'MC2627110001' : isCoreManager ? 'MC2627110002' : rec.userId,
+      isMasterAdmin: isCoreAdmin ? true : false,
+      fullName: isCoreAdmin
+        ? SINGLE_DESIGNATED_ADMIN_NAME
+        : isCoreManager
+          ? SINGLE_DESIGNATED_MANAGER_NAME
+          : rec.fullName,
+      role: isCoreAdmin ? 'ADMIN' : isCoreManager ? 'MANAGER' : rec.role === 'ADMIN' ? 'STAFF' : rec.role,
+      mobile: isCoreAdmin
+        ? SINGLE_DESIGNATED_ADMIN_MOBILE
+        : isCoreManager
+          ? SINGLE_DESIGNATED_MANAGER_MOBILE
+          : normalizedMobile,
+      email: isCoreAdmin
+        ? SINGLE_DESIGNATED_ADMIN_EMAIL
+        : isCoreManager
+          ? SINGLE_DESIGNATED_MANAGER_EMAIL
+          : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL
+            ? 'staff@muncomputer.local'
+            : rawEmail,
+      address:
+        isCoreAdmin || isCoreManager
+          ? SINGLE_DESIGNATED_ADDRESS
+          : typeof rec.address === 'string'
+            ? rec.address
+            : '',
+      designation: typeof rec.designation === 'string' ? rec.designation : '',
+      departmentCode:
+        typeof rec.departmentCode === 'string' && rec.departmentCode
+          ? rec.departmentCode
+          : 'DEPT-CSC',
+      joiningDate: typeof rec.joiningDate === 'string' ? rec.joiningDate : '',
+      ...(typeof rec.emergencyContact === 'string' && rec.emergencyContact
+        ? { emergencyContact: rec.emergencyContact }
+        : {}),
+      ...(typeof rec.aadhaarEncrypted === 'string' && rec.aadhaarEncrypted
+        ? { aadhaarEncrypted: rec.aadhaarEncrypted }
+        : {}),
+      ...(typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4
+        ? { aadhaarLast4: rec.aadhaarLast4 }
+        : {}),
+      branch: typeof rec.branch === 'string' && rec.branch ? rec.branch : 'Main Service Center',
+      status: rec.status || 'ACTIVE',
+      mobileVerified: Boolean(rec.mobileVerified),
+      emailVerified: Boolean(rec.emailVerified),
+      passwordHash: rec.passwordHash,
+      passwordAlgo: rec.passwordAlgo || 'bcrypt-12',
+      mustChangePassword: Boolean(rec.mustChangePassword),
+      passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
+      isFirstLogin:
+        typeof rec.isFirstLogin === 'boolean'
+          ? rec.isFirstLogin
+          : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
+      passwordChanged:
+        typeof rec.passwordChanged === 'boolean'
+          ? rec.passwordChanged
+          : !(rec.mustChangePassword || rec.passwordMigrationRequired),
+      failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
+      lockedUntil: rec.lockedUntil ?? null,
+      createdBy: rec.createdBy ?? null,
+      createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
+      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
+      passwordChangedAt:
+        typeof rec.passwordChangedAt === 'string'
+          ? rec.passwordChangedAt
+          : new Date().toISOString(),
+      customPermissions:
+        rec.customPermissions && typeof rec.customPermissions === 'object'
+          ? rec.customPermissions
+          : {},
+      customRoleCode:
+        typeof rec.customRoleCode === 'string' ? rec.customRoleCode || undefined : undefined,
+      firebaseUid: typeof rec.firebaseUid === 'string' ? rec.firebaseUid || undefined : undefined,
+      totpEnabled: Boolean(rec.totpEnabled),
+      totpSecretEncrypted:
+        typeof rec.totpSecretEncrypted === 'string' ? rec.totpSecretEncrypted || undefined : undefined,
+      totpEnrolledAt:
+        typeof rec.totpEnrolledAt === 'string' ? rec.totpEnrolledAt || undefined : undefined,
+      lastTotpStepUsed: rec.lastTotpStepUsed ?? undefined,
+      recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes)
+        ? rec.recoveryCodeHashes
+        : undefined,
+    };
+    target.users.push(pushed);
+    return pushed;
+  }
+
+  return undefined;
+}
+
+export async function refreshUserRecordFromFirebase(
+  target: { users: ServerUser[] },
+  userId: string
+): Promise<ServerUser | undefined> {
+  const cleanId = String(userId || '').trim();
+  if (!cleanId) return undefined;
+  const upperId = cleanId.toUpperCase();
+  const localMatch = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return localMatch;
+  }
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return localMatch;
+
+  try {
+    const snap = await firestore.collection('auth_users').doc(sanitizeKey(upperId)).get();
+    if (!snap.exists) return localMatch;
+    return applyFirestoreUserRecord(target, snap.data() as Partial<ServerUser>) ?? localMatch;
+  } catch (err) {
+    logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
+    return localMatch;
+  }
+}
+
 const authHydrationPromises = new WeakMap<object, Promise<void>>();
 const hydratedAuthTargets = new WeakSet<object>();
 
@@ -1435,268 +1736,7 @@ export async function hydrateAuthStateFromFirebase(
       });
 
       for (const rec of Object.values(rawUsers)) {
-        if (!rec || typeof rec.userId !== 'string' || !rec.userId.trim()) continue;
-        const upperId = rec.userId.toUpperCase();
-        if (
-          (upperId === 'MC2627110003' ||
-            upperId === 'MC2627110004' ||
-            upperId === 'MC2627110005') &&
-          (rec.createdBy === 'SYSTEM' || !rec.createdBy)
-        ) {
-          continue;
-        }
-        const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
-        if (existing) {
-          const seededHashes = new Set<string>([
-            '$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS',
-            '$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe',
-          ]);
-          const existingIsSeed = seededHashes.has(existing.passwordHash);
-          const existingChanged =
-            !existingIsSeed &&
-            (existing.passwordChanged === true ||
-              (!existing.mustChangePassword &&
-                !existing.passwordMigrationRequired &&
-                !existing.isFirstLogin));
-          const recIsSeed =
-            (typeof rec.passwordHash === 'string' && seededHashes.has(rec.passwordHash)) ||
-            ((Boolean(rec.mustChangePassword) ||
-              Boolean(rec.passwordMigrationRequired) ||
-              Boolean(rec.isFirstLogin)) &&
-              rec.passwordChanged !== true);
-          const recHasChangedPwd =
-            (typeof rec.passwordHash === 'string' &&
-              rec.passwordHash.length > 0 &&
-              !seededHashes.has(rec.passwordHash)) ||
-            rec.passwordChanged === true ||
-            (rec.mustChangePassword === false && rec.isFirstLogin === false);
-
-          const recPwdTime = Date.parse(String(rec.passwordChangedAt || ''));
-          const curPwdTime = Date.parse(String(existing.passwordChangedAt || ''));
-          const canOverwritePassword = existingChanged
-            ? !recIsSeed &&
-              (!Number.isFinite(curPwdTime) ||
-                (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime))
-            : recHasChangedPwd ||
-              !Number.isFinite(curPwdTime) ||
-              (Number.isFinite(recPwdTime) && recPwdTime > curPwdTime);
-
-          if (canOverwritePassword) {
-            if (typeof rec.passwordHash === 'string' && rec.passwordHash) {
-              existing.passwordHash = rec.passwordHash;
-            }
-            if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
-            if (typeof rec.passwordChangedAt === 'string' && rec.passwordChangedAt) {
-              existing.passwordChangedAt = rec.passwordChangedAt;
-            }
-            if (typeof rec.mustChangePassword === 'boolean') {
-              existing.mustChangePassword = rec.mustChangePassword;
-            }
-            if (typeof rec.passwordMigrationRequired === 'boolean') {
-              existing.passwordMigrationRequired = rec.passwordMigrationRequired;
-            }
-            if (typeof rec.isFirstLogin === 'boolean') {
-              existing.isFirstLogin = rec.isFirstLogin;
-            }
-            if (typeof rec.passwordChanged === 'boolean') {
-              existing.passwordChanged = rec.passwordChanged;
-            }
-          }
-          if (typeof rec.totpEnabled === 'boolean') existing.totpEnabled = rec.totpEnabled;
-          if (typeof rec.totpSecretEncrypted === 'string' && rec.totpSecretEncrypted) {
-            existing.totpSecretEncrypted = rec.totpSecretEncrypted;
-          }
-          if (typeof rec.totpEnrolledAt === 'string' && rec.totpEnrolledAt) {
-            existing.totpEnrolledAt = rec.totpEnrolledAt;
-          }
-          if (typeof rec.lastTotpStepUsed === 'number') {
-            existing.lastTotpStepUsed = rec.lastTotpStepUsed;
-          }
-          if (Array.isArray(rec.recoveryCodeHashes)) {
-            existing.recoveryCodeHashes = rec.recoveryCodeHashes;
-          }
-          if (rec.status) existing.status = rec.status;
-          const normalizedExistingMobile =
-            typeof rec.mobile === 'string'
-              ? rec.mobile.trim()
-              : typeof rec.mobile === 'number'
-                ? String(rec.mobile).trim()
-                : '';
-          if (normalizedExistingMobile && !existing.mobile) {
-            existing.mobile = normalizedExistingMobile;
-          }
-          if (typeof rec.firebaseUid === 'string' && rec.firebaseUid && !existing.firebaseUid) {
-            existing.firebaseUid = rec.firebaseUid;
-          }
-          if (typeof rec.mobileVerified === 'boolean') existing.mobileVerified = rec.mobileVerified;
-          if (typeof rec.emailVerified === 'boolean') existing.emailVerified = rec.emailVerified;
-          if (typeof rec.failedLoginAttempts === 'number') {
-            existing.failedLoginAttempts = rec.failedLoginAttempts;
-          }
-          if (rec.lockedUntil !== undefined) {
-            existing.lockedUntil = rec.lockedUntil ?? null;
-          }
-          if (rec.customPermissions && typeof rec.customPermissions === 'object') {
-            existing.customPermissions = rec.customPermissions;
-          }
-          if (typeof rec.customRoleCode === 'string') {
-            existing.customRoleCode = rec.customRoleCode || undefined;
-          }
-          if (typeof rec.designation === 'string' && rec.designation) {
-            existing.designation = rec.designation;
-          }
-          if (typeof rec.departmentCode === 'string' && rec.departmentCode) {
-            existing.departmentCode = rec.departmentCode;
-          }
-          if (typeof rec.joiningDate === 'string' && rec.joiningDate) {
-            existing.joiningDate = rec.joiningDate;
-          }
-          if (typeof rec.branch === 'string' && rec.branch) {
-            existing.branch = rec.branch;
-          }
-          if (typeof rec.emergencyContact === 'string' && rec.emergencyContact) {
-            existing.emergencyContact = rec.emergencyContact;
-          }
-          if (typeof rec.aadhaarEncrypted === 'string' && rec.aadhaarEncrypted) {
-            existing.aadhaarEncrypted = rec.aadhaarEncrypted;
-          }
-          if (typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4) {
-            existing.aadhaarLast4 = rec.aadhaarLast4;
-          }
-          if (typeof rec.createdAt === 'string' && rec.createdAt) {
-            existing.createdAt = rec.createdAt;
-          }
-          if (typeof rec.updatedAt === 'string' && rec.updatedAt) {
-            existing.updatedAt = rec.updatedAt;
-          }
-          if (
-            !canOverwritePassword &&
-            existingIsSeed &&
-            recIsSeed &&
-            typeof rec.passwordChangedAt === 'string' &&
-            rec.passwordChangedAt
-          ) {
-            existing.passwordChangedAt = rec.passwordChangedAt;
-          }
-          // Enforce single designated Admin (MC2627110001: SARMINA KHATUN) and Manager (MC2627110002: MAMUN REJA)
-          if (upperId === 'MC2627110001') {
-            existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
-            existing.role = 'ADMIN';
-            existing.isMasterAdmin = true;
-            existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
-            existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
-            existing.address = SINGLE_DESIGNATED_ADDRESS;
-            existing.status = 'ACTIVE';
-          } else if (upperId === 'MC2627110002') {
-            existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
-            existing.role = 'MANAGER';
-            existing.isMasterAdmin = false;
-            existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
-            existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
-            existing.address = SINGLE_DESIGNATED_ADDRESS;
-            existing.status = 'ACTIVE';
-          }
-        } else if (
-          typeof rec.passwordHash === 'string' &&
-          rec.passwordHash &&
-          typeof rec.role === 'string' &&
-          typeof rec.fullName === 'string'
-        ) {
-          const normalizedMobile =
-            typeof rec.mobile === 'string'
-              ? rec.mobile.trim()
-              : typeof rec.mobile === 'number'
-                ? String(rec.mobile).trim()
-                : '';
-          const isCoreAdmin = upperId === 'MC2627110001';
-          const isCoreManager = upperId === 'MC2627110002';
-          const rawEmail = typeof rec.email === 'string' ? rec.email.trim() : '';
-          target.users.push({
-            id: Number(rec.id || target.users.length + 1),
-            userId: isCoreAdmin ? 'MC2627110001' : isCoreManager ? 'MC2627110002' : rec.userId,
-            isMasterAdmin: isCoreAdmin ? true : false,
-            fullName: isCoreAdmin
-              ? SINGLE_DESIGNATED_ADMIN_NAME
-              : isCoreManager
-                ? SINGLE_DESIGNATED_MANAGER_NAME
-                : rec.fullName,
-            role: isCoreAdmin ? 'ADMIN' : isCoreManager ? 'MANAGER' : rec.role === 'ADMIN' ? 'STAFF' : rec.role,
-            mobile: isCoreAdmin
-              ? SINGLE_DESIGNATED_ADMIN_MOBILE
-              : isCoreManager
-                ? SINGLE_DESIGNATED_MANAGER_MOBILE
-                : normalizedMobile,
-            email: isCoreAdmin
-              ? SINGLE_DESIGNATED_ADMIN_EMAIL
-              : isCoreManager
-                ? SINGLE_DESIGNATED_MANAGER_EMAIL
-                : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL
-                  ? 'staff@muncomputer.local'
-                  : rawEmail,
-            address:
-              isCoreAdmin || isCoreManager
-                ? SINGLE_DESIGNATED_ADDRESS
-                : typeof rec.address === 'string'
-                  ? rec.address
-                  : '',
-            designation: typeof rec.designation === 'string' ? rec.designation : '',
-            departmentCode:
-              typeof rec.departmentCode === 'string' && rec.departmentCode
-                ? rec.departmentCode
-                : 'DEPT-CSC',
-            joiningDate: typeof rec.joiningDate === 'string' ? rec.joiningDate : '',
-            ...(typeof rec.emergencyContact === 'string' && rec.emergencyContact
-              ? { emergencyContact: rec.emergencyContact }
-              : {}),
-            ...(typeof rec.aadhaarEncrypted === 'string' && rec.aadhaarEncrypted
-              ? { aadhaarEncrypted: rec.aadhaarEncrypted }
-              : {}),
-            ...(typeof rec.aadhaarLast4 === 'string' && rec.aadhaarLast4
-              ? { aadhaarLast4: rec.aadhaarLast4 }
-              : {}),
-            branch: typeof rec.branch === 'string' && rec.branch ? rec.branch : 'Main Service Center',
-            status: rec.status || 'ACTIVE',
-            mobileVerified: Boolean(rec.mobileVerified),
-            emailVerified: Boolean(rec.emailVerified),
-            passwordHash: rec.passwordHash,
-            passwordAlgo: rec.passwordAlgo || 'bcrypt-12',
-            mustChangePassword: Boolean(rec.mustChangePassword),
-            passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
-            isFirstLogin:
-              typeof rec.isFirstLogin === 'boolean'
-                ? rec.isFirstLogin
-                : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
-            passwordChanged:
-              typeof rec.passwordChanged === 'boolean'
-                ? rec.passwordChanged
-                : !(rec.mustChangePassword || rec.passwordMigrationRequired),
-            failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
-            lockedUntil: rec.lockedUntil ?? null,
-            createdBy: rec.createdBy ?? null,
-            createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
-            updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : new Date().toISOString(),
-            passwordChangedAt:
-              typeof rec.passwordChangedAt === 'string'
-                ? rec.passwordChangedAt
-                : new Date().toISOString(),
-            customPermissions:
-              rec.customPermissions && typeof rec.customPermissions === 'object'
-                ? rec.customPermissions
-                : {},
-            customRoleCode:
-              typeof rec.customRoleCode === 'string' ? rec.customRoleCode || undefined : undefined,
-            firebaseUid: typeof rec.firebaseUid === 'string' ? rec.firebaseUid || undefined : undefined,
-            totpEnabled: Boolean(rec.totpEnabled),
-            totpSecretEncrypted:
-              typeof rec.totpSecretEncrypted === 'string' ? rec.totpSecretEncrypted || undefined : undefined,
-            totpEnrolledAt:
-              typeof rec.totpEnrolledAt === 'string' ? rec.totpEnrolledAt || undefined : undefined,
-            lastTotpStepUsed: rec.lastTotpStepUsed ?? undefined,
-            recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes)
-              ? rec.recoveryCodeHashes
-              : undefined,
-          });
-        }
+        applyFirestoreUserRecord(target, rec);
       }
 
       const now = Date.now();

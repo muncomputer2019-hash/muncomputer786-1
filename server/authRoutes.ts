@@ -15,6 +15,7 @@ import {
   hashRecoveryCode,
   hmacOtp,
   parseCookies,
+  redactSensitiveErrorText,
   sanitizeText,
   sha256,
   verifyPassword,
@@ -37,6 +38,7 @@ import {
   inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
   logSafeFirestoreSyncError,
+  refreshUserRecordFromFirebase,
   removeAuthChallengeFromFirebase,
   runGlobalDeviceQuotaTransaction,
   syncAuthChallengeToFirebase,
@@ -224,12 +226,13 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       err && typeof err === 'object' && 'code' in err
         ? String((err as { code?: unknown }).code || '')
         : '';
-    const errorMessage = err instanceof Error ? err.message : String(err);
+    const errorMessage = redactSensitiveErrorText(err);
+    const safeStack = err instanceof Error && err.stack ? redactSensitiveErrorText(err.stack) : undefined;
     console.error(`[${context}] ${req.method} ${req.originalUrl}`, {
       errorName,
       errorCode: errorCode || undefined,
       errorMessage,
-      stack: err instanceof Error ? err.stack : undefined,
+      stack: safeStack,
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
@@ -470,7 +473,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         });
       }
 
-      const user = store.findUserByIdentifier(rawIdentifier);
+      let user = store.findUserByIdentifier(rawIdentifier);
+      if (user) {
+        user = (await refreshUserRecordFromFirebase(store, user.userId)) || user;
+      } else if (/^mc/i.test(rawIdentifier)) {
+        user = await refreshUserRecordFromFirebase(store, rawIdentifier);
+      }
 
       store.pruneExpiredSecurityState();
 
@@ -732,7 +740,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const challenge = await loadValidChallenge(challengeId, 'CAPTCHA', req, res);
       if (!challenge) return;
 
-      const user = store.findUserByUserId(challenge.userId);
+      const user =
+        (await refreshUserRecordFromFirebase(store, challenge.userId)) ||
+        store.findUserByUserId(challenge.userId);
       if (!user || user.status !== 'ACTIVE') {
         return apiError(res, 'User account is unavailable.', 403);
       }
@@ -977,7 +987,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           const waitSec = Math.ceil((authChallenge.otpResendAvailableAt - Date.now()) / 1000);
           return apiError(res, `Please wait ${waitSec}s before requesting another OTP.`, 429);
         }
-        const user = store.findUserByUserId(authChallenge.userId);
+        const user =
+          (await refreshUserRecordFromFirebase(store, authChallenge.userId)) ||
+          store.findUserByUserId(authChallenge.userId);
         if (!user) return apiError(res, 'User account not found.', 404);
         const cleanMobile = String(user.mobile || '').trim();
         if (!cleanMobile) {
@@ -1361,7 +1373,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         );
       }
 
-      const user = store.findUserByUserId(challenge.userId);
+      const user =
+        (await refreshUserRecordFromFirebase(store, challenge.userId)) ||
+        store.findUserByUserId(challenge.userId);
       if (!user || user.status !== 'ACTIVE') {
         return apiError(res, 'User account is unavailable.', 403);
       }
@@ -1500,7 +1514,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, 'Mandatory Step 2/Step 3 verification missing.', 403);
       }
 
-      const user = store.findUserByUserId(challenge.userId);
+      const user =
+        (await refreshUserRecordFromFirebase(store, challenge.userId)) ||
+        store.findUserByUserId(challenge.userId);
       if (!user || user.status !== 'ACTIVE') {
         return apiError(res, 'User account is unavailable.', 403);
       }
@@ -2205,9 +2221,14 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       const genericResetMessage =
         'If an eligible account matches the provided identifier, a password reset OTP has been dispatched.';
-      const user =
+      let user =
         store.findUserByUserId(cleanIdentifier) ||
         store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
+      if (user) {
+        user = (await refreshUserRecordFromFirebase(store, user.userId)) || user;
+      } else if (/^mc/i.test(cleanIdentifier)) {
+        user = await refreshUserRecordFromFirebase(store, cleanIdentifier);
+      }
       const cleanMobile = user ? String(user.mobile || '').trim() : '';
 
       // Prevent account/mobile/status enumeration via uniform 200 + decoy sealed challenge (SL-30)
@@ -2337,7 +2358,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         genericResetMessage
       );
     } catch (err) {
-      console.error('[Auth Forgot Password Error]', err);
+      console.error('[Auth Forgot Password Error]', redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError(res, 'Internal server error during password reset request.', 500);
       }
@@ -2463,7 +2484,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(res, 'Invalid password reset OTP.', 401);
       }
 
-      const user = challenge.userId ? store.findUserByUserId(challenge.userId) : undefined;
+      const user = challenge.userId
+        ? (await refreshUserRecordFromFirebase(store, challenge.userId)) ||
+          store.findUserByUserId(challenge.userId)
+        : undefined;
       if (!user) {
         return apiError(res, 'User account not found.', 404);
       }
@@ -3000,7 +3024,9 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, 'users', 'MANAGE')) {
         return apiError(res, 'Forbidden: Missing users.MANAGE permission to reset another user authenticator.', 403);
       }
-      const target = store.findUserByUserId(req.params.userId);
+      const target =
+        (await refreshUserRecordFromFirebase(store, req.params.userId)) ||
+        store.findUserByUserId(req.params.userId);
       if (!target) {
         return apiError(res, 'Target user not found.', 404);
       }

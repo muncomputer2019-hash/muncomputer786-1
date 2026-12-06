@@ -9,6 +9,7 @@ import {
   hashPassword,
   maskAadhaar,
   parseCookies,
+  redactSensitiveErrorText,
   sanitizeText,
   sha256,
   verifyPassword,
@@ -4040,7 +4041,7 @@ export function createApp(
     const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
     const safeMsg =
       err instanceof Error && err.message
-        ? err.message.replace(/[\r\n]+/g, ' ').replace(/\/[^\s]+/g, '[path]').slice(0, 180)
+        ? redactSensitiveErrorText(err.message).replace(/[\r\n]+/g, ' ').replace(/\/[^\s]+/g, '[path]').slice(0, 180)
         : 'Internal API server error.';
     console.error(`[API Error] ${req.method} ${req.originalUrl} (${status}): ${safeMsg}`);
     if (res.headersSent) return;

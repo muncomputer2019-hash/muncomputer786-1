@@ -327,6 +327,7 @@ export async function securityRequest<T>(
     !path.startsWith('/api/auth/captcha') &&
     !path.startsWith('/api/auth/config') &&
     !path.startsWith('/api/auth/refresh') &&
+    !path.startsWith('/api/auth/logout') &&
     !path.startsWith('/api/auth/firebase-session') &&
     !path.startsWith('/api/auth/me') &&
     !path.startsWith('/api/auth/session-status') &&
