@@ -35,6 +35,7 @@ import { encryptSensitiveField, maskAadhaar, sanitizeText } from './crypto.js';
 import { Phase03Store } from './phase03Store.js';
 import { SecurityStore } from './securityStore.js';
 import { compareCustomerFreshness } from './customerIntegrity.js';
+import { maskPanValue } from './customerVerificationToken.js';
 import {
   CATALOG_CATEGORIES_21,
   CATALOG_SERVICES_675,
@@ -626,7 +627,7 @@ export class ErpStore {
   public sanitizePublicCustomer(
     c: ErpCustomer,
     includeUnmaskedAadhaar = false,
-    opts?: { maskSensitiveIds?: boolean }
+    opts?: { minimal?: boolean }
   ) {
     const isSafeUrl = (u: unknown): u is string =>
       typeof u === 'string' &&
@@ -641,33 +642,33 @@ export class ErpStore {
       typeof base.photoNicVerified === 'boolean'
         ? base.photoNicVerified
         : Boolean(safeDownloadUrl);
-    const maskSensitive = Boolean(opts?.maskSensitiveIds);
-    const rawPan = String(base.panNumber || base.pan || '').trim().toUpperCase();
-    const maskedPan =
-      maskSensitive && rawPan
-        ? rawPan.length >= 5
-          ? `XXXXX${rawPan.slice(-4)}`
-          : 'XXXXX'
-        : base.panNumber;
-    const rawVoter = String(base.voterId || '').trim().toUpperCase();
-    const maskedVoter =
-      maskSensitive && rawVoter
-        ? rawVoter.length >= 4
-          ? `XXXX${rawVoter.slice(-4)}`
-          : 'XXXX'
-        : base.voterId;
+    const maskedPan = maskPanValue(base.panNumber);
+    const minimalOverrides = opts?.minimal
+      ? {
+          dob: '',
+          email: '',
+          voterId: undefined,
+          permanentAddress: '',
+          consentHistory: [],
+          contactHistory: [],
+          notesAndFollowUps: [],
+          statusHistory: [],
+          referredByCustomerId: null,
+          referralCodeUsed: null,
+          referredAt: null,
+        }
+      : {};
     return {
       ...base,
+      ...minimalOverrides,
       panNumber: maskedPan,
-      pan: maskedPan,
-      voterId: maskedVoter,
-      portalUid: maskSensitive ? undefined : base.portalUid,
+      panMasked: maskedPan,
       referenceNo: base.referenceNo || (base.customerId ? `MCR-${base.customerId.replace(/^MCC-/, '')}` : undefined),
       referralCode:
         base.referralCode || (base.customerId ? `REF-${base.customerId.replace(/^MCC-/, '')}` : undefined),
-      referredByCustomerId: base.referredByCustomerId ?? null,
-      referralCodeUsed: base.referralCodeUsed ?? null,
-      referredAt: base.referredAt ?? null,
+      referredByCustomerId: opts?.minimal ? null : (base.referredByCustomerId ?? null),
+      referralCodeUsed: opts?.minimal ? null : (base.referralCodeUsed ?? null),
+      referredAt: opts?.minimal ? null : (base.referredAt ?? null),
       referralLocked: Boolean(base.referralLocked || base.referredByCustomerId),
       photoStoragePath: base.photoStoragePath || undefined,
       photoDownloadURL: safeDownloadUrl,
@@ -684,9 +685,7 @@ export class ErpStore {
       aadhaarEncrypted: undefined,
       aadhaarMasked: base.aadhaarLast4 ? `XXXX-XXXX-${base.aadhaarLast4}` : undefined,
       aadhaarUnmasked:
-        !maskSensitive && includeUnmaskedAadhaar && base.aadhaarLast4
-          ? `XXXX-XXXX-${base.aadhaarLast4} (Protected Vault)`
-          : undefined,
+        includeUnmaskedAadhaar && base.aadhaarLast4 ? `XXXX-XXXX-${base.aadhaarLast4} (Protected Vault)` : undefined,
     };
   }
 

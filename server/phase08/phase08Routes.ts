@@ -496,22 +496,6 @@ export function registerPhase08Routes(
     });
   };
 
-  const resolveTargetDevice = (deviceId: string, targetUserId: string) => {
-    const matches = Array.from(p8.registeredDevices.values()).filter(
-      (d) => d.deviceId === deviceId && (!targetUserId || d.userId === targetUserId)
-    );
-    if (matches.length === 0) {
-      return { kind: 'NOT_FOUND' as const };
-    }
-    if (matches.length > 1 && !targetUserId) {
-      return {
-        kind: 'AMBIGUOUS' as const,
-        userIds: Array.from(new Set(matches.map((m) => m.userId))),
-      };
-    }
-    return { kind: 'FOUND' as const, device: matches[0] };
-  };
-
   const handleApproveDevice = async (req: AuthedRequest, res: Response) => {
     return withOperationLock('phase08_global_device_quota', async () => {
       const actor = req.authUser!;
@@ -524,7 +508,6 @@ export function registerPhase08Routes(
 
       type ApproveTxRes =
         | { kind: 'NOT_FOUND' }
-        | { kind: 'AMBIGUOUS'; userIds: string[] }
         | {
             kind: 'REJECTED';
             status: number;
@@ -545,17 +528,12 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (resolved.kind === 'NOT_FOUND') {
+            const device = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device) {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
-            if (resolved.kind === 'AMBIGUOUS') {
-              return {
-                result: { kind: 'AMBIGUOUS', userIds: resolved.userIds },
-                shouldPersist: false,
-              };
-            }
-            const device = resolved.device;
             const beforeStatus = device.verificationStatus;
             const outcome = p8.approveOrRecoverDevice({
               device,
@@ -637,14 +615,6 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Registered device not found.', 404);
       }
-      if (txOutcome.result.kind === 'AMBIGUOUS') {
-        return res.status(409).json({
-          success: false,
-          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
-          data: { code: 'DEVICE_USER_ID_REQUIRED', userIds: txOutcome.result.userIds },
-          meta: { timestamp: new Date().toISOString() },
-        });
-      }
       if (txOutcome.result.kind === 'REJECTED') {
         return res.status(txOutcome.result.status).json({
           success: false,
@@ -683,7 +653,6 @@ export function registerPhase08Routes(
 
       type RejectTxRes =
         | { kind: 'NOT_FOUND' }
-        | { kind: 'AMBIGUOUS'; userIds: string[] }
         | { kind: 'CONFLICT'; message: string; code: string }
         | {
             kind: 'REJECTED_OK';
@@ -699,17 +668,12 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (resolved.kind === 'NOT_FOUND') {
+            const device = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device) {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
-            if (resolved.kind === 'AMBIGUOUS') {
-              return {
-                result: { kind: 'AMBIGUOUS', userIds: resolved.userIds },
-                shouldPersist: false,
-              };
-            }
-            const device = resolved.device;
             const beforeStatus = device.verificationStatus;
             if (beforeStatus === 'REVOKED' || beforeStatus === 'SUSPICIOUS') {
               return {
@@ -723,7 +687,7 @@ export function registerPhase08Routes(
             }
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
-              userId: device.userId,
+              userId: targetUserId || undefined,
               actorUserId: actor.userId,
               reason: reason || 'Rejected by Master Admin',
               markSuspicious: false,
@@ -794,14 +758,6 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Registered device not found.', 404);
       }
-      if (txOutcome.result.kind === 'AMBIGUOUS') {
-        return res.status(409).json({
-          success: false,
-          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
-          data: { code: 'DEVICE_USER_ID_REQUIRED', userIds: txOutcome.result.userIds },
-          meta: { timestamp: new Date().toISOString() },
-        });
-      }
       if (txOutcome.result.kind === 'CONFLICT') {
         return res.status(409).json({
           success: false,
@@ -839,7 +795,6 @@ export function registerPhase08Routes(
 
       type RecoverTxRes =
         | { kind: 'NOT_FOUND' }
-        | { kind: 'AMBIGUOUS'; userIds: string[] }
         | {
             kind: 'REJECTED';
             status: number;
@@ -860,17 +815,12 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (resolved.kind === 'NOT_FOUND') {
+            const device = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device) {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
-            if (resolved.kind === 'AMBIGUOUS') {
-              return {
-                result: { kind: 'AMBIGUOUS', userIds: resolved.userIds },
-                shouldPersist: false,
-              };
-            }
-            const device = resolved.device;
             const beforeStatus = device.verificationStatus;
             const outcome = p8.approveOrRecoverDevice({
               device,
@@ -956,14 +906,6 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Registered device not found.', 404);
       }
-      if (txOutcome.result.kind === 'AMBIGUOUS') {
-        return res.status(409).json({
-          success: false,
-          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
-          data: { code: 'DEVICE_USER_ID_REQUIRED', userIds: txOutcome.result.userIds },
-          meta: { timestamp: new Date().toISOString() },
-        });
-      }
       if (txOutcome.result.kind === 'REJECTED') {
         return res.status(txOutcome.result.status).json({
           success: false,
@@ -987,7 +929,7 @@ export function registerPhase08Routes(
     });
   });
 
-  // Policy: Only authorized Master Admin can approve, reject, flag suspicious, revoke, or remove devices
+  // Policy: Only authorized Master Admin can approve, reject, flag suspicious, or revoke devices
   router.post('/devices/:deviceId/suspicious', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
     return withOperationLock('phase08_global_device_quota', async () => {
       const actor = req.authUser!;
@@ -999,7 +941,6 @@ export function registerPhase08Routes(
 
       type SuspTxRes =
         | { kind: 'NOT_FOUND' }
-        | { kind: 'AMBIGUOUS'; userIds: string[] }
         | { kind: 'FLAGGED'; device: ReturnType<typeof structuredClone<any>>; revokedSessions: ServerSession[] };
 
       let txOutcome: { usedFirestoreTx: boolean; result: SuspTxRes };
@@ -1009,21 +950,16 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (resolved.kind === 'NOT_FOUND') {
+            const device = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device) {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
-            if (resolved.kind === 'AMBIGUOUS') {
-              return {
-                result: { kind: 'AMBIGUOUS', userIds: resolved.userIds },
-                shouldPersist: false,
-              };
-            }
-            const device = resolved.device;
             const beforeStatus = device.verificationStatus;
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
-              userId: device.userId,
+              userId: targetUserId || undefined,
               actorUserId: actor.userId,
               reason,
               markSuspicious: true,
@@ -1088,14 +1024,6 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Device not found.', 404);
       }
-      if (txOutcome.result.kind === 'AMBIGUOUS') {
-        return res.status(409).json({
-          success: false,
-          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
-          data: { code: 'DEVICE_USER_ID_REQUIRED', userIds: txOutcome.result.userIds },
-          meta: { timestamp: new Date().toISOString() },
-        });
-      }
 
       persistSecurityState?.();
       return apiOk(
@@ -1118,7 +1046,6 @@ export function registerPhase08Routes(
 
       type RevokeTxRes =
         | { kind: 'NOT_FOUND' }
-        | { kind: 'AMBIGUOUS'; userIds: string[] }
         | { kind: 'REVOKED_OK'; device: ReturnType<typeof structuredClone<any>>; revokedSessions: ServerSession[] };
 
       let txOutcome: { usedFirestoreTx: boolean; result: RevokeTxRes };
@@ -1128,21 +1055,16 @@ export function registerPhase08Routes(
           registeredDevicesMap: deviceQuotaMap,
           mutate: () => {
             restoreDeviceMutationState(snap, false);
-            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (resolved.kind === 'NOT_FOUND') {
+            const device = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device) {
               return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
             }
-            if (resolved.kind === 'AMBIGUOUS') {
-              return {
-                result: { kind: 'AMBIGUOUS', userIds: resolved.userIds },
-                shouldPersist: false,
-              };
-            }
-            const device = resolved.device;
             const beforeStatus = device.verificationStatus;
             const { revokedSessions } = p8.revokePhysicalDevice({
               deviceId: device.deviceId,
-              userId: device.userId,
+              userId: targetUserId || undefined,
               actorUserId: actor.userId,
               reason,
               markSuspicious: false,
@@ -1200,166 +1122,12 @@ export function registerPhase08Routes(
       if (txOutcome.result.kind === 'NOT_FOUND') {
         return apiFail(res, 'Device not found.', 404);
       }
-      if (txOutcome.result.kind === 'AMBIGUOUS') {
-        return res.status(409).json({
-          success: false,
-          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
-          data: { code: 'DEVICE_USER_ID_REQUIRED', userIds: txOutcome.result.userIds },
-          meta: { timestamp: new Date().toISOString() },
-        });
-      }
 
       persistSecurityState?.();
       return apiOk(
         res,
         { device: txOutcome.result.device, revokedSessions: txOutcome.result.revokedSessions.length },
         'Device revoked.'
-      );
-    });
-  });
-
-  // Policy: Only authorized Master Admin can remove registered devices (frees quota slot without disconnecting other devices)
-  router.delete('/devices/:deviceId', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
-    return withOperationLock('phase08_global_device_quota', async () => {
-      const actor = req.authUser!;
-      const rawUserId =
-        typeof req.body?.userId === 'string'
-          ? req.body.userId
-          : typeof req.query?.userId === 'string'
-            ? req.query.userId
-            : '';
-      const targetUserId = rawUserId.trim();
-      const rawReason =
-        typeof req.body?.reason === 'string'
-          ? req.body.reason
-          : typeof req.query?.reason === 'string'
-            ? req.query.reason
-            : 'Removed by Master Admin';
-      const reason = sanitizeText(rawReason || 'Removed by Master Admin');
-      const clientIp = getClientIp(req);
-      const userAgent = String(req.headers['user-agent'] || 'Client').slice(0, 120);
-      const snap = snapshotDeviceMutationState();
-
-      type RemoveTxRes =
-        | { kind: 'NOT_FOUND' }
-        | { kind: 'AMBIGUOUS'; userIds: string[] }
-        | {
-            kind: 'REMOVED_OK';
-            removedDevice: ReturnType<typeof structuredClone<any>>;
-            revokedSessions: ServerSession[];
-            quota: ReturnType<Phase08Store['getGlobalApprovedDevicesSummary']>;
-          };
-
-      let txOutcome: { usedFirestoreTx: boolean; result: RemoveTxRes };
-      try {
-        txOutcome = await runGlobalDeviceQuotaTransaction<RemoveTxRes>({
-          label: `phase08 remove device (${req.params.deviceId})`,
-          registeredDevicesMap: deviceQuotaMap,
-          mutate: () => {
-            restoreDeviceMutationState(snap, false);
-            const resolved = resolveTargetDevice(req.params.deviceId, targetUserId);
-            if (resolved.kind === 'NOT_FOUND') {
-              return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
-            }
-            if (resolved.kind === 'AMBIGUOUS') {
-              return {
-                result: { kind: 'AMBIGUOUS', userIds: resolved.userIds },
-                shouldPersist: false,
-              };
-            }
-            const device = resolved.device;
-            const beforeStatus = device.verificationStatus;
-            const outcome = p8.removePhysicalDevice({
-              deviceId: device.deviceId,
-              userId: device.userId,
-              actorUserId: actor.userId,
-              reason,
-            });
-            if (!outcome) {
-              return { result: { kind: 'NOT_FOUND' }, shouldPersist: false };
-            }
-            const auditRec = p8.recordBeforeAfterAudit({
-              userId: actor.userId,
-              userRole: actor.role,
-              actionType: 'REMOVE_DEVICE',
-              module: 'device_monitoring',
-              recordId: `${device.userId}:${device.deviceId}`,
-              beforeValues: { verificationStatus: beforeStatus, deviceId: device.deviceId, userId: device.userId },
-              afterValues: {
-                removed: true,
-                revokedSessions: outcome.revokedSessions.length,
-                approvedDeviceCount: outcome.summary.approvedDeviceCount,
-                maxApprovedDevices: outcome.summary.maxApprovedDevices,
-                reason,
-              },
-              ipAddress: clientIp,
-              deviceInfo: userAgent,
-              actionResult: 'SUCCESS',
-            });
-            const secLog = securityStore.addSecurityLog(
-              {
-                actorUserId: actor.userId,
-                targetUserId: device.userId,
-                eventType: 'SESSION_REVOKED',
-                result: 'SUCCESS',
-                ipAddress: clientIp,
-                deviceInfo: userAgent,
-                summary: `Master Admin ${actor.userId} removed device ${device.deviceId} for ${device.userId} (${outcome.revokedSessions.length} active session(s) terminated).`,
-              },
-              { skipFirebaseSync: true }
-            );
-            return {
-              result: {
-                kind: 'REMOVED_OK',
-                removedDevice: outcome.removedDevice,
-                revokedSessions: outcome.revokedSessions,
-                quota: outcome.summary,
-              },
-              shouldPersist: true,
-              auditRecords: [auditRec as unknown as Record<string, unknown>],
-              securityLogs: [secLog],
-              revokedSessions: outcome.revokedSessions,
-            };
-          },
-        });
-        if (txOutcome.result.kind === 'REMOVED_OK') {
-          await commitFallbackDeviceStateIfNeeded(
-            txOutcome.usedFirestoreTx,
-            `phase08 remove device (${txOutcome.result.removedDevice.deviceId})`,
-            txOutcome.result.revokedSessions
-          );
-        }
-      } catch (err) {
-        restoreDeviceMutationState(snap, true);
-        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
-        return apiFail(
-          res,
-          err instanceof Error ? err.message : 'Unable to persist device removal to Cloud Firestore.',
-          status
-        );
-      }
-
-      if (txOutcome.result.kind === 'NOT_FOUND') {
-        return apiFail(res, 'Registered device not found.', 404);
-      }
-      if (txOutcome.result.kind === 'AMBIGUOUS') {
-        return res.status(409).json({
-          success: false,
-          message: `Multiple users are associated with device ${req.params.deviceId}. Specify userId to target a single user device record.`,
-          data: { code: 'DEVICE_USER_ID_REQUIRED', userIds: txOutcome.result.userIds },
-          meta: { timestamp: new Date().toISOString() },
-        });
-      }
-
-      persistSecurityState?.();
-      return apiOk(
-        res,
-        {
-          removedDevice: txOutcome.result.removedDevice,
-          revokedSessions: txOutcome.result.revokedSessions.length,
-          quota: txOutcome.result.quota,
-        },
-        `Device ${txOutcome.result.removedDevice.deviceId} removed cleanly (${txOutcome.result.quota.approvedDeviceCount}/${txOutcome.result.quota.maxApprovedDevices} slots used).`
       );
     });
   });

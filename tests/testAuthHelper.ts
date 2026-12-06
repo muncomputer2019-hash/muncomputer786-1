@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import * as OTPAuth from 'otpauth';
 import { SecurityStore } from '../server/securityStore';
 import { decryptTotpSecret, hashPassword, hmacOtp } from '../server/crypto';
-import { getFirestoreTestAdapter } from '../server/firebaseAdminDb';
 import type { RoleName, ServerUser } from '../server/types';
 
 const secretCache = new WeakMap<SecurityStore, Map<string, string>>();
@@ -186,29 +185,6 @@ export async function performFourLayerLogin(
   // Reset lastTotpStepUsed in tests so multiple logins within 30s window succeed cleanly
   if (userObj) {
     userObj.lastTotpStepUsed = undefined;
-    const fsAdapter = getFirestoreTestAdapter() as
-      | {
-          collection?: (name: string) => {
-            doc: (id: string) => {
-              get?: () => Promise<{ exists: boolean }>;
-              set?: (data: Record<string, unknown>, opts?: { merge?: boolean }) => Promise<void>;
-            };
-          };
-        }
-      | null;
-    if (fsAdapter && typeof fsAdapter.collection === 'function') {
-      try {
-        const userDocRef = fsAdapter.collection('auth_users').doc(canonicalUserId);
-        if (typeof userDocRef?.get === 'function' && typeof userDocRef?.set === 'function') {
-          const snap = await userDocRef.get();
-          if (snap?.exists) {
-            await userDocRef.set({ lastTotpStepUsed: null }, { merge: true });
-          }
-        }
-      } catch {
-        // Ignore test adapter reset errors
-      }
-    }
   }
 
   const totp = new OTPAuth.TOTP({

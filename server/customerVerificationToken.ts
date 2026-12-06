@@ -1,153 +1,171 @@
 import crypto from 'node:crypto';
-import { getPreviousServerSecrets, getServerSecret } from './crypto.js';
+import { getPreviousServerSecrets, getServerSecret } from './captchaCrypto.js';
 
-export type CustomerVerificationPurpose = 'CUSTOMER_CARD_VERIFY' | 'CUSTOMER_OTP_REVEAL';
+export type CustomerVerificationTokenPurpose = 'customer_id_verify' | 'customer_id_otp_reveal';
 
-export interface VerifiedCustomerTokenClaims {
-  v: 1;
-  purpose: CustomerVerificationPurpose;
+const TOKEN_PREFIX = 'custv1';
+const DEFAULT_VERIFY_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days for printed PVC ID cards / SMS links
+const DEFAULT_OTP_REVEAL_TTL_SECONDS = 15 * 60; // 15 minutes for verified OTP reveal
+const MIN_TTL_SECONDS = 60;
+const MAX_TTL_SECONDS = 365 * 24 * 60 * 60;
+
+interface CustomerVerificationTokenPayload {
   cid: string;
+  p: CustomerVerificationTokenPurpose;
   iat: number;
   exp: number;
-  jti: string;
 }
 
-const TOKEN_PREFIX = 'mcver1.';
-const DEFAULT_CARD_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const MAX_CARD_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days max
-const DEFAULT_OTP_REVEAL_TTL_MS = 15 * 60 * 1000; // 15 minutes
+function resolveDefaultVerifyTtlSeconds(): number {
+  const raw = Number(process.env.CUSTOMER_VERIFICATION_TOKEN_TTL_SECONDS);
+  if (Number.isFinite(raw) && raw > 0) {
+    return Math.max(MIN_TTL_SECONDS, Math.min(MAX_TTL_SECONDS, Math.floor(raw)));
+  }
+  return DEFAULT_VERIFY_TTL_SECONDS;
+}
 
-function signEncodedPayload(encodedPayload: string, secret: string): string {
+function signPayloadEncoded(encodedPayload: string, secret: string): string {
   return crypto
     .createHmac('sha256', secret)
-    .update(`mc-customer-verify:${encodedPayload}`, 'utf8')
+    .update(`${TOKEN_PREFIX}.${encodedPayload}`)
     .digest('base64url');
+}
+
+function timingSafeBase64UrlEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    const bufA = Buffer.from(a, 'utf8');
+    const bufB = Buffer.from(b, 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
 }
 
 export function createCustomerVerificationToken(
   customerId: string,
   opts?: {
-    purpose?: CustomerVerificationPurpose;
-    ttlMs?: number;
+    purpose?: CustomerVerificationTokenPurpose;
+    ttlSeconds?: number;
+    nowMs?: number;
   }
-): string {
-  const cleanCid = String(customerId || '').trim();
-  if (!/^[A-Za-z0-9_-]{3,64}$/.test(cleanCid)) {
-    throw new Error('Cannot issue verification token for invalid customerId.');
+): { token: string; expiresAt: string; expiresAtSec: number; purpose: CustomerVerificationTokenPurpose } {
+  const cleanId = String(customerId || '').trim();
+  if (!cleanId) {
+    throw new Error('customerId is required to issue a customer verification token.');
   }
-  const purpose: CustomerVerificationPurpose =
-    opts?.purpose === 'CUSTOMER_OTP_REVEAL' ? 'CUSTOMER_OTP_REVEAL' : 'CUSTOMER_CARD_VERIFY';
+  const purpose: CustomerVerificationTokenPurpose = opts?.purpose ?? 'customer_id_verify';
+  const nowSec = Math.floor((opts?.nowMs ?? Date.now()) / 1000);
   const defaultTtl =
-    purpose === 'CUSTOMER_OTP_REVEAL' ? DEFAULT_OTP_REVEAL_TTL_MS : DEFAULT_CARD_TTL_MS;
-  const maxTtl = purpose === 'CUSTOMER_OTP_REVEAL' ? 60 * 60 * 1000 : MAX_CARD_TTL_MS;
-  const rawTtl = typeof opts?.ttlMs === 'number' && Number.isFinite(opts.ttlMs) ? opts.ttlMs : defaultTtl;
-  const boundedTtl = Math.max(1_000, Math.min(maxTtl, Math.floor(rawTtl)));
-
-  const now = Date.now();
-  const claims: VerifiedCustomerTokenClaims = {
-    v: 1,
-    purpose,
-    cid: cleanCid,
-    iat: now,
-    exp: now + boundedTtl,
-    jti: crypto.randomBytes(8).toString('base64url'),
+    purpose === 'customer_id_otp_reveal'
+      ? DEFAULT_OTP_REVEAL_TTL_SECONDS
+      : resolveDefaultVerifyTtlSeconds();
+  const rawTtl =
+    typeof opts?.ttlSeconds === 'number' && Number.isFinite(opts.ttlSeconds) && opts.ttlSeconds > 0
+      ? Math.floor(opts.ttlSeconds)
+      : defaultTtl;
+  const ttlSeconds = Math.min(MAX_TTL_SECONDS, Math.max(1, rawTtl));
+  const payload: CustomerVerificationTokenPayload = {
+    cid: cleanId,
+    p: purpose,
+    iat: nowSec,
+    exp: nowSec + ttlSeconds,
   };
-  const encodedPayload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
-  const mac = signEncodedPayload(encodedPayload, getServerSecret());
-  return `${TOKEN_PREFIX}${encodedPayload}.${mac}`;
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = signPayloadEncoded(encoded, getServerSecret());
+  return {
+    token: `${TOKEN_PREFIX}.${encoded}.${sig}`,
+    expiresAt: new Date(payload.exp * 1000).toISOString(),
+    expiresAtSec: payload.exp,
+    purpose,
+  };
 }
 
 export function verifyCustomerVerificationToken(
-  token: unknown,
+  rawToken: string,
   expectedCustomerId: string,
   opts?: {
-    allowedPurposes?: CustomerVerificationPurpose[];
+    allowedPurposes?: CustomerVerificationTokenPurpose[];
+    nowMs?: number;
   }
-):
-  | { valid: true; claims: VerifiedCustomerTokenClaims }
-  | {
-      valid: false;
-      reason:
-        | 'MISSING'
-        | 'MALFORMED'
-        | 'SIGNATURE_INVALID'
-        | 'CUSTOMER_MISMATCH'
-        | 'PURPOSE_MISMATCH'
-        | 'EXPIRED';
-    } {
-  const rawToken = typeof token === 'string' ? token.trim() : '';
-  if (!rawToken) {
-    return { valid: false, reason: 'MISSING' };
+): {
+  valid: boolean;
+  reason?: string;
+  customerId?: string;
+  purpose?: CustomerVerificationTokenPurpose;
+  expiresAtSec?: number;
+} {
+  const token = String(rawToken || '').trim();
+  const cleanExpectedId = String(expectedCustomerId || '').trim();
+  if (!token || !cleanExpectedId) {
+    return { valid: false, reason: 'Missing verification token or customer ID.' };
   }
-  if (!rawToken.startsWith(TOKEN_PREFIX)) {
-    return { valid: false, reason: 'MALFORMED' };
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== TOKEN_PREFIX || !parts[1] || !parts[2]) {
+    return { valid: false, reason: 'Malformed customer verification token.' };
   }
-  const body = rawToken.slice(TOKEN_PREFIX.length);
-  const dotIdx = body.indexOf('.');
-  if (dotIdx <= 0 || dotIdx === body.length - 1 || body.indexOf('.', dotIdx + 1) !== -1) {
-    return { valid: false, reason: 'MALFORMED' };
-  }
-  const encodedPayload = body.slice(0, dotIdx);
-  const providedMac = body.slice(dotIdx + 1);
-  if (!/^[A-Za-z0-9_-]+$/.test(encodedPayload) || !/^[A-Za-z0-9_-]+$/.test(providedMac)) {
-    return { valid: false, reason: 'MALFORMED' };
+  const [, encoded, providedSig] = parts;
+  const secrets = [getServerSecret(), ...getPreviousServerSecrets()];
+  const sigValid = secrets.some((secret) =>
+    timingSafeBase64UrlEqual(providedSig, signPayloadEncoded(encoded, secret))
+  );
+  if (!sigValid) {
+    return { valid: false, reason: 'Invalid customer verification token signature.' };
   }
 
-  let providedBuf: Buffer;
+  let parsed: Partial<CustomerVerificationTokenPayload>;
   try {
-    providedBuf = Buffer.from(providedMac, 'base64url');
+    parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<CustomerVerificationTokenPayload>;
   } catch {
-    return { valid: false, reason: 'MALFORMED' };
-  }
-  if (providedBuf.length !== 32) {
-    return { valid: false, reason: 'SIGNATURE_INVALID' };
-  }
-
-  const candidateSecrets = [getServerSecret(), ...getPreviousServerSecrets()];
-  const macMatched = candidateSecrets.some((sec) => {
-    const expectedBuf = Buffer.from(signEncodedPayload(encodedPayload, sec), 'base64url');
-    return expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
-  });
-  if (!macMatched) {
-    return { valid: false, reason: 'SIGNATURE_INVALID' };
-  }
-
-  let parsed: Partial<VerifiedCustomerTokenClaims>;
-  try {
-    parsed = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as Partial<VerifiedCustomerTokenClaims>;
-  } catch {
-    return { valid: false, reason: 'MALFORMED' };
+    return { valid: false, reason: 'Corrupted customer verification token payload.' };
   }
 
   if (
-    parsed.v !== 1 ||
-    (parsed.purpose !== 'CUSTOMER_CARD_VERIFY' && parsed.purpose !== 'CUSTOMER_OTP_REVEAL') ||
     typeof parsed.cid !== 'string' ||
-    !parsed.cid ||
+    !parsed.cid.trim() ||
+    (parsed.p !== 'customer_id_verify' && parsed.p !== 'customer_id_otp_reveal') ||
     typeof parsed.iat !== 'number' ||
     !Number.isFinite(parsed.iat) ||
     typeof parsed.exp !== 'number' ||
-    !Number.isFinite(parsed.exp) ||
-    typeof parsed.jti !== 'string' ||
-    !parsed.jti
+    !Number.isFinite(parsed.exp)
   ) {
-    return { valid: false, reason: 'MALFORMED' };
+    return { valid: false, reason: 'Invalid customer verification token claims.' };
   }
 
-  const cleanExpected = String(expectedCustomerId || '').trim().toLowerCase();
-  if (!cleanExpected || parsed.cid.trim().toLowerCase() !== cleanExpected) {
-    return { valid: false, reason: 'CUSTOMER_MISMATCH' };
+  const allowedPurposes = opts?.allowedPurposes ?? ['customer_id_verify', 'customer_id_otp_reveal'];
+  if (!allowedPurposes.includes(parsed.p)) {
+    return { valid: false, reason: 'Customer verification token purpose mismatch.' };
   }
 
-  const allowedPurposes = opts?.allowedPurposes ?? ['CUSTOMER_CARD_VERIFY', 'CUSTOMER_OTP_REVEAL'];
-  if (!allowedPurposes.includes(parsed.purpose)) {
-    return { valid: false, reason: 'PURPOSE_MISMATCH' };
+  if (parsed.cid.trim().toLowerCase() !== cleanExpectedId.toLowerCase()) {
+    return { valid: false, reason: 'Customer verification token is bound to a different Customer ID.' };
   }
 
-  const now = Date.now();
-  if (parsed.exp <= now || parsed.iat > now + 60_000) {
-    return { valid: false, reason: 'EXPIRED' };
+  const nowSec = Math.floor((opts?.nowMs ?? Date.now()) / 1000);
+  if (parsed.exp <= nowSec) {
+    return { valid: false, reason: 'Customer verification token has expired.' };
+  }
+  if (parsed.iat > nowSec + 60) {
+    return { valid: false, reason: 'Customer verification token issue time is invalid.' };
   }
 
-  return { valid: true, claims: parsed as VerifiedCustomerTokenClaims };
+  return {
+    valid: true,
+    customerId: parsed.cid.trim(),
+    purpose: parsed.p,
+    expiresAtSec: parsed.exp,
+  };
+}
+
+export function maskPanValue(rawPan?: unknown): string | undefined {
+  const clean = String(rawPan ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+  if (!clean) return undefined;
+  if (clean.length <= 4) {
+    return '*'.repeat(clean.length);
+  }
+  return `${'X'.repeat(clean.length - 4)}${clean.slice(-4)}`;
 }

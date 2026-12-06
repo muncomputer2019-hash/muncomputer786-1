@@ -486,9 +486,6 @@ export class SecurityStore {
   public readonly otpStep1Cooldowns = new Map<string, number>();
   public readonly registrationRequests: RegistrationRequest[] = [];
   public readonly securityLogs: SecurityLogRecord[] = [];
-  public readonly pendingSecurityLogSyncs = new Set<Promise<void>>();
-  public lastSecurityLogSyncError: string | null = null;
-  public failedSecurityLogSyncCount = 0;
   public readonly auditLogs: AuditLogRecord[] = [];
   public readonly permissionHistory: PermissionHistoryRecord[] = [];
   public readonly rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -1602,46 +1599,14 @@ export class SecurityStore {
     };
     this.securityLogs.unshift(record);
     if (!opts?.skipFirebaseSync) {
-      const syncPromise = syncSecurityLogToFirebase(record).catch((err) => {
-        this.failedSecurityLogSyncCount += 1;
-        this.lastSecurityLogSyncError = err instanceof Error ? err.message : String(err);
-        logSafeFirestoreSyncError('auth_audit_logs', err);
-        throw err;
+      void syncSecurityLogToFirebase(record).catch((err) => {
+        console.error(
+          '[Firestore Sync Warning] securityLogs write:',
+          err instanceof Error ? err.message : String(err)
+        );
       });
-      const tracked = syncPromise.finally(() => {
-        this.pendingSecurityLogSyncs.delete(tracked);
-      });
-      tracked.catch(() => {});
-      this.pendingSecurityLogSyncs.add(tracked);
     }
     return record;
-  }
-
-  public async addSecurityLogAndSync(
-    entry: Omit<SecurityLogRecord, 'id' | 'createdAt'>
-  ): Promise<SecurityLogRecord> {
-    const record = this.addSecurityLog(entry, { skipFirebaseSync: true });
-    try {
-      await syncSecurityLogToFirebase(record);
-      return record;
-    } catch (err) {
-      this.failedSecurityLogSyncCount += 1;
-      this.lastSecurityLogSyncError = err instanceof Error ? err.message : String(err);
-      logSafeFirestoreSyncError('auth_audit_logs', err);
-      throw err;
-    }
-  }
-
-  public async flushSecurityLogSyncs(): Promise<void> {
-    const pending = Array.from(this.pendingSecurityLogSyncs);
-    if (pending.length === 0) return;
-    const results = await Promise.allSettled(pending);
-    const firstRejected = results.find(
-      (r): r is PromiseRejectedResult => r.status === 'rejected'
-    );
-    if (firstRejected) {
-      throw firstRejected.reason;
-    }
   }
 
   public addAuditLog(

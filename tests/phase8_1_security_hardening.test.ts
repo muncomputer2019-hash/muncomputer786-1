@@ -419,7 +419,7 @@ test('Task 4: Notification routes enforce role-based creation, customer ownershi
       'POST',
       '/api/erp/customers',
       { fullName: 'Notif Owner One', mobile: cust1Mobile, email: 'cust1.notif@muncomputer.local', village: 'Domkal' },
-      admin.cookies
+      staffLogin.cookies
     );
     const c2Res = await reqApi(
       baseUrl,
@@ -439,6 +439,15 @@ test('Task 4: Notification routes enforce role-based creation, customer ownershi
       staffLogin.cookies
     );
     assert.equal(send1.status, 201);
+
+    const staffBlockedC2 = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/erp/notifications/send',
+      { customerId: c2Id, channel: 'DASHBOARD', eventKey: 'DOC_READY', messagePreview: 'Unauthorized cross-customer ping' },
+      staffLogin.cookies
+    );
+    assert.equal(staffBlockedC2.status, 403);
 
     const send2 = await reqApi(
       baseUrl,

@@ -73,6 +73,21 @@ export function isTestRuntimeWithoutEmulator(): boolean {
   );
 }
 
+export function isProductionRuntime(): boolean {
+  return (
+    process.env.NODE_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'production'
+  );
+}
+
+export function isSessionRemoteVerificationRequired(): boolean {
+  return (
+    Boolean(testFirestoreAdapter) ||
+    Boolean(process.env.FIRESTORE_EMULATOR_HOST) ||
+    isProductionRuntime()
+  );
+}
+
 const preloadedRuntimeModules: {
   app?: FirebaseAppModule;
   firestore?: FirebaseFirestoreModule;
@@ -462,15 +477,10 @@ export function logSafeFirestoreSyncError(context: string, err: unknown): void {
     return;
   }
   const rawMsg = err instanceof Error ? err.message : String(err);
-  const safeMsg = rawMsg
-    .replace(
-      /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/gi,
-      '[REDACTED_PEM_KEY]'
-    )
-    .replace(
-      /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
-      '$1[REDACTED]'
-    );
+  const safeMsg = rawMsg.replace(
+    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
+    '$1[REDACTED]'
+  );
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
 
@@ -1156,32 +1166,13 @@ export async function removeOtpChallengeFromFirebase(challengeId: string): Promi
 
 export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
-  const firestore = await requireAdminFirestore('security log sync');
-  const key = sanitizeKey(
-    `log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`
-  );
-  if (typeof (firestore as unknown as { collection?: unknown }).collection !== 'function') {
-    throw new FirestorePersistenceError(
-      'Firestore Admin SDK API mismatch on auth_audit_logs write: firestore.collection is not a function.',
-      500,
-      'FIRESTORE_API_MISMATCH'
-    );
-  }
-  const docRef = firestore.collection('auth_audit_logs').doc(key);
-  if (!docRef || typeof (docRef as unknown as { set?: unknown }).set !== 'function') {
-    throw new FirestorePersistenceError(
-      'Firestore Admin SDK API mismatch on auth_audit_logs write: firestore.collection(...).doc(...).set is not a function.',
-      500,
-      'FIRESTORE_API_MISMATCH'
-    );
-  }
-  const payload = stripUndefinedDeep(
-    structuredClone(log as unknown as Record<string, unknown>)
-  ) as Record<string, unknown>;
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return;
+  const key = `log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`;
   try {
-    await docRef.set(payload);
+    await firestore.collection('auth_audit_logs').doc(key).set(log);
   } catch (err) {
-    throw formatAdminFirestoreError(`auth_audit_logs/${key}`, err);
+    console.warn('[Firestore security log sync error]', err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -1282,8 +1273,7 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
     let finalResult!: T;
     const executeBody = async (
       txGet: (ref: FirebaseFirestore.DocumentReference) => Promise<FirebaseFirestore.DocumentSnapshot>,
-      txSet: (ref: FirebaseFirestore.DocumentReference, data: Record<string, unknown>, opts?: { merge?: boolean }) => void,
-      txDelete: (ref: FirebaseFirestore.DocumentReference) => void
+      txSet: (ref: FirebaseFirestore.DocumentReference, data: Record<string, unknown>, opts?: { merge?: boolean }) => void
     ) => {
       // Restore attempt baseline on transaction retry
       params.registeredDevicesMap.clear();
@@ -1291,26 +1281,15 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
         params.registeredDevicesMap.set(k, structuredClone(v));
       }
       const { version } = await hydrateFromTx(txGet);
-      const beforeEntries = new Map<string, { serialized: string; userId: string; deviceId: string }>();
+      const beforeKeys = new Map<string, string>();
       for (const [k, v] of params.registeredDevicesMap.entries()) {
-        beforeEntries.set(k, {
-          serialized: JSON.stringify(v),
-          userId: String(v.userId),
-          deviceId: String(v.deviceId),
-        });
+        beforeKeys.set(k, JSON.stringify(v));
       }
 
       const outcome = params.mutate();
       finalResult = outcome.result;
       if (!outcome.shouldPersist) {
         return;
-      }
-
-      for (const [k, prevMeta] of beforeEntries.entries()) {
-        if (!params.registeredDevicesMap.has(k)) {
-          const removedDocId = sanitizeKey(`${prevMeta.userId}_${prevMeta.deviceId}`);
-          txDelete(devicesCol.doc(removedDocId));
-        }
       }
 
       const nextDevicesIndex: Record<string, GlobalDeviceQuotaRecordLike> = {};
@@ -1321,7 +1300,7 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
         if (cleanDev.verificationStatus === 'TRUSTED') {
           approvedIds.add(String(cleanDev.deviceId));
         }
-        if (beforeEntries.get(k)?.serialized !== JSON.stringify(v)) {
+        if (beforeKeys.get(k) !== JSON.stringify(v)) {
           const docId = sanitizeKey(`${String(cleanDev.userId)}_${String(cleanDev.deviceId)}`);
           txSet(devicesCol.doc(docId), cleanDev);
         }
@@ -1377,13 +1356,6 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
           (ref, data, opts) => {
             if (opts?.merge) tx.set(ref, data, { merge: true });
             else tx.set(ref, data);
-          },
-          (ref) => {
-            if (typeof (tx as unknown as { delete?: unknown }).delete === 'function') {
-              tx.delete(ref);
-            } else if (typeof (ref as unknown as { delete?: unknown }).delete === 'function') {
-              void ref.delete();
-            }
           }
         );
       });
@@ -1393,11 +1365,6 @@ export async function runGlobalDeviceQuotaTransaction<T>(params: {
         (ref) => ref.get(),
         (ref, data, opts) => {
           pendingWrites.push(() => (opts?.merge ? ref.set(data, { merge: true }) : ref.set(data)));
-        },
-        (ref) => {
-          if (typeof (ref as unknown as { delete?: unknown }).delete === 'function') {
-            pendingWrites.push(() => ref.delete());
-          }
         }
       );
       await Promise.all(pendingWrites.map((fn) => fn()));
@@ -1853,64 +1820,148 @@ export async function verifyActiveSessionInFirebase(
   remoteStatus?: ServerUser['status'];
   remotePasswordChangedAt?: string;
 }> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  const remoteRequired = isSessionRemoteVerificationRequired();
+  if (!remoteRequired && (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive())) {
     return { checked: false, valid: true };
   }
+
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) {
-    return { checked: false, valid: true };
+    throw new FirestorePersistenceError(
+      lastInitError ||
+        'Cloud Firestore Admin SDK is unavailable; cannot verify active session.',
+      503,
+      'FIRESTORE_UNCONFIGURED'
+    );
   }
-  const safeTokenKey = sanitizeKey(tokenHash);
-  const safeUserKey = sanitizeKey(userId.toUpperCase());
-  const cleanDeviceId = (deviceId || '').trim();
-  const [sessSnap, userSnap, deviceSnap] = await Promise.all([
-    firestore.collection('auth_sessions').doc(safeTokenKey).get(),
-    firestore.collection('auth_users').doc(safeUserKey).get(),
-    cleanDeviceId
-      ? firestore
-          .collection('registeredDevices')
-          .doc(sanitizeKey(`${userId}_${cleanDeviceId}`))
-          .get()
-          .catch(() => null)
-      : Promise.resolve(null),
-  ]);
-  if (deviceSnap && deviceSnap.exists) {
-    const dev = deviceSnap.data() as { verificationStatus?: string; deviceId?: string };
-    if (dev.verificationStatus && dev.verificationStatus !== 'TRUSTED') {
-      return {
-        checked: true,
-        valid: false,
-        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus}. Session terminated.`,
-      };
-    }
-  }
-  if (sessSnap.exists) {
-    const sess = sessSnap.data() as Partial<ServerSession>;
-    if (sess.status !== 'ACTIVE' || (typeof sess.expiresAt === 'number' && sess.expiresAt <= Date.now())) {
-      return { checked: true, valid: false, reason: 'Session has been invalidated.' };
-    }
-  }
-  if (userSnap.exists) {
-    const u = userSnap.data() as Partial<ServerUser>;
-    if (u.status && u.status !== 'ACTIVE') {
-      return {
-        checked: true,
-        valid: false,
-        reason: 'User account is not active.',
-        remoteRole: u.role,
-        remoteStatus: u.status,
-      };
-    }
+
+  const cleanTokenHash = String(tokenHash || '').trim();
+  const cleanUserId = String(userId || '').trim();
+  const cleanDeviceId = String(deviceId || '').trim();
+  if (!cleanTokenHash || !cleanUserId) {
     return {
       checked: true,
-      valid: true,
-      remoteRole: u.role,
-      remoteStatus: u.status,
-      remotePasswordChangedAt: u.passwordChangedAt,
+      valid: false,
+      reason: 'Missing session token hash or user identifier.',
     };
   }
-  return { checked: true, valid: true };
+
+  const safeTokenKey = sanitizeKey(cleanTokenHash);
+  const safeUserKey = sanitizeKey(cleanUserId.toUpperCase());
+
+  let sessSnap: FirebaseFirestore.DocumentSnapshot;
+  let userSnap: FirebaseFirestore.DocumentSnapshot;
+  let deviceSnap: FirebaseFirestore.DocumentSnapshot | null;
+  try {
+    [sessSnap, userSnap, deviceSnap] = await Promise.all([
+      firestore.collection('auth_sessions').doc(safeTokenKey).get(),
+      firestore.collection('auth_users').doc(safeUserKey).get(),
+      cleanDeviceId
+        ? firestore
+            .collection('registeredDevices')
+            .doc(sanitizeKey(`${cleanUserId}_${cleanDeviceId}`))
+            .get()
+        : Promise.resolve(null),
+    ]);
+  } catch (err) {
+    throw formatAdminFirestoreError('session verification', err);
+  }
+
+  if (deviceSnap && deviceSnap.exists) {
+    const dev = (deviceSnap.data() || {}) as { verificationStatus?: string; deviceId?: string };
+    if (dev.verificationStatus !== 'TRUSTED') {
+      return {
+        checked: true,
+        valid: false,
+        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus || 'UNTRUSTED'}. Session terminated.`,
+      };
+    }
+  }
+
+  if (!sessSnap.exists) {
+    return {
+      checked: true,
+      valid: false,
+      reason: 'Authoritative session record not found or invalidated.',
+    };
+  }
+
+  const sess = (sessSnap.data() || {}) as Partial<ServerSession>;
+  const sessUserId = typeof sess.userId === 'string' ? sess.userId.trim() : '';
+  if (!sessUserId || sessUserId.toUpperCase() !== cleanUserId.toUpperCase()) {
+    return {
+      checked: true,
+      valid: false,
+      reason: 'Session user mismatch or invalid session record.',
+    };
+  }
+
+  if (
+    typeof sess.deviceId === 'string' &&
+    sess.deviceId.trim() &&
+    cleanDeviceId &&
+    sess.deviceId.trim() !== cleanDeviceId
+  ) {
+    return {
+      checked: true,
+      valid: false,
+      reason: 'Session device mismatch.',
+    };
+  }
+
+  if (sess.status === 'EXPIRED') {
+    return { checked: true, valid: false, reason: 'Session has expired.' };
+  }
+  if (sess.status !== 'ACTIVE') {
+    return { checked: true, valid: false, reason: 'Session has been invalidated.' };
+  }
+
+  const now = Date.now();
+  if (
+    typeof sess.expiresAt !== 'number' ||
+    !Number.isFinite(sess.expiresAt) ||
+    sess.expiresAt <= now
+  ) {
+    return { checked: true, valid: false, reason: 'Session has expired.' };
+  }
+  if (
+    sess.maxAllowedExpiresAt !== undefined &&
+    sess.maxAllowedExpiresAt !== null &&
+    (typeof sess.maxAllowedExpiresAt !== 'number' ||
+      !Number.isFinite(sess.maxAllowedExpiresAt) ||
+      sess.maxAllowedExpiresAt <= now)
+  ) {
+    return { checked: true, valid: false, reason: 'Session has expired.' };
+  }
+
+  // Explicit fail-closed user policy: authoritative auth_users/{userId} must exist and be ACTIVE.
+  if (!userSnap.exists) {
+    return {
+      checked: true,
+      valid: false,
+      reason: 'Authoritative user record not found or invalidated.',
+    };
+  }
+
+  const u = (userSnap.data() || {}) as Partial<ServerUser>;
+  if (u.status !== 'ACTIVE') {
+    return {
+      checked: true,
+      valid: false,
+      reason: 'User account is not active.',
+      remoteRole: u.role,
+      remoteStatus: u.status,
+    };
+  }
+
+  return {
+    checked: true,
+    valid: true,
+    remoteRole: u.role,
+    remoteStatus: u.status,
+    remotePasswordChangedAt: u.passwordChangedAt,
+  };
 }
 
 function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {

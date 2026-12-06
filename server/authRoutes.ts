@@ -37,6 +37,7 @@ import {
   inspectAuthChallengeInFirebase,
   inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
+  isSessionRemoteVerificationRequired,
   logSafeFirestoreSyncError,
   refreshUserRecordFromFirebase,
   removeAuthChallengeFromFirebase,
@@ -236,8 +237,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
-      const status = err instanceof FirestorePersistenceError ? err.statusCode : 500;
-      return apiError(res, `${fallbackMessage} (${safeDetail})`, status);
+      return apiError(res, `${fallbackMessage} (${safeDetail})`, 500);
     }
     return undefined;
   };
@@ -245,6 +245,35 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
   const sealChallengeToken = (prefix: 'ch1' | 'ch2' | 'ch3', payload: Record<string, unknown>): string => {
     const sealed = Buffer.from(encryptSensitiveField(JSON.stringify(payload))).toString('base64url');
     return `${prefix}.${sealed}`;
+  };
+
+  const isSessionTokenInvalidatedByPasswordChange = (
+    rawToken: string,
+    sessionCreatedAt: string | undefined,
+    remotePasswordChangedAt: string | undefined
+  ): boolean => {
+    if (!remotePasswordChangedAt) return false;
+    const remotePwdMs = Date.parse(remotePasswordChangedAt);
+    if (!Number.isFinite(remotePwdMs)) return false;
+
+    if (rawToken.startsWith('sess1.')) {
+      try {
+        const enc = Buffer.from(rawToken.slice(6), 'base64url').toString('utf8');
+        const parsed = JSON.parse(decryptSensitiveField(enc)) as { pca?: string };
+        if (parsed.pca) {
+          const sealedPwdMs = Date.parse(parsed.pca);
+          return (
+            parsed.pca !== remotePasswordChangedAt &&
+            (!Number.isFinite(sealedPwdMs) || remotePwdMs > sealedPwdMs)
+          );
+        }
+      } catch {
+        // Fall back to session createdAt timestamp check
+      }
+    }
+
+    const sessCreatedMs = Date.parse(sessionCreatedAt || '');
+    return Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1000;
   };
 
   const appendDeviceBindingCookie = (req: Request, res: Response, deviceId: string): void => {
@@ -757,7 +786,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
 
       if (!captchaCheck.valid) {
-        await store.addSecurityLogAndSync({
+        store.addSecurityLog({
           actorUserId: user.userId,
           eventType: 'CAPTCHA_FAILED',
           result: 'FAILURE',
@@ -934,7 +963,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       });
 
       // Never log OTP plaintext
-      await store.addSecurityLogAndSync({
+      store.addSecurityLog({
         actorUserId: user.userId,
         eventType: 'OTP_SENT',
         result: 'SUCCESS',
@@ -3334,8 +3363,12 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           verifyRemoteSess === verifyActiveSessionInFirebase
             ? await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId)
             : await verifyRemoteSess(session.tokenHash, user.userId);
-        if (remote.checked) {
-          let invalidated = !remote.valid;
+        if (!remote.checked) {
+          if (verifyRemoteSess === verifyActiveSessionInFirebase && isSessionRemoteVerificationRequired()) {
+            return apiError(res, 'Unable to verify active session state with Firestore.', 503);
+          }
+        } else {
+          let invalidated = !remote.valid || Boolean(remote.remoteStatus && remote.remoteStatus !== 'ACTIVE');
           let invalidReason = remote.reason || 'Session has been invalidated.';
           let reasonCode: 'REVOKED_SESSION' | 'REVOKED_DEVICE' | 'PASSWORD_CHANGED' | 'EXPIRED' =
             invalidReason.toLowerCase().includes('device')
@@ -3346,11 +3379,16 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           if (!invalidated && remote.remotePasswordChangedAt) {
             const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
             const localPwdMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
-            const sessCreatedMs = Date.parse(session.createdAt || '');
             if (Number.isFinite(remotePwdMs) && (!Number.isFinite(localPwdMs) || remotePwdMs > localPwdMs)) {
               user.passwordChangedAt = remote.remotePasswordChangedAt;
             }
-            if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1000) {
+            if (
+              isSessionTokenInvalidatedByPasswordChange(
+                rawToken,
+                session.createdAt,
+                remote.remotePasswordChangedAt
+              )
+            ) {
               invalidated = true;
               invalidReason = 'Session invalidated after password change.';
               reasonCode = 'PASSWORD_CHANGED';
@@ -3452,17 +3490,26 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           verifyRemoteSess === verifyActiveSessionInFirebase
             ? await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId)
             : await verifyRemoteSess(session.tokenHash, user.userId);
-        if (remote.checked) {
-          let invalidated = !remote.valid;
+        if (!remote.checked) {
+          if (verifyRemoteSess === verifyActiveSessionInFirebase && isSessionRemoteVerificationRequired()) {
+            return apiError(res, 'Unable to verify active session state with Firestore.', 503);
+          }
+        } else {
+          let invalidated = !remote.valid || Boolean(remote.remoteStatus && remote.remoteStatus !== 'ACTIVE');
           let invalidReason = remote.reason || 'Session has been invalidated.';
           if (!invalidated && remote.remotePasswordChangedAt) {
             const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
             const localPwdMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
-            const sessCreatedMs = Date.parse(session.createdAt || '');
             if (Number.isFinite(remotePwdMs) && (!Number.isFinite(localPwdMs) || remotePwdMs > localPwdMs)) {
               user.passwordChangedAt = remote.remotePasswordChangedAt;
             }
-            if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1000) {
+            if (
+              isSessionTokenInvalidatedByPasswordChange(
+                rawToken,
+                session.createdAt,
+                remote.remotePasswordChangedAt
+              )
+            ) {
               invalidated = true;
               invalidReason = 'Session invalidated after password change.';
             }

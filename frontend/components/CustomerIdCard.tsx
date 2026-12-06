@@ -57,6 +57,7 @@ export interface CustomerCardData {
   createdAt?: string;
   verificationStatus?: string;
   mobileOtpVerifiedAt?: string | null;
+  verificationToken?: string;
 }
 
 export function resolveCustomerVerificationStatus(
@@ -186,6 +187,7 @@ export function buildCustomerCardData(
     referenceNo?: string;
     photoUrl?: string;
     photoFallbackDataUrl?: string;
+    verificationToken?: string;
   }
 ): CustomerCardData {
   const mccId = String(overrides?.customerId || customer.customerId || '').trim();
@@ -204,6 +206,12 @@ export function buildCustomerCardData(
     (typeof customer.state === 'string' && customer.state.trim()) ||
     (typeof customer.stateName === 'string' && customer.stateName.trim()) ||
     '';
+
+  const verificationTokenCandidate = String(
+    overrides?.verificationToken ||
+      (customer as { verificationToken?: string }).verificationToken ||
+      ''
+  ).trim();
 
   return {
     customerId: mccId,
@@ -226,6 +234,7 @@ export function buildCustomerCardData(
     createdAt: customer.createdAt,
     verificationStatus: customer.verificationStatus,
     mobileOtpVerifiedAt: customer.mobileOtpVerifiedAt ?? null,
+    ...(verificationTokenCandidate ? { verificationToken: verificationTokenCandidate } : {}),
   };
 }
 
@@ -245,7 +254,8 @@ export function getCustomerIdCardPdfFilename(customerId: string): string {
 
 export function buildCustomerVerificationUrl(
   customerId: string,
-  originOverride?: string
+  originOverride?: string,
+  sigToken?: string
 ): string {
   const cleanId = String(customerId || '').trim();
   const browserOrigin =
@@ -255,11 +265,15 @@ export function buildCustomerVerificationUrl(
       ? window.location.origin
       : '';
   const base = String(originOverride || browserOrigin || BRAND.appUrl).replace(/\/+$/, '');
-  return `${base}/?verifyCustomer=${encodeURIComponent(cleanId)}`;
+  const cleanSig = String(sigToken || '').trim();
+  const qs = `?verifyCustomer=${encodeURIComponent(cleanId)}`;
+  return cleanSig ? `${base}/${qs}&sig=${encodeURIComponent(cleanSig)}` : `${base}/${qs}`;
 }
 
-export function buildCustomerQrPayload(card: Pick<CustomerCardData, 'customerId'>): string {
-  return buildCustomerVerificationUrl(card.customerId);
+export function buildCustomerQrPayload(
+  card: Pick<CustomerCardData, 'customerId' | 'verificationToken'>
+): string {
+  return buildCustomerVerificationUrl(card.customerId, undefined, card.verificationToken);
 }
 
 function getInitials(name: string): string {
@@ -1793,13 +1807,59 @@ export const CustomerIdCardPreview: React.FC<CustomerIdCardPreviewProps> = ({
   const [resolvedPhotoSrc, setResolvedPhotoSrc] = useState<string | null>(
     card.photoFallbackDataUrl || null
   );
+  const [signedVerificationToken, setSignedVerificationToken] = useState<string>(
+    card.verificationToken || ''
+  );
   const [downloadingPng, setDownloadingPng] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [printing, setPrinting] = useState(false);
   const [printMounted, setPrintMounted] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const qrPayload = useMemo(() => buildCustomerQrPayload(card), [card]);
+  useEffect(() => {
+    if (card.verificationToken) {
+      setSignedVerificationToken(card.verificationToken);
+      return;
+    }
+    const cleanId = String(card.customerId || '').trim();
+    const authToken = getAuthToken();
+    if (!cleanId || !authToken || typeof fetch !== 'function') {
+      setSignedVerificationToken('');
+      return;
+    }
+    let active = true;
+    fetch(resolveApiUrl(`/api/erp/customers/${encodeURIComponent(cleanId)}/verification-token`), {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      cache: 'no-store',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { success?: boolean; data?: { token?: string } } | null) => {
+        if (active && body?.success && body.data?.token) {
+          setSignedVerificationToken(body.data.token);
+        }
+      })
+      .catch(() => {
+        // Keep fallback URL if token minting fails offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [card.customerId, card.verificationToken]);
+
+  const cardWithToken = useMemo(
+    () => ({
+      ...card,
+      verificationToken: signedVerificationToken || card.verificationToken,
+    }),
+    [card, signedVerificationToken]
+  );
+
+  const qrPayload = useMemo(() => buildCustomerQrPayload(cardWithToken), [cardWithToken]);
   const badgeStatus = useMemo(
     () => resolveCustomerVerificationStatus(card.verificationStatus, card.mobileOtpVerifiedAt),
     [card.verificationStatus, card.mobileOtpVerifiedAt]
@@ -1857,10 +1917,10 @@ export const CustomerIdCardPreview: React.FC<CustomerIdCardPreviewProps> = ({
 
   const cardForRender = useMemo(
     () => ({
-      ...card,
+      ...cardWithToken,
       photoUrl: resolvedPhotoSrc || card.photoUrl || card.photoFallbackDataUrl,
     }),
-    [card, resolvedPhotoSrc]
+    [cardWithToken, card.photoUrl, card.photoFallbackDataUrl, resolvedPhotoSrc]
   );
 
   const handleDownloadPng = async () => {

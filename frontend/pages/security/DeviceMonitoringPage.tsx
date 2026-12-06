@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Ban,
   CheckCircle2,
   History,
   Laptop,
@@ -181,20 +180,6 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
     }
   };
 
-  const handleRemoveDevice = async (device: RegisteredDeviceItem) => {
-    try {
-      await phase08Api.removeDevice(
-        device.deviceId,
-        device.userId,
-        'Removed via Device Monitoring by Master Admin'
-      );
-      onShowToast('info', 'Device Removed', `${device.deviceId} removed and slot freed.`);
-      await loadAll();
-    } catch (err) {
-      onShowToast('error', 'Remove failed', err instanceof Error ? err.message : undefined);
-    }
-  };
-
   const deviceCols: TableColumn<RegisteredDeviceItem>[] = [
     {
       key: 'deviceId',
@@ -291,19 +276,9 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
               variant="outline"
               size="sm"
               onClick={() => handleRevokeDevice(r)}
-              icon={<Ban className="h-3.5 w-3.5 text-red-600" />}
+              icon={<Trash2 className="h-3.5 w-3.5 text-red-600" />}
             >
               Revoke
-            </Button>
-          )}
-          {isMasterAdmin && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => handleRemoveDevice(r)}
-              icon={<Trash2 className="h-3.5 w-3.5 text-neutral-600" />}
-            >
-              Remove
             </Button>
           )}
           <Button

@@ -30,8 +30,7 @@ export type RateLimitPolicyScope =
   | 'public_appointment_otp'
   | 'public_appointment_otp_verify'
   | 'public_customer_verify'
-  | 'public_customer_otp'
-  | 'public_customer_otp_verify';
+  | 'public_customer_otp';
 
 export interface RateLimitPolicyConfig {
   scope: RateLimitPolicyScope;
@@ -230,24 +229,17 @@ export function resolveRateLimitPolicies(
     },
     public_customer_verify: {
       scope: 'public_customer_verify',
-      maxRequests: 15,
-      unverifiedFallbackMax: 6,
+      maxRequests: 20,
+      unverifiedFallbackMax: 10,
       windowMs: 60_000,
-      message: 'Too many customer verification requests from this network. Please wait a minute and retry.',
+      message: 'Too many customer verification requests. Please wait a minute and retry.',
     },
     public_customer_otp: {
       scope: 'public_customer_otp',
       maxRequests: 8,
-      unverifiedFallbackMax: 4,
-      windowMs: 10 * 60_000,
-      message: 'Too many customer verification OTP requests from this network. Please wait a few minutes.',
-    },
-    public_customer_otp_verify: {
-      scope: 'public_customer_otp_verify',
-      maxRequests: 12,
       unverifiedFallbackMax: 5,
       windowMs: 10 * 60_000,
-      message: 'Too many customer OTP verification attempts from this network. Please wait a few minutes.',
+      message: 'Too many customer verification OTP attempts. Please wait a few minutes and retry.',
     },
   };
 }

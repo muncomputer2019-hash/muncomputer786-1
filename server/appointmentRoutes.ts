@@ -874,29 +874,6 @@ export function registerAppointmentRoutes(
       return next();
     };
 
-  const hasPrivilegedAppointmentControl = (actor: ServerUser): boolean =>
-    securityStore.isMasterAdminUser(actor) ||
-    securityStore.hasPermission(actor, 'appointments' as ModuleKey, 'MANAGE') ||
-    securityStore.hasPermission(actor, 'appointments' as ModuleKey, 'APPROVE') ||
-    securityStore.hasPermission(actor, 'appointments' as ModuleKey, 'ASSIGN');
-
-  const canManageAppointmentRecord = (actor: ServerUser, record: AppointmentRecord): boolean => {
-    if (hasPrivilegedAppointmentControl(actor)) return true;
-    if (record.assignedStaffId) {
-      return record.assignedStaffId === actor.userId;
-    }
-    return record.createdBy === actor.userId;
-  };
-
-  const requireAppointmentAssignPerm = (req: AuthedRequest, res: Response, next: () => void) => {
-    const actor = req.authUser;
-    if (!actor) return fail(res, 'Unauthorized.', 401);
-    if (!hasPrivilegedAppointmentControl(actor)) {
-      return fail(res, `Forbidden: ${actor.role} lacks appointments.ASSIGN permission.`, 403);
-    }
-    return next();
-  };
-
   const dispatchAppointmentNotifications = async (params: {
     record: AppointmentRecord;
     eventKey: 'APPOINTMENT_CONFIRMED' | 'APPOINTMENT_RESCHEDULED' | 'APPOINTMENT_CANCELLED';
@@ -2398,18 +2375,6 @@ export function registerAppointmentRoutes(
       return fail(res, 'Valid slot start time (HH:mm) is required.', 400);
     }
 
-    if (
-      assignedStaffId &&
-      assignedStaffId !== actor.userId &&
-      !hasPrivilegedAppointmentControl(actor)
-    ) {
-      return fail(
-        res,
-        'Forbidden: assigning an appointment to another user requires appointments.ASSIGN permission.',
-        403
-      );
-    }
-
     if (capacityOverride) {
       if (
         !securityStore.isMasterAdminUser(actor) &&
@@ -2648,12 +2613,6 @@ export function registerAppointmentRoutes(
       if (!record) {
         return { errorStatus: 404, errorMessage: 'Appointment not found.' };
       }
-      if (!canManageAppointmentRecord(actor, record)) {
-        return {
-          errorStatus: 403,
-          errorMessage: 'Forbidden: you can only modify appointments assigned to you or created by you.',
-        };
-      }
       const prevRecordSnapshot = {
         ...record,
         auditHistory: [...record.auditHistory],
@@ -2806,12 +2765,6 @@ export function registerAppointmentRoutes(
       let nextStaffName = record.assignedStaffName ?? null;
       if (req.body?.assignedStaffId !== undefined) {
         const cleanStaff = sanitizeText(String(req.body.assignedStaffId || '')) || null;
-        if (cleanStaff !== (record.assignedStaffId ?? null) && !hasPrivilegedAppointmentControl(actor)) {
-          return {
-            errorStatus: 403,
-            errorMessage: 'Forbidden: modifying staff assignment requires appointments.ASSIGN permission.',
-          };
-        }
         if (cleanStaff) {
           const staffUser = securityStore.findUserByUserId(cleanStaff);
           if (!staffUser) {
@@ -2828,16 +2781,6 @@ export function registerAppointmentRoutes(
         req.body?.assignedCounterCode !== undefined
           ? sanitizeText(String(req.body.assignedCounterCode || '')) || null
           : record.assignedCounterCode ?? null;
-      if (
-        req.body?.assignedCounterCode !== undefined &&
-        nextCounterCode !== (record.assignedCounterCode ?? null) &&
-        !hasPrivilegedAppointmentControl(actor)
-      ) {
-        return {
-          errorStatus: 403,
-          errorMessage: 'Forbidden: modifying counter assignment requires appointments.ASSIGN permission.',
-        };
-      }
 
       const changedFields: string[] = [];
       if (nextCustomerName !== record.customerName) changedFields.push('customerName');
@@ -2951,12 +2894,6 @@ export function registerAppointmentRoutes(
       );
       if (!record) {
         return { errorStatus: 404, errorMessage: 'Appointment not found.' };
-      }
-      if (!canManageAppointmentRecord(actor, record)) {
-        return {
-          errorStatus: 403,
-          errorMessage: 'Forbidden: you can only reschedule appointments assigned to you or created by you.',
-        };
       }
       if (record.status === 'Completed' || record.status === 'Cancelled') {
         return {
@@ -3125,22 +3062,8 @@ export function registerAppointmentRoutes(
     if (!allowedTargets.includes(targetStatus)) {
       return fail(res, 'Invalid target appointment status.', 400);
     }
-    if (targetStatus === 'Cancelled') {
-      if (
-        !securityStore.isMasterAdminUser(actor) &&
-        !securityStore.hasPermission(actor, 'appointments' as ModuleKey, 'REJECT') &&
-        !securityStore.hasPermission(actor, 'appointments' as ModuleKey, 'APPROVE') &&
-        !securityStore.hasPermission(actor, 'appointments' as ModuleKey, 'MANAGE')
-      ) {
-        return fail(
-          res,
-          `Forbidden: ${actor.role} lacks appointments.REJECT or appointments.APPROVE permission to cancel appointments.`,
-          403
-        );
-      }
-      if (!reason || reason.length < 3) {
-        return fail(res, 'Cancellation requires a reason (minimum 3 characters).', 422);
-      }
+    if (targetStatus === 'Cancelled' && (!reason || reason.length < 3)) {
+      return fail(res, 'Cancellation requires a reason (minimum 3 characters).', 422);
     }
 
     const result = await erp.runAppointmentAtomic(async () => {
@@ -3149,12 +3072,6 @@ export function registerAppointmentRoutes(
       );
       if (!record) {
         return { errorStatus: 404, errorMessage: 'Appointment not found.' };
-      }
-      if (!canManageAppointmentRecord(actor, record)) {
-        return {
-          errorStatus: 403,
-          errorMessage: 'Forbidden: you can only update status for appointments assigned to you or created by you.',
-        };
       }
       if (record.status === 'Cancelled' && targetStatus !== 'Cancelled') {
         return { errorStatus: 400, errorMessage: 'Cancelled appointments cannot be reopened. Create a new booking instead.' };
@@ -3219,7 +3136,7 @@ export function registerAppointmentRoutes(
     );
   });
 
-  app.patch('/api/appointments/:appointmentId/assign', requireAuth, requireAppointmentAssignPerm, async (req: AuthedRequest, res) => {
+  app.patch('/api/appointments/:appointmentId/assign', requireAuth, requireAppointmentPerm('EDIT'), async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const appointmentId = sanitizeText(String(req.params.appointmentId || '')).toUpperCase();
     const assignedStaffId = sanitizeText(String(req.body?.assignedStaffId || '')) || null;

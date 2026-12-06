@@ -51,6 +51,7 @@ import {
   hydrateAuthStateFromFirebase,
   inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
+  isSessionRemoteVerificationRequired,
   isTestRuntimeWithoutEmulator,
   logSafeFirestoreSyncError,
   markNotificationReadInFirebase,
@@ -744,9 +745,6 @@ export function createApp(
     }
     if (p === '/api/public/appointments/otp/send') return 'public_appointment_otp';
     if (p === '/api/public/appointments/otp/verify') return 'public_appointment_otp_verify';
-    if (/^\/api\/public\/customers\/verify\/[^/]+\/otp\/send$/.test(p)) return 'public_customer_otp';
-    if (/^\/api\/public\/customers\/verify\/[^/]+\/reveal$/.test(p)) return 'public_customer_otp_verify';
-    if (/^\/api\/public\/customers\/verify\/[^/]+$/.test(p)) return 'public_customer_verify';
     return 'auth_login';
   };
 
@@ -1091,7 +1089,11 @@ export function createApp(
 
     const { user, session, rawToken, source, cookies } = resolved;
 
-    if (options.verifyRemoteSession || (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator())) {
+    const remoteVerificationRequired =
+      Boolean(options.verifyRemoteSession) ||
+      isSessionRemoteVerificationRequired() ||
+      (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator());
+    if (remoteVerificationRequired) {
       const reqPath = (req.originalUrl || req.path || '').split('?')[0];
       const forceRemoteCheck =
         reqPath.startsWith('/api/auth/') ||
@@ -1104,9 +1106,13 @@ export function createApp(
           const remote = options.verifyRemoteSession
             ? await options.verifyRemoteSession(session.tokenHash, user.userId)
             : await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId);
-          remoteSessionCheckAt.set(session.tokenHash, Date.now());
-          if (remote.checked) {
-            if (!remote.valid) {
+          if (!remote.checked) {
+            if (!options.verifyRemoteSession && isSessionRemoteVerificationRequired()) {
+              return apiError(res, 'Unable to verify active session state with Firestore.', 503);
+            }
+          } else {
+            remoteSessionCheckAt.set(session.tokenHash, Date.now());
+            if (!remote.valid || (remote.remoteStatus && remote.remoteStatus !== 'ACTIVE')) {
               session.status = 'REVOKED';
               store.revokedTokenHashes.add(session.tokenHash);
               store.revokedTokenHashes.add(sha256(rawToken));
@@ -3885,23 +3891,14 @@ export function createApp(
   // ==========================================================================
   // ENTERPRISE ERP Q1-51: CUSTOMERS CRM, SERVICES/FORMS, WORKFLOWS & FINANCE
   // ==========================================================================
-  registerErpRoutes(
-    app,
-    store,
-    phase03Store,
-    erpStore,
-    requireAuth,
-    financeStore,
-    cscStore,
-    {
-      enableRateLimit,
-      rateLimitBackend: options.rateLimitBackend,
-      resolveOptionalUser: (req) => {
-        const resolved = resolveSessionFromRequest(req);
-        return resolved.ok ? resolved.user : null;
-      },
-    }
-  );
+  registerErpRoutes(app, store, phase03Store, erpStore, requireAuth, financeStore, cscStore, {
+    publicCustomerVerifyRateLimit: authRateLimitFor('public_customer_verify'),
+    publicCustomerOtpRateLimit: authRateLimitFor('public_customer_otp'),
+    resolveOptionalActor: (req: Request) => {
+      const resolved = resolveSessionFromRequest(req);
+      return resolved.ok ? resolved.user : null;
+    },
+  });
   registerRewardsRoutes(
     app,
     store,
