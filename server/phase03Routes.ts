@@ -163,6 +163,37 @@ export function registerPhase03Routes(
         return apiFail(res, 'Company name, address, PIN, and mobile are required.', 422);
       }
 
+      const isSafeCompanyAssetUrl = (val: unknown): val is string => {
+        if (typeof val !== 'string') return false;
+        const trimmed = val.trim();
+        if (!trimmed) return true;
+        if (trimmed.length > 500000 || /[\0\r\n<>]/.test(trimmed)) return false;
+        if (
+          trimmed.startsWith('/assets/') &&
+          !trimmed.includes('..') &&
+          !trimmed.includes('\\') &&
+          !/%2e|%2f|%5c/i.test(trimmed)
+        ) {
+          return true;
+        }
+        if (/^https:\/\/[^\s"'<>]+$/i.test(trimmed)) return true;
+        if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) return true;
+        return false;
+      };
+      for (const [field, val] of [
+        ['logoUrl', body.logoUrl],
+        ['signatureUrl', body.signatureUrl],
+        ['stampUrl', body.stampUrl],
+      ] as const) {
+        if (val !== undefined && !isSafeCompanyAssetUrl(val)) {
+          return apiFail(
+            res,
+            `Invalid ${field}: only /assets/... paths (without traversal), https:// URLs, or PNG/JPEG/WEBP image data URIs are permitted.`,
+            422
+          );
+        }
+      }
+
       const prevName = p3.companyProfile.companyName;
       p3.companyProfile = {
         ...p3.companyProfile,
@@ -182,9 +213,16 @@ export function registerPhase03Routes(
         panNumber: sanitizeText(String(body.panNumber ?? '')),
         upiId: sanitizeText(String(body.upiId ?? '')),
         bankDetails: sanitizeText(String(body.bankDetails ?? '')),
-        logoUrl: typeof body.logoUrl === 'string' && body.logoUrl ? body.logoUrl : p3.companyProfile.logoUrl,
-        signatureUrl: typeof body.signatureUrl === 'string' ? body.signatureUrl : p3.companyProfile.signatureUrl,
-        stampUrl: typeof body.stampUrl === 'string' ? body.stampUrl : p3.companyProfile.stampUrl,
+        logoUrl:
+          typeof body.logoUrl === 'string' && body.logoUrl.trim()
+            ? body.logoUrl.trim()
+            : p3.companyProfile.logoUrl,
+        signatureUrl:
+          typeof body.signatureUrl === 'string'
+            ? body.signatureUrl.trim()
+            : p3.companyProfile.signatureUrl,
+        stampUrl:
+          typeof body.stampUrl === 'string' ? body.stampUrl.trim() : p3.companyProfile.stampUrl,
         updatedAt: new Date().toISOString(),
       };
 

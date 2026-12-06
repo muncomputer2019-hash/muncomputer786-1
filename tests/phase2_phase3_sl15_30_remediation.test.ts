@@ -17,8 +17,10 @@ import { Phase08Store } from '../server/phase08/phase08Store.js';
 import {
   runGlobalDeviceQuotaTransaction,
   setFirestoreTestAdapter,
+  verifyActiveSessionInFirebase,
   type GlobalDeviceQuotaRecordLike,
 } from '../server/firebaseAdminDb.js';
+import { resolveLocalAssetBuffer } from '../server/reports/pdfExportService.js';
 import {
   decryptTotpSecret,
   findMatchingRecoveryCodeIndex,
@@ -31,7 +33,19 @@ import {
   generateRandomDeviceId,
   signDeviceBindingToken,
 } from '../server/phase08/phase08Crypto.js';
-import { assertAllowedStorageFolder } from '../frontend/services/firestoreAccess.js';
+import {
+  assertAllowedStorageFolder,
+} from '../frontend/services/firestoreAccess.js';
+import {
+  attemptServerSessionRefresh,
+  markCrossTabSessionRefreshed,
+  securityRequest,
+  setCsrfToken,
+  wasLastRefreshFailureTransient,
+  wasSessionRefreshedRecently,
+} from '../frontend/services/securityApi.js';
+import { reportApi } from '../frontend/services/reportApi.js';
+import { phase09Api } from '../frontend/services/phase09Api.js';
 import {
   extractCookiesFromHeaders,
   issueTestCaptcha,
@@ -637,7 +651,7 @@ test('SL-15..SL-19: ERP replaceFileUuid IDOR, orphaned doc download fail-closed,
       `/api/erp/applications/${appA.applicationNo}/documents`,
       {
         documentType: 'ID_PROOF',
-        originalFileName: 'alpha_id.pdf',
+        originalName: 'alpha_id.pdf',
         mimeType: 'application/pdf',
         fileSizeBytes: 1024,
         replaceFileUuid: docB.fileUuid,
@@ -659,7 +673,7 @@ test('SL-15..SL-19: ERP replaceFileUuid IDOR, orphaned doc download fail-closed,
       `/api/erp/applications/${appA.applicationNo}/documents`,
       {
         documentType: 'ID_PROOF',
-        originalFileName: 'a.pdf',
+        originalName: 'a.pdf',
         mimeType: 'application/pdf',
         fileSizeBytes: 1024,
         storageUrl: 'javascript:alert(1)',
@@ -674,7 +688,7 @@ test('SL-15..SL-19: ERP replaceFileUuid IDOR, orphaned doc download fail-closed,
       `/api/erp/applications/${appA.applicationNo}/documents`,
       {
         documentType: 'ID_PROOF',
-        originalFileName: 'a.pdf',
+        originalName: 'a.pdf',
         mimeType: 'application/pdf',
         fileSizeBytes: 1024,
         storagePath: `applications/${appB.applicationNo}/cross.pdf`,
@@ -1154,7 +1168,7 @@ test('SL-24 & SL-25: 4th-device Master Admin /reject workflow, duplicate /approv
     const mgrReject = await reqApi(
       h.baseUrl,
       'POST',
-      `/api/phase08/devices/${d4Id}/reject`,
+      `/api/security/devices/${d4Id}/reject`,
       { reason: 'Unauthorized attempt' },
       mgrLogin.cookies
     );
@@ -1166,7 +1180,7 @@ test('SL-24 & SL-25: 4th-device Master Admin /reject workflow, duplicate /approv
     const failedReject = await reqApi(
       h.baseUrl,
       'POST',
-      `/api/phase08/devices/${d4Id}/reject`,
+      `/api/security/devices/${d4Id}/reject`,
       { reason: 'Will abort in tx' },
       adminLogin.cookies
     );
@@ -1200,7 +1214,7 @@ test('SL-24 & SL-25: 4th-device Master Admin /reject workflow, duplicate /approv
     const okReject = await reqApi(
       h.baseUrl,
       'POST',
-      `/api/phase08/devices/${d4Id}/reject`,
+      `/api/security/devices/${d4Id}/reject`,
       { userId: 'MC2627550002', reason: 'Unrecognized personal device' },
       adminLogin.cookies
     );
@@ -1221,7 +1235,7 @@ test('SL-24 & SL-25: 4th-device Master Admin /reject workflow, duplicate /approv
     const dupReject = await reqApi(
       h.baseUrl,
       'POST',
-      `/api/phase08/devices/${d4Id}/reject`,
+      `/api/security/devices/${d4Id}/reject`,
       { userId: 'MC2627550002', reason: 'Already rejected' },
       adminLogin.cookies
     );
@@ -1331,3 +1345,647 @@ test('SL-30: Anti-enumeration on forgot-password (uniform 200 + unusable decoy f
     await h.close();
   }
 });
+
+test('SL-15 & SL-19 (Sync/Merge/Employee): Customers /sync, /merge, and Finance /employees block unsafe photoStoragePath', async () => {
+  const h = await startHarness();
+  try {
+    const admin = await performFourLayerLogin(h.baseUrl, h.store, TEST_ADMIN_ID, TEST_ADMIN_PWD);
+
+    const syncRes = await reqApi(
+      h.baseUrl,
+      'POST',
+      '/api/erp/customers/sync',
+      {
+        customers: [
+          {
+            customerId: 'MCC_SYNC_001',
+            fullName: 'Synced Customer',
+            mobile: '9877770001',
+            village: 'Domkal',
+            photoStoragePath: 'customers/MCC_OTHER_CUST/hijack.jpg',
+          },
+          {
+            customerId: 'MCC_SYNC_002',
+            fullName: 'Valid Photo Sync',
+            mobile: '9877770002',
+            village: 'Domkal',
+            photoStoragePath: 'customers/MCC_SYNC_002/ok.jpg',
+          },
+        ],
+      },
+      admin.cookies
+    );
+    assert.equal(syncRes.status, 200, JSON.stringify(syncRes.body));
+    const c1 = h.erpStore.customers.find((c) => c.customerId === 'MCC_SYNC_001');
+    const c2 = h.erpStore.customers.find((c) => c.customerId === 'MCC_SYNC_002');
+    assert.equal(c1?.photoStoragePath, undefined, 'Cross-customer photoStoragePath must be stripped in /sync');
+    assert.equal(c2?.photoStoragePath, 'customers/MCC_SYNC_002/ok.jpg');
+
+    const badMerge = await reqApi(
+      h.baseUrl,
+      'POST',
+      '/api/erp/customers/merge',
+      {
+        primaryCustomerId: 'MCC_SYNC_001',
+        duplicateCustomerIds: ['MCC_SYNC_002'],
+        resolvedFields: {
+          photoStoragePath: 'customers/../financeAttachments/pwn.pdf',
+        },
+      },
+      admin.cookies
+    );
+    assert.equal(badMerge.status, 422, `Expected 422 on merge traversal photoStoragePath, got ${badMerge.status}`);
+
+    const badEmp = await reqApi(
+      h.baseUrl,
+      'POST',
+      '/api/v1/employees',
+      {
+        fullName: 'Trav Emp',
+        designation: 'Operator',
+        basicSalary: 12000,
+        photoStoragePath: 'employees/../financeAttachments/secret.jpg',
+      },
+      admin.cookies
+    );
+    assert.equal(badEmp.status, 422, `Expected 422 on employee create traversal photoStoragePath, got ${badEmp.status}`);
+  } finally {
+    await h.close();
+  }
+});
+
+test('SL-26 (HTTP End-to-End): Master Admin /devices/:id/recover + slot replacement + TOTP single-use recoveryCode replay block', async () => {
+  const sharedFs = createSharedFirestoreAdapter();
+  setFirestoreTestAdapter(sharedFs as any);
+
+  const h = await startHarness();
+  try {
+    seedSyntheticUser(h.store, {
+      userId: 'MC2627770001',
+      role: 'STAFF',
+      fullName: 'Recover Staff 1',
+      mobile: '9844440001',
+      password: 'RecStaff1@2026!',
+    });
+    seedSyntheticUser(h.store, {
+      userId: 'MC2627770002',
+      role: 'STAFF',
+      fullName: 'Recover Staff 2',
+      mobile: '9844440002',
+      password: 'RecStaff2@2026!',
+    });
+
+    const d1Id = generateRandomDeviceId();
+    const d2Id = generateRandomDeviceId();
+    const d3Id = generateRandomDeviceId();
+
+    const adminLogin = await attemptFourLayerLoginWithDeviceCookie(
+      h.baseUrl,
+      h.store,
+      TEST_ADMIN_ID,
+      TEST_ADMIN_PWD,
+      signDeviceBindingToken(d1Id),
+      'Rec-Admin-D1'
+    );
+    assert.equal(adminLogin.status, 200);
+
+    const mgrLogin = await attemptFourLayerLoginWithDeviceCookie(
+      h.baseUrl,
+      h.store,
+      TEST_MANAGER_ID,
+      TEST_MANAGER_PWD,
+      signDeviceBindingToken(d2Id),
+      'Rec-Mgr-D2'
+    );
+    assert.equal(mgrLogin.status, 200);
+
+    const staff1Login = await attemptFourLayerLoginWithDeviceCookie(
+      h.baseUrl,
+      h.store,
+      'MC2627770001',
+      'RecStaff1@2026!',
+      signDeviceBindingToken(d3Id),
+      'Rec-Staff1-D3'
+    );
+    assert.equal(staff1Login.status, 200);
+
+    // Revoke Staff 1 device -> drops approved slots to 2/3, then login Staff 2 to fill 3/3
+    const revD3 = await reqApi(
+      h.baseUrl,
+      'POST',
+      `/api/security/devices/${d3Id}/revoke`,
+      { userId: 'MC2627770001', reason: 'Lost hardware token' },
+      adminLogin.cookies
+    );
+    assert.equal(revD3.status, 200, JSON.stringify(revD3.body));
+
+    const d4Id = generateRandomDeviceId();
+    const staff2Login = await attemptFourLayerLoginWithDeviceCookie(
+      h.baseUrl,
+      h.store,
+      'MC2627770002',
+      'RecStaff2@2026!',
+      signDeviceBindingToken(d4Id),
+      'Rec-Staff2-D4'
+    );
+    assert.equal(staff2Login.status, 200);
+
+    // Now 3/3 global approved devices (d1, d2, d4), and d3 is REVOKED.
+    // Non-admin (Manager) CANNOT recover d3 (403)
+    const mgrRecover = await reqApi(
+      h.baseUrl,
+      'POST',
+      `/api/security/devices/${d3Id}/recover`,
+      { userId: 'MC2627770001', reason: 'Unauthorized recovery', replaceDeviceId: d4Id },
+      mgrLogin.cookies
+    );
+    assert.equal(mgrRecover.status, 403);
+
+    // Short reason rejected (422)
+    const shortReason = await reqApi(
+      h.baseUrl,
+      'POST',
+      `/api/security/devices/${d3Id}/recover`,
+      { userId: 'MC2627770001', reason: 'bad' },
+      adminLogin.cookies
+    );
+    assert.equal(shortReason.status, 422);
+
+    // Recover at 3/3 cap WITHOUT replaceDeviceId -> 409 DEVICE_QUOTA_EXCEEDED
+    const noReplace = await reqApi(
+      h.baseUrl,
+      'POST',
+      `/api/security/devices/${d3Id}/recover`,
+      { userId: 'MC2627770001', reason: 'Verified lost device found by owner' },
+      adminLogin.cookies
+    );
+    assert.equal(noReplace.status, 409);
+    assert.equal(noReplace.body.data.code, 'DEVICE_QUOTA_EXCEEDED');
+
+    // Recover WITH replaceDeviceId=d4Id -> 200, d3 TRUSTED, d4 REVOKED, global approved <= 3, audit persisted
+    const okRecover = await reqApi(
+      h.baseUrl,
+      'POST',
+      `/api/security/devices/${d3Id}/recover`,
+      {
+        userId: 'MC2627770001',
+        reason: 'Verified physical device return and hardware replacement',
+        replaceDeviceId: d4Id,
+      },
+      adminLogin.cookies
+    );
+    assert.equal(okRecover.status, 200, JSON.stringify(okRecover.body));
+    assert.equal(okRecover.body.data.device.verificationStatus, 'TRUSTED');
+    assert.equal(okRecover.body.data.quota.approvedDeviceCount, 3);
+    assert.equal(
+      h.phase08Store.registeredDevices.get(`MC2627770002:${d4Id}`)?.verificationStatus,
+      'REVOKED'
+    );
+
+    // Verify RECOVER_DEVICE audit persisted & chain intact
+    const audits = Array.from(sharedFs.__collections.get('auditLogs')?.values() || []);
+    assert.ok(
+      audits.some((a) => a.actionType === 'RECOVER_DEVICE' && a.recordId === `MC2627770001:${d3Id}`),
+      'RECOVER_DEVICE audit entry must be persisted to Firestore'
+    );
+    assert.equal(h.phase08Store.verifyAuditChainIntegrity().valid, true);
+
+    // TOTP recoveryCode HTTP flow: consume single-use code on verify-totp, block replay!
+    const recoveryCodesIssued: string[] = adminLogin.body.data.recoveryCodes || [];
+    assert.ok(recoveryCodesIssued.length > 0, 'First-time TOTP enrollment must issue recovery codes');
+    const oneRecoveryCode = recoveryCodesIssued[0];
+
+    const stepUpLogin = async (recCode: string) => {
+      const devCookie = signDeviceBindingToken(d1Id);
+      const jar = { [DEVICE_BINDING_COOKIE]: devCookie };
+      const hdrs = { 'User-Agent': 'Mozilla/5.0 (Rec-Admin-D1) Chrome/126.0', 'X-Device-Name': 'Rec-Admin-D1' };
+      const l1 = await reqApi(h.baseUrl, 'POST', '/api/auth/login-credentials', { userId: TEST_ADMIN_ID, password: TEST_ADMIN_PWD }, jar, hdrs);
+      assert.equal(l1.status, 200);
+      const cap = issueTestCaptcha(h.store);
+      const l2 = await reqApi(h.baseUrl, 'POST', '/api/auth/verify-captcha', { challengeId: l1.body.data.challengeId, captchaId: cap.id, captchaAnswer: cap.answer }, jar, hdrs);
+      assert.equal(l2.status, 200);
+      const ch2Id = l2.body.data.challengeId || l1.body.data.challengeId;
+      const otp = l2.body.data.sandboxOtpPreview || '123456';
+      const ch = h.store.authChallenges.get(ch2Id);
+      if (ch && !l2.body.data.sandboxOtpPreview) ch.smsOtpHash = hmacOtp(otp, ch2Id);
+      const l3 = await reqApi(h.baseUrl, 'POST', '/api/auth/verify-sms-otp', { challengeId: ch2Id, otp }, jar, hdrs);
+      assert.equal(l3.status, 200);
+      return reqApi(h.baseUrl, 'POST', '/api/auth/verify-totp', { challengeId: l3.body.data.challengeId, recoveryCode: recCode }, jar, hdrs);
+    };
+
+    const firstRecUse = await stepUpLogin(oneRecoveryCode);
+    assert.equal(firstRecUse.status, 200, JSON.stringify(firstRecUse.body));
+    const replayRecUse = await stepUpLogin(oneRecoveryCode);
+    assert.equal(replayRecUse.status, 401, 'Replayed recoveryCode MUST fail with 401');
+  } finally {
+    setFirestoreTestAdapter(null);
+    await h.close();
+  }
+});
+
+test('SL-28: OTP & CAPTCHA security — malformed/replayed CAPTCHA blocked, wrong OTP lockout, cross-instance one-time OTP enforcement', async () => {
+  const sharedFs = createSharedFirestoreAdapter();
+  setFirestoreTestAdapter(sharedFs as any);
+
+  const hA = await startHarness();
+  const hB = await startHarness();
+  try {
+    const l1 = await reqApi(hA.baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: TEST_ADMIN_ID,
+      password: TEST_ADMIN_PWD,
+    });
+    assert.equal(l1.status, 200);
+    const ch1Id = l1.body.data.challengeId;
+
+    // Wrong CAPTCHA fails cleanly (422) and issues fresh challenge without leaking answer
+    const badCap = issueTestCaptcha(hA.store);
+    const wrongCap = await reqApi(hA.baseUrl, 'POST', '/api/auth/verify-captcha', {
+      challengeId: ch1Id,
+      captchaId: badCap.id,
+      captchaAnswer: '999999',
+    });
+    assert.equal(wrongCap.status, 422);
+    assert.equal(wrongCap.body.data?.captcha?.answer, undefined);
+
+    // Valid CAPTCHA advances to SMS_OTP & burns CAPTCHA nonce against replay
+    const goodCap = issueTestCaptcha(hA.store);
+    const okCap = await reqApi(hA.baseUrl, 'POST', '/api/auth/verify-captcha', {
+      challengeId: ch1Id,
+      captchaId: goodCap.id,
+      captchaAnswer: goodCap.answer,
+    });
+    assert.equal(okCap.status, 200);
+    const ch2Id = okCap.body.data.challengeId;
+
+    // Replay same CAPTCHA answer on fresh login fails (422)
+    const l1b = await reqApi(hA.baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: TEST_ADMIN_ID,
+      password: TEST_ADMIN_PWD,
+    });
+    const replayCap = await reqApi(hA.baseUrl, 'POST', '/api/auth/verify-captcha', {
+      challengeId: l1b.body.data.challengeId,
+      captchaId: goodCap.id,
+      captchaAnswer: goodCap.answer,
+    });
+    assert.equal(replayCap.status, 422, 'Consumed CAPTCHA nonce must not be replayable');
+
+    // Wrong SMS OTP attempts lock out at otpMaxAttempts (429)
+    const chObj = hA.store.authChallenges.get(ch2Id)!;
+    assert.ok(chObj);
+    const maxTries = chObj.otpMaxAttempts;
+    for (let i = 0; i < maxTries; i++) {
+      const badOtp = await reqApi(hA.baseUrl, 'POST', '/api/auth/verify-sms-otp', {
+        challengeId: ch2Id,
+        otp: '000000',
+      });
+      assert.equal(badOtp.status, 401);
+    }
+    const lockedOtp = await reqApi(hA.baseUrl, 'POST', '/api/auth/verify-sms-otp', {
+      challengeId: ch2Id,
+      otp: '000000',
+    });
+    assert.equal(lockedOtp.status, 429, 'Exceeding otpMaxAttempts must lock OTP verification with 429');
+
+    // Cross-instance one-time OTP verification via shared Firestore adapter
+    const l1Cross = await reqApi(hA.baseUrl, 'POST', '/api/auth/login-credentials', {
+      userId: TEST_ADMIN_ID,
+      password: TEST_ADMIN_PWD,
+    });
+    const capCross = issueTestCaptcha(hA.store);
+    const l2Cross = await reqApi(hA.baseUrl, 'POST', '/api/auth/verify-captcha', {
+      challengeId: l1Cross.body.data.challengeId,
+      captchaId: capCross.id,
+      captchaAnswer: capCross.answer,
+    });
+    assert.equal(l2Cross.status, 200);
+    const ch2CrossId = l2Cross.body.data.challengeId;
+    const realOtp = l2Cross.body.data.sandboxOtpPreview || '654321';
+    const chCross = hA.store.authChallenges.get(ch2CrossId);
+    if (chCross && !l2Cross.body.data.sandboxOtpPreview) {
+      chCross.otpHash = hmacOtp(realOtp, chCross.otpSaltId || ch2CrossId);
+      chCross.smsOtpHash = chCross.otpHash;
+    }
+
+    const firstVerify = await reqApi(hA.baseUrl, 'POST', '/api/auth/verify-sms-otp', {
+      challengeId: ch2CrossId,
+      otp: realOtp,
+    });
+    assert.equal(firstVerify.status, 200, JSON.stringify(firstVerify.body));
+
+    // Replay same ch2CrossId on Instance B MUST fail cleanly
+    const replayOnB = await reqApi(hB.baseUrl, 'POST', '/api/auth/verify-sms-otp', {
+      challengeId: ch2CrossId,
+      otp: realOtp,
+    });
+    assert.ok(
+      [400, 401, 403, 404].includes(replayOnB.status),
+      `Cross-instance OTP replay on Instance B must be rejected, got ${replayOnB.status}`
+    );
+  } finally {
+    setFirestoreTestAdapter(null);
+    await hA.close();
+    await hB.close();
+  }
+});
+
+test('SL-29 (Client Session Coordination Unit): single-flight refresh, 503 resilience (no mun:auth-expired), genuine 401 expiry dispatch', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = (globalThis as any).window;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origBroadcast = (globalThis as any).BroadcastChannel;
+
+  const dispatchedEvents: string[] = [];
+  const broadcastMessages: any[] = [];
+  let refreshCalls = 0;
+
+  try {
+    (globalThis as any).window = {
+      dispatchEvent(ev: { type?: string }) {
+        if (ev?.type) dispatchedEvents.push(ev.type);
+        return true;
+      },
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        locks: {
+          async request(_name: string, cb: () => Promise<boolean>) {
+            return cb();
+          },
+        },
+      },
+    });
+    (globalThis as any).BroadcastChannel = class MockBC {
+      postMessage(msg: any) {
+        broadcastMessages.push(msg);
+      }
+      close() {}
+    };
+
+    // 1. Concurrent 401s trigger ONLY ONE /api/auth/refresh call and rotate CSRF cleanly
+    setCsrfToken('initial-csrf');
+    let protectedCallCount = 0;
+    (globalThis as any).fetch = async (url: string) => {
+      if (url.endsWith('/api/auth/refresh')) {
+        refreshCalls++;
+        await new Promise((r) => setTimeout(r, 15));
+        return new Response(
+          JSON.stringify({ success: true, data: { refreshed: true, csrfToken: 'rotated-csrf' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      protectedCallCount++;
+      if (protectedCallCount <= 2) {
+        return new Response(
+          JSON.stringify({ success: false, message: 'Token expired' }),
+          { status: 401, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ success: true, data: { ok: true } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const [r1, r2] = await Promise.all([
+      securityRequest('/api/erp/dashboard'),
+      securityRequest('/api/erp/dashboard'),
+    ]);
+    assert.equal(r1.success, true);
+    assert.equal(r2.success, true);
+    assert.equal(refreshCalls, 1, `Expected single-flight 1 refresh call, got ${refreshCalls}`);
+    assert.equal(dispatchedEvents.length, 0, 'Successful refresh retry must NOT fire mun:auth-expired');
+    assert.ok(broadcastMessages.some((m) => m.type === 'REFRESHED' && m.csrfToken === 'rotated-csrf'));
+    assert.equal(wasSessionRefreshedRecently(30_000), true);
+
+    // 2. Transient 503 on /api/auth/refresh must NOT trigger mun:auth-expired
+    (globalThis as any).fetch = async (url: string) => {
+      if (url.endsWith('/api/auth/refresh')) {
+        return new Response(
+          JSON.stringify({ success: false, message: 'Firestore temporarily unavailable' }),
+          { status: 503, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ success: false, message: 'Unauthorized' }),
+        { status: 401, headers: { 'content-type': 'application/json' } }
+      );
+    };
+    const transientRefreshed = await attemptServerSessionRefresh({ force: true });
+    assert.equal(transientRefreshed, false);
+    assert.equal(wasLastRefreshFailureTransient(), true);
+
+    // Simulate expired call while transient outage happened -> should NOT dispatch mun:auth-expired
+    await assert.rejects(() => securityRequest('/api/erp/customers'));
+    assert.equal(dispatchedEvents.length, 0, 'Transient 503 outage must NOT force cross-tab logout');
+
+    // 3. Genuine authoritative 401 on /api/auth/refresh MUST dispatch mun:auth-expired
+    (globalThis as any).fetch = async () =>
+      new Response(
+        JSON.stringify({ success: false, message: 'Session revoked' }),
+        { status: 401, headers: { 'content-type': 'application/json' } }
+      );
+    await assert.rejects(() => securityRequest('/api/erp/customers'));
+    assert.equal(wasLastRefreshFailureTransient(), false);
+    assert.ok(dispatchedEvents.includes('mun:auth-expired'), 'Authoritative 401 refresh failure must dispatch mun:auth-expired');
+
+    // 4. BroadcastChannel peer refresh sets recent window
+    markCrossTabSessionRefreshed(Date.now(), 'peer-csrf');
+    assert.equal(wasSessionRefreshedRecently(30_000), true);
+  } finally {
+    globalThis.fetch = origFetch;
+    (globalThis as any).window = origWindow;
+    if (origNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavDesc);
+    } else {
+      delete (globalThis as any).navigator;
+    }
+    (globalThis as any).BroadcastChannel = origBroadcast;
+  }
+});
+
+test('Wave 5 Regression: resolveLocalAssetBuffer & company-profile block path traversal, SVG data URIs, and javascript: URLs', async () => {
+  // 1. Direct unit check on resolveLocalAssetBuffer
+  assert.equal(resolveLocalAssetBuffer('/assets/../../package.json'), null);
+  assert.equal(resolveLocalAssetBuffer('/assets/..\\..\\package.json'), null);
+  assert.equal(
+    resolveLocalAssetBuffer('data:image/svg+xml;base64,' + Buffer.from('<svg></svg>').toString('base64')),
+    null
+  );
+  const validPngBuf = resolveLocalAssetBuffer(
+    'data:image/png;base64,' + Buffer.from('png-bytes').toString('base64')
+  );
+  assert.ok(Buffer.isBuffer(validPngBuf) && validPngBuf.toString('utf8') === 'png-bytes');
+
+  // 2. Live HTTP check on PUT /api/master-settings/company-profile
+  const h = await startHarness();
+  try {
+    seedSyntheticUser(h.store, {
+      userId: TEST_ADMIN_ID,
+      role: 'ADMIN',
+      fullName: 'Synthetic Master Admin',
+      mobile: '+919900000101',
+      password: TEST_ADMIN_PWD,
+    });
+    const devCookie = signDeviceBindingToken(generateRandomDeviceId());
+    const login = await attemptFourLayerLoginWithDeviceCookie(
+      h.baseUrl,
+      h.store,
+      TEST_ADMIN_ID,
+      TEST_ADMIN_PWD,
+      devCookie,
+      'Wave5-Admin-Desk'
+    );
+    assert.equal(login.status, 200, JSON.stringify(login.body));
+    const cookies = { ...login.cookies, [DEVICE_BINDING_COOKIE]: devCookie };
+    const csrfHeaders = { 'X-CSRF-Token': cookies.mun_csrf };
+
+    const baseProfile = {
+      companyName: 'MUN COMPUTER',
+      addressLine: 'Vill Mamudpur, PO Juginda, PS Domkal',
+      pinCode: '742406',
+      mobile: '+919735407045',
+    };
+
+    const badPayloads = [
+      { logoUrl: 'javascript:alert(1)' },
+      { stampUrl: '/assets/../../package.json' },
+      { signatureUrl: 'data:image/svg+xml;base64,PHN2Zy8+' },
+    ];
+    for (const payload of badPayloads) {
+      const badRes = await reqApi(
+        h.baseUrl,
+        'PUT',
+        '/api/master-settings/company-profile',
+        {
+          ...baseProfile,
+          ...payload,
+        },
+        cookies,
+        csrfHeaders
+      );
+      assert.equal(badRes.status, 422, `Unsafe asset URL should be rejected with 422: ${JSON.stringify(payload)}`);
+      assert.match(
+        String(badRes.body?.message || ''),
+        /^Invalid (logoUrl|stampUrl|signatureUrl):/,
+        `Expected asset validation message, got: ${JSON.stringify(badRes.body)}`
+      );
+    }
+
+    const okRes = await reqApi(
+      h.baseUrl,
+      'PUT',
+      '/api/master-settings/company-profile',
+      {
+        ...baseProfile,
+        logoUrl: '/assets/brand-logo.png',
+      },
+      cookies,
+      csrfHeaders
+    );
+    assert.equal(okRes.status, 200, JSON.stringify(okRes.body));
+  } finally {
+    await h.close();
+  }
+});
+
+test('Wave 6 Regression: verifyActiveSessionInFirebase looks up underscore-keyed registeredDevices/{userId}_{deviceId} doc', async () => {
+  const docs = new Map<string, Record<string, unknown>>([
+    ['auth_sessions/tokhash_1', { id: 's1', userId: 'MC2627110001', status: 'ACTIVE', expiresAt: Date.now() + 60_000 }],
+    ['auth_users/MC2627110001', { userId: 'MC2627110001', role: 'ADMIN', status: 'ACTIVE' }],
+    ['registeredDevices/MC2627110001_DEV-AABBCC112233', { userId: 'MC2627110001', deviceId: 'DEV-AABBCC112233', verificationStatus: 'REVOKED' }],
+    ['registeredDevices/MC2627110001_DEV-112233AABBCC', { userId: 'MC2627110001', deviceId: 'DEV-112233AABBCC', verificationStatus: 'TRUSTED' }],
+  ]);
+
+  const fakeFirestore = {
+    collection(colName: string) {
+      return {
+        doc(docId: string) {
+          return {
+            async get() {
+              const found = docs.get(`${colName}/${docId}`);
+              return {
+                exists: Boolean(found),
+                data: () => (found ? structuredClone(found) : undefined),
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  setFirestoreTestAdapter(fakeFirestore as any);
+  try {
+    const revokedCheck = await verifyActiveSessionInFirebase(
+      'tokhash_1',
+      'MC2627110001',
+      'DEV-AABBCC112233'
+    );
+    assert.equal(revokedCheck.checked, true);
+    assert.equal(
+      revokedCheck.valid,
+      false,
+      'Revoked underscore-keyed registeredDevices doc MUST invalidate session in verifyActiveSessionInFirebase'
+    );
+
+    const trustedCheck = await verifyActiveSessionInFirebase(
+      'tokhash_1',
+      'MC2627110001',
+      'DEV-112233AABBCC'
+    );
+    assert.equal(trustedCheck.checked, true);
+    assert.equal(trustedCheck.valid, true);
+  } finally {
+    setFirestoreTestAdapter(null);
+  }
+});
+
+test('Wave 6 Regression: reportApi and phase09Api binary downloads preserve session on 503 transient refresh outage', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = (globalThis as any).window;
+  const dispatchedEvents: string[] = [];
+
+  try {
+    (globalThis as any).window = {
+      dispatchEvent(ev: { type?: string }) {
+        if (ev?.type) dispatchedEvents.push(ev.type);
+        return true;
+      },
+    };
+    setCsrfToken('csrf-bin-test');
+
+    (globalThis as any).fetch = async (url: string) => {
+      if (url.endsWith('/api/auth/refresh')) {
+        return new Response(
+          JSON.stringify({ success: false, message: 'Firestore temporarily unavailable' }),
+          { status: 503, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ success: false, message: 'Access token expired' }),
+        { status: 401, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    await assert.rejects(() => reportApi.exportPdf({ reportKey: 'DAILY_COLLECTION' }));
+    assert.equal(wasLastRefreshFailureTransient(), true);
+    assert.equal(
+      dispatchedEvents.length,
+      0,
+      'reportApi binary download must NOT emit mun:auth-expired on 503 transient refresh failure'
+    );
+
+    await assert.rejects(() => phase09Api.downloadPdfReport('en'));
+    assert.equal(
+      dispatchedEvents.length,
+      0,
+      'phase09Api binary download must NOT emit mun:auth-expired on 503 transient refresh failure'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    (globalThis as any).window = origWindow;
+  }
+});
+

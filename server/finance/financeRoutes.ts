@@ -940,6 +940,21 @@ export function registerFinanceRoutes(
     if (!fullName || !designation || Number(basicSalary || 0) <= 0) {
       return fail(res, 'Employee name, designation, and positive basic salary required.', 422);
     }
+    const isSafeEmployeePhotoPath = (raw: string): boolean => {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed || trimmed.length > 300) return false;
+      if (trimmed.includes('\0') || trimmed.includes('\\') || /%2e|%2f|%5c/i.test(trimmed)) return false;
+      if (trimmed.startsWith('/') || trimmed.endsWith('/')) return false;
+      const segs = trimmed.split('/');
+      if (segs.length < 2) return false;
+      if (segs.some((s) => !s || s === '.' || s === '..' || s.includes('..'))) return false;
+      if (segs.some((s) => s.length > 140 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s))) return false;
+      return new Set(['employees', 'customers', 'documents', 'companyAssets']).has(segs[0]);
+    };
+    const rawPhotoStoragePath = typeof photoStoragePath === 'string' ? photoStoragePath.trim() : '';
+    if (rawPhotoStoragePath && !isSafeEmployeePhotoPath(rawPhotoStoragePath)) {
+      return fail(res, 'Invalid photoStoragePath: path traversal or disallowed folder detected.', 422);
+    }
     const cleanPhotoUrl =
       typeof photoUrl === 'string' &&
       (/^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim()))
@@ -973,7 +988,7 @@ export function registerFinanceRoutes(
             tdsDeduction: round2(Number(tdsDeduction || 0)),
             advanceBalance: 0,
             photoUrl: cleanPhotoUrl,
-            photoStoragePath: typeof photoStoragePath === 'string' ? sanitizeText(photoStoragePath).slice(0, 300) : undefined,
+            photoStoragePath: rawPhotoStoragePath ? sanitizeText(rawPhotoStoragePath).slice(0, 300) : undefined,
             status: 'Active' as const,
           };
           finance.employees.push(emp);
@@ -1012,11 +1027,25 @@ export function registerFinanceRoutes(
     const finSnap = structuredClone(finance.exportSnapshot());
     try {
       const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
+      if (typeof photoStoragePath === 'string' && photoStoragePath.trim()) {
+        const trimmedPath = photoStoragePath.trim();
+        if (
+          trimmedPath.length > 300 ||
+          trimmedPath.includes('\0') ||
+          trimmedPath.includes('\\') ||
+          /%2e|%2f|%5c/i.test(trimmedPath) ||
+          trimmedPath.startsWith('/') ||
+          trimmedPath.endsWith('/') ||
+          trimmedPath.split('/').length < 2 ||
+          trimmedPath.split('/').some((s) => !s || s === '.' || s === '..' || s.includes('..') || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s)) ||
+          !new Set(['employees', 'customers', 'documents', 'companyAssets']).has(trimmedPath.split('/')[0])
+        ) {
+          return fail(res, 'Invalid photoStoragePath: path traversal or disallowed folder detected.', 422);
+        }
+        emp.photoStoragePath = sanitizeText(trimmedPath).slice(0, 300);
+      }
       if (typeof photoUrl === 'string' && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim())) {
         emp.photoUrl = photoUrl.trim().slice(0, 1000);
-      }
-      if (typeof photoStoragePath === 'string' && photoStoragePath.trim()) {
-        emp.photoStoragePath = sanitizeText(photoStoragePath).slice(0, 300);
       }
       if (status && ['Active', 'On Leave', 'Inactive'].includes(String(status))) {
         emp.status = status;

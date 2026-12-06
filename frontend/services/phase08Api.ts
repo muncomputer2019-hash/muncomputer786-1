@@ -378,6 +378,11 @@ export const phase08Api = {
       method: 'POST',
       body: JSON.stringify({ userId, replaceDeviceId, reason }),
     }),
+  rejectDevice: (deviceId: string, reason?: string, userId?: string) =>
+    securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ reason, userId }),
+    }),
   recoverDevice: (
     deviceId: string,
     reason: string,
@@ -388,15 +393,15 @@ export const phase08Api = {
       method: 'POST',
       body: JSON.stringify({ reason, userId, replaceDeviceId }),
     }),
-  markDeviceSuspicious: (deviceId: string, reason?: string) =>
+  markDeviceSuspicious: (deviceId: string, reason?: string, userId?: string) =>
     securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}/suspicious`, {
       method: 'POST',
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify({ reason, userId }),
     }),
-  revokeDevice: (deviceId: string, reason?: string) =>
+  revokeDevice: (deviceId: string, reason?: string, userId?: string) =>
     securityRequest(`/api/v1/security/devices/${encodeURIComponent(deviceId)}/revoke`, {
       method: 'POST',
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify({ reason, userId }),
     }),
   getOtpLogs: () => securityRequest<OtpLogItem[]>('/api/v1/security/otp-logs'),
 

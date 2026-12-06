@@ -11,6 +11,7 @@ import {
   Smartphone,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import { UserProfile } from '../../modules/types';
 import {
@@ -48,9 +49,9 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
 
   const [historyModalDevice, setHistoryModalDevice] = useState<RegisteredDeviceItem | null>(null);
 
-  const isMasterAdmin = currentUser.role === 'ADMIN';
+  const isMasterAdmin = Boolean(currentUser.isMasterAdmin) || currentUser.role === 'ADMIN';
   const canSeeOtpLogs =
-    currentUser.role === 'ADMIN' ||
+    isMasterAdmin ||
     currentUser.role === 'AUDITOR' ||
     Boolean(currentUser.permissions?.['security_logs.VIEW']);
 
@@ -139,7 +140,11 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
 
   const handleFlagSuspicious = async (device: RegisteredDeviceItem) => {
     try {
-      await phase08Api.markDeviceSuspicious(device.deviceId, 'Flagged suspicious by Master Admin');
+      await phase08Api.markDeviceSuspicious(
+        device.deviceId,
+        'Flagged suspicious by Master Admin',
+        device.userId
+      );
       onShowToast('info', 'Flagged Suspicious', `Sessions linked to ${device.deviceId} terminated.`);
       await loadAll();
     } catch (err) {
@@ -147,9 +152,27 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
     }
   };
 
+  const handleRejectDevice = async (device: RegisteredDeviceItem) => {
+    try {
+      await phase08Api.rejectDevice(
+        device.deviceId,
+        'Rejected by Master Admin via Device Monitoring',
+        device.userId
+      );
+      onShowToast('info', 'Device Rejected', `${device.deviceId} login request rejected.`);
+      await loadAll();
+    } catch (err) {
+      onShowToast('error', 'Reject failed', err instanceof Error ? err.message : undefined);
+    }
+  };
+
   const handleRevokeDevice = async (device: RegisteredDeviceItem) => {
     try {
-      await phase08Api.revokeDevice(device.deviceId, 'Revoked via Device Monitoring');
+      await phase08Api.revokeDevice(
+        device.deviceId,
+        'Revoked via Device Monitoring',
+        device.userId
+      );
       onShowToast('info', 'Device Revoked', `${device.deviceId} access terminated.`);
       await loadAll();
     } catch (err) {
@@ -209,14 +232,24 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
       render: (r) => (
         <div className="flex justify-end gap-1.5">
           {isMasterAdmin && r.verificationStatus === 'PENDING_VERIFICATION' && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => openApprovalModal(r, 'approve')}
-              icon={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />}
-            >
-              Approve
-            </Button>
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => openApprovalModal(r, 'approve')}
+                icon={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />}
+              >
+                Approve
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleRejectDevice(r)}
+                icon={<XCircle className="h-3.5 w-3.5 text-red-600" />}
+              >
+                Reject
+              </Button>
+            </>
           )}
           {isMasterAdmin && (r.verificationStatus === 'REVOKED' || r.verificationStatus === 'SUSPICIOUS') && (
             <Button

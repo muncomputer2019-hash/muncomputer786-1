@@ -2,7 +2,6 @@ import 'dotenv/config';
 import path from 'node:path';
 import fs from 'node:fs';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import { createApp } from './server/app.js';
 import { SecurityStore } from './server/securityStore.js';
 
@@ -14,6 +13,7 @@ async function bootstrap() {
   const app = createApp(store);
 
   if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

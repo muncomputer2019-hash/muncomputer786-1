@@ -141,21 +141,32 @@ test('SL-01: firebase.json, .firebaserc, byte-identical hardened rules, and emul
   }
 });
 
-test('SL-02 & SL-03: Node 22 serverless target, strict CI audit gate (no || true), and devDependencies hygiene', () => {
+test('SL-02 & SL-03: Node 22 serverless target, npm lockfile migration, strict CI audit gate, and dependency hygiene', () => {
   const root = process.cwd();
   const buildApi = fs.readFileSync(path.join(root, 'scripts/build-api.mjs'), 'utf8');
   assert.match(buildApi, /target:\s*'node22'/);
+  assert.ok(buildApi.includes('dist/server.cjs'), 'build-api.mjs must emit compiled production server bundle');
 
   const ciYml = fs.readFileSync(path.join(root, '.github/workflows/ci-cd-qa.yml'), 'utf8');
   assert.ok(!ciYml.includes('npm audit --audit-level=high || true'), 'CI audit step must not swallow failures');
   assert.ok(ciYml.includes('npm audit --audit-level=high'));
-  assert.ok(ciYml.includes('bun audit --audit-level=high'));
+  assert.ok(ciYml.includes('npm ci'));
+  assert.ok(!ciYml.includes('setup-bun') && !ciYml.includes('bun install') && !ciYml.includes('bun audit'), 'Obsolete Bun CI branches must be removed');
+  assert.match(ciYml, /firebase-tools@\d+\.\d+\.\d+/, 'Firebase CLI must be pinned in CI');
+
+  assert.ok(fs.existsSync(path.join(root, 'package-lock.json')), 'package-lock.json must exist');
+  assert.ok(!fs.existsSync(path.join(root, 'bun.lock')), 'bun.lock must be removed');
 
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.ok(pkg.dependencies.jose, 'jose must be declared directly in dependencies');
+  assert.equal(pkg.overrides?.['@grpc/grpc-js'], '1.14.7', '@grpc/grpc-js override must enforce patched >=1.14.7');
   for (const devTool of ['vite', 'eslint', '@types/bcryptjs', '@types/pdfkit', '@types/qrcode', '@vitejs/plugin-react', '@tailwindcss/vite', '@firebase/eslint-plugin-security-rules']) {
     assert.equal(pkg.dependencies[devTool], undefined, `${devTool} should not be in runtime dependencies`);
     assert.ok(pkg.devDependencies[devTool], `${devTool} must be in devDependencies`);
   }
+
+  const serverTs = fs.readFileSync(path.join(root, 'server.ts'), 'utf8');
+  assert.ok(!/^import\s+.*from\s+['"]vite['"]/m.test(serverTs), 'server.ts must not statically import vite at top level');
 });
 
 test('SL-04: Only Master Admin can revoke or flag suspicious devices (Staff self-revoke and Manager revoke return 403)', async () => {

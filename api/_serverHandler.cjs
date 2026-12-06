@@ -115,7 +115,7 @@ var require_main = __commonJS({
     var fs9 = require("fs");
     var path9 = require("path");
     var os2 = require("os");
-    var crypto17 = require("crypto");
+    var crypto19 = require("crypto");
     var packageJson = require_package();
     var version = packageJson.version;
     var TIPS = [
@@ -369,7 +369,7 @@ var require_main = __commonJS({
       const authTag = ciphertext.subarray(-16);
       ciphertext = ciphertext.subarray(12, -16);
       try {
-        const aesgcm = crypto17.createDecipheriv("aes-256-gcm", key, nonce);
+        const aesgcm = crypto19.createDecipheriv("aes-256-gcm", key, nonce);
         aesgcm.setAuthTag(authTag);
         return `${aesgcm.update(ciphertext)}${aesgcm.final()}`;
       } catch (error) {
@@ -21089,14 +21089,14 @@ var require_etag = __commonJS({
   "node_modules/etag/index.js"(exports2, module2) {
     "use strict";
     module2.exports = etag;
-    var crypto17 = require("crypto");
+    var crypto19 = require("crypto");
     var Stats = require("fs").Stats;
     var toString = Object.prototype.toString;
     function entitytag(entity) {
       if (entity.length === 0) {
         return '"0-2jmj7l5rSw0yVb/vlWAYkK/YBwk"';
       }
-      var hash2 = crypto17.createHash("sha1").update(entity, "utf8").digest("base64").substring(0, 27);
+      var hash2 = crypto19.createHash("sha1").update(entity, "utf8").digest("base64").substring(0, 27);
       var len = typeof entity === "string" ? Buffer.byteLength(entity, "utf8") : entity.length;
       return '"' + len.toString(16) + "-" + hash2 + '"';
     }
@@ -24005,11 +24005,11 @@ var require_request = __commonJS({
 // node_modules/cookie-signature/index.js
 var require_cookie_signature = __commonJS({
   "node_modules/cookie-signature/index.js"(exports2) {
-    var crypto17 = require("crypto");
+    var crypto19 = require("crypto");
     exports2.sign = function(val, secret) {
       if ("string" !== typeof val) throw new TypeError("Cookie value must be provided as a string.");
       if (null == secret) throw new TypeError("Secret key must be provided.");
-      return val + "." + crypto17.createHmac("sha256", secret).update(val).digest("base64").replace(/\=+$/, "");
+      return val + "." + crypto19.createHmac("sha256", secret).update(val).digest("base64").replace(/\=+$/, "");
     };
     exports2.unsign = function(val, secret) {
       if ("string" !== typeof val) throw new TypeError("Signed cookie string must be provided.");
@@ -24018,7 +24018,7 @@ var require_cookie_signature = __commonJS({
       return sha1(mac) == sha1(val) ? str : false;
     };
     function sha1(str) {
-      return crypto17.createHash("sha1").update(str).digest("hex");
+      return crypto19.createHash("sha1").update(str).digest("hex");
     }
   }
 });
@@ -32444,6 +32444,7 @@ module.exports = __toCommonJS(vercelHandler_exports);
 })();
 
 // server/app.ts
+var import_node_crypto16 = __toESM(require("node:crypto"), 1);
 var import_node_fs8 = __toESM(require("node:fs"), 1);
 var import_node_path8 = __toESM(require("node:path"), 1);
 var import_express3 = __toESM(require_express2(), 1);
@@ -34195,6 +34196,21 @@ function getServerSecret() {
     "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
   );
 }
+function getPreviousServerSecrets() {
+  const raw = (process.env.SESSION_SECRET_PREVIOUS || "").trim();
+  if (!raw) return [];
+  const active = getServerSecret();
+  const seen = /* @__PURE__ */ new Set([active]);
+  const out = [];
+  for (const part of raw.split(",")) {
+    const cleaned = part.trim();
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
 function verifyTimingSafeHex(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   try {
@@ -34242,18 +34258,100 @@ var BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);
   return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 12;
 })();
-function getAesKey() {
-  return import_node_crypto2.default.createHash("sha256").update(getServerSecret() + ":aadhaar-aes-256").digest();
+function parseSecretList(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return [];
+  return trimmed.split(",").map((s2) => s2.trim()).filter(Boolean);
 }
-function getTotpAesKey() {
-  const raw = (process.env.TOTP_ENCRYPTION_KEY || "").trim();
+function keyFromRawMaterial(raw) {
   if (raw.length === 64 && /^[0-9a-fA-F]+$/.test(raw)) {
     return Buffer.from(raw, "hex");
   }
-  if (raw.length > 0) {
-    return import_node_crypto2.default.createHash("sha256").update(raw).digest();
+  return import_node_crypto2.default.createHash("sha256").update(raw).digest();
+}
+function dedupeBuffers(keys) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const k of keys) {
+    const hex = k.toString("hex");
+    if (!seen.has(hex)) {
+      seen.add(hex);
+      out.push(k);
+    }
   }
-  return import_node_crypto2.default.createHash("sha256").update(getServerSecret() + ":totp-secret-aes-256").digest();
+  return out;
+}
+function deriveLegacyDataAesKey(secret) {
+  return import_node_crypto2.default.createHash("sha256").update(secret + ":aadhaar-aes-256").digest();
+}
+function getAesKey() {
+  const dedicated = (process.env.DATA_ENCRYPTION_KEY || "").trim();
+  if (dedicated) {
+    return keyFromRawMaterial(dedicated);
+  }
+  return deriveLegacyDataAesKey(getServerSecret());
+}
+function getCandidateDataAesKeys() {
+  const keys = [getAesKey()];
+  for (const prev of parseSecretList(process.env.DATA_ENCRYPTION_KEY_PREVIOUS)) {
+    keys.push(keyFromRawMaterial(prev));
+  }
+  keys.push(deriveLegacyDataAesKey(getServerSecret()));
+  for (const prevSess of getPreviousServerSecrets()) {
+    keys.push(deriveLegacyDataAesKey(prevSess));
+  }
+  return dedupeBuffers(keys);
+}
+function deriveLegacyTotpAesKey(secret) {
+  return import_node_crypto2.default.createHash("sha256").update(secret + ":totp-secret-aes-256").digest();
+}
+function getTotpAesKey() {
+  const raw = (process.env.TOTP_ENCRYPTION_KEY || "").trim();
+  if (raw.length > 0) {
+    return keyFromRawMaterial(raw);
+  }
+  return deriveLegacyTotpAesKey(getServerSecret());
+}
+function getCandidateTotpAesKeys() {
+  const keys = [getTotpAesKey()];
+  for (const prev of parseSecretList(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS)) {
+    keys.push(keyFromRawMaterial(prev));
+  }
+  keys.push(deriveLegacyTotpAesKey(getServerSecret()));
+  for (const prevSess of getPreviousServerSecrets()) {
+    keys.push(deriveLegacyTotpAesKey(prevSess));
+  }
+  return dedupeBuffers(keys);
+}
+function getPrimaryRecoveryHmacSecret() {
+  const dedicated = (process.env.RECOVERY_CODE_HMAC_KEY || "").trim();
+  return dedicated || getServerSecret();
+}
+function getCandidateRecoveryHmacSecrets() {
+  const rawList = [
+    getPrimaryRecoveryHmacSecret(),
+    ...parseSecretList(process.env.RECOVERY_CODE_HMAC_KEY_PREVIOUS),
+    getServerSecret(),
+    ...getPreviousServerSecrets()
+  ];
+  return Array.from(new Set(rawList.filter(Boolean)));
+}
+function decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, candidates) {
+  const iv = Buffer.from(ivHex, "hex");
+  const tag2 = Buffer.from(tagHex, "hex");
+  const data = Buffer.from(dataHex, "hex");
+  let lastError;
+  for (const key of candidates) {
+    try {
+      const decipher = import_node_crypto2.default.createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAuthTag(tag2);
+      const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+      return decrypted.toString("utf8");
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Unable to decrypt payload with configured keys");
 }
 function hashPassword(password) {
   const salt = bcryptjs_default.genSaltSync(BCRYPT_COST);
@@ -34297,17 +34395,7 @@ function decryptSensitiveField(payload) {
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error("Malformed encrypted payload");
   }
-  const decipher = import_node_crypto2.default.createDecipheriv(
-    "aes-256-gcm",
-    getAesKey(),
-    Buffer.from(ivHex, "hex")
-  );
-  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(dataHex, "hex")),
-    decipher.final()
-  ]);
-  return decrypted.toString("utf8");
+  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateDataAesKeys());
 }
 function encryptTotpSecret(base32Secret) {
   const iv = import_node_crypto2.default.randomBytes(12);
@@ -34324,17 +34412,7 @@ function decryptTotpSecret(payload) {
   if (!ivHex || !tagHex || !dataHex) {
     throw new Error("Malformed encrypted TOTP payload");
   }
-  const decipher = import_node_crypto2.default.createDecipheriv(
-    "aes-256-gcm",
-    getTotpAesKey(),
-    Buffer.from(ivHex, "hex")
-  );
-  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(dataHex, "hex")),
-    decipher.final()
-  ]);
-  return decrypted.toString("utf8");
+  return decryptAesGcmWithCandidates(ivHex, tagHex, dataHex, getCandidateTotpAesKeys());
 }
 function generateRecoveryCodes(count = 8) {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -34348,9 +34426,28 @@ function generateRecoveryCodes(count = 8) {
   }
   return codes;
 }
+function hmacRecoveryWithSecret(normalizedCode, secret) {
+  return import_node_crypto2.default.createHmac("sha256", secret).update(`recovery:${normalizedCode}`).digest("hex");
+}
 function hashRecoveryCode(code) {
   const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-  return import_node_crypto2.default.createHmac("sha256", getServerSecret()).update(`recovery:${normalized}`).digest("hex");
+  return hmacRecoveryWithSecret(normalized, getPrimaryRecoveryHmacSecret());
+}
+function findMatchingRecoveryCodeIndex(code, storedHashes) {
+  const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (!normalized || !storedHashes.length) return -1;
+  const candidateHashes = getCandidateRecoveryHmacSecrets().map(
+    (sec) => hmacRecoveryWithSecret(normalized, sec)
+  );
+  for (let i = 0; i < storedHashes.length; i += 1) {
+    const stored = storedHashes[i];
+    for (const candidate of candidateHashes) {
+      if (verifyTimingSafeHex(candidate, stored)) {
+        return i;
+      }
+    }
+  }
+  return -1;
 }
 function maskAadhaar(last4) {
   if (!last4) return "Not Provided";
@@ -39518,6 +39615,157 @@ async function syncSecurityLogToFirebase(log) {
     console.warn("[Firestore security log sync error]", err instanceof Error ? err.message : String(err));
   }
 }
+var quotaTxChain = Promise.resolve();
+async function runGlobalDeviceQuotaTransaction(params) {
+  const firestore = await getActiveSecurityChallengeFirestore();
+  if (!firestore) {
+    const outcome = params.mutate();
+    return { usedFirestoreTx: false, result: outcome.result };
+  }
+  const prevChain = quotaTxChain;
+  let releaseChain;
+  quotaTxChain = new Promise((resolve) => {
+    releaseChain = resolve;
+  });
+  await prevChain.catch(() => {
+  });
+  const sentinelRef = firestore.collection("systemSecurity").doc("global_device_quota");
+  const devicesCol = firestore.collection("registeredDevices");
+  const auditCol = firestore.collection("auditLogs");
+  const secLogCol = firestore.collection("auth_audit_logs");
+  const sessionsCol = firestore.collection("auth_sessions");
+  const initialDevicesBackup = Array.from(params.registeredDevicesMap.entries()).map(
+    ([k, v]) => [k, structuredClone(v)]
+  );
+  const hydrateFromTx = async (txGet) => {
+    const sentinelSnap = await txGet(sentinelRef);
+    const sentinelData = sentinelSnap.exists ? sentinelSnap.data() || {} : {};
+    const colSnap = await devicesCol.get();
+    const ingestDeviceSnap = (docSnap) => {
+      const d = docSnap.data();
+      if (d && typeof d.userId === "string" && typeof d.deviceId === "string") {
+        params.registeredDevicesMap.set(`${d.userId}:${d.deviceId}`, structuredClone(d));
+      }
+    };
+    if (colSnap && !colSnap.empty) {
+      if (Array.isArray(colSnap.docs)) {
+        for (const docSnap of colSnap.docs) ingestDeviceSnap(docSnap);
+      } else if (typeof colSnap.forEach === "function") {
+        colSnap.forEach((docSnap) => ingestDeviceSnap(docSnap));
+      }
+    }
+    if (sentinelData.devices && typeof sentinelData.devices === "object") {
+      for (const [mapKey, d] of Object.entries(sentinelData.devices)) {
+        if (d && typeof d.userId === "string" && typeof d.deviceId === "string") {
+          params.registeredDevicesMap.set(mapKey, structuredClone(d));
+        }
+      }
+    }
+    return { version: Number(sentinelData.version || 0) };
+  };
+  try {
+    let finalResult;
+    const executeBody = async (txGet, txSet) => {
+      params.registeredDevicesMap.clear();
+      for (const [k, v] of initialDevicesBackup) {
+        params.registeredDevicesMap.set(k, structuredClone(v));
+      }
+      const { version } = await hydrateFromTx(txGet);
+      const beforeKeys = /* @__PURE__ */ new Map();
+      for (const [k, v] of params.registeredDevicesMap.entries()) {
+        beforeKeys.set(k, JSON.stringify(v));
+      }
+      const outcome = params.mutate();
+      finalResult = outcome.result;
+      if (!outcome.shouldPersist) {
+        return;
+      }
+      const nextDevicesIndex = {};
+      const approvedIds = /* @__PURE__ */ new Set();
+      for (const [k, v] of params.registeredDevicesMap.entries()) {
+        const cleanDev = stripUndefinedDeep(structuredClone(v));
+        nextDevicesIndex[k] = cleanDev;
+        if (cleanDev.verificationStatus === "TRUSTED") {
+          approvedIds.add(String(cleanDev.deviceId));
+        }
+        if (beforeKeys.get(k) !== JSON.stringify(v)) {
+          const docId = sanitizeKey(`${String(cleanDev.userId)}_${String(cleanDev.deviceId)}`);
+          txSet(devicesCol.doc(docId), cleanDev);
+        }
+      }
+      txSet(sentinelRef, {
+        version: version + 1,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        approvedDeviceIds: Array.from(approvedIds),
+        approvedDeviceCount: approvedIds.size,
+        devices: nextDevicesIndex
+      });
+      if (Array.isArray(outcome.auditRecords)) {
+        for (const audit of outcome.auditRecords) {
+          const aId = sanitizeKey(String(audit.auditUuid || audit.id || `dev_${Date.now()}`));
+          txSet(auditCol.doc(aId), stripUndefinedDeep(structuredClone(audit)));
+        }
+      }
+      if (Array.isArray(outcome.securityLogs)) {
+        for (const log of outcome.securityLogs) {
+          const lId = sanitizeKey(`log_${String(log.id).padStart(8, "0")}_${Date.now().toString(36)}`);
+          txSet(secLogCol.doc(lId), stripUndefinedDeep(structuredClone(log)));
+        }
+      }
+      if (Array.isArray(outcome.revokedSessions)) {
+        for (const sess of outcome.revokedSessions) {
+          const sId = sanitizeKey(String(sess.tokenHash || sess.id));
+          txSet(
+            sessionsCol.doc(sId),
+            stripUndefinedDeep({
+              id: sess.id,
+              userId: sess.userId,
+              role: sess.role,
+              tokenHash: sess.tokenHash,
+              status: sess.status,
+              deviceId: sess.deviceId ?? null,
+              expiresAt: sess.expiresAt,
+              maxAllowedExpiresAt: sess.maxAllowedExpiresAt,
+              lastActiveAt: sess.lastActiveAt,
+              createdAt: sess.createdAt
+            }),
+            { merge: true }
+          );
+        }
+      }
+    };
+    if (typeof firestore.runTransaction === "function") {
+      await firestore.runTransaction(async (tx) => {
+        await executeBody(
+          (ref) => tx.get(ref),
+          (ref, data, opts) => {
+            if (opts?.merge) tx.set(ref, data, { merge: true });
+            else tx.set(ref, data);
+          }
+        );
+      });
+    } else {
+      const pendingWrites = [];
+      await executeBody(
+        (ref) => ref.get(),
+        (ref, data, opts) => {
+          pendingWrites.push(() => opts?.merge ? ref.set(data, { merge: true }) : ref.set(data));
+        }
+      );
+      await Promise.all(pendingWrites.map((fn) => fn()));
+    }
+    return { usedFirestoreTx: true, result: finalResult };
+  } catch (err) {
+    params.registeredDevicesMap.clear();
+    for (const [k, v] of initialDevicesBackup) {
+      params.registeredDevicesMap.set(k, v);
+    }
+    if (err instanceof FirestorePersistenceError) throw err;
+    throw formatAdminFirestoreError(params.label, err);
+  } finally {
+    releaseChain();
+  }
+}
 var authHydrationPromises = /* @__PURE__ */ new WeakMap();
 var hydratedAuthTargets = /* @__PURE__ */ new WeakSet();
 async function hydrateAuthStateFromFirebase(target, opts) {
@@ -39781,7 +40029,7 @@ async function hydrateAuthStateFromFirebase(target, opts) {
   authHydrationPromises.set(target.users, promise);
   return promise;
 }
-async function verifyActiveSessionInFirebase(tokenHash, userId) {
+async function verifyActiveSessionInFirebase(tokenHash, userId, deviceId) {
   if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return { checked: false, valid: true };
   }
@@ -39792,10 +40040,22 @@ async function verifyActiveSessionInFirebase(tokenHash, userId) {
   }
   const safeTokenKey = sanitizeKey(tokenHash);
   const safeUserKey = sanitizeKey(userId.toUpperCase());
-  const [sessSnap, userSnap] = await Promise.all([
+  const cleanDeviceId = (deviceId || "").trim();
+  const [sessSnap, userSnap, deviceSnap] = await Promise.all([
     firestore.collection("auth_sessions").doc(safeTokenKey).get(),
-    firestore.collection("auth_users").doc(safeUserKey).get()
+    firestore.collection("auth_users").doc(safeUserKey).get(),
+    cleanDeviceId ? firestore.collection("registeredDevices").doc(sanitizeKey(`${userId}_${cleanDeviceId}`)).get().catch(() => null) : Promise.resolve(null)
   ]);
+  if (deviceSnap && deviceSnap.exists) {
+    const dev = deviceSnap.data();
+    if (dev.verificationStatus && dev.verificationStatus !== "TRUSTED") {
+      return {
+        checked: true,
+        valid: false,
+        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus}. Session terminated.`
+      };
+    }
+  }
   if (sessSnap.exists) {
     const sess = sessSnap.data();
     if (sess.status !== "ACTIVE" || typeof sess.expiresAt === "number" && sess.expiresAt <= Date.now()) {
@@ -40184,6 +40444,13 @@ function resolveRateLimitPolicies(baseAuthMaxPerMin = 40, captchaMaxPerMin) {
       unverifiedFallbackMax: scaled(10),
       windowMs: 6e4,
       message: "Too many authentication requests. Please wait a minute and retry."
+    },
+    auth_refresh: {
+      scope: "auth_refresh",
+      maxRequests: Math.max(30, safeBase),
+      unverifiedFallbackMax: Math.max(15, scaled(20)),
+      windowMs: 6e4,
+      message: "Too many session refresh requests. Please wait a minute and retry."
     },
     auth_login_credentials: {
       scope: "auth_login_credentials",
@@ -42490,6 +42757,9 @@ function validateStrongPassword(password) {
   }
   return null;
 }
+
+// server/authRoutes.ts
+var import_node_crypto7 = __toESM(require("node:crypto"), 1);
 
 // node_modules/otpauth/dist/otpauth.node.mjs
 var crypto6 = __toESM(require("node:crypto"), 1);
@@ -47295,7 +47565,29 @@ async function executeIdempotentMutation(opts) {
 
 // server/phase08/phase08Crypto.ts
 var import_node_crypto6 = __toESM(require("node:crypto"), 1);
-function getBackupMasterMaterial() {
+var DEVICE_BINDING_COOKIE = "mun_device_id";
+function parseBackupVersionedKeyMap() {
+  const raw = (process.env.BACKUP_MASTER_KEYS_JSON || "").trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string" && v.trim()) {
+        out[k.trim()] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+function getBackupMasterMaterial(keyVersion) {
+  if (keyVersion) {
+    const versionMap = parseBackupVersionedKeyMap();
+    if (versionMap[keyVersion]) return versionMap[keyVersion];
+  }
   const configured = (process.env.BACKUP_MASTER_KEY || process.env.JWT_SECRET || process.env.SESSION_SECRET || "").trim();
   if (configured) return configured;
   const isProd = (process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production" || process.env.APP_ENV === "production") && process.env.NODE_ENV !== "test" && !process.env.NODE_TEST_CONTEXT;
@@ -47306,8 +47598,26 @@ function getBackupMasterMaterial() {
   }
   return import_node_crypto6.default.createHash("sha256").update("mun-computer-phase08-backup-master-key-seed").digest("hex");
 }
-function deriveKeyMaterial(keyVersion) {
-  const masterMaterial = getBackupMasterMaterial();
+function getCandidateBackupMasterMaterials(keyVersion) {
+  const candidates = [];
+  const versionMap = parseBackupVersionedKeyMap();
+  if (versionMap[keyVersion]) {
+    candidates.push(versionMap[keyVersion]);
+  }
+  candidates.push(getBackupMasterMaterial());
+  const prevRaw = (process.env.BACKUP_MASTER_KEY_PREVIOUS || "").trim();
+  if (prevRaw) {
+    for (const part of prevRaw.split(",")) {
+      const cleaned = part.trim();
+      if (cleaned) candidates.push(cleaned);
+    }
+  }
+  for (const prevSess of getPreviousServerSecrets()) {
+    candidates.push(prevSess);
+  }
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+function deriveKeyMaterial(keyVersion, masterMaterial) {
   const encKey = import_node_crypto6.default.scryptSync(
     `${masterMaterial}:${keyVersion}`,
     `mun-aes-salt-${keyVersion}`,
@@ -47318,13 +47628,21 @@ function deriveKeyMaterial(keyVersion) {
   return { encKey, hmacKey };
 }
 var derivedKeyCache = /* @__PURE__ */ new Map();
-function getKeysForVersion(keyVersion) {
-  let cached = derivedKeyCache.get(keyVersion);
+function getKeysForVersionAndMaterial(keyVersion, masterMaterial) {
+  const matTag = import_node_crypto6.default.createHash("sha256").update(masterMaterial).digest("hex").slice(0, 16);
+  const cacheKey = `${keyVersion}:${matTag}`;
+  let cached = derivedKeyCache.get(cacheKey);
   if (!cached) {
-    cached = deriveKeyMaterial(keyVersion);
-    derivedKeyCache.set(keyVersion, cached);
+    cached = deriveKeyMaterial(keyVersion, masterMaterial);
+    if (derivedKeyCache.size > 64) {
+      derivedKeyCache.clear();
+    }
+    derivedKeyCache.set(cacheKey, cached);
   }
   return cached;
+}
+function getKeysForVersion(keyVersion) {
+  return getKeysForVersionAndMaterial(keyVersion, getBackupMasterMaterial(keyVersion));
 }
 function encryptBackupSnapshot(snapshotJson, keyVersion) {
   const { encKey, hmacKey } = getKeysForVersion(keyVersion);
@@ -47369,18 +47687,26 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   if (!keyRegistered) {
     throw new Error(`Encryption key version ${envelope.keyVersion} is not in active/retired key ring.`);
   }
-  const { encKey, hmacKey } = getKeysForVersion(envelope.keyVersion);
-  const expectedSig = import_node_crypto6.default.createHmac("sha256", hmacKey).update(
-    `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}`
-  ).digest("hex");
-  const expectedSigBuf = Buffer.from(expectedSig, "hex");
-  const providedSigStr = typeof envelope.signatureHmac === "string" ? envelope.signatureHmac.trim() : "";
-  const providedSigBuf = /^[a-f0-9]+$/i.test(providedSigStr) ? Buffer.from(providedSigStr, "hex") : Buffer.alloc(0);
-  const signatureMatch = providedSigBuf.length === expectedSigBuf.length && import_node_crypto6.default.timingSafeEqual(expectedSigBuf, providedSigBuf);
   if (!checksumMatch) {
     throw new Error("Backup integrity verification failed: SHA-256 checksum mismatch.");
   }
-  if (!signatureMatch) {
+  const providedSigStr = typeof envelope.signatureHmac === "string" ? envelope.signatureHmac.trim() : "";
+  const providedSigBuf = /^[a-f0-9]+$/i.test(providedSigStr) ? Buffer.from(providedSigStr, "hex") : Buffer.alloc(0);
+  const candidateMaterials = getCandidateBackupMasterMaterials(envelope.keyVersion);
+  let matchedKeys = null;
+  for (const material of candidateMaterials) {
+    const keys = getKeysForVersionAndMaterial(envelope.keyVersion, material);
+    const expectedSig = import_node_crypto6.default.createHmac("sha256", keys.hmacKey).update(
+      `${envelope.keyVersion}:${envelope.ivHex}:${envelope.authTagHex}:${envelope.checksumSha256}`
+    ).digest("hex");
+    const expectedSigBuf = Buffer.from(expectedSig, "hex");
+    if (providedSigBuf.length === expectedSigBuf.length && import_node_crypto6.default.timingSafeEqual(expectedSigBuf, providedSigBuf)) {
+      matchedKeys = keys;
+      break;
+    }
+  }
+  const signatureMatch = Boolean(matchedKeys);
+  if (!matchedKeys) {
     throw new Error("Backup signature verification failed: HMAC-SHA256 mismatch.");
   }
   const ivBuf = Buffer.from(envelope.ivHex, "hex");
@@ -47388,7 +47714,7 @@ function verifyAndDecryptBackupBundle(serializedBundle, knownKeys, expectedCheck
   if (ivBuf.length !== 12 || authTagBuf.length !== 16) {
     throw new Error("Backup decryption failed: invalid AES-GCM IV or authentication tag length.");
   }
-  const decipher = import_node_crypto6.default.createDecipheriv("aes-256-gcm", encKey, ivBuf);
+  const decipher = import_node_crypto6.default.createDecipheriv("aes-256-gcm", matchedKeys.encKey, ivBuf);
   decipher.setAuthTag(authTagBuf);
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(envelope.ciphertextBase64, "base64")),
@@ -47420,6 +47746,43 @@ function parsePrivacyDeviceMetadata(userAgent, clientDeviceLabel) {
   const deviceName = cleanLabel || `${browserInfo} on ${osInfo}`;
   const deviceId = `DEV-${import_node_crypto6.default.createHash("sha256").update(`${osInfo}|${browserInfo}|${cleanLabel || ua.slice(0, 80)}`).digest("hex").slice(0, 12).toUpperCase()}`;
   return { deviceId, deviceName, browserInfo, osInfo };
+}
+function generateRandomDeviceId() {
+  return `DEV-${import_node_crypto6.default.randomBytes(6).toString("hex").toUpperCase()}`;
+}
+function signDeviceBindingToken(deviceId) {
+  const cleanId = deviceId.trim().toUpperCase();
+  const sig2 = import_node_crypto6.default.createHmac("sha256", getServerSecret()).update(`device-bind:v1:${cleanId}`).digest("hex").slice(0, 32);
+  return `dev1.${cleanId}.${sig2}`;
+}
+function verifyDeviceBindingToken(rawToken) {
+  const trimmed = String(rawToken || "").trim();
+  const match = /^dev1\.(DEV-[0-9A-F]{12})\.([0-9a-f]{32})$/.exec(trimmed);
+  if (!match) return null;
+  const [, deviceId, providedSig] = match;
+  const secrets = [getServerSecret(), ...getPreviousServerSecrets()];
+  for (const secret of secrets) {
+    const expectedSig = import_node_crypto6.default.createHmac("sha256", secret).update(`device-bind:v1:${deviceId}`).digest("hex").slice(0, 32);
+    if (verifyTimingSafeHex(expectedSig, providedSig)) {
+      return deviceId;
+    }
+  }
+  return null;
+}
+function resolveBoundDeviceMetadata(userAgent, clientDeviceLabel, signedCookieToken) {
+  const parsed = parsePrivacyDeviceMetadata(userAgent, clientDeviceLabel);
+  const verifiedId = verifyDeviceBindingToken(signedCookieToken);
+  if (verifiedId) {
+    return {
+      ...parsed,
+      deviceId: verifiedId,
+      fromSignedCookie: true
+    };
+  }
+  return {
+    ...parsed,
+    fromSignedCookie: false
+  };
 }
 
 // server/authRoutes.ts
@@ -47492,6 +47855,15 @@ function registerAuthRoutes(deps) {
   const sealChallengeToken = (prefix, payload) => {
     const sealed = Buffer.from(encryptSensitiveField(JSON.stringify(payload))).toString("base64url");
     return `${prefix}.${sealed}`;
+  };
+  const appendDeviceBindingCookie = (req, res, deviceId) => {
+    const xfProto = req.headers["x-forwarded-proto"];
+    const forwardedHttps = typeof xfProto === "string" && xfProto.split(",")[0].trim().toLowerCase() === "https";
+    const isHttps = Boolean(req.secure || forwardedHttps || process.env.NODE_ENV === "production");
+    const sameSite = isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax";
+    const signed = signDeviceBindingToken(deviceId);
+    const cookieStr = `${DEVICE_BINDING_COOKIE}=${encodeURIComponent(signed)}; HttpOnly; ${sameSite}; Path=/; Max-Age=31536000`;
+    res.append("Set-Cookie", cookieStr);
   };
   const loadValidChallenge = async (challengeId, expectedStage, req, res) => {
     const id = String(challengeId || "").trim();
@@ -47685,6 +48057,7 @@ function registerAuthRoutes(deps) {
         persistSecurityState?.();
       }
       if (user.lockedUntil && user.lockedUntil > Date.now()) {
+        verifyPassword(cleanPassword, user.passwordHash || DUMMY_BCRYPT_HASH);
         const remainingMin = Math.ceil((user.lockedUntil - Date.now()) / 6e4);
         store.addSecurityLog({
           actorUserId: user.userId,
@@ -47696,7 +48069,7 @@ function registerAuthRoutes(deps) {
         });
         return apiError2(
           res,
-          `Account is temporarily locked due to failed login attempts. Try again in ${remainingMin} minute(s) or use password reset.`,
+          "Account is temporarily locked due to failed login attempts. Try again later or use password reset.",
           423
         );
       }
@@ -47708,6 +48081,7 @@ function registerAuthRoutes(deps) {
         );
       }
       if (user.status !== "ACTIVE") {
+        const nonActivePwdMatches = typeof user.passwordHash === "string" && user.passwordHash.trim().length > 0 ? verifyPassword(cleanPassword, user.passwordHash) : (verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH), false);
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: "LOGIN_FAILED",
@@ -47716,6 +48090,9 @@ function registerAuthRoutes(deps) {
           deviceInfo: getDeviceInfo2(req),
           summary: `Blocked Step 1 login attempt for account status: ${user.status}.`
         });
+        if (!nonActivePwdMatches) {
+          return apiError2(res, "Invalid User ID or password.", 401);
+        }
         return apiError2(
           res,
           "Unable to sign in to this account. Contact an Administrator if assistance is needed.",
@@ -47723,6 +48100,7 @@ function registerAuthRoutes(deps) {
         );
       }
       if (typeof user.passwordHash !== "string" || user.passwordHash.trim().length === 0) {
+        verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
         console.error("[Auth Step 1 Error] Missing or invalid passwordHash on user record:", user.userId);
         return apiError2(
           res,
@@ -48238,6 +48616,9 @@ function registerAuthRoutes(deps) {
         try {
           const rawEnc = Buffer.from(rawNonLoginId.slice(4), "base64url").toString("utf8");
           const parsed = JSON.parse(decryptSensitiveField(rawEnc));
+          if (parsed.d === 1) {
+            return apiError2(res, "OTP challenge expired or invalid.", 400);
+          }
           if (parsed.k && parsed.u && parsed.t && parsed.oh && parsed.e && parsed.e > Date.now()) {
             existing = {
               id: rawNonLoginId,
@@ -48258,7 +48639,7 @@ function registerAuthRoutes(deps) {
         }
       }
       if (!existing) {
-        return apiError2(res, "OTP challenge not found or expired.", 404);
+        return apiError2(res, "OTP challenge expired or invalid.", 400);
       }
       if (existing.expiresAt <= Date.now()) {
         store.otpChallenges.delete(existing.id);
@@ -48601,10 +48982,7 @@ function registerAuthRoutes(deps) {
           challenge.totpAttempts = prevChallengeSnap.totpAttempts;
           return apiError2(res, "Recovery codes are not available for this account.", 400);
         }
-        const candidateHash = hashRecoveryCode(cleanRecovery);
-        const matchIdx = user.recoveryCodeHashes.findIndex(
-          (h) => verifyTimingSafeHex(candidateHash, h)
-        );
+        const matchIdx = findMatchingRecoveryCodeIndex(cleanRecovery, user.recoveryCodeHashes);
         if (matchIdx === -1) {
           try {
             await assertRequiredAdminFirestoreWrite(
@@ -48701,21 +49079,103 @@ function registerAuthRoutes(deps) {
           newlyGeneratedRecoveryCodes = plainRecoveryCodes;
         }
       }
-      const devMeta = parsePrivacyDeviceMetadata(
+      const reqCookies = parseCookies(req.headers.cookie);
+      const rawDeviceCookie = reqCookies[DEVICE_BINDING_COOKIE];
+      const devMeta = resolveBoundDeviceMetadata(
         req.headers["user-agent"],
-        req.headers["x-device-name"]
+        req.headers["x-device-name"],
+        rawDeviceCookie
       );
-      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } = phase08Store.registerOrTouchDevice({
-        userId: user.userId,
-        userRole: user.role,
-        deviceId: devMeta.deviceId,
-        deviceName: devMeta.deviceName,
-        browserInfo: devMeta.browserInfo,
-        osInfo: devMeta.osInfo,
-        ipAddress: getClientIp2(req),
-        trustIfFirst: true
+      const prevDevicesSnap = Array.from(phase08Store.registeredDevices.entries()).map(
+        ([k, d]) => [k, structuredClone(d)]
+      );
+      const prevAuditAlertsSnap = phase08Store.snapshotAuditAndAlerts();
+      const prevSecurityLogsSnap = structuredClone(store.securityLogs);
+      const clientIpForDevice = getClientIp2(req);
+      const deviceInfoForLog = getDeviceInfo2(req);
+      const regOutcome = await withOperationLock("phase08_global_device_quota", async () => {
+        const txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `verify-totp device quota (${devMeta.deviceId})`,
+          registeredDevicesMap: phase08Store.registeredDevices,
+          mutate: () => {
+            phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+            store.securityLogs.splice(
+              0,
+              store.securityLogs.length,
+              ...structuredClone(prevSecurityLogsSnap)
+            );
+            const result = phase08Store.registerOrTouchDevice({
+              userId: user.userId,
+              userRole: user.role,
+              deviceId: devMeta.deviceId,
+              deviceName: devMeta.deviceName,
+              browserInfo: devMeta.browserInfo,
+              osInfo: devMeta.osInfo,
+              ipAddress: clientIpForDevice,
+              trustIfFirst: true
+            });
+            const blockedRevoked = result.device.verificationStatus === "REVOKED" || result.device.verificationStatus === "SUSPICIOUS";
+            if (blockedRevoked) {
+              return { result, shouldPersist: false };
+            }
+            const secLogs = result.device.verificationStatus === "PENDING_VERIFICATION" ? [
+              store.addSecurityLog(
+                {
+                  actorUserId: user.userId,
+                  eventType: "UNAUTHORIZED_ACCESS",
+                  result: "BLOCKED",
+                  ipAddress: clientIpForDevice,
+                  deviceInfo: deviceInfoForLog,
+                  summary: `Blocked login on unapproved device ${result.device.deviceId} (${result.approvedDeviceCount}/${result.maxApprovedDevices} global approved devices used).`
+                },
+                { skipFirebaseSync: true }
+              )
+            ] : [];
+            return {
+              result,
+              shouldPersist: true,
+              securityLogs: secLogs
+            };
+          }
+        });
+        const bundle = app.locals.storeBundle;
+        if (!txOutcome.usedFirestoreTx && bundle && isFirebaseAdminActive() && txOutcome.result.device.verificationStatus !== "REVOKED" && txOutcome.result.device.verificationStatus !== "SUSPICIOUS") {
+          await assertRequiredAdminFirestoreWrite(
+            `verify-totp device quota (${txOutcome.result.device.deviceId})`,
+            () => commitDomainToFirestore("phase08", bundle)
+          );
+        }
+        return txOutcome.result;
+      }).catch((err) => {
+        phase08Store.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
+        phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+        store.securityLogs.splice(
+          0,
+          store.securityLogs.length,
+          ...structuredClone(prevSecurityLogsSnap)
+        );
+        Object.assign(user, prevUserSnap);
+        Object.assign(challenge, prevChallengeSnap);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist device registration state to Cloud Firestore.",
+          status
+        );
+        return null;
       });
+      if (!regOutcome) return;
+      const { device, isNewDevice, quotaExceeded, approvedDeviceCount, maxApprovedDevices } = regOutcome;
       if (device.verificationStatus === "REVOKED" || device.verificationStatus === "SUSPICIOUS") {
+        phase08Store.registeredDevices.clear();
+        prevDevicesSnap.forEach(([k, d]) => phase08Store.registeredDevices.set(k, structuredClone(d)));
+        phase08Store.restoreAuditAndAlerts(prevAuditAlertsSnap);
+        store.securityLogs.splice(
+          0,
+          store.securityLogs.length,
+          ...structuredClone(prevSecurityLogsSnap)
+        );
         Object.assign(user, prevUserSnap);
         Object.assign(challenge, prevChallengeSnap);
         return apiError2(
@@ -48728,20 +49188,7 @@ function registerAuthRoutes(deps) {
         Object.assign(user, prevUserSnap);
         Object.assign(challenge, prevChallengeSnap);
         persistSecurityState?.();
-        const bundle = app.locals.storeBundle;
-        if (bundle && isFirebaseAdminActive()) {
-          await commitDomainToFirestore("phase08", bundle).catch((err) => {
-            logSafeFirestoreSyncError("verify-totp pending device phase08 sync", err);
-          });
-        }
-        store.addSecurityLog({
-          actorUserId: user.userId,
-          eventType: "UNAUTHORIZED_ACCESS",
-          result: "BLOCKED",
-          ipAddress: getClientIp2(req),
-          deviceInfo: getDeviceInfo2(req),
-          summary: `Blocked login on unapproved device ${device.deviceId} (${approvedDeviceCount}/${maxApprovedDevices} global approved devices used).`
-        });
+        appendDeviceBindingCookie(req, res, device.deviceId);
         return res.status(403).json({
           success: false,
           message: quotaExceeded ? `Global approved device limit (${approvedDeviceCount}/${maxApprovedDevices}) reached. Master Admin approval is required before signing in from this device.` : `Unrecognized device ${device.deviceName} (${device.deviceId}) requires Master Admin approval before signing in.`,
@@ -48872,6 +49319,7 @@ function registerAuthRoutes(deps) {
       }
       persistSecurityState?.();
       setSessionCookies(res, rawToken, csrfToken, ttl);
+      appendDeviceBindingCookie(req, res, device.deviceId);
       store.addSecurityLog({
         actorUserId: user.userId,
         eventType: "LOGIN_SUCCESS",
@@ -49079,7 +49527,12 @@ function registerAuthRoutes(deps) {
         runtimeConfig: phase03Store.getSmsGatewayConfig()
       });
       if (!smsRes.sent) {
-        return apiError2(res, smsRes.detail || "Failed to dispatch Fast2SMS OTP.", 502);
+        const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL_ENV);
+        return apiError2(
+          res,
+          isProd ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Failed to dispatch Fast2SMS OTP.",
+          502
+        );
       }
       const otpRecord = {
         id: challengeId,
@@ -49134,16 +49587,39 @@ function registerAuthRoutes(deps) {
           userId: ["Enter your assigned MUN COMPUTER User ID."]
         });
       }
+      const genericResetMessage = "If an eligible account matches the provided identifier, a password reset OTP has been dispatched.";
       const user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
-      if (!user) {
-        return apiError2(res, "No account matches the provided User ID.", 404);
-      }
-      const cleanMobile = String(user.mobile || "").trim();
-      if (!cleanMobile) {
-        return apiError2(
+      const cleanMobile = user ? String(user.mobile || "").trim() : "";
+      if (!user || !cleanMobile || user.status !== "ACTIVE") {
+        verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
+        const now2 = Date.now();
+        const decoySealed = Buffer.from(
+          encryptSensitiveField(
+            JSON.stringify({
+              d: 1,
+              n: generateToken(16),
+              e: now2 + store.otpTtlMs
+            })
+          )
+        ).toString("base64url");
+        store.addSecurityLog({
+          actorUserId: user ? user.userId : cleanIdentifier,
+          eventType: "OTP_SENT",
+          result: "BLOCKED",
+          ipAddress: getClientIp2(req),
+          deviceInfo: getDeviceInfo2(req),
+          summary: !user ? "Password reset requested for unknown identifier (decoy response issued)." : !cleanMobile ? "Password reset requested for account without mobile number (decoy response issued)." : `Password reset requested for non-ACTIVE account status '${user.status}' (decoy response issued).`
+        });
+        return apiSuccess2(
           res,
-          "No registered mobile number is configured on this account. Contact an Administrator.",
-          422
+          {
+            challengeId: `fp1.${decoySealed}`,
+            maskedMobile: "******0000",
+            totpRequired: false,
+            expiresInSeconds: Math.floor(store.otpTtlMs / 1e3),
+            providerConfigured: isFast2SmsConfigured(phase03Store.getSmsGatewayConfig())
+          },
+          genericResetMessage
         );
       }
       const otp = generateNumericOtp(6);
@@ -49155,7 +49631,12 @@ function registerAuthRoutes(deps) {
         runtimeConfig: phase03Store.getSmsGatewayConfig()
       });
       if (!smsRes.sent) {
-        return apiError2(res, smsRes.detail || "Fast2SMS failed to send reset OTP.", 502);
+        const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL_ENV);
+        return apiError2(
+          res,
+          isProd ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Fast2SMS failed to send reset OTP.",
+          502
+        );
       }
       const now = Date.now();
       const otpSaltKey = generateToken(16);
@@ -49222,7 +49703,7 @@ function registerAuthRoutes(deps) {
           providerConfigured: smsRes.providerConfigured,
           ...smsRes.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsRes.sandboxOtpPreview } : {}
         },
-        "Password reset OTP dispatched."
+        genericResetMessage
       );
     } catch (err) {
       console.error("[Auth Forgot Password Error]", err);
@@ -49276,6 +49757,9 @@ function registerAuthRoutes(deps) {
         try {
           const rawEnc = Buffer.from(rawChallengeId.slice(4), "base64url").toString("utf8");
           const parsed = JSON.parse(decryptSensitiveField(rawEnc));
+          if (parsed.d === 1) {
+            return apiError2(res, "Password reset OTP expired or invalid.", 400);
+          }
           if (parsed.k && parsed.u && parsed.t && parsed.oh && parsed.e && parsed.e > Date.now()) {
             otpVerifySalt = parsed.k;
             challenge = {
@@ -49362,8 +49846,10 @@ function registerAuthRoutes(deps) {
         const totpValid = totpDelta !== null;
         let recoveryValid = false;
         if (!totpValid && Array.isArray(user.recoveryCodeHashes) && user.recoveryCodeHashes.length > 0) {
-          const candidateHash = hashRecoveryCode(cleanTotpOrRecovery);
-          const matchIdx = user.recoveryCodeHashes.findIndex((h) => verifyTimingSafeHex(candidateHash, h));
+          const matchIdx = findMatchingRecoveryCodeIndex(
+            cleanTotpOrRecovery,
+            user.recoveryCodeHashes
+          );
           if (matchIdx >= 0) {
             recoveryValid = true;
             pendingRecoveryMatchIdx = matchIdx;
@@ -50044,12 +50530,14 @@ function registerAuthRoutes(deps) {
   app.get("/api/auth/session-status", async (req, res) => {
     try {
       const runtimeMeta = getRuntimeMeta?.();
-      const unauthenticatedPayload = () => ({
+      const unauthenticatedPayload = (reason = "UNAUTHENTICATED") => ({
         authenticated: false,
+        reason,
         user: null,
         permissions: {},
         csrfToken: null,
         accessToken: null,
+        device: null,
         session: null,
         ...runtimeMeta ? {
           runtimeBootId: runtimeMeta.bootId,
@@ -50059,18 +50547,40 @@ function registerAuthRoutes(deps) {
         } : {}
       });
       const resolved = resolveSessionFromRequest(req);
+      const probeCookies = parseCookies(req.headers.cookie);
+      if (!verifyDeviceBindingToken(probeCookies[DEVICE_BINDING_COOKIE])) {
+        const boundId = resolved.ok && resolved.session.deviceId ? resolved.session.deviceId : generateRandomDeviceId();
+        appendDeviceBindingCookie(req, res, boundId);
+      }
       if (!resolved.ok) {
         if (resolved.hasCookieToken) {
           clearSessionCookies(res);
         }
-        return apiSuccess2(res, unauthenticatedPayload(), "No active session.");
+        const msgLower = (resolved.message || "").toLowerCase();
+        const reason = msgLower.includes("device") ? "REVOKED_DEVICE" : msgLower.includes("expired") ? "EXPIRED" : msgLower.includes("revoked") ? "REVOKED_SESSION" : "UNAUTHENTICATED";
+        return apiSuccess2(res, unauthenticatedPayload(reason), "No active session.");
       }
       const { user, session, rawToken, cookies } = resolved;
+      const localDeviceRec = session.deviceId ? phase08Store.registeredDevices.get(`${user.userId}:${session.deviceId}`) : void 0;
+      if (localDeviceRec && localDeviceRec.verificationStatus !== "TRUSTED") {
+        session.status = "REVOKED";
+        store.revokedTokenHashes.add(session.tokenHash);
+        store.revokedTokenHashes.add(sha256(rawToken));
+        if (resolved.source === "cookie" || cookies["mun_session"]) {
+          clearSessionCookies(res);
+        }
+        return apiSuccess2(
+          res,
+          unauthenticatedPayload("REVOKED_DEVICE"),
+          `Device ${localDeviceRec.deviceId} is ${localDeviceRec.verificationStatus}. Sign in again after Master Admin approval.`
+        );
+      }
       try {
-        const remote = await verifyRemoteSess(session.tokenHash, user.userId);
+        const remote = verifyRemoteSess === verifyActiveSessionInFirebase ? await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId) : await verifyRemoteSess(session.tokenHash, user.userId);
         if (remote.checked) {
           let invalidated = !remote.valid;
           let invalidReason = remote.reason || "Session has been invalidated.";
+          let reasonCode = invalidReason.toLowerCase().includes("device") ? "REVOKED_DEVICE" : invalidReason.toLowerCase().includes("expired") ? "EXPIRED" : "REVOKED_SESSION";
           if (!invalidated && remote.remotePasswordChangedAt) {
             const remotePwdMs = Date.parse(remote.remotePasswordChangedAt);
             const localPwdMs = Date.parse(user.passwordChangedAt || "1970-01-01T00:00:00.000Z");
@@ -50081,6 +50591,7 @@ function registerAuthRoutes(deps) {
             if (Number.isFinite(remotePwdMs) && Number.isFinite(sessCreatedMs) && remotePwdMs > sessCreatedMs + 1e3) {
               invalidated = true;
               invalidReason = "Session invalidated after password change.";
+              reasonCode = "PASSWORD_CHANGED";
             }
           }
           if (invalidated) {
@@ -50090,7 +50601,7 @@ function registerAuthRoutes(deps) {
             if (resolved.source === "cookie" || cookies["mun_session"]) {
               clearSessionCookies(res);
             }
-            return apiSuccess2(res, unauthenticatedPayload(), invalidReason);
+            return apiSuccess2(res, unauthenticatedPayload(reasonCode), invalidReason);
           }
           if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
             user.role = remote.remoteRole;
@@ -50109,7 +50620,12 @@ function registerAuthRoutes(deps) {
         permissions: store?.getEffectivePermissions ? store.getEffectivePermissions(user) : {},
         passwordExpired: phase08Store?.isPasswordExpired ? phase08Store.isPasswordExpired(user) : false,
         csrfToken,
-        accessToken: rawToken,
+        // Never leak HttpOnly session token into JSON body on session-status probes (SL-27)
+        accessToken: null,
+        device: session.deviceId ? {
+          deviceId: session.deviceId,
+          verificationStatus: localDeviceRec ? localDeviceRec.verificationStatus : "TRUSTED"
+        } : null,
         ...runtimeMeta ? {
           runtimeBootId: runtimeMeta.bootId,
           runtimeRevision: runtimeMeta.revision,
@@ -50132,7 +50648,7 @@ function registerAuthRoutes(deps) {
       return respondWithAuthServerError(req, res, "session-status", "Failed to retrieve session status", err);
     }
   });
-  app.post("/api/auth/refresh", rateLimit("auth_login"), async (req, res) => {
+  app.post("/api/auth/refresh", rateLimit("auth_refresh"), async (req, res) => {
     try {
       const resolved = resolveSessionFromRequest(req);
       if (!resolved.ok) {
@@ -50148,13 +50664,16 @@ function registerAuthRoutes(deps) {
           return apiError2(res, originErr, 403);
         }
         const csrfCookie = cookies["mun_csrf"];
-        const csrfHeader = req.headers["x-csrf-token"];
-        if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+        const csrfHeader = typeof req.headers["x-csrf-token"] === "string" ? req.headers["x-csrf-token"] : "";
+        const csrfCookieBuf = Buffer.from(csrfCookie || "", "utf8");
+        const csrfHeaderBuf = Buffer.from(csrfHeader, "utf8");
+        const csrfValid = csrfCookieBuf.length > 0 && csrfCookieBuf.length === csrfHeaderBuf.length && import_node_crypto7.default.timingSafeEqual(csrfCookieBuf, csrfHeaderBuf);
+        if (!csrfValid) {
           return apiError2(res, "Invalid or missing CSRF token for session refresh.", 403);
         }
       }
       try {
-        const remote = await verifyRemoteSess(session.tokenHash, user.userId);
+        const remote = verifyRemoteSess === verifyActiveSessionInFirebase ? await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId) : await verifyRemoteSess(session.tokenHash, user.userId);
         if (remote.checked) {
           let invalidated = !remote.valid;
           let invalidReason = remote.reason || "Session has been invalidated.";
@@ -50208,11 +50727,31 @@ function registerAuthRoutes(deps) {
         clearSessionCookies(res);
         return apiError2(res, "Maximum session lifetime reached. Please sign in again.", 401);
       }
+      const prevLastActiveAt = session.lastActiveAt;
+      const prevExpiresAt = session.expiresAt;
       session.lastActiveAt = new Date(nowMs).toISOString();
       session.expiresAt = nextExpiresAt;
+      try {
+        await assertRequiredAdminFirestoreWrite(
+          `auth_sessions/${session.id} refresh`,
+          () => syncSessionRecordToFirebase(session)
+        );
+      } catch (err) {
+        session.lastActiveAt = prevLastActiveAt;
+        session.expiresAt = prevExpiresAt;
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiError2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist refreshed session expiry to Cloud Firestore.",
+          status
+        );
+      }
       const remainingMs = Math.max(1e3, nextExpiresAt - nowMs);
       const nextCsrf = (cookies["mun_csrf"] ? decodeURIComponent(cookies["mun_csrf"]) : "") || generateToken(24);
       setSessionCookies(res, rawToken, nextCsrf, remainingMs);
+      if (session.deviceId) {
+        appendDeviceBindingCookie(req, res, session.deviceId);
+      }
       persistSecurityState?.();
       return apiSuccess2(
         res,
@@ -50359,7 +50898,7 @@ function registerAuthRoutes(deps) {
 }
 
 // server/phase03Store.ts
-var import_node_crypto7 = __toESM(require("node:crypto"), 1);
+var import_node_crypto8 = __toESM(require("node:crypto"), 1);
 
 // server/smsDefaults.ts
 var FAST2SMS_TEMPLATE_PURPOSES = [
@@ -51105,7 +51644,7 @@ var Phase03Store = class {
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
       id: this.nextBackupId++,
-      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto7.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      backupCode: `BKP-${Date.now().toString().slice(-6)}-${import_node_crypto8.default.randomBytes(2).toString("hex").toUpperCase()}`,
       storageTarget,
       encryptionAlgo: "AES-256-GCM",
       checksumSha256,
@@ -51242,7 +51781,7 @@ var Phase03Store = class {
 };
 
 // server/phase03Routes.ts
-var import_node_crypto8 = __toESM(require("node:crypto"), 1);
+var import_node_crypto9 = __toESM(require("node:crypto"), 1);
 function apiOk(res, data, message2 = "OK", status = 200) {
   return res.status(status).json({
     success: true,
@@ -51349,6 +51888,31 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       if (!body.companyName || !body.addressLine || !body.pinCode || !body.mobile) {
         return apiFail(res, "Company name, address, PIN, and mobile are required.", 422);
       }
+      const isSafeCompanyAssetUrl = (val) => {
+        if (typeof val !== "string") return false;
+        const trimmed = val.trim();
+        if (!trimmed) return true;
+        if (trimmed.length > 5e5 || /[\0\r\n<>]/.test(trimmed)) return false;
+        if (trimmed.startsWith("/assets/") && !trimmed.includes("..") && !trimmed.includes("\\") && !/%2e|%2f|%5c/i.test(trimmed)) {
+          return true;
+        }
+        if (/^https:\/\/[^\s"'<>]+$/i.test(trimmed)) return true;
+        if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) return true;
+        return false;
+      };
+      for (const [field, val] of [
+        ["logoUrl", body.logoUrl],
+        ["signatureUrl", body.signatureUrl],
+        ["stampUrl", body.stampUrl]
+      ]) {
+        if (val !== void 0 && !isSafeCompanyAssetUrl(val)) {
+          return apiFail(
+            res,
+            `Invalid ${field}: only /assets/... paths (without traversal), https:// URLs, or PNG/JPEG/WEBP image data URIs are permitted.`,
+            422
+          );
+        }
+      }
       const prevName = p3.companyProfile.companyName;
       p3.companyProfile = {
         ...p3.companyProfile,
@@ -51368,9 +51932,9 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         panNumber: sanitizeText(String(body.panNumber ?? "")),
         upiId: sanitizeText(String(body.upiId ?? "")),
         bankDetails: sanitizeText(String(body.bankDetails ?? "")),
-        logoUrl: typeof body.logoUrl === "string" && body.logoUrl ? body.logoUrl : p3.companyProfile.logoUrl,
-        signatureUrl: typeof body.signatureUrl === "string" ? body.signatureUrl : p3.companyProfile.signatureUrl,
-        stampUrl: typeof body.stampUrl === "string" ? body.stampUrl : p3.companyProfile.stampUrl,
+        logoUrl: typeof body.logoUrl === "string" && body.logoUrl.trim() ? body.logoUrl.trim() : p3.companyProfile.logoUrl,
+        signatureUrl: typeof body.signatureUrl === "string" ? body.signatureUrl.trim() : p3.companyProfile.signatureUrl,
+        stampUrl: typeof body.stampUrl === "string" ? body.stampUrl.trim() : p3.companyProfile.stampUrl,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       p3.addHistory({
@@ -52423,18 +52987,32 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
     }
     const { originalName, mimeType, fileSizeBytes, category } = req.body ?? {};
     const allowedMimes = ["application/pdf", "image/jpeg", "image/png"];
+    const allowedExtMap = {
+      "application/pdf": ["pdf"],
+      "image/jpeg": ["jpg", "jpeg"],
+      "image/png": ["png"]
+    };
     const maxBytes = 10 * 1024 * 1024;
-    if (!allowedMimes.includes(String(mimeType))) {
+    const rawName = String(originalName || "document.pdf").trim();
+    if (rawName.includes("..") || rawName.includes("/") || rawName.includes("\\") || rawName.includes("\0")) {
+      return apiFail(res, "Invalid file name: path separators and traversal sequences are prohibited.", 422);
+    }
+    const mimeStr = String(mimeType || "").trim().toLowerCase();
+    if (!allowedMimes.includes(mimeStr)) {
       return apiFail(res, "Only PDF, JPEG, and PNG files are allowed.", 422);
     }
-    if (!fileSizeBytes || Number(fileSizeBytes) > maxBytes || Number(fileSizeBytes) <= 0) {
+    const ext = rawName.includes(".") ? rawName.split(".").pop().toLowerCase() : "";
+    if (!ext || !(allowedExtMap[mimeStr] ?? []).includes(ext)) {
+      return apiFail(res, "File extension does not match declared MIME type.", 422);
+    }
+    if (!fileSizeBytes || !Number.isFinite(Number(fileSizeBytes)) || Number(fileSizeBytes) > maxBytes || Number(fileSizeBytes) <= 0) {
       return apiFail(res, "File size must be between 1 byte and 10 MB.", 422);
     }
     const item = {
       id: p3.uploadedDocuments.length + 1,
-      fileUuid: `doc-${import_node_crypto8.default.randomUUID()}`,
-      originalName: sanitizeText(String(originalName || "document.pdf")),
-      mimeType,
+      fileUuid: `doc-${import_node_crypto9.default.randomUUID()}`,
+      originalName: sanitizeText(rawName),
+      mimeType: mimeStr,
       fileSizeBytes: Number(fileSizeBytes),
       category: sanitizeText(String(category || "Customer Document")),
       uploadedBy: actor.userId,
@@ -52442,10 +53020,11 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       status: "active"
     };
     p3.uploadedDocuments.unshift(item);
+    persistSecurityState?.();
     return apiOk(res, item, "Document metadata validated and registered in private storage.", 201);
   });
   app.delete("/api/documents/:uuid", requireAuth, requireAdmin, (req, res) => {
-    const doc = p3.uploadedDocuments.find((d) => d.fileUuid === req.params.uuid);
+    const doc = p3.uploadedDocuments.find((d) => d.fileUuid === req.params.uuid && d.status !== "deleted");
     if (!doc) return apiFail(res, "Document not found.", 404);
     doc.status = "deleted";
     securityStore.addAuditLog({
@@ -52456,6 +53035,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
       details: `Admin deleted document ${doc.originalName}.`,
       ipAddress: req.socket?.remoteAddress || "127.0.0.1"
     });
+    persistSecurityState?.();
     return apiOk(res, { deleted: true }, "Document deleted.");
   });
   app.put(
@@ -52544,7 +53124,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
 }
 
 // server/erpRoutes.ts
-var import_node_crypto10 = __toESM(require("node:crypto"), 1);
+var import_node_crypto11 = __toESM(require("node:crypto"), 1);
 
 // shared/billingDiscount.ts
 function roundCurrency2(amount) {
@@ -52588,7 +53168,7 @@ function calculateDiscountedBilling(input) {
 }
 
 // server/rewardsService.ts
-var import_node_crypto9 = __toESM(require("node:crypto"), 1);
+var import_node_crypto10 = __toESM(require("node:crypto"), 1);
 var pendingExpiryWrites = /* @__PURE__ */ new WeakMap();
 async function flushPendingRewardExpiryWrites(erp) {
   const bucket = pendingExpiryWrites.get(erp);
@@ -52650,7 +53230,7 @@ function generateCustomerReferralCode(customerId) {
   if (clean.startsWith("MCC-")) {
     return `REF-${clean.slice(4)}`;
   }
-  return `REF-${clean.replace(/[^A-Z0-9-]/g, "") || import_node_crypto9.default.randomBytes(4).toString("hex").toUpperCase()}`;
+  return `REF-${clean.replace(/[^A-Z0-9-]/g, "") || import_node_crypto10.default.randomBytes(4).toString("hex").toUpperCase()}`;
 }
 function resolveCustomerByReferralInput(erp, rawCode) {
   const trimmed = String(rawCode || "").trim();
@@ -52736,7 +53316,7 @@ function expireDueScratchCardsForCustomer(erp, customerId, nowIso = (/* @__PURE_
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(Math.max(0, currentBal - remaining));
         createdExpiryLedger = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -53049,7 +53629,7 @@ async function redeemRewardsForInvoice(erp, params) {
         const currBal = getWalletBalanceFromLedger(erp, params.customerId, "SCRATCH");
         const balAfter = round2(Math.max(0, currBal - scratchRedeemed));
         const ledgerEntry = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: params.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -53090,7 +53670,7 @@ async function redeemRewardsForInvoice(erp, params) {
       referralRedeemed = targetReferral;
       const balAfter = round2(Math.max(0, availableReferral - referralRedeemed));
       const refEntry = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: params.customerId,
         ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: "REFERRAL",
@@ -53211,7 +53791,7 @@ async function issueScratchCardForInvoice(erp, params) {
         (settings.consolationPoolSlots ?? 10) - stats.consolationsToday
       );
       const totalTickets = remainingPrizes.length + remainingConsolationSlots;
-      const pick = import_node_crypto9.default.randomInt(0, Math.max(1, totalTickets));
+      const pick = import_node_crypto10.default.randomInt(0, Math.max(1, totalTickets));
       if (pick < remainingPrizes.length) {
         const candidate = remainingPrizes[pick];
         if (candidate <= stats.remainingBudget + 1e-3) {
@@ -53221,7 +53801,7 @@ async function issueScratchCardForInvoice(erp, params) {
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const expiresAt = addDaysToIsoTimestamp(nowIso, settings.scratchExpiryDays || 30);
-    const cardId = `SC-${campaignDate.replace(/-/g, "")}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`;
+    const cardId = `SC-${campaignDate.replace(/-/g, "")}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`;
     const outcome = prizeAmount > 0 ? "WON" : "CONSOLATION";
     const card = {
       cardId,
@@ -53292,7 +53872,7 @@ async function revealScratchCard(erp, cardId, actorUserId) {
         const currentBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
         const nextBal = round2(currentBal + card.prizeAmount);
         createdLedger = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: card.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           walletType: "SCRATCH",
@@ -53386,7 +53966,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
       return { earning: null, alreadyCredited: false, skippedReason: "Computed referral amount is 0." };
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const earningId = `REFE-${Date.now().toString().slice(-6)}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`;
     const referrerUid = resolveCustomerFirebaseUid(erp, referrer.customerId);
     const earning = {
       earningId,
@@ -53412,7 +53992,7 @@ async function creditReferralIncomeForInvoice(erp, params) {
     const prevBal = getWalletBalanceFromLedger(erp, referrer.customerId, "REFERRAL");
     const nextBal = round2(prevBal + earnedAmount);
     const ledgerEntry = {
-      ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: referrer.customerId,
       ...referrerUid ? { customerUid: referrerUid } : {},
       walletType: "REFERRAL",
@@ -53483,7 +54063,7 @@ async function reverseRewardsForInvoice(erp, params) {
       }
       const currBal = getWalletBalanceFromLedger(erp, entry.customerId, entry.walletType);
       const revLedger = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: entry.customerId,
         ...ownerUid ? { customerUid: ownerUid } : {},
         walletType: entry.walletType,
@@ -53520,7 +54100,7 @@ async function reverseRewardsForInvoice(erp, params) {
       const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
       const nextBal = round2(Math.max(0, currBal - earning.earnedAmount));
       const revLedger = {
-        ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+        ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
         customerId: earning.referrerCustomerId,
         ...referrerUid ? { customerUid: referrerUid } : {},
         walletType: "REFERRAL",
@@ -53559,7 +54139,7 @@ async function reverseRewardsForInvoice(erp, params) {
         if (!erp.rewardLedger.some((x) => x.idempotencyKey === idemKey)) {
           const currBal = getWalletBalanceFromLedger(erp, card.customerId, "SCRATCH");
           const revLedger = {
-            ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+            ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
             customerId: card.customerId,
             ...ownerUid ? { customerUid: ownerUid } : {},
             walletType: "SCRATCH",
@@ -53650,7 +54230,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
     const reason = sanitizeText(
       String(input.reason || (rateChanged ? "Referral rate configuration updated" : "Campaign settings updated"))
     );
-    const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    const auditId = `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`;
     let lifetimeAdjustmentSummary;
     const touchedEarnings = [];
     const createdAdjLedger = [];
@@ -53685,7 +54265,7 @@ async function updateRewardCampaignSettings(erp, input, actorUserId) {
         const currBal = getWalletBalanceFromLedger(erp, earning.referrerCustomerId, "REFERRAL");
         const nextBal = round2(Math.max(0, currBal + delta));
         const adjEntry = {
-          ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+          ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
           customerId: earning.referrerCustomerId,
           ...referrerUid ? { customerUid: referrerUid } : {},
           walletType: "REFERRAL",
@@ -53790,7 +54370,7 @@ async function manualAdjustCustomerWallet(erp, params) {
       if (params.direction === "CREDIT") {
         const expAt = addDaysToIsoTimestamp(nowIso, erp.rewardCampaignSettings.scratchExpiryDays || 30);
         createdCard = {
-          cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`,
+          cardId: `SC-ADJ-${Date.now().toString().slice(-6)}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`,
           customerId: customer.customerId,
           ...ownerUid ? { customerUid: ownerUid } : {},
           customerName: customer.fullName,
@@ -53806,7 +54386,7 @@ async function manualAdjustCustomerWallet(erp, params) {
           issuedAt: nowIso,
           scratchedAt: nowIso,
           expiresAt: expAt,
-          idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto9.default.randomBytes(4).toString("hex")}`
+          idempotencyKey: `SC-ADJ:${nowIso}:${import_node_crypto10.default.randomBytes(4).toString("hex")}`
         };
         erp.scratchCards.unshift(createdCard);
       } else {
@@ -53839,7 +54419,7 @@ async function manualAdjustCustomerWallet(erp, params) {
     const currBal = getWalletBalanceFromLedger(erp, customer.customerId, params.walletType);
     const nextBal = round2(Math.max(0, currBal + signedAmount));
     const entry = {
-      ledgerId: `LED-${Date.now()}-${import_node_crypto9.default.randomBytes(3).toString("hex").toUpperCase()}`,
+      ledgerId: `LED-${Date.now()}-${import_node_crypto10.default.randomBytes(3).toString("hex").toUpperCase()}`,
       customerId: customer.customerId,
       ...ownerUid ? { customerUid: ownerUid } : {},
       walletType: params.walletType,
@@ -53850,12 +54430,12 @@ async function manualAdjustCustomerWallet(erp, params) {
       status: "POSTED",
       reason: `Admin ${params.direction}: ${reason}`,
       actorUserId: params.actorUserId,
-      idempotencyKey: `MANUAL-ADJ:${Date.now()}:${import_node_crypto9.default.randomBytes(4).toString("hex")}`,
+      idempotencyKey: `MANUAL-ADJ:${Date.now()}:${import_node_crypto10.default.randomBytes(4).toString("hex")}`,
       createdAt: nowIso
     };
     erp.rewardLedger.unshift(entry);
     const auditLog = {
-      auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto9.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      auditId: `AUD-${Date.now().toString().slice(-6)}-${import_node_crypto10.default.randomBytes(2).toString("hex").toUpperCase()}`,
       changeType: "WALLET_ADJUSTMENT",
       targetCustomerId: customer.customerId,
       walletType: params.walletType,
@@ -54251,7 +54831,37 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     return set;
   };
+  const resolveCustomerRecordForActor = (actor) => {
+    const actorMob10 = String(actor.mobile || "").replace(/\D/g, "").slice(-10);
+    return erp.customers.find(
+      (c) => !c.deletedAt && (c.portalUid === actor.userId || actorMob10.length >= 10 && String(c.mobile || "").replace(/\D/g, "").slice(-10) === actorMob10)
+    );
+  };
+  const isSafeRelativeStoragePath = (raw, allowedRoots) => {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed || trimmed.length > 300) return false;
+    if (trimmed.includes("\0") || trimmed.includes("\\") || /%2e|%2f|%5c/i.test(trimmed)) {
+      return false;
+    }
+    if (trimmed.startsWith("/") || trimmed.endsWith("/")) return false;
+    const segments = trimmed.split("/");
+    if (segments.length < 2) return false;
+    if (segments.some((s2) => !s2 || s2 === "." || s2 === ".." || s2.includes(".."))) {
+      return false;
+    }
+    if (segments.some((s2) => s2.length > 140 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s2))) {
+      return false;
+    }
+    if (allowedRoots && !allowedRoots.has(segments[0])) {
+      return false;
+    }
+    return true;
+  };
   const canAccessApplication = (actor, application) => {
+    if (actor.role === "CUSTOMER") {
+      const ownCust = resolveCustomerRecordForActor(actor);
+      return Boolean(ownCust && application.customerId === ownCust.customerId);
+    }
     if (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "applications", "ASSIGN")) {
       return true;
     }
@@ -54741,7 +55351,11 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       errors.panNumber = ["PAN must follow standard format AAAAA9999A (e.g., ABCDE1234F)."];
     }
     const rawPhotoUrl = String(b.photoDownloadURL ?? b.photoUrl ?? "").trim();
-    const rawPhotoStoragePath = sanitizeText(String(b.photoStoragePath ?? "")).slice(0, 300);
+    const rawPhotoStoragePathInput = String(b.photoStoragePath ?? "").trim();
+    const rawPhotoStoragePath = rawPhotoStoragePathInput ? sanitizeText(rawPhotoStoragePathInput).slice(0, 300) : "";
+    if (rawPhotoStoragePathInput && !isSafeRelativeStoragePath(rawPhotoStoragePathInput, /* @__PURE__ */ new Set(["customers"]))) {
+      errors.photoStoragePath = ["Photograph storage path must be a valid path inside customers/ without traversal sequences."];
+    }
     if (rawPhotoUrl && !isSafeRemoteHttpsUrl(rawPhotoUrl)) {
       errors.photoDownloadURL = ["Photograph URL must be a valid HTTPS Firebase Storage download URL."];
     }
@@ -55035,9 +55649,16 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         customer.panNumber = nextPan || void 0;
       }
       if (typeof b.photoStoragePath === "string") {
-        const nextPath = sanitizeText(b.photoStoragePath).slice(0, 300);
-        if (nextPath) {
-          customer.photoStoragePath = nextPath;
+        const rawNextPath = b.photoStoragePath.trim();
+        if (rawNextPath) {
+          if (!isSafeRelativeStoragePath(rawNextPath, /* @__PURE__ */ new Set(["customers"]))) {
+            return fail(res, "Invalid photoStoragePath: must be a safe path inside customers/ without traversal.", 422);
+          }
+          const pathOwnerSeg = rawNextPath.split("/")[1] || "";
+          if (pathOwnerSeg !== "temp" && pathOwnerSeg !== customer.customerId) {
+            return fail(res, "Forbidden: photoStoragePath cannot reference another customer folder.", 403);
+          }
+          customer.photoStoragePath = sanitizeText(rawNextPath).slice(0, 300);
         } else if (b.clearPhoto === true) {
           customer.photoStoragePath = void 0;
         }
@@ -55572,7 +56193,9 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         const aadhaarLast4 = maskedMatch ? maskedMatch[1] : void 0;
         const rawPhotoUrl = String(raw.photoDownloadURL ?? raw.photoUrl ?? "").trim();
         const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhotoUrl) ? rawPhotoUrl : void 0;
-        const safePhotoPath = raw.photoStoragePath ? sanitizeText(String(raw.photoStoragePath)).slice(0, 300) : void 0;
+        const rawPhotoPath = typeof raw.photoStoragePath === "string" ? raw.photoStoragePath.trim() : "";
+        const photoPathOwnerSeg = rawPhotoPath ? rawPhotoPath.split("/")[1] || "" : "";
+        const safePhotoPath = rawPhotoPath && isSafeRelativeStoragePath(rawPhotoPath, /* @__PURE__ */ new Set(["customers"])) && (photoPathOwnerSeg === "temp" || photoPathOwnerSeg === customerId) ? sanitizeText(rawPhotoPath).slice(0, 300) : void 0;
         const deletedAt = typeof raw.deletedAt === "string" && raw.deletedAt.trim().length > 0 ? raw.deletedAt.trim() : null;
         const isArchived = Boolean(raw.isArchived || deletedAt);
         const segment = allowedSegments.has(String(raw.segment)) ? String(raw.segment) : "Regular";
@@ -55997,7 +56620,26 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
               primary.photoUrl = rf.photoDownloadURL.trim();
             }
             if (typeof rf.photoStoragePath === "string" && rf.photoStoragePath.trim()) {
-              primary.photoStoragePath = sanitizeText(rf.photoStoragePath.trim()).slice(0, 300);
+              const mergePhotoPath = rf.photoStoragePath.trim();
+              if (!isSafeRelativeStoragePath(mergePhotoPath, /* @__PURE__ */ new Set(["customers"]))) {
+                throw new HttpValidationError(
+                  "Invalid photoStoragePath: must be a safe path inside customers/ without traversal.",
+                  422
+                );
+              }
+              const allowedMergeOwners = /* @__PURE__ */ new Set([
+                "temp",
+                primary.customerId,
+                ...duplicates.map((d) => d.customerId)
+              ]);
+              const mergeOwnerSeg = mergePhotoPath.split("/")[1] || "";
+              if (!allowedMergeOwners.has(mergeOwnerSeg)) {
+                throw new HttpValidationError(
+                  "Forbidden: photoStoragePath cannot reference another customer folder.",
+                  403
+                );
+              }
+              primary.photoStoragePath = sanitizeText(mergePhotoPath).slice(0, 300);
             }
           }
           for (const dup of duplicates) {
@@ -57862,7 +58504,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
             const mime = d.mimeType;
             erp.documents.unshift({
               id: erp.nextNumericId("doc"),
-              fileUuid: import_node_crypto10.default.randomUUID(),
+              fileUuid: import_node_crypto11.default.randomUUID(),
               applicationNo,
               customerId: customer.customerId,
               docKey: sanitizeText(String(d.docKey || "supporting_doc")),
@@ -58628,9 +59270,34 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
         meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
       });
     }
-    const cleanStorageUrl = typeof storageUrl === "string" && /^https:\/\/[^\s]+$/i.test(storageUrl.trim()) ? storageUrl.trim().slice(0, 1e3) : void 0;
-    const cleanStoragePath = typeof storagePath === "string" && storagePath.trim() ? sanitizeText(storagePath.trim()).slice(0, 300) : void 0;
+    const rawStorageUrl = typeof storageUrl === "string" ? storageUrl.trim() : "";
+    if (rawStorageUrl && !/^https:\/\/[^\s"'<>]+$/i.test(rawStorageUrl)) {
+      return fail(res, "Invalid storageUrl: only HTTPS URLs are permitted.", 422);
+    }
+    const cleanStorageUrl = rawStorageUrl ? rawStorageUrl.slice(0, 1e3) : void 0;
+    const rawStoragePath = typeof storagePath === "string" ? storagePath.trim() : "";
+    if (rawStoragePath) {
+      if (!isSafeRelativeStoragePath(rawStoragePath, /* @__PURE__ */ new Set(["applications", "documents", "customers"]))) {
+        return fail(res, "Invalid storagePath: path traversal or disallowed root folder detected.", 422);
+      }
+      const allowedAppPrefixes = [
+        `applications/${application.applicationNo}/`,
+        `applications/${application.customerId}/${application.applicationNo}/`,
+        `customers/${application.customerId}/`
+      ];
+      if (!allowedAppPrefixes.some((p) => rawStoragePath.startsWith(p))) {
+        return fail(
+          res,
+          "Forbidden: storagePath must be scoped to this application or its owning customer.",
+          403
+        );
+      }
+    }
+    const cleanStoragePath = rawStoragePath ? sanitizeText(rawStoragePath).slice(0, 300) : void 0;
     const resolvedBytes = Number(fileSizeBytes || 0);
+    if (!Number.isFinite(resolvedBytes) || resolvedBytes < 0) {
+      return fail(res, "Invalid fileSizeBytes.", 422);
+    }
     if (resolvedBytes <= 0 && !cleanStorageUrl && !cleanStoragePath) {
       return fail(res, "File metadata (fileSizeBytes with storagePath/storageUrl) is required.", 422);
     }
@@ -58640,17 +59307,30 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     let versionNo = 1;
     let replacedUuid = null;
     if (replaceFileUuid) {
-      const oldDoc = erp.documents.find((d) => d.fileUuid === replaceFileUuid);
-      if (oldDoc) {
-        versionNo = oldDoc.versionNo + 1;
-        replacedUuid = oldDoc.fileUuid;
-        oldDoc.deletedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const targetUuid = String(replaceFileUuid).trim();
+      const oldDoc = erp.documents.find((d) => d.fileUuid === targetUuid && !d.deletedAt);
+      if (!oldDoc) {
+        return fail(res, "Document to replace was not found or is already deleted.", 404);
       }
+      if (oldDoc.applicationNo !== application.applicationNo || oldDoc.customerId !== application.customerId) {
+        securityStore.addSecurityLog({
+          actorUserId: actor.userId,
+          eventType: "UNAUTHORIZED_ACCESS",
+          result: "BLOCKED",
+          ipAddress: getClientIp(req),
+          deviceInfo: "Document Replace IDOR Guard",
+          summary: `Blocked ${actor.role} ${actor.userId} attempting cross-application document replace of ${targetUuid} via ${application.applicationNo}.`
+        });
+        return fail(res, "Forbidden: cannot replace or soft-delete a document belonging to another application or customer.", 403);
+      }
+      versionNo = oldDoc.versionNo + 1;
+      replacedUuid = oldDoc.fileUuid;
+      oldDoc.deletedAt = (/* @__PURE__ */ new Date()).toISOString();
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const newDoc = {
       id: erp.nextNumericId("doc"),
-      fileUuid: import_node_crypto10.default.randomUUID(),
+      fileUuid: import_node_crypto11.default.randomUUID(),
       applicationNo: application.applicationNo,
       customerId: application.customerId,
       docKey: sanitizeText(String(docKey || "supporting_doc")),
@@ -58699,10 +59379,14 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   app.get("/api/erp/documents/:fileUuid/download", requireAuth, (req, res) => {
     const actor = checkPerm(req, res, "documents", "VIEW");
     if (!actor) return;
-    const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid);
+    const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid && !d.deletedAt);
     if (!doc) return fail(res, "Document not found.", 404);
     const application = erp.applications.find((a) => a.applicationNo === doc.applicationNo);
-    if (application && !canAccessApplication(actor, application)) {
+    if (!application) {
+      if (!securityStore.isMasterAdminUser(actor)) {
+        return fail(res, "Forbidden: orphaned document download restricted to Master Admin.", 403);
+      }
+    } else if (!canAccessApplication(actor, application)) {
       return fail(res, "Forbidden: unauthorized document download.", 403);
     }
     return res.status(503).json({
@@ -58720,7 +59404,7 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.post("/api/erp/documents/:fileUuid/verify", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const canVerify = securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "documents", "APPROVE") || securityStore.hasPermission(actor, "documents", "EDIT");
+    const canVerify = actor.role !== "CUSTOMER" && (securityStore.isMasterAdminUser(actor) || securityStore.hasPermission(actor, "applications", "APPROVE") || securityStore.hasPermission(actor, "documents", "APPROVE") || securityStore.hasPermission(actor, "documents", "EDIT"));
     if (!canVerify) {
       securityStore.addSecurityLog({
         actorUserId: actor.userId,
@@ -58734,6 +59418,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     }
     const doc = erp.documents.find((d) => d.fileUuid === req.params.fileUuid && !d.deletedAt);
     if (!doc) return fail(res, "Active document not found.", 404);
+    const parentApp = erp.applications.find((a) => a.applicationNo === doc.applicationNo);
+    if (!parentApp && !securityStore.isMasterAdminUser(actor)) {
+      return fail(res, "Forbidden: orphaned document verification restricted to Master Admin.", 403);
+    }
+    if (parentApp && !canAccessApplication(actor, parentApp)) {
+      return fail(res, "Forbidden: cannot verify document belonging to an unauthorized application.", 403);
+    }
     const { status, reason } = req.body ?? {};
     if (!["Verified", "Rejected"].includes(String(status))) {
       return fail(res, "Verification status must be Verified or Rejected.", 422);
@@ -60450,9 +61141,13 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
   });
   app.post("/api/erp/storage/upload", requireAuth, (req, res) => {
     const actor = req.authUser;
-    const rawFolder = String(req.body?.folder || "").split("/").map((s2) => s2.trim()).filter((s2) => Boolean(s2) && s2 !== "." && s2 !== "..");
+    const rawFolderStr = String(req.body?.folder || "").trim();
+    if (!rawFolderStr || rawFolderStr.includes("\0") || rawFolderStr.includes("\\") || /%2e|%2f|%5c/i.test(rawFolderStr) || rawFolderStr.split("/").map((s2) => s2.trim()).some((s2) => s2 === "." || s2 === ".." || s2.includes(".."))) {
+      return fail(res, "Invalid storage folder: path traversal or unsafe characters are prohibited.", 403);
+    }
+    const rawFolder = rawFolderStr.split("/").map((s2) => s2.trim()).filter(Boolean);
     const rootFolder = rawFolder[0] || "";
-    const allowedRoots = /* @__PURE__ */ new Set(["customers", "applications", "financeAttachments", "companyAssets", "documents"]);
+    const allowedRoots = /* @__PURE__ */ new Set(["customers", "applications", "financeAttachments", "companyAssets", "documents", "csc-documents"]);
     if (!rootFolder || !allowedRoots.has(rootFolder)) {
       return fail(res, "Invalid or unpermitted storage folder.", 403);
     }
@@ -60462,11 +61157,28 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
     if (rootFolder === "companyAssets" && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "settings", "EDIT")) {
       return fail(res, "Forbidden: companyAssets requires Master Admin or settings.EDIT permission.", 403);
     }
-    if (actor.role === "CUSTOMER" && rootFolder !== "documents" && rootFolder !== "customers") {
-      return fail(res, "Forbidden: customers cannot upload to this folder.", 403);
+    if (actor.role === "CUSTOMER") {
+      if (rootFolder !== "documents" && rootFolder !== "customers" && rootFolder !== "csc-documents") {
+        return fail(res, "Forbidden: customers cannot upload to this folder.", 403);
+      }
+      const ownCust = resolveCustomerRecordForActor(actor);
+      const targetOwnerSeg = rawFolder[1] || "";
+      if (!ownCust || !targetOwnerSeg || targetOwnerSeg !== ownCust.customerId) {
+        return fail(res, "Forbidden: customers can only target their own customerId folder.", 403);
+      }
+    } else if ((rootFolder === "customers" || rootFolder === "applications" || rootFolder === "documents" || rootFolder === "csc-documents") && !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "documents", "ADD") && !securityStore.hasPermission(actor, "customers", "ADD") && !securityStore.hasPermission(actor, "customers", "EDIT") && !securityStore.hasPermission(actor, "applications", "ADD") && !securityStore.hasPermission(actor, "applications", "EDIT")) {
+      return fail(res, "Forbidden: missing document upload permission for this storage folder.", 403);
+    }
+    const rawFileNameInput = String(req.body?.fileName || `file_${Date.now()}.png`).trim();
+    if (rawFileNameInput.includes("..") || rawFileNameInput.includes("/") || rawFileNameInput.includes("\\") || rawFileNameInput.includes("\0")) {
+      return fail(res, "Invalid fileName: path separators and traversal sequences are prohibited.", 422);
+    }
+    const reqExt = rawFileNameInput.includes(".") ? rawFileNameInput.split(".").pop().toLowerCase() : "";
+    if (reqExt && BLOCKED_EXECUTABLE_EXTS.has(reqExt)) {
+      return fail(res, `Forbidden file extension (.${reqExt}).`, 422);
     }
     const folder = rawFolder.join("/");
-    const safeFileName = sanitizeText(String(req.body?.fileName || `file_${Date.now()}.png`)).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+    const safeFileName = sanitizeText(rawFileNameInput).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
     const storagePath = `${folder}/${safeFileName || "upload.bin"}`;
     return res.status(503).json({
       success: false,
@@ -60869,7 +61581,7 @@ function registerRewardsRoutes(app, securityStore, p3, erp, requireAuth, onPersi
 }
 
 // server/appointmentRoutes.ts
-var import_node_crypto11 = __toESM(require("node:crypto"), 1);
+var import_node_crypto12 = __toESM(require("node:crypto"), 1);
 var import_qrcode2 = __toESM(require_lib3(), 1);
 
 // server/reports/pdfExportService.ts
@@ -62780,6 +63492,46 @@ var CscStore = class _CscStore {
     assertNoForbiddenSensitiveFields(input);
     const docName = maskAadhaarString(sanitizeText(input.docName || ""));
     if (docName.length < 2) throw new Error("Document name is required.");
+    const blockedExts = /* @__PURE__ */ new Set(["exe", "bat", "cmd", "sh", "ps1", "js", "mjs", "cjs", "php", "html", "htm", "svg", "dll", "msi"]);
+    const nameExt = docName.includes(".") ? docName.split(".").pop().toLowerCase() : "";
+    if (nameExt && blockedExts.has(nameExt)) {
+      throw new Error(`Unsafe file extension (.${nameExt}) is prohibited.`);
+    }
+    const allowedMimes = /* @__PURE__ */ new Set([
+      "application/pdf",
+      "image/jpeg",
+      "image/jpg",
+      "image/png",
+      "image/webp"
+    ]);
+    const mimeType = sanitizeText(input.mimeType || "application/pdf").toLowerCase();
+    if (!allowedMimes.has(mimeType)) {
+      throw new Error(`Unsupported MIME type (${mimeType}). Only PDF, JPEG, PNG, and WEBP are allowed.`);
+    }
+    const fileSizeBytes = Number(input.fileSizeBytes ?? 0);
+    if (!Number.isFinite(fileSizeBytes) || fileSizeBytes < 0 || fileSizeBytes > 10 * 1024 * 1024) {
+      throw new Error("File size must be between 0 and 10 MB.");
+    }
+    let safeStorageUrl;
+    if (typeof input.storageUrl === "string" && input.storageUrl.trim()) {
+      const candidate = input.storageUrl.trim();
+      if (!/^https:\/\/[^\s"'<>]+$/i.test(candidate)) {
+        throw new Error("Invalid storageUrl: only HTTPS URLs are permitted.");
+      }
+      safeStorageUrl = candidate.slice(0, 1e3);
+    }
+    let safeStoragePath;
+    if (typeof input.storagePath === "string" && input.storagePath.trim()) {
+      const candidate = input.storagePath.trim();
+      if (candidate.includes("\0") || candidate.includes("\\") || /%2e|%2f|%5c/i.test(candidate) || candidate.split("/").some((s2) => s2 === "." || s2 === ".." || s2.includes(".."))) {
+        throw new Error("Invalid storagePath: path traversal or disallowed characters detected.");
+      }
+      const root = candidate.split("/").filter(Boolean)[0] || "";
+      if (!["csc-documents", "cscDocuments", "customers", "documents"].includes(root)) {
+        throw new Error(`Invalid storagePath root "${root}".`);
+      }
+      safeStoragePath = sanitizeText(candidate).slice(0, 300);
+    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const doc = {
       docId: this.nextDocId(),
@@ -62788,11 +63540,11 @@ var CscStore = class _CscStore {
       grievanceId: input.grievanceId,
       category: sanitizeText(input.category || "Supporting Proof"),
       docName,
-      mimeType: sanitizeText(input.mimeType || "application/pdf"),
-      fileSizeBytes: Number(input.fileSizeBytes ?? 0),
+      mimeType,
+      fileSizeBytes,
       contentBase64: void 0,
-      storageUrl: typeof input.storageUrl === "string" && input.storageUrl.trim() ? input.storageUrl.trim().slice(0, 1e3) : void 0,
-      storagePath: typeof input.storagePath === "string" && input.storagePath.trim() ? sanitizeText(input.storagePath.trim()).slice(0, 300) : void 0,
+      storageUrl: safeStorageUrl,
+      storagePath: safeStoragePath,
       verificationStatus: "Pending",
       uploadedBy: actorId,
       uploadedAt: now,
@@ -62808,11 +63560,13 @@ var CscStore = class _CscStore {
     };
     this.documents.unshift(doc);
     if (input.orderId) {
-      const ord = this.orders.find((o) => o.orderId === input.orderId);
+      const ord = this.orders.find((o) => o.orderId === input.orderId && o.customerId === input.customerId);
       if (ord) ord.documents.unshift(doc);
     }
     if (input.grievanceId) {
-      const grv = this.grievances.find((g) => g.internalTrackingId === input.grievanceId);
+      const grv = this.grievances.find(
+        (g) => g.internalTrackingId === input.grievanceId && (!g.customerId || g.customerId === input.customerId)
+      );
       if (grv) grv.uploadedDocuments.unshift(doc);
     }
     return doc;
@@ -66509,7 +67263,7 @@ function mmToPt(mm) {
 function resolveLocalAssetBuffer(assetUrl) {
   if (!assetUrl || !assetUrl.trim()) return null;
   const trimmed = assetUrl.trim();
-  if (trimmed.startsWith("data:image/")) {
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(trimmed)) {
     const commaIdx = trimmed.indexOf(",");
     if (commaIdx !== -1) {
       try {
@@ -66519,9 +67273,10 @@ function resolveLocalAssetBuffer(assetUrl) {
       }
     }
   }
-  if (trimmed.startsWith("/assets/")) {
+  if (trimmed.startsWith("/assets/") && !trimmed.includes("..") && !trimmed.includes("\\") && !trimmed.includes("\0")) {
+    const assetsRoot = import_node_path3.default.resolve(process.cwd(), "public", "assets");
     const candidate = import_node_path3.default.resolve(process.cwd(), "public", trimmed.replace(/^\/+/, ""));
-    if (import_node_fs3.default.existsSync(candidate)) {
+    if ((candidate === assetsRoot || candidate.startsWith(assetsRoot + import_node_path3.default.sep)) && import_node_fs3.default.existsSync(candidate) && import_node_fs3.default.statSync(candidate).isFile()) {
       try {
         return import_node_fs3.default.readFileSync(candidate);
       } catch {
@@ -67694,7 +68449,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       );
     }
     const challengeId = `aptotp_${generateToken(12)}`;
-    const salt = import_node_crypto11.default.randomBytes(16).toString("hex");
+    const salt = import_node_crypto12.default.randomBytes(16).toString("hex");
     const otp = generateNumericOtp(6);
     const otpHash = hmacOtp(otp, `${challengeId}:${salt}`);
     const challenge = {
@@ -68379,7 +69134,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
       return fail3(res, "Custom start/end times must be valid HH:mm.", 400);
     }
     const record = {
-      holidayId: `HOL-${date}-${import_node_crypto11.default.randomBytes(2).toString("hex").toUpperCase()}`,
+      holidayId: `HOL-${date}-${import_node_crypto12.default.randomBytes(2).toString("hex").toUpperCase()}`,
       date,
       name,
       type,
@@ -71784,6 +72539,21 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     if (!fullName || !designation || Number(basicSalary || 0) <= 0) {
       return fail4(res, "Employee name, designation, and positive basic salary required.", 422);
     }
+    const isSafeEmployeePhotoPath = (raw) => {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed || trimmed.length > 300) return false;
+      if (trimmed.includes("\0") || trimmed.includes("\\") || /%2e|%2f|%5c/i.test(trimmed)) return false;
+      if (trimmed.startsWith("/") || trimmed.endsWith("/")) return false;
+      const segs = trimmed.split("/");
+      if (segs.length < 2) return false;
+      if (segs.some((s2) => !s2 || s2 === "." || s2 === ".." || s2.includes(".."))) return false;
+      if (segs.some((s2) => s2.length > 140 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s2))) return false;
+      return (/* @__PURE__ */ new Set(["employees", "customers", "documents", "companyAssets"])).has(segs[0]);
+    };
+    const rawPhotoStoragePath = typeof photoStoragePath === "string" ? photoStoragePath.trim() : "";
+    if (rawPhotoStoragePath && !isSafeEmployeePhotoPath(rawPhotoStoragePath)) {
+      return fail4(res, "Invalid photoStoragePath: path traversal or disallowed folder detected.", 422);
+    }
     const cleanPhotoUrl = typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim()) ? photoUrl.trim().slice(0, 1e3) : void 0;
     const finSnap = structuredClone(finance.exportSnapshot());
     try {
@@ -71813,7 +72583,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
             tdsDeduction: round24(Number(tdsDeduction || 0)),
             advanceBalance: 0,
             photoUrl: cleanPhotoUrl,
-            photoStoragePath: typeof photoStoragePath === "string" ? sanitizeText(photoStoragePath).slice(0, 300) : void 0,
+            photoStoragePath: rawPhotoStoragePath ? sanitizeText(rawPhotoStoragePath).slice(0, 300) : void 0,
             status: "Active"
           };
           finance.employees.push(emp);
@@ -71851,11 +72621,15 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     const finSnap = structuredClone(finance.exportSnapshot());
     try {
       const { photoUrl, photoStoragePath, status, designation, department } = req.body ?? {};
+      if (typeof photoStoragePath === "string" && photoStoragePath.trim()) {
+        const trimmedPath = photoStoragePath.trim();
+        if (trimmedPath.length > 300 || trimmedPath.includes("\0") || trimmedPath.includes("\\") || /%2e|%2f|%5c/i.test(trimmedPath) || trimmedPath.startsWith("/") || trimmedPath.endsWith("/") || trimmedPath.split("/").length < 2 || trimmedPath.split("/").some((s2) => !s2 || s2 === "." || s2 === ".." || s2.includes("..") || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s2)) || !(/* @__PURE__ */ new Set(["employees", "customers", "documents", "companyAssets"])).has(trimmedPath.split("/")[0])) {
+          return fail4(res, "Invalid photoStoragePath: path traversal or disallowed folder detected.", 422);
+        }
+        emp.photoStoragePath = sanitizeText(trimmedPath).slice(0, 300);
+      }
       if (typeof photoUrl === "string" && /^(https:\/\/|\/api\/erp\/storage\/files\/)[^\s]+$/i.test(photoUrl.trim())) {
         emp.photoUrl = photoUrl.trim().slice(0, 1e3);
-      }
-      if (typeof photoStoragePath === "string" && photoStoragePath.trim()) {
-        emp.photoStoragePath = sanitizeText(photoStoragePath).slice(0, 300);
       }
       if (status && ["Active", "On Leave", "Inactive"].includes(String(status))) {
         emp.status = status;
@@ -72631,7 +73405,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
   app.post("/api/finance/vault/ocr-intake", requireAuth, (req, res) => {
     const actor = requireFinanceAnyPerm(req, res, [
       ["finance_engine", "ADD"],
-      ["documents", "ADD"]
+      ["transactions", "FINANCIAL"]
     ]);
     if (!actor) return;
     const { title, extractedVendor, extractedAmount, legalHold } = req.body ?? {};
@@ -72655,10 +73429,16 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
     return ok4(res, item, `Document ${item.vaultId} stored in Archive (awaiting human verification before posting).`, 201);
   });
   app.post("/api/finance/vault/:vaultId/verify-and-post", requireAuth, (req, res) => {
-    const actor = requireFinancePerm(req, res, "finance_engine", "ADD");
+    const actor = requireFinanceAnyPerm(req, res, [
+      ["finance_engine", "APPROVE"],
+      ["finance_engine", "FINANCIAL"]
+    ]);
     if (!actor) return;
     const doc = finance.documentVault.find((d) => d.vaultId === req.params.vaultId);
     if (!doc) return fail4(res, "Vault document not found.", 404);
+    if (doc.humanVerified || doc.linkedVoucherNo) {
+      return fail4(res, `Vault document ${doc.vaultId} has already been verified and posted (${doc.linkedVoucherNo || "linked"}).`, 409);
+    }
     const amt = round24(Number(req.body?.amount ?? doc.ocrExtractedAmount ?? 0));
     if (amt <= 0) return fail4(res, "Verified amount must be positive.", 422);
     const v = finance.postSystemVoucher({
@@ -72850,7 +73630,7 @@ function registerFinanceRoutes(app, securityStore, finance, requireAuth) {
 // server/reports/reportStore.ts
 var import_node_fs4 = __toESM(require("node:fs"), 1);
 var import_node_path4 = __toESM(require("node:path"), 1);
-var import_node_crypto12 = __toESM(require("node:crypto"), 1);
+var import_node_crypto13 = __toESM(require("node:crypto"), 1);
 var MAX_REPORT_ARCHIVE_BLOB_BYTES = 35e5;
 var ReportStore = class {
   constructor(options) {
@@ -73052,7 +73832,7 @@ var ReportStore = class {
     const versionNo = existingVersions.length > 0 ? Math.max(...existingVersions.map((v) => v.versionNo)) + 1 : 1;
     const archiveCode = `ARC-${params.financialYear.replace("-", "")}-${String(
       this.nextArchiveId
-    ).padStart(5, "0")}-${import_node_crypto12.default.randomBytes(2).toString("hex").toUpperCase()}`;
+    ).padStart(5, "0")}-${import_node_crypto13.default.randomBytes(2).toString("hex").toUpperCase()}`;
     const base64Raw = params.fileBuffer.toString("base64");
     const encryptedBlob = encryptSensitiveField(base64Raw);
     const checksumSha256 = sha256(params.fileBuffer.toString("hex"));
@@ -74765,7 +75545,7 @@ function registerReportRoutes(app, securityStore, phase03Store, erpStore, financ
 // server/phase08/phase08Store.ts
 var import_node_fs5 = __toESM(require("node:fs"), 1);
 var import_node_path5 = __toESM(require("node:path"), 1);
-var import_node_crypto13 = __toESM(require("node:crypto"), 1);
+var import_node_crypto14 = __toESM(require("node:crypto"), 1);
 var APP_BOOT_TIME = Date.now();
 function createFirestoreDistributedLockAdapter() {
   const localLocks = /* @__PURE__ */ new Map();
@@ -75305,6 +76085,15 @@ var Phase08Store = class _Phase08Store {
   approveOrRecoverDevice(params) {
     const dev = params.device;
     const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (params.mode === "APPROVE" && dev.verificationStatus === "TRUSTED") {
+      return {
+        ok: false,
+        status: 409,
+        code: "DEVICE_ALREADY_APPROVED",
+        message: `Device ${dev.deviceId} is already approved as TRUSTED.`,
+        summary: this.getGlobalApprovedDevicesSummary()
+      };
+    }
     if (params.mode === "APPROVE" && (dev.verificationStatus === "REVOKED" || dev.verificationStatus === "SUSPICIOUS")) {
       return {
         ok: false,
@@ -75382,7 +76171,7 @@ var Phase08Store = class _Phase08Store {
   }
   recordBeforeAfterAudit(entry) {
     const createdAt = (/* @__PURE__ */ new Date()).toISOString();
-    const auditUuid = import_node_crypto13.default.randomUUID();
+    const auditUuid = import_node_crypto14.default.randomUUID();
     const previousHash = this.lastAuditHash;
     const frozenBefore = entry.beforeValues ? JSON.parse(JSON.stringify(entry.beforeValues)) : null;
     const frozenAfter = entry.afterValues ? JSON.parse(JSON.stringify(entry.afterValues)) : null;
@@ -75411,6 +76200,20 @@ var Phase08Store = class _Phase08Store {
     };
     this.tamperAuditLogs.unshift(record);
     return record;
+  }
+  snapshotAuditAndAlerts() {
+    return {
+      tamperAuditLogs: structuredClone(this.tamperAuditLogs),
+      lastAuditHash: this.lastAuditHash,
+      securityAlerts: structuredClone(this.securityAlerts),
+      nextSeq: this.nextSeq
+    };
+  }
+  restoreAuditAndAlerts(snap) {
+    this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...structuredClone(snap.tamperAuditLogs));
+    this.lastAuditHash = snap.lastAuditHash;
+    this.securityAlerts.splice(0, this.securityAlerts.length, ...structuredClone(snap.securityAlerts));
+    this.nextSeq = snap.nextSeq;
   }
   verifyAuditChainIntegrity() {
     const chronological = [...this.tamperAuditLogs].reverse();
@@ -75569,7 +76372,7 @@ var Phase08Store = class _Phase08Store {
     if (this.backupOperationActive) {
       throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running.");
     }
-    const lockOwner = `bkp_${process.pid}_${import_node_crypto13.default.randomUUID()}`;
+    const lockOwner = `bkp_${process.pid}_${import_node_crypto14.default.randomUUID()}`;
     const lockAcquired = await this.distributedLock.tryAcquireLock("phase08_full_backup", lockOwner, 12e4);
     if (!lockAcquired) {
       throw new Error("CONCURRENT_BACKUP_IN_PROGRESS: Another encrypted backup is already running on an active instance.");
@@ -75943,7 +76746,7 @@ var Phase08Store = class _Phase08Store {
     const existingVoucherNos = new Set(this.financeStore.vouchers.map((v) => v.voucherNo));
     const backupVouchers = parsed.finance?.vouchers ?? [];
     const duplicateVouchers = backupVouchers.filter((v) => existingVoucherNos.has(v.voucherNo)).length;
-    const previewId = `PRV-${import_node_crypto13.default.randomBytes(6).toString("hex").toUpperCase()}`;
+    const previewId = `PRV-${import_node_crypto14.default.randomBytes(6).toString("hex").toUpperCase()}`;
     const preview = {
       previewId,
       backupCode,
@@ -75993,7 +76796,7 @@ var Phase08Store = class _Phase08Store {
     if (this.restoreOperationActive) {
       throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already in progress.");
     }
-    const lockOwner = `rst_${process.pid}_${import_node_crypto13.default.randomUUID()}`;
+    const lockOwner = `rst_${process.pid}_${import_node_crypto14.default.randomUUID()}`;
     const lockAcquired = await this.distributedLock.tryAcquireLock("phase08_restore", lockOwner, 18e4);
     if (!lockAcquired) {
       throw new Error("CONCURRENT_RESTORE_IN_PROGRESS: Another restore operation is already active on another instance.");
@@ -76895,10 +77698,17 @@ var Phase08Store = class _Phase08Store {
       );
     }
     if (Array.isArray(snapshot.tamperAuditLogs)) {
-      this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...snapshot.tamperAuditLogs);
+      const sortedAudits = [...snapshot.tamperAuditLogs].sort((a, b) => {
+        const idDiff = Number(b?.id ?? 0) - Number(a?.id ?? 0);
+        if (idDiff !== 0) return idDiff;
+        return String(b?.createdAt || "").localeCompare(String(a?.createdAt || ""));
+      });
+      this.tamperAuditLogs.splice(0, this.tamperAuditLogs.length, ...sortedAudits);
     }
     if (typeof snapshot.lastAuditHash === "string" && snapshot.lastAuditHash) {
       this.lastAuditHash = snapshot.lastAuditHash;
+    } else if (this.tamperAuditLogs.length > 0 && this.tamperAuditLogs[0]?.entryHash) {
+      this.lastAuditHash = this.tamperAuditLogs[0].entryHash;
     }
     if (Array.isArray(snapshot.backupSchedules)) {
       this.backupSchedules.splice(0, this.backupSchedules.length, ...snapshot.backupSchedules);
@@ -77407,330 +78217,610 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
     const summary = p8.getGlobalApprovedDevicesSummary();
     return apiOk2(res, summary);
   });
-  const handleApproveDevice = async (req, res) => {
-    const actor = req.authUser;
-    const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
-    const replaceDeviceId = typeof req.body?.replaceDeviceId === "string" ? req.body.replaceDeviceId.trim() : "";
-    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
-    const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-    );
-    if (!device) return apiFail2(res, "Registered device not found.", 404);
-    const beforeStatus = device.verificationStatus;
-    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)]);
-    const prevRevoked = new Set(securityStore.revokedTokenHashes);
-    const prevSessions = new Map(
+  const deviceQuotaMap = p8.registeredDevices;
+  const snapshotDeviceMutationState = () => ({
+    prevDevicesSnap: Array.from(p8.registeredDevices.entries()).map(
+      ([k, d]) => [k, structuredClone(d)]
+    ),
+    prevRevoked: new Set(securityStore.revokedTokenHashes),
+    prevSessions: new Map(
       Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
-    );
-    const outcome = p8.approveOrRecoverDevice({
-      device,
-      actorUserId: actor.userId,
-      mode: "APPROVE",
-      reason: reason || void 0,
-      replaceDeviceId: replaceDeviceId || void 0
-    });
-    if (!outcome.ok) {
-      return res.status(outcome.status).json({
-        success: false,
-        message: outcome.message,
-        data: { code: outcome.code, quota: outcome.summary },
-        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-      });
+    ),
+    prevAuditAlerts: p8.snapshotAuditAndAlerts(),
+    prevSecurityLogs: structuredClone(securityStore.securityLogs)
+  });
+  const restoreDeviceMutationState = (snap, includeDevices = true) => {
+    if (includeDevices) {
+      p8.registeredDevices.clear();
+      snap.prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, structuredClone(d)));
     }
-    if (outcome.revokedSessions.length > 0) {
+    securityStore.revokedTokenHashes.clear();
+    snap.prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
+    securityStore.sessions.clear();
+    snap.prevSessions.forEach((s2, k) => securityStore.sessions.set(k, structuredClone(s2)));
+    p8.restoreAuditAndAlerts(snap.prevAuditAlerts);
+    securityStore.securityLogs.splice(
+      0,
+      securityStore.securityLogs.length,
+      ...structuredClone(snap.prevSecurityLogs)
+    );
+  };
+  const commitFallbackDeviceStateIfNeeded = async (usedFirestoreTx, label, revokedSessions) => {
+    if (usedFirestoreTx) return;
+    const bundle = app.locals.storeBundle;
+    const needsPhase08Commit = Boolean(bundle && isFirebaseAdminActive());
+    if (revokedSessions.length === 0 && !needsPhase08Commit) return;
+    await assertRequiredAdminFirestoreWrite(label, async () => {
+      if (revokedSessions.length > 0) {
+        await Promise.all(revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)));
+      }
+      if (needsPhase08Commit && bundle) {
+        await commitDomainToFirestore("phase08", bundle);
+      }
+    });
+  };
+  const handleApproveDevice = async (req, res) => {
+    return withOperationLock("phase08_global_device_quota", async () => {
+      const actor = req.authUser;
+      const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+      const replaceDeviceId = typeof req.body?.replaceDeviceId === "string" ? req.body.replaceDeviceId.trim() : "";
+      const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+      const clientIp = getClientIp(req);
+      const userAgent = String(req.headers["user-agent"] || "Client").slice(0, 120);
+      const snap = snapshotDeviceMutationState();
+      let txOutcome;
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `phase08 device approve/replace (${device.deviceId})`,
-          () => Promise.all(outcome.revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)))
-        );
+        txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `phase08 device approve/replace (${req.params.deviceId})`,
+          registeredDevicesMap: deviceQuotaMap,
+          mutate: () => {
+            restoreDeviceMutationState(snap, false);
+            const device2 = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device2) {
+              return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
+            }
+            const beforeStatus = device2.verificationStatus;
+            const outcome2 = p8.approveOrRecoverDevice({
+              device: device2,
+              actorUserId: actor.userId,
+              mode: "APPROVE",
+              reason: reason || void 0,
+              replaceDeviceId: replaceDeviceId || void 0
+            });
+            if (!outcome2.ok) {
+              return {
+                result: {
+                  kind: "REJECTED",
+                  status: outcome2.status,
+                  message: outcome2.message,
+                  code: outcome2.code,
+                  summary: outcome2.summary
+                },
+                shouldPersist: false
+              };
+            }
+            const auditRec = p8.recordBeforeAfterAudit({
+              userId: actor.userId,
+              userRole: actor.role,
+              actionType: "TRUST_DEVICE",
+              module: "device_monitoring",
+              recordId: `${device2.userId}:${device2.deviceId}`,
+              beforeValues: { verificationStatus: beforeStatus },
+              afterValues: {
+                verificationStatus: "TRUSTED",
+                verifiedBy: actor.userId,
+                replacedDeviceIds: outcome2.replacedDeviceIds,
+                revokedSessions: outcome2.revokedSessions.length,
+                approvedDeviceCount: outcome2.summary.approvedDeviceCount,
+                maxApprovedDevices: outcome2.summary.maxApprovedDevices
+              },
+              ipAddress: clientIp,
+              deviceInfo: userAgent,
+              actionResult: "SUCCESS"
+            });
+            const secLog = securityStore.addSecurityLog(
+              {
+                actorUserId: actor.userId,
+                targetUserId: device2.userId,
+                eventType: "DEVICE_APPROVED",
+                result: "SUCCESS",
+                ipAddress: clientIp,
+                deviceInfo: userAgent,
+                summary: `Master Admin ${actor.userId} approved device ${device2.deviceId} for ${device2.userId}${outcome2.replacedDeviceIds.length > 0 ? ` (replaced ${outcome2.replacedDeviceIds.join(", ")})` : ""}.`
+              },
+              { skipFirebaseSync: true }
+            );
+            return {
+              result: { kind: "APPROVED", device: structuredClone(device2), outcome: outcome2 },
+              shouldPersist: true,
+              auditRecords: [auditRec],
+              securityLogs: [secLog],
+              revokedSessions: outcome2.revokedSessions
+            };
+          }
+        });
+        if (txOutcome.result.kind === "APPROVED") {
+          await commitFallbackDeviceStateIfNeeded(
+            txOutcome.usedFirestoreTx,
+            `phase08 device approve/replace (${txOutcome.result.device.deviceId})`,
+            txOutcome.result.outcome.revokedSessions
+          );
+        }
       } catch (err) {
-        p8.registeredDevices.clear();
-        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
-        securityStore.revokedTokenHashes.clear();
-        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
-        securityStore.sessions.clear();
-        prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+        restoreDeviceMutationState(snap, true);
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiFail2(
           res,
-          err instanceof Error ? err.message : "Unable to persist replaced device session revocation to Cloud Firestore.",
+          err instanceof Error ? err.message : "Unable to persist device state change to Cloud Firestore.",
           status
         );
       }
-    }
-    p8.recordBeforeAfterAudit({
-      userId: actor.userId,
-      userRole: actor.role,
-      actionType: "TRUST_DEVICE",
-      module: "device_monitoring",
-      recordId: `${device.userId}:${device.deviceId}`,
-      beforeValues: { verificationStatus: beforeStatus },
-      afterValues: {
-        verificationStatus: "TRUSTED",
-        verifiedBy: actor.userId,
-        replacedDeviceIds: outcome.replacedDeviceIds,
-        revokedSessions: outcome.revokedSessions.length,
-        approvedDeviceCount: outcome.summary.approvedDeviceCount,
-        maxApprovedDevices: outcome.summary.maxApprovedDevices
-      },
-      ipAddress: getClientIp(req),
-      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-      actionResult: "SUCCESS"
+      if (txOutcome.result.kind === "NOT_FOUND") {
+        return apiFail2(res, "Registered device not found.", 404);
+      }
+      if (txOutcome.result.kind === "REJECTED") {
+        return res.status(txOutcome.result.status).json({
+          success: false,
+          message: txOutcome.result.message,
+          data: { code: txOutcome.result.code, quota: txOutcome.result.summary },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      persistSecurityState?.();
+      const { device, outcome } = txOutcome.result;
+      return apiOk2(
+        res,
+        {
+          ...device,
+          quota: outcome.summary,
+          replacedDeviceIds: outcome.replacedDeviceIds
+        },
+        `Device ${device.deviceId} approved as TRUSTED (${outcome.summary.approvedDeviceCount}/${outcome.summary.maxApprovedDevices} slots used).`
+      );
     });
-    securityStore.addSecurityLog({
-      actorUserId: actor.userId,
-      targetUserId: device.userId,
-      eventType: "DEVICE_APPROVED",
-      result: "SUCCESS",
-      ipAddress: getClientIp(req),
-      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-      summary: `Master Admin ${actor.userId} approved device ${device.deviceId} for ${device.userId}${outcome.replacedDeviceIds.length > 0 ? ` (replaced ${outcome.replacedDeviceIds.join(", ")})` : ""}.`
-    });
-    persistSecurityState?.();
-    return apiOk2(
-      res,
-      {
-        ...device,
-        quota: outcome.summary,
-        replacedDeviceIds: outcome.replacedDeviceIds
-      },
-      `Device ${device.deviceId} approved as TRUSTED (${outcome.summary.approvedDeviceCount}/${outcome.summary.maxApprovedDevices} slots used).`
-    );
   };
   router.post("/devices/:deviceId/verify", requireAuth, requireMasterAdmin, handleApproveDevice);
   router.post("/devices/:deviceId/approve", requireAuth, requireMasterAdmin, handleApproveDevice);
+  router.post("/devices/:deviceId/reject", requireAuth, requireMasterAdmin, async (req, res) => {
+    return withOperationLock("phase08_global_device_quota", async () => {
+      const actor = req.authUser;
+      const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+      const reason = sanitizeText(String(req.body?.reason || "Device access request rejected by Master Admin")).trim();
+      const clientIp = getClientIp(req);
+      const userAgent = String(req.headers["user-agent"] || "Client").slice(0, 120);
+      const snap = snapshotDeviceMutationState();
+      let txOutcome;
+      try {
+        txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `phase08 device reject (${req.params.deviceId})`,
+          registeredDevicesMap: deviceQuotaMap,
+          mutate: () => {
+            restoreDeviceMutationState(snap, false);
+            const device = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device) {
+              return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
+            }
+            const beforeStatus = device.verificationStatus;
+            if (beforeStatus === "REVOKED" || beforeStatus === "SUSPICIOUS") {
+              return {
+                result: {
+                  kind: "CONFLICT",
+                  code: "DEVICE_ALREADY_REJECTED",
+                  message: `Device ${device.deviceId} is already ${beforeStatus}.`
+                },
+                shouldPersist: false
+              };
+            }
+            const { revokedSessions } = p8.revokePhysicalDevice({
+              deviceId: device.deviceId,
+              userId: targetUserId || void 0,
+              actorUserId: actor.userId,
+              reason: reason || "Rejected by Master Admin",
+              markSuspicious: false
+            });
+            const quota = p8.getGlobalApprovedDevicesSummary();
+            const auditRec = p8.recordBeforeAfterAudit({
+              userId: actor.userId,
+              userRole: actor.role,
+              actionType: "REJECT_DEVICE",
+              module: "device_monitoring",
+              recordId: `${device.userId}:${device.deviceId}`,
+              beforeValues: { verificationStatus: beforeStatus },
+              afterValues: {
+                verificationStatus: "REVOKED",
+                rejectedBy: actor.userId,
+                reason,
+                revokedSessions: revokedSessions.length,
+                approvedDeviceCount: quota.approvedDeviceCount,
+                maxApprovedDevices: quota.maxApprovedDevices
+              },
+              ipAddress: clientIp,
+              deviceInfo: userAgent,
+              actionResult: "SUCCESS"
+            });
+            const secLog = securityStore.addSecurityLog(
+              {
+                actorUserId: actor.userId,
+                targetUserId: device.userId,
+                eventType: "SESSION_REVOKED",
+                result: "BLOCKED",
+                ipAddress: clientIp,
+                deviceInfo: userAgent,
+                summary: `Master Admin ${actor.userId} rejected device ${device.deviceId} for ${device.userId} (${beforeStatus} -> REVOKED): ${reason}`
+              },
+              { skipFirebaseSync: true }
+            );
+            return {
+              result: {
+                kind: "REJECTED_OK",
+                device: structuredClone(device),
+                revokedSessions,
+                quota
+              },
+              shouldPersist: true,
+              auditRecords: [auditRec],
+              securityLogs: [secLog],
+              revokedSessions
+            };
+          }
+        });
+        if (txOutcome.result.kind === "REJECTED_OK") {
+          await commitFallbackDeviceStateIfNeeded(
+            txOutcome.usedFirestoreTx,
+            `phase08 device reject (${txOutcome.result.device.deviceId})`,
+            txOutcome.result.revokedSessions
+          );
+        }
+      } catch (err) {
+        restoreDeviceMutationState(snap, true);
+        const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
+        return apiFail2(
+          res,
+          err instanceof Error ? err.message : "Unable to persist device rejection to Cloud Firestore.",
+          status
+        );
+      }
+      if (txOutcome.result.kind === "NOT_FOUND") {
+        return apiFail2(res, "Registered device not found.", 404);
+      }
+      if (txOutcome.result.kind === "CONFLICT") {
+        return res.status(409).json({
+          success: false,
+          message: txOutcome.result.message,
+          data: { code: txOutcome.result.code },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      persistSecurityState?.();
+      return apiOk2(
+        res,
+        {
+          device: txOutcome.result.device,
+          revokedSessions: txOutcome.result.revokedSessions.length,
+          quota: txOutcome.result.quota
+        },
+        `Device ${txOutcome.result.device.deviceId} rejected and marked REVOKED.`
+      );
+    });
+  });
   router.post("/devices/:deviceId/recover", requireAuth, requireMasterAdmin, async (req, res) => {
-    const actor = req.authUser;
-    const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
-    const replaceDeviceId = typeof req.body?.replaceDeviceId === "string" ? req.body.replaceDeviceId.trim() : "";
-    const reason = sanitizeText(String(req.body?.reason || "")).trim();
-    if (reason.length < 5) {
-      return apiFail2(res, "A documented recovery reason (minimum 5 characters) is required.", 422);
-    }
-    const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-    );
-    if (!device) return apiFail2(res, "Registered device not found.", 404);
-    const beforeStatus = device.verificationStatus;
-    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)]);
-    const prevRevoked = new Set(securityStore.revokedTokenHashes);
-    const prevSessions = new Map(
-      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
-    );
-    const outcome = p8.approveOrRecoverDevice({
-      device,
-      actorUserId: actor.userId,
-      mode: "RECOVER",
-      reason,
-      replaceDeviceId: replaceDeviceId || void 0
-    });
-    if (!outcome.ok) {
-      return res.status(outcome.status).json({
-        success: false,
-        message: outcome.message,
-        data: { code: outcome.code, quota: outcome.summary },
-        meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
-      });
-    }
-    if (outcome.revokedSessions.length > 0) {
+    return withOperationLock("phase08_global_device_quota", async () => {
+      const actor = req.authUser;
+      const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+      const replaceDeviceId = typeof req.body?.replaceDeviceId === "string" ? req.body.replaceDeviceId.trim() : "";
+      const reason = sanitizeText(String(req.body?.reason || "")).trim();
+      if (reason.length < 5) {
+        return apiFail2(res, "A documented recovery reason (minimum 5 characters) is required.", 422);
+      }
+      const clientIp = getClientIp(req);
+      const userAgent = String(req.headers["user-agent"] || "Client").slice(0, 120);
+      const snap = snapshotDeviceMutationState();
+      let txOutcome;
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `phase08 device recover (${device.deviceId})`,
-          () => Promise.all(outcome.revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)))
-        );
+        txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `phase08 device recover (${req.params.deviceId})`,
+          registeredDevicesMap: deviceQuotaMap,
+          mutate: () => {
+            restoreDeviceMutationState(snap, false);
+            const device2 = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device2) {
+              return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
+            }
+            const beforeStatus = device2.verificationStatus;
+            const outcome2 = p8.approveOrRecoverDevice({
+              device: device2,
+              actorUserId: actor.userId,
+              mode: "RECOVER",
+              reason,
+              replaceDeviceId: replaceDeviceId || void 0
+            });
+            if (!outcome2.ok) {
+              return {
+                result: {
+                  kind: "REJECTED",
+                  status: outcome2.status,
+                  message: outcome2.message,
+                  code: outcome2.code,
+                  summary: outcome2.summary
+                },
+                shouldPersist: false
+              };
+            }
+            p8.raiseSecurityAlert({
+              category: "SECURITY_INCIDENT",
+              severity: "MEDIUM",
+              title: `Emergency Device Recovery: ${device2.deviceId}`,
+              description: `Master Admin ${actor.userId} recovered ${beforeStatus} device ${device2.deviceId} for ${device2.userId}: ${reason}`,
+              relatedUserId: device2.userId
+            });
+            const auditRec = p8.recordBeforeAfterAudit({
+              userId: actor.userId,
+              userRole: actor.role,
+              actionType: "RECOVER_DEVICE",
+              module: "device_monitoring",
+              recordId: `${device2.userId}:${device2.deviceId}`,
+              beforeValues: { verificationStatus: beforeStatus },
+              afterValues: {
+                verificationStatus: "TRUSTED",
+                recoveredBy: actor.userId,
+                recoveryReason: reason,
+                replacedDeviceIds: outcome2.replacedDeviceIds
+              },
+              ipAddress: clientIp,
+              deviceInfo: userAgent,
+              actionResult: "SUCCESS"
+            });
+            const secLog = securityStore.addSecurityLog(
+              {
+                actorUserId: actor.userId,
+                targetUserId: device2.userId,
+                eventType: "DEVICE_APPROVED",
+                result: "SUCCESS",
+                ipAddress: clientIp,
+                deviceInfo: userAgent,
+                summary: `Master Admin ${actor.userId} recovered device ${device2.deviceId} for ${device2.userId} (${beforeStatus} -> TRUSTED): ${reason}`
+              },
+              { skipFirebaseSync: true }
+            );
+            return {
+              result: { kind: "RECOVERED", device: structuredClone(device2), outcome: outcome2 },
+              shouldPersist: true,
+              auditRecords: [auditRec],
+              securityLogs: [secLog],
+              revokedSessions: outcome2.revokedSessions
+            };
+          }
+        });
+        if (txOutcome.result.kind === "RECOVERED") {
+          await commitFallbackDeviceStateIfNeeded(
+            txOutcome.usedFirestoreTx,
+            `phase08 device recover (${txOutcome.result.device.deviceId})`,
+            txOutcome.result.outcome.revokedSessions
+          );
+        }
       } catch (err) {
-        p8.registeredDevices.clear();
-        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
-        securityStore.revokedTokenHashes.clear();
-        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
-        securityStore.sessions.clear();
-        prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+        restoreDeviceMutationState(snap, true);
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiFail2(
           res,
-          err instanceof Error ? err.message : "Unable to persist device recovery session changes to Cloud Firestore.",
+          err instanceof Error ? err.message : "Unable to persist device state change to Cloud Firestore.",
           status
         );
       }
-    }
-    p8.raiseSecurityAlert({
-      category: "SECURITY_INCIDENT",
-      severity: "MEDIUM",
-      title: `Emergency Device Recovery: ${device.deviceId}`,
-      description: `Master Admin ${actor.userId} recovered ${device.verificationStatus} device ${device.deviceId} for ${device.userId}: ${reason}`,
-      relatedUserId: device.userId
+      if (txOutcome.result.kind === "NOT_FOUND") {
+        return apiFail2(res, "Registered device not found.", 404);
+      }
+      if (txOutcome.result.kind === "REJECTED") {
+        return res.status(txOutcome.result.status).json({
+          success: false,
+          message: txOutcome.result.message,
+          data: { code: txOutcome.result.code, quota: txOutcome.result.summary },
+          meta: { timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+        });
+      }
+      persistSecurityState?.();
+      const { device, outcome } = txOutcome.result;
+      return apiOk2(
+        res,
+        {
+          device,
+          quota: outcome.summary,
+          replacedDeviceIds: outcome.replacedDeviceIds
+        },
+        `Device ${device.deviceId} recovered to TRUSTED.`
+      );
     });
-    p8.recordBeforeAfterAudit({
-      userId: actor.userId,
-      userRole: actor.role,
-      actionType: "RECOVER_DEVICE",
-      module: "device_monitoring",
-      recordId: `${device.userId}:${device.deviceId}`,
-      beforeValues: { verificationStatus: beforeStatus },
-      afterValues: {
-        verificationStatus: "TRUSTED",
-        recoveredBy: actor.userId,
-        recoveryReason: reason,
-        replacedDeviceIds: outcome.replacedDeviceIds
-      },
-      ipAddress: getClientIp(req),
-      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-      actionResult: "SUCCESS"
-    });
-    securityStore.addSecurityLog({
-      actorUserId: actor.userId,
-      targetUserId: device.userId,
-      eventType: "DEVICE_APPROVED",
-      result: "SUCCESS",
-      ipAddress: getClientIp(req),
-      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-      summary: `Master Admin ${actor.userId} recovered device ${device.deviceId} for ${device.userId} (${beforeStatus} -> TRUSTED): ${reason}`
-    });
-    persistSecurityState?.();
-    return apiOk2(
-      res,
-      {
-        device,
-        quota: outcome.summary,
-        replacedDeviceIds: outcome.replacedDeviceIds
-      },
-      `Device ${device.deviceId} recovered to TRUSTED.`
-    );
   });
-  router.post("/devices/:deviceId/suspicious", requireAuth, requireSecurityAdmin, async (req, res) => {
-    const actor = req.authUser;
-    const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
-    const reason = sanitizeText(String(req.body?.reason || "Flagged suspicious by Security Admin"));
-    const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
-    );
-    if (!device) return apiFail2(res, "Device not found.", 404);
-    const beforeStatus = device.verificationStatus;
-    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)]);
-    const prevRevoked = new Set(securityStore.revokedTokenHashes);
-    const prevSessions = new Map(
-      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
-    );
-    const { revokedSessions } = p8.revokePhysicalDevice({
-      deviceId: device.deviceId,
-      userId: targetUserId || void 0,
-      actorUserId: actor.userId,
-      reason,
-      markSuspicious: true
-    });
-    if (revokedSessions.length > 0) {
+  router.post("/devices/:deviceId/suspicious", requireAuth, requireMasterAdmin, async (req, res) => {
+    return withOperationLock("phase08_global_device_quota", async () => {
+      const actor = req.authUser;
+      const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+      const reason = sanitizeText(String(req.body?.reason || "Flagged suspicious by Master Admin"));
+      const clientIp = getClientIp(req);
+      const userAgent = String(req.headers["user-agent"] || "Client").slice(0, 120);
+      const snap = snapshotDeviceMutationState();
+      let txOutcome;
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `phase08 suspicious device (${device.deviceId})`,
-          () => Promise.all(revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)))
-        );
+        txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `phase08 suspicious device (${req.params.deviceId})`,
+          registeredDevicesMap: deviceQuotaMap,
+          mutate: () => {
+            restoreDeviceMutationState(snap, false);
+            const device = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device) {
+              return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
+            }
+            const beforeStatus = device.verificationStatus;
+            const { revokedSessions } = p8.revokePhysicalDevice({
+              deviceId: device.deviceId,
+              userId: targetUserId || void 0,
+              actorUserId: actor.userId,
+              reason,
+              markSuspicious: true
+            });
+            p8.raiseSecurityAlert({
+              category: "NEW_DEVICE_LOGIN",
+              severity: "HIGH",
+              title: `Suspicious Device Flagged: ${device.deviceId}`,
+              description: `Master Admin ${actor.userId} flagged ${device.deviceName} for ${device.userId} as SUSPICIOUS (${revokedSessions.length} session(s) revoked).`,
+              relatedUserId: device.userId
+            });
+            const auditRec = p8.recordBeforeAfterAudit({
+              userId: actor.userId,
+              userRole: actor.role,
+              actionType: "FLAG_SUSPICIOUS_DEVICE",
+              module: "device_monitoring",
+              recordId: `${device.userId}:${device.deviceId}`,
+              beforeValues: { verificationStatus: beforeStatus },
+              afterValues: { verificationStatus: "SUSPICIOUS", revokedSessions: revokedSessions.length },
+              ipAddress: clientIp,
+              deviceInfo: userAgent,
+              actionResult: "SUCCESS"
+            });
+            const secLog = securityStore.addSecurityLog(
+              {
+                actorUserId: actor.userId,
+                targetUserId: device.userId,
+                eventType: "SESSION_REVOKED",
+                result: "BLOCKED",
+                ipAddress: clientIp,
+                deviceInfo: userAgent,
+                summary: `Master Admin ${actor.userId} flagged device ${device.deviceId} as SUSPICIOUS (${revokedSessions.length} active session(s) terminated).`
+              },
+              { skipFirebaseSync: true }
+            );
+            return {
+              result: { kind: "FLAGGED", device: structuredClone(device), revokedSessions },
+              shouldPersist: true,
+              auditRecords: [auditRec],
+              securityLogs: [secLog],
+              revokedSessions
+            };
+          }
+        });
+        if (txOutcome.result.kind === "FLAGGED") {
+          await commitFallbackDeviceStateIfNeeded(
+            txOutcome.usedFirestoreTx,
+            `phase08 suspicious device (${txOutcome.result.device.deviceId})`,
+            txOutcome.result.revokedSessions
+          );
+        }
       } catch (err) {
-        p8.registeredDevices.clear();
-        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
-        securityStore.revokedTokenHashes.clear();
-        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
-        securityStore.sessions.clear();
-        prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+        restoreDeviceMutationState(snap, true);
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiFail2(
           res,
-          err instanceof Error ? err.message : "Unable to persist suspicious device session revocation to Cloud Firestore.",
+          err instanceof Error ? err.message : "Unable to persist device state change to Cloud Firestore.",
           status
         );
       }
-    }
-    p8.raiseSecurityAlert({
-      category: "NEW_DEVICE_LOGIN",
-      severity: "HIGH",
-      title: `Suspicious Device Flagged: ${device.deviceId}`,
-      description: `Admin ${actor.userId} flagged ${device.deviceName} for ${device.userId} as SUSPICIOUS (${revokedSessions.length} session(s) revoked).`,
-      relatedUserId: device.userId
+      if (txOutcome.result.kind === "NOT_FOUND") {
+        return apiFail2(res, "Device not found.", 404);
+      }
+      persistSecurityState?.();
+      return apiOk2(
+        res,
+        { device: txOutcome.result.device, revokedSessions: txOutcome.result.revokedSessions.length },
+        "Device flagged suspicious and sessions revoked."
+      );
     });
-    p8.recordBeforeAfterAudit({
-      userId: actor.userId,
-      userRole: actor.role,
-      actionType: "FLAG_SUSPICIOUS_DEVICE",
-      module: "device_monitoring",
-      recordId: `${device.userId}:${device.deviceId}`,
-      beforeValues: { verificationStatus: beforeStatus },
-      afterValues: { verificationStatus: "SUSPICIOUS", revokedSessions: revokedSessions.length },
-      ipAddress: getClientIp(req),
-      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-      actionResult: "SUCCESS"
-    });
-    persistSecurityState?.();
-    return apiOk2(
-      res,
-      { device, revokedSessions: revokedSessions.length },
-      "Device flagged suspicious and sessions revoked."
-    );
   });
-  router.post("/devices/:deviceId/revoke", requireAuth, async (req, res) => {
-    const actor = req.authUser;
-    const canManageAll = securityStore.hasPermission(actor, "security_logs", "MANAGE");
-    const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
-    const reason = sanitizeText(String(req.body?.reason || "Revoked by authorized user or Administrator"));
-    const device = Array.from(p8.registeredDevices.values()).find(
-      (d) => d.deviceId === req.params.deviceId && (canManageAll ? !targetUserId || d.userId === targetUserId : d.userId === actor.userId)
-    );
-    if (!device) return apiFail2(res, "Device not found or access denied.", 404);
-    const beforeStatus = device.verificationStatus;
-    const prevDevicesSnap = Array.from(p8.registeredDevices.entries()).map(([k, d]) => [k, structuredClone(d)]);
-    const prevRevoked = new Set(securityStore.revokedTokenHashes);
-    const prevSessions = new Map(
-      Array.from(securityStore.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
-    );
-    const { revokedSessions } = p8.revokePhysicalDevice({
-      deviceId: device.deviceId,
-      userId: canManageAll ? targetUserId || void 0 : actor.userId,
-      actorUserId: actor.userId,
-      reason,
-      markSuspicious: false
-    });
-    if (revokedSessions.length > 0) {
+  router.post("/devices/:deviceId/revoke", requireAuth, requireMasterAdmin, async (req, res) => {
+    return withOperationLock("phase08_global_device_quota", async () => {
+      const actor = req.authUser;
+      const targetUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+      const reason = sanitizeText(String(req.body?.reason || "Revoked by Master Admin"));
+      const clientIp = getClientIp(req);
+      const userAgent = String(req.headers["user-agent"] || "Client").slice(0, 120);
+      const snap = snapshotDeviceMutationState();
+      let txOutcome;
       try {
-        await assertRequiredAdminFirestoreWrite(
-          `phase08 revoke device (${device.deviceId})`,
-          () => Promise.all(revokedSessions.map((s2) => syncSessionRecordToFirebase(s2)))
-        );
+        txOutcome = await runGlobalDeviceQuotaTransaction({
+          label: `phase08 revoke device (${req.params.deviceId})`,
+          registeredDevicesMap: deviceQuotaMap,
+          mutate: () => {
+            restoreDeviceMutationState(snap, false);
+            const device = Array.from(p8.registeredDevices.values()).find(
+              (d) => d.deviceId === req.params.deviceId && (!targetUserId || d.userId === targetUserId)
+            );
+            if (!device) {
+              return { result: { kind: "NOT_FOUND" }, shouldPersist: false };
+            }
+            const beforeStatus = device.verificationStatus;
+            const { revokedSessions } = p8.revokePhysicalDevice({
+              deviceId: device.deviceId,
+              userId: targetUserId || void 0,
+              actorUserId: actor.userId,
+              reason,
+              markSuspicious: false
+            });
+            const auditRec = p8.recordBeforeAfterAudit({
+              userId: actor.userId,
+              userRole: actor.role,
+              actionType: "REVOKE_DEVICE",
+              module: "device_monitoring",
+              recordId: `${device.userId}:${device.deviceId}`,
+              beforeValues: { verificationStatus: beforeStatus },
+              afterValues: { verificationStatus: "REVOKED", revokedSessions: revokedSessions.length, reason },
+              ipAddress: clientIp,
+              deviceInfo: userAgent,
+              actionResult: "SUCCESS"
+            });
+            const secLog = securityStore.addSecurityLog(
+              {
+                actorUserId: actor.userId,
+                targetUserId: device.userId,
+                eventType: "SESSION_REVOKED",
+                result: "SUCCESS",
+                ipAddress: clientIp,
+                deviceInfo: userAgent,
+                summary: `Master Admin ${actor.userId} revoked device ${device.deviceId} for ${device.userId} (${revokedSessions.length} active session(s) terminated).`
+              },
+              { skipFirebaseSync: true }
+            );
+            return {
+              result: { kind: "REVOKED_OK", device: structuredClone(device), revokedSessions },
+              shouldPersist: true,
+              auditRecords: [auditRec],
+              securityLogs: [secLog],
+              revokedSessions
+            };
+          }
+        });
+        if (txOutcome.result.kind === "REVOKED_OK") {
+          await commitFallbackDeviceStateIfNeeded(
+            txOutcome.usedFirestoreTx,
+            `phase08 revoke device (${txOutcome.result.device.deviceId})`,
+            txOutcome.result.revokedSessions
+          );
+        }
       } catch (err) {
-        p8.registeredDevices.clear();
-        prevDevicesSnap.forEach(([k, d]) => p8.registeredDevices.set(k, d));
-        securityStore.revokedTokenHashes.clear();
-        prevRevoked.forEach((h) => securityStore.revokedTokenHashes.add(h));
-        securityStore.sessions.clear();
-        prevSessions.forEach((s2, k) => securityStore.sessions.set(k, s2));
+        restoreDeviceMutationState(snap, true);
         const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
         return apiFail2(
           res,
-          err instanceof Error ? err.message : "Unable to persist device revocation to Cloud Firestore.",
+          err instanceof Error ? err.message : "Unable to persist device state change to Cloud Firestore.",
           status
         );
       }
-    }
-    p8.recordBeforeAfterAudit({
-      userId: actor.userId,
-      userRole: actor.role,
-      actionType: "REVOKE_DEVICE",
-      module: "device_monitoring",
-      recordId: `${device.userId}:${device.deviceId}`,
-      beforeValues: { verificationStatus: beforeStatus },
-      afterValues: { verificationStatus: "REVOKED", revokedSessions: revokedSessions.length, reason },
-      ipAddress: getClientIp(req),
-      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-      actionResult: "SUCCESS"
+      if (txOutcome.result.kind === "NOT_FOUND") {
+        return apiFail2(res, "Device not found.", 404);
+      }
+      persistSecurityState?.();
+      return apiOk2(
+        res,
+        { device: txOutcome.result.device, revokedSessions: txOutcome.result.revokedSessions.length },
+        "Device revoked."
+      );
     });
-    securityStore.addSecurityLog({
-      actorUserId: actor.userId,
-      targetUserId: device.userId,
-      eventType: "SESSION_REVOKED",
-      result: "SUCCESS",
-      ipAddress: getClientIp(req),
-      deviceInfo: String(req.headers["user-agent"] || "Client").slice(0, 120),
-      summary: `Revoked device ${device.deviceId} for ${device.userId} (${revokedSessions.length} active session(s) terminated).`
-    });
-    persistSecurityState?.();
-    return apiOk2(res, { device, revokedSessions: revokedSessions.length }, "Device revoked.");
   });
   router.post("/emergency/lock-user/:userId", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
@@ -78705,7 +79795,7 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
 }
 
 // server/backup/backupOrchestrator.ts
-var import_node_crypto14 = __toESM(require("node:crypto"), 1);
+var import_node_crypto15 = __toESM(require("node:crypto"), 1);
 
 // server/backup/backupMetadataStore.ts
 var import_node_fs6 = __toESM(require("node:fs"), 1);
@@ -79916,7 +81006,7 @@ var BackupOrchestrator = class {
     this.healthChecker = options?.healthChecker;
   }
   nextId(prefix) {
-    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${import_node_crypto14.default.randomBytes(3).toString("hex").toUpperCase()}`;
+    return `${prefix}-${Date.now().toString(36).toUpperCase()}-${import_node_crypto15.default.randomBytes(3).toString("hex").toUpperCase()}`;
   }
   async buildConnectionStatus() {
     if (this.healthChecker) {
@@ -85087,15 +86177,45 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.post("/api/csc/documents", requireAuth, (req, res) => {
     const actor = req.authUser;
+    const rawBody = req.body ?? {};
+    const requestedCustomerId = typeof rawBody.customerId === "string" ? rawBody.customerId.trim() : "";
     if (actor.role === "CUSTOMER") {
       const cust = resolveCustomerForPortal(actor);
-      if (!cust || req.body?.customerId !== cust.customerId) {
+      if (!cust || !requestedCustomerId || requestedCustomerId !== cust.customerId) {
         return fail7(res, "Forbidden: customers can only upload documents to their own profile.", 403);
+      }
+      if (typeof rawBody.storagePath === "string" && rawBody.storagePath.trim()) {
+        const sp = rawBody.storagePath.trim();
+        const allowedPrefixes = [
+          `csc-documents/${cust.customerId}/`,
+          `cscDocuments/${cust.customerId}/`,
+          `customers/${cust.customerId}/`
+        ];
+        if (!allowedPrefixes.some((p) => sp.startsWith(p))) {
+          return fail7(res, "Forbidden: storagePath must stay inside your own customer folder.", 403);
+        }
       }
     } else if (!hasOperatorPerm(actor, "csc.docUpload")) {
       return fail7(res, "Forbidden: missing csc.docUpload permission.", 403);
     }
-    const rawBody = req.body ?? {};
+    if (typeof rawBody.orderId === "string" && rawBody.orderId.trim()) {
+      const ord = cscStore.orders.find((o) => o.orderId === rawBody.orderId.trim());
+      if (!ord) {
+        return fail7(res, "Linked CSC order not found.", 404);
+      }
+      if (requestedCustomerId && ord.customerId !== requestedCustomerId) {
+        return fail7(res, "Forbidden: cannot attach document to another customer order.", 403);
+      }
+    }
+    if (typeof rawBody.grievanceId === "string" && rawBody.grievanceId.trim()) {
+      const grv = cscStore.grievances.find((g) => g.internalTrackingId === rawBody.grievanceId.trim());
+      if (!grv) {
+        return fail7(res, "Linked grievance record not found.", 404);
+      }
+      if (requestedCustomerId && grv.customerId && grv.customerId !== requestedCustomerId) {
+        return fail7(res, "Forbidden: cannot attach document to another customer grievance.", 403);
+      }
+    }
     const rawBase64 = String(rawBody.contentBase64 ?? "").replace(/^data:[^;]+;base64,/, "").trim();
     if (rawBase64.length > 0) {
       return res.status(503).json({
@@ -85114,8 +86234,8 @@ function registerCscRoutes(app, securityStore, cscStore, requireAuth, persistSec
   });
   app.patch("/api/csc/documents/:docId/verify", requireAuth, (req, res) => {
     const actor = req.authUser;
-    if (!hasOperatorPerm(actor, "csc.docUpload") && !securityStore.hasPermission(actor, "documents", "EDIT") && !securityStore.hasPermission(actor, "documents", "APPROVE") && !securityStore.hasPermission(actor, "applications", "APPROVE")) {
-      return fail7(res, "Forbidden: missing document verification permission.", 403);
+    if (actor.role === "CUSTOMER" || !securityStore.isMasterAdminUser(actor) && !securityStore.hasPermission(actor, "documents", "APPROVE") && !securityStore.hasPermission(actor, "applications", "APPROVE") && !securityStore.hasPermission(actor, "documents", "EDIT")) {
+      return fail7(res, "Forbidden: document verification requires Manager, Admin, or APPROVE permission.", 403);
     }
     try {
       const updated = cscStore.verifyOrRejectDocument(
@@ -86863,14 +87983,11 @@ function createApp(store = new SecurityStore(), options = {}) {
     const { user, session, rawToken, source, cookies } = resolved;
     if (options.verifyRemoteSession || isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
       const reqPath = (req.originalUrl || req.path || "").split("?")[0];
-      const forceRemoteCheck = reqPath.startsWith("/api/auth/") || reqPath.startsWith("/api/users") || reqPath.startsWith("/api/v1/security");
+      const forceRemoteCheck = reqPath.startsWith("/api/auth/") || reqPath.startsWith("/api/users") || reqPath.startsWith("/api/v1/security") || reqPath.startsWith("/api/security");
       const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
       if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3e3) {
         try {
-          const remote = await (options.verifyRemoteSession ?? verifyActiveSessionInFirebase)(
-            session.tokenHash,
-            user.userId
-          );
+          const remote = options.verifyRemoteSession ? await options.verifyRemoteSession(session.tokenHash, user.userId) : await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId);
           remoteSessionCheckAt.set(session.tokenHash, Date.now());
           if (remote.checked) {
             if (!remote.valid) {
@@ -86920,8 +88037,11 @@ function createApp(store = new SecurityStore(), options = {}) {
         return apiError(res, originErr, 403);
       }
       const csrfCookie = cookies[CSRF_COOKIE];
-      const csrfHeader = req.headers["x-csrf-token"];
-      if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+      const csrfHeader = typeof req.headers["x-csrf-token"] === "string" ? req.headers["x-csrf-token"] : "";
+      const csrfBufA = Buffer.from(String(csrfCookie || ""), "utf8");
+      const csrfBufB = Buffer.from(csrfHeader, "utf8");
+      const csrfValid = csrfBufA.length > 0 && csrfBufA.length === csrfBufB.length && import_node_crypto16.default.timingSafeEqual(csrfBufA, csrfBufB);
+      if (!csrfValid) {
         return apiError(res, "Invalid or missing CSRF token.", 403);
       }
     }
@@ -87005,7 +88125,10 @@ function createApp(store = new SecurityStore(), options = {}) {
   const clearSessionCookies = (res) => {
     const isHttps = isHttpsResponse(res);
     const sameSite = isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax";
+    const existing = res.getHeader("Set-Cookie");
+    const preserved = (Array.isArray(existing) ? existing : existing ? [String(existing)] : []).map(String).filter((c) => !c.startsWith(`${SESSION_COOKIE}=`) && !c.startsWith(`${CSRF_COOKIE}=`));
     res.setHeader("Set-Cookie", [
+      ...preserved,
       `${SESSION_COOKIE}=; HttpOnly; ${sameSite}; Path=/; Max-Age=0`,
       `${CSRF_COOKIE}=; ${sameSite}; Path=/; Max-Age=0`
     ]);
@@ -87139,7 +88262,7 @@ data: ${serialized}
       if (typeof res.flushHeaders === "function") {
         res.flushHeaders();
       }
-      const clientId = crypto.randomUUID();
+      const clientId = import_node_crypto16.default.randomUUID();
       sseClients.set(clientId, { res, userId: actor.userId, role: actor.role });
       res.write(
         `event: connected

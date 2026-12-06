@@ -1989,9 +1989,14 @@ export function registerErpRoutes(
       const aadhaarLast4 = maskedMatch ? maskedMatch[1] : undefined;
       const rawPhotoUrl = String(raw.photoDownloadURL ?? raw.photoUrl ?? '').trim();
       const safePhotoUrl = isSafeRemoteHttpsUrl(rawPhotoUrl) ? rawPhotoUrl : undefined;
-      const safePhotoPath = raw.photoStoragePath
-        ? sanitizeText(String(raw.photoStoragePath)).slice(0, 300)
-        : undefined;
+      const rawPhotoPath = typeof raw.photoStoragePath === 'string' ? raw.photoStoragePath.trim() : '';
+      const photoPathOwnerSeg = rawPhotoPath ? rawPhotoPath.split('/')[1] || '' : '';
+      const safePhotoPath =
+        rawPhotoPath &&
+        isSafeRelativeStoragePath(rawPhotoPath, new Set(['customers'])) &&
+        (photoPathOwnerSeg === 'temp' || photoPathOwnerSeg === customerId)
+          ? sanitizeText(rawPhotoPath).slice(0, 300)
+          : undefined;
       const deletedAt =
         typeof raw.deletedAt === 'string' && raw.deletedAt.trim().length > 0
           ? raw.deletedAt.trim()
@@ -2557,7 +2562,26 @@ export function registerErpRoutes(
               primary.photoUrl = rf.photoDownloadURL.trim();
             }
             if (typeof rf.photoStoragePath === 'string' && rf.photoStoragePath.trim()) {
-              primary.photoStoragePath = sanitizeText(rf.photoStoragePath.trim()).slice(0, 300);
+              const mergePhotoPath = rf.photoStoragePath.trim();
+              if (!isSafeRelativeStoragePath(mergePhotoPath, new Set(['customers']))) {
+                throw new HttpValidationError(
+                  'Invalid photoStoragePath: must be a safe path inside customers/ without traversal.',
+                  422
+                );
+              }
+              const allowedMergeOwners = new Set([
+                'temp',
+                primary.customerId,
+                ...duplicates.map((d) => d.customerId),
+              ]);
+              const mergeOwnerSeg = mergePhotoPath.split('/')[1] || '';
+              if (!allowedMergeOwners.has(mergeOwnerSeg)) {
+                throw new HttpValidationError(
+                  'Forbidden: photoStoragePath cannot reference another customer folder.',
+                  403
+                );
+              }
+              primary.photoStoragePath = sanitizeText(mergePhotoPath).slice(0, 300);
             }
           }
 

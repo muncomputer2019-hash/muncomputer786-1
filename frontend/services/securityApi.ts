@@ -67,11 +67,18 @@ export function wasLastRefreshFailureTransient(): boolean {
   return lastRefreshFailureTransient;
 }
 
+let lastRefreshUsedCache = false;
+
+export function wasLastRefreshFromCache(): boolean {
+  return lastRefreshUsedCache;
+}
+
 async function runSingleRefreshHttpCall(force: boolean): Promise<boolean> {
-  if (!force && wasSessionRefreshedRecently(30_000)) {
-    lastRefreshFailureTransient = false;
+  if (!force && !lastRefreshFailureTransient && wasSessionRefreshedRecently(30_000)) {
+    lastRefreshUsedCache = true;
     return true;
   }
+  lastRefreshUsedCache = false;
   try {
     const targetUrl = resolveApiUrl('/api/auth/refresh');
     const csrf = getCsrfToken();
@@ -132,8 +139,8 @@ async function runSingleRefreshHttpCall(force: boolean): Promise<boolean> {
 
 async function attemptServerSessionRefresh(options?: { force?: boolean }): Promise<boolean> {
   const force = Boolean(options?.force);
-  if (!force && wasSessionRefreshedRecently(30_000)) {
-    lastRefreshFailureTransient = false;
+  if (!force && !lastRefreshFailureTransient && wasSessionRefreshedRecently(30_000)) {
+    lastRefreshUsedCache = true;
     return true;
   }
   if (inFlightSessionRefresh) {
@@ -229,8 +236,8 @@ export async function securityRequest<T>(
   const timeoutMs =
     overrideTimeoutMs ??
     (path === '/api/auth/me' || path === '/api/auth/session-status'
-      ? Number(import.meta.env.VITE_AUTH_PROBE_TIMEOUT_MS || 8000)
-      : Number(import.meta.env.VITE_API_TIMEOUT_MS || 15000));
+      ? Number(import.meta.env?.VITE_AUTH_PROBE_TIMEOUT_MS || 8000)
+      : Number(import.meta.env?.VITE_API_TIMEOUT_MS || 15000));
 
   const isMutatingMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
   const callerHasIdempotencyHeader = (() => {
@@ -418,6 +425,12 @@ export async function securityRequest<T>(
     const refreshed = await attemptServerSessionRefresh();
     if (refreshed) {
       response = await executeFetch();
+      if (response.status === 401 && lastRefreshUsedCache && !fetchOptions.signal?.aborted) {
+        const forcedRefresh = await attemptServerSessionRefresh({ force: true });
+        if (forcedRefresh) {
+          response = await executeFetch();
+        }
+      }
       parsed = await parseResponsePayload(response);
     }
   }

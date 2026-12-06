@@ -1782,7 +1782,7 @@ export async function verifyActiveSessionInFirebase(
     cleanDeviceId
       ? firestore
           .collection('registeredDevices')
-          .doc(sanitizeKey(`${userId}:${cleanDeviceId}`))
+          .doc(sanitizeKey(`${userId}_${cleanDeviceId}`))
           .get()
           .catch(() => null)
       : Promise.resolve(null),

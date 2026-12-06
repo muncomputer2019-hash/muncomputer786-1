@@ -5,6 +5,8 @@ import {
   securityRequest,
   setAuthToken,
   setCsrfToken,
+  wasLastRefreshFailureTransient,
+  wasLastRefreshFromCache,
 } from './securityApi';
 
 export type QaEnvironmentKey = 'DEVELOPMENT' | 'TESTING' | 'STAGING' | 'PRODUCTION';
@@ -362,9 +364,15 @@ async function downloadQaBinary(
 
   let res = await sendOnce();
   if (res.status === 401) {
-    const refreshed = await attemptServerSessionRefresh({ force: true });
+    const refreshed = await attemptServerSessionRefresh();
     if (refreshed) {
       res = await sendOnce();
+      if (res.status === 401 && wasLastRefreshFromCache()) {
+        const forcedRefresh = await attemptServerSessionRefresh({ force: true });
+        if (forcedRefresh) {
+          res = await sendOnce();
+        }
+      }
     }
   }
 
@@ -376,7 +384,7 @@ async function downloadQaBinary(
     } catch {
       // ignore non-json
     }
-    if (res.status === 401) {
+    if (res.status === 401 && !wasLastRefreshFailureTransient()) {
       setAuthToken(null);
       setCsrfToken(null);
       if (typeof window !== 'undefined') {

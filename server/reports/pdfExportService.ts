@@ -14,10 +14,10 @@ function mmToPt(mm: number): number {
   return (mm * 72) / 25.4;
 }
 
-function resolveLocalAssetBuffer(assetUrl?: string): Buffer | null {
+export function resolveLocalAssetBuffer(assetUrl?: string): Buffer | null {
   if (!assetUrl || !assetUrl.trim()) return null;
   const trimmed = assetUrl.trim();
-  if (trimmed.startsWith('data:image/')) {
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(trimmed)) {
     const commaIdx = trimmed.indexOf(',');
     if (commaIdx !== -1) {
       try {
@@ -27,9 +27,19 @@ function resolveLocalAssetBuffer(assetUrl?: string): Buffer | null {
       }
     }
   }
-  if (trimmed.startsWith('/assets/')) {
+  if (
+    trimmed.startsWith('/assets/') &&
+    !trimmed.includes('..') &&
+    !trimmed.includes('\\') &&
+    !trimmed.includes('\0')
+  ) {
+    const assetsRoot = path.resolve(process.cwd(), 'public', 'assets');
     const candidate = path.resolve(process.cwd(), 'public', trimmed.replace(/^\/+/, ''));
-    if (fs.existsSync(candidate)) {
+    if (
+      (candidate === assetsRoot || candidate.startsWith(assetsRoot + path.sep)) &&
+      fs.existsSync(candidate) &&
+      fs.statSync(candidate).isFile()
+    ) {
       try {
         return fs.readFileSync(candidate);
       } catch {

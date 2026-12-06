@@ -22,3 +22,14 @@ await build({
   outfile: path.join(rootDir, 'api/_serverHandler.cjs'),
   logLevel: 'info',
 });
+
+await build({
+  entryPoints: [path.join(rootDir, 'server.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node22',
+  format: 'cjs',
+  packages: 'external',
+  outfile: path.join(rootDir, 'dist/server.cjs'),
+  logLevel: 'info',
+});

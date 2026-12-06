@@ -5,6 +5,8 @@ import {
   securityRequest,
   setAuthToken,
   setCsrfToken,
+  wasLastRefreshFailureTransient,
+  wasLastRefreshFromCache,
 } from './securityApi';
 
 export type ReportCategoryKey =
@@ -337,9 +339,15 @@ async function fetchBinaryDownload(
 
   let res = await sendOnce();
   if (res.status === 401) {
-    const refreshed = await attemptServerSessionRefresh({ force: true });
+    const refreshed = await attemptServerSessionRefresh();
     if (refreshed) {
       res = await sendOnce();
+      if (res.status === 401 && wasLastRefreshFromCache()) {
+        const forcedRefresh = await attemptServerSessionRefresh({ force: true });
+        if (forcedRefresh) {
+          res = await sendOnce();
+        }
+      }
     }
   }
 
@@ -351,7 +359,7 @@ async function fetchBinaryDownload(
     } catch {
       // ignore non-json
     }
-    if (res.status === 401) {
+    if (res.status === 401 && !wasLastRefreshFailureTransient()) {
       setAuthToken(null);
       setCsrfToken(null);
       if (typeof window !== 'undefined') {
