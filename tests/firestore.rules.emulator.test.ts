@@ -960,4 +960,34 @@ test('5. All 12 Dirty Dozen Adversarial Security Payloads Rejected (PERMISSION_D
       updatedAt: serverTimestamp(),
     })
   );
+
+  // DD-16: Unverified email user blocked from /settings/pref_{uid}, /notifications, and /users/{uid} self-update
+  const unverifiedStaffDb = testEnv
+    .authenticatedContext(STAFF_UID, { email: 'staff1@muncomputer.local', email_verified: false })
+    .firestore();
+  await assertFails(getDoc(doc(unverifiedStaffDb, 'settings', `pref_${STAFF_UID}`)));
+  await assertFails(getDoc(doc(unverifiedStaffDb, 'notifications', 'notif_staff_1')));
+  await assertFails(
+    updateDoc(doc(unverifiedStaffDb, 'users', STAFF_UID), {
+      fullName: 'Unverified Mutation',
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // DD-17: Immutable creator provenance (createdByUid) & extended secret fields (smtpPass, backupMasterKey) rejected
+  await assertFails(
+    updateDoc(doc(ctx.masterAdmin.firestore(), 'users', 'emp_uid_02'), {
+      createdByUid: 'spoofed_creator_uid',
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(ctx.masterAdmin.firestore(), 'settings', 'mailSettingsProbe'), {
+      settingKey: 'mailSettingsProbe',
+      smtpPass: 'secret-value',
+      updatedByUid: MASTER_ADMIN_UID,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
 });

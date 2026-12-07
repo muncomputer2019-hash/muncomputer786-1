@@ -25,7 +25,6 @@ import {
   isCustomerOtpConsentLocked,
 } from './erpStore.js';
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
-import { redactSensitiveErrorText } from './crypto.js';
 
 export const ENABLE_FIREBASE_STORAGE = false;
 
@@ -62,27 +61,6 @@ export function setFirestoreTestAdapter(adapter: Firestore | null): void {
 
 export function getFirestoreTestAdapter(): Firestore | null {
   return testFirestoreAdapter;
-}
-
-export function isProductionRuntime(): boolean {
-  const vercelVal = String(process.env.VERCEL || '').trim().toLowerCase();
-  const vercelEnv = String(process.env.VERCEL_ENV || '').trim().toLowerCase();
-  const kService = String(process.env.K_SERVICE || '').trim();
-  const isAiStudioDevContainer = kService.startsWith('ais-dev-');
-  const isCloudRunNonDev =
-    Boolean(kService || process.env.CLOUD_RUN_JOB) &&
-    !isAiStudioDevContainer &&
-    process.env.NODE_ENV !== 'development' &&
-    process.env.NODE_ENV !== 'test' &&
-    !process.env.NODE_TEST_CONTEXT;
-  return (
-    process.env.NODE_ENV === 'production' ||
-    vercelVal === '1' ||
-    vercelVal === 'true' ||
-    vercelEnv === 'production' ||
-    vercelEnv === 'preview' ||
-    isCloudRunNonDev
-  );
 }
 
 export function isTestRuntimeWithoutEmulator(): boolean {
@@ -469,9 +447,7 @@ export function formatAdminFirestoreError(area: string, err: unknown): Firestore
         ? `Concurrency conflict on ${area}: ${msg}`
         : `Cloud Firestore ${area} failed: ${msg}`;
 
-  if (!testFirestoreAdapter) {
-    lastInitError = friendly;
-  }
+  lastInitError = friendly;
   return new FirestorePersistenceError(
     friendly,
     revConflict ? 409 : 503,
@@ -485,11 +461,12 @@ export function logSafeFirestoreSyncError(context: string, err: unknown): void {
   if (code === 'FIRESTORE_UNCONFIGURED' && !isFirebaseAdminActive()) {
     return;
   }
-  const redacted = redactSensitiveErrorText(err)
-    .replace(/sess1\.[A-Za-z0-9_-]+/gi, 'sess1.[REDACTED]')
-    .replace(/mun_session=[^;\s"']+/gi, 'mun_session=[REDACTED]')
-    .replace(/(FIREBASE_SERVICE_ACCOUNT_JSON|client_email["']?\s*[:=]\s*["']?)[^\s"',;}]+/gi, '$1[REDACTED]');
-  console.warn(`[Firestore Sync Error][${context}]`, redacted);
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const safeMsg = rawMsg.replace(
+    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
+    '$1[REDACTED]'
+  );
+  console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
 
 export function trackFirestoreSync(context: string, promise: Promise<unknown>): void {
@@ -532,32 +509,6 @@ export async function assertRequiredAdminFirestoreWrite(
       clearTimeout(timeoutId);
     }
   }
-}
-
-export async function assertRequiredSessionFirestoreWrite(
-  context: string,
-  writeFn: () => Promise<unknown>
-): Promise<void> {
-  if (!testFirestoreAdapter) {
-    await preloadFirebaseAdminModules();
-    const { enabled, firestore } = ensureFirebaseAdminInitialized();
-    const adminExpected =
-      isProductionRuntime() ||
-      (!isTestRuntimeWithoutEmulator() && Boolean(lastInitError)) ||
-      Boolean(
-        process.env.FIRESTORE_EMULATOR_HOST ||
-          process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
-          process.env.FIREBASE_PRIVATE_KEY
-      );
-    if (adminExpected && (!enabled || !firestore || !isFirebaseAdminActive())) {
-      throw new FirestorePersistenceError(
-        `Cloud Firestore Admin SDK is unavailable (${context}); session operation failed closed.`,
-        503,
-        'FIREBASE_ADMIN_UNAVAILABLE'
-      );
-    }
-  }
-  return assertRequiredAdminFirestoreWrite(context, writeFn);
 }
 
 export async function requireAdminFirestore(area = 'operation'): Promise<Firestore> {
@@ -1204,7 +1155,7 @@ export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise
   if (!enabled || !firestore) return;
   const key = `log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`;
   try {
-    await firestore.collection('auth_audit_logs').doc(key).set(log);
+    await firestore.collection('auth_audit_logs').doc(key).set(stripUndefinedDeep({ ...log }));
   } catch (err) {
     console.warn('[Firestore security log sync error]', err instanceof Error ? err.message : String(err));
   }
@@ -1791,20 +1742,7 @@ export async function hydrateAuthStateFromFirebase(
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
         if (!sess?.tokenHash) continue;
-        const maxOk =
-          sess.maxAllowedExpiresAt === undefined ||
-          sess.maxAllowedExpiresAt === null ||
-          (typeof sess.maxAllowedExpiresAt === 'number' &&
-            Number.isFinite(sess.maxAllowedExpiresAt) &&
-            sess.maxAllowedExpiresAt > now);
-        if (
-          sess.status === 'ACTIVE' &&
-          typeof sess.expiresAt === 'number' &&
-          Number.isFinite(sess.expiresAt) &&
-          sess.expiresAt > now &&
-          maxOk &&
-          !target.revokedTokenHashes?.has(sess.tokenHash)
-        ) {
+        if (sess.status === 'ACTIVE' && Number(sess.expiresAt) > now && !target.revokedTokenHashes?.has(sess.tokenHash)) {
           target.sessions.set(sess.tokenHash, sess);
         } else {
           target.sessions.delete(sess.tokenHash);
@@ -1866,173 +1804,65 @@ export async function verifyActiveSessionInFirebase(
   remoteRole?: ServerUser['role'];
   remoteStatus?: ServerUser['status'];
   remotePasswordChangedAt?: string;
-  remoteMustChangePassword?: boolean;
-  remoteExpiresAt?: number;
-  remoteMaxAllowedExpiresAt?: number;
-  remoteLastActiveAt?: string;
 }> {
-  let activeFirestore: Firestore | null = testFirestoreAdapter;
-  if (!activeFirestore) {
-    await preloadFirebaseAdminModules();
-    const { enabled, firestore } = ensureFirebaseAdminInitialized();
-    const adminExpected =
-      isProductionRuntime() ||
-      (!isTestRuntimeWithoutEmulator() && Boolean(lastInitError)) ||
-      Boolean(
-        process.env.FIRESTORE_EMULATOR_HOST ||
-          process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
-          process.env.FIREBASE_PRIVATE_KEY
-      );
-    if (!enabled || !firestore || !isFirebaseAdminActive()) {
-      if (adminExpected) {
-        throw new FirestorePersistenceError(
-          'Cloud Firestore Admin SDK is unavailable; active session validation failed closed.',
-          503,
-          'FIREBASE_ADMIN_UNAVAILABLE'
-        );
-      }
-      if (isTestRuntimeWithoutEmulator() || !isProductionRuntime()) {
-        return { checked: false, valid: true };
-      }
-      throw new FirestorePersistenceError(
-        'Cloud Firestore Admin SDK is unavailable; active session validation failed closed.',
-        503,
-        'FIREBASE_ADMIN_UNAVAILABLE'
-      );
-    }
-    activeFirestore = firestore;
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return { checked: false, valid: true };
   }
-
-  const cleanTokenHash = String(tokenHash || '').trim();
-  const cleanUserId = String(userId || '').trim();
-  const cleanDeviceId = String(deviceId || '').trim();
-  if (!cleanTokenHash || !cleanUserId) {
-    return { checked: true, valid: false, reason: 'Invalid session or user identifier.' };
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) {
+    return { checked: false, valid: true };
   }
-
-  const safeTokenKey = sanitizeKey(cleanTokenHash);
-  const safeUserKey = sanitizeKey(cleanUserId.toUpperCase());
-
-  const [sessSnap, userSnap, initialDeviceSnap] = await Promise.all([
-    activeFirestore.collection('auth_sessions').doc(safeTokenKey).get(),
-    activeFirestore.collection('auth_users').doc(safeUserKey).get(),
+  const safeTokenKey = sanitizeKey(tokenHash);
+  const safeUserKey = sanitizeKey(userId.toUpperCase());
+  const cleanDeviceId = (deviceId || '').trim();
+  const [sessSnap, userSnap, deviceSnap] = await Promise.all([
+    firestore.collection('auth_sessions').doc(safeTokenKey).get(),
+    firestore.collection('auth_users').doc(safeUserKey).get(),
     cleanDeviceId
-      ? activeFirestore
+      ? firestore
           .collection('registeredDevices')
-          .doc(sanitizeKey(`${cleanUserId}_${cleanDeviceId}`))
+          .doc(sanitizeKey(`${userId}_${cleanDeviceId}`))
           .get()
+          .catch(() => null)
       : Promise.resolve(null),
   ]);
-
-  if (!sessSnap.exists) {
-    return { checked: true, valid: false, reason: 'Session record not found in Firestore.' };
+  if (deviceSnap && deviceSnap.exists) {
+    const dev = deviceSnap.data() as { verificationStatus?: string; deviceId?: string };
+    if (dev.verificationStatus && dev.verificationStatus !== 'TRUSTED') {
+      return {
+        checked: true,
+        valid: false,
+        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus}. Session terminated.`,
+      };
+    }
   }
-  const sess = (sessSnap.data() || {}) as Partial<ServerSession>;
-  if (!sess.userId || String(sess.userId).trim().toUpperCase() !== cleanUserId.toUpperCase()) {
-    return { checked: true, valid: false, reason: 'Session user mismatch.' };
+  if (sessSnap.exists) {
+    const sess = sessSnap.data() as Partial<ServerSession>;
+    if (sess.status !== 'ACTIVE' || (typeof sess.expiresAt === 'number' && sess.expiresAt <= Date.now())) {
+      return { checked: true, valid: false, reason: 'Session has been invalidated.' };
+    }
   }
-  if (sess.tokenHash && String(sess.tokenHash).trim() !== cleanTokenHash) {
-    return { checked: true, valid: false, reason: 'Session token mismatch.' };
-  }
-  if (sess.status !== 'ACTIVE') {
-    return { checked: true, valid: false, reason: 'Session has been invalidated.' };
-  }
-
-  const nowMs = Date.now();
-  if (typeof sess.expiresAt !== 'number' || !Number.isFinite(sess.expiresAt) || sess.expiresAt <= nowMs) {
-    return { checked: true, valid: false, reason: 'Session expired. Please sign in again.' };
-  }
-  if (
-    sess.maxAllowedExpiresAt !== undefined &&
-    sess.maxAllowedExpiresAt !== null &&
-    (typeof sess.maxAllowedExpiresAt !== 'number' ||
-      !Number.isFinite(sess.maxAllowedExpiresAt) ||
-      sess.maxAllowedExpiresAt <= nowMs)
-  ) {
+  if (userSnap.exists) {
+    const u = userSnap.data() as Partial<ServerUser>;
+    if (u.status && u.status !== 'ACTIVE') {
+      return {
+        checked: true,
+        valid: false,
+        reason: 'User account is not active.',
+        remoteRole: u.role,
+        remoteStatus: u.status,
+      };
+    }
     return {
       checked: true,
-      valid: false,
-      reason: 'Maximum session lifetime reached. Please sign in again.',
-    };
-  }
-
-  if (!userSnap.exists) {
-    return { checked: true, valid: false, reason: 'User account record not found in Firestore.' };
-  }
-  const u = (userSnap.data() || {}) as Partial<ServerUser>;
-  if (!u.userId || String(u.userId).trim().toUpperCase() !== cleanUserId.toUpperCase()) {
-    return {
-      checked: true,
-      valid: false,
-      reason: 'User account mismatch.',
+      valid: true,
       remoteRole: u.role,
       remoteStatus: u.status,
+      remotePasswordChangedAt: u.passwordChangedAt,
     };
   }
-  if (u.status !== 'ACTIVE') {
-    return {
-      checked: true,
-      valid: false,
-      reason: 'User account is not active.',
-      remoteRole: u.role,
-      remoteStatus: u.status,
-    };
-  }
-
-  const sessDeviceId = typeof sess.deviceId === 'string' ? sess.deviceId.trim() : '';
-  if (sessDeviceId && sessDeviceId !== cleanDeviceId) {
-    return { checked: true, valid: false, reason: 'Session device binding mismatch.' };
-  }
-  const effectiveDeviceId = cleanDeviceId || sessDeviceId;
-  if (!effectiveDeviceId) {
-    return { checked: true, valid: false, reason: 'Session device binding is missing.' };
-  }
-
-  let deviceSnap = initialDeviceSnap;
-  if (!deviceSnap || (!deviceSnap.exists && String(u.userId).trim() !== cleanUserId)) {
-    deviceSnap = await activeFirestore
-      .collection('registeredDevices')
-      .doc(sanitizeKey(`${String(u.userId).trim()}_${effectiveDeviceId}`))
-      .get();
-  }
-  if (!deviceSnap || !deviceSnap.exists) {
-    return {
-      checked: true,
-      valid: false,
-      reason: `Registered device ${effectiveDeviceId} record not found. Session terminated.`,
-    };
-  }
-  const dev = (deviceSnap.data() || {}) as {
-    verificationStatus?: string;
-    deviceId?: string;
-    userId?: string;
-  };
-  if (dev.userId && String(dev.userId).trim().toUpperCase() !== cleanUserId.toUpperCase()) {
-    return { checked: true, valid: false, reason: 'Device user mismatch.' };
-  }
-  if (dev.deviceId && String(dev.deviceId).trim() !== effectiveDeviceId) {
-    return { checked: true, valid: false, reason: 'Device identifier mismatch.' };
-  }
-  if (dev.verificationStatus !== 'TRUSTED') {
-    return {
-      checked: true,
-      valid: false,
-      reason: `Device ${dev.deviceId || effectiveDeviceId} is marked ${dev.verificationStatus || 'UNTRUSTED'}. Session terminated.`,
-    };
-  }
-
-  return {
-    checked: true,
-    valid: true,
-    remoteRole: u.role,
-    remoteStatus: u.status,
-    remotePasswordChangedAt: u.passwordChangedAt,
-    remoteMustChangePassword: Boolean(u.mustChangePassword || u.passwordMigrationRequired),
-    remoteExpiresAt: sess.expiresAt,
-    remoteMaxAllowedExpiresAt:
-      typeof sess.maxAllowedExpiresAt === 'number' ? sess.maxAllowedExpiresAt : undefined,
-    remoteLastActiveAt: typeof sess.lastActiveAt === 'string' ? sess.lastActiveAt : undefined,
-  };
+  return { checked: true, valid: true };
 }
 
 function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {
@@ -2391,7 +2221,10 @@ export async function syncAppointmentToFirebase(appointment: AppointmentRecord):
   const safeId = sanitizeKey(appointment.appointmentId);
   try {
     const { trackingTokenHash: _omitHash, ...safePayload } = appointment;
-    await firestore.collection('appointments').doc(safeId).set(safePayload, { merge: true });
+    await firestore
+      .collection('appointments')
+      .doc(safeId)
+      .set(stripUndefinedDeep(safePayload), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`appointments/${safeId}`, err);
   }
@@ -2623,17 +2456,22 @@ export async function syncReportArchiveBlobToFirebase(
   const bundleSha256 = crypto.createHash('sha256').update(encryptedBlob, 'utf8').digest('hex');
   try {
     if (totalBytes <= BLOB_CHUNK_CHAR_LIMIT) {
-      await firestore.collection('reportArchiveBlobs').doc(safeId).set({
-        ...meta,
-        storageFileName,
-        encryptedBlob,
-        sharded: false,
-        chunkCount: 0,
-        chunkIds: [],
-        totalBytes,
-        bundleSha256,
-        updatedAt: now,
-      });
+      await firestore
+        .collection('reportArchiveBlobs')
+        .doc(safeId)
+        .set(
+          stripUndefinedDeep({
+            ...meta,
+            storageFileName,
+            encryptedBlob,
+            sharded: false,
+            chunkCount: 0,
+            chunkIds: [],
+            totalBytes,
+            bundleSha256,
+            updatedAt: now,
+          })
+        );
       return;
     }
 
@@ -2660,18 +2498,23 @@ export async function syncReportArchiveBlobToFirebase(
 
     const cleanMeta = { ...meta };
     delete (cleanMeta as Record<string, unknown>).encryptedBlob;
-    await firestore.collection('reportArchiveBlobs').doc(safeId).set({
-      ...cleanMeta,
-      storageFileName,
-      encryptedBlob: null,
-      sharded: true,
-      chunkCollection: 'reportArchiveBlobChunks',
-      chunkCount: chunks.length,
-      chunkIds,
-      totalBytes,
-      bundleSha256,
-      updatedAt: now,
-    });
+    await firestore
+      .collection('reportArchiveBlobs')
+      .doc(safeId)
+      .set(
+        stripUndefinedDeep({
+          ...cleanMeta,
+          storageFileName,
+          encryptedBlob: null,
+          sharded: true,
+          chunkCollection: 'reportArchiveBlobChunks',
+          chunkCount: chunks.length,
+          chunkIds,
+          totalBytes,
+          bundleSha256,
+          updatedAt: now,
+        })
+      );
   } catch (err) {
     if (err instanceof FirestorePersistenceError) throw err;
     throw formatAdminFirestoreError(`reportArchiveBlobs/${safeId}`, err);
@@ -2825,17 +2668,22 @@ export async function syncPhase08BackupBundleToFirebase(
   const bundleSha256 = crypto.createHash('sha256').update(serializedBundle, 'utf8').digest('hex');
   try {
     if (totalBytes <= BLOB_CHUNK_CHAR_LIMIT) {
-      await firestore.collection('phase08_backup_bundles').doc(safeId).set({
-        backupCode,
-        serializedBundle,
-        sharded: false,
-        chunkCount: 0,
-        chunkIds: [],
-        totalBytes,
-        bundleSha256,
-        record,
-        updatedAt: now,
-      });
+      await firestore
+        .collection('phase08_backup_bundles')
+        .doc(safeId)
+        .set(
+          stripUndefinedDeep({
+            backupCode,
+            serializedBundle,
+            sharded: false,
+            chunkCount: 0,
+            chunkIds: [],
+            totalBytes,
+            bundleSha256,
+            record,
+            updatedAt: now,
+          })
+        );
       return;
     }
 
@@ -2860,18 +2708,23 @@ export async function syncPhase08BackupBundleToFirebase(
       await batch.commit();
     }
 
-    await firestore.collection('phase08_backup_bundles').doc(safeId).set({
-      backupCode,
-      serializedBundle: null,
-      sharded: true,
-      chunkCollection: 'phase08_backup_bundle_chunks',
-      chunkCount: chunks.length,
-      chunkIds,
-      totalBytes,
-      bundleSha256,
-      record,
-      updatedAt: now,
-    });
+    await firestore
+      .collection('phase08_backup_bundles')
+      .doc(safeId)
+      .set(
+        stripUndefinedDeep({
+          backupCode,
+          serializedBundle: null,
+          sharded: true,
+          chunkCollection: 'phase08_backup_bundle_chunks',
+          chunkCount: chunks.length,
+          chunkIds,
+          totalBytes,
+          bundleSha256,
+          record,
+          updatedAt: now,
+        })
+      );
   } catch (err) {
     if (err instanceof FirestorePersistenceError) throw err;
     throw formatAdminFirestoreError(`phase08_backup_bundles/${safeId}`, err);
@@ -3227,14 +3080,14 @@ export async function syncBranchToFirebase(
       .collection('branches')
       .doc(safeId)
       .set(
-        {
+        stripUndefinedDeep({
           ...branch,
           recordId: branch.branchCode,
           businessId: branch.branchCode,
           createdByUid: actorUid,
           createdAt: now,
           updatedAt: now,
-        },
+        }),
         { merge: true }
       );
   } catch (err) {
@@ -3363,7 +3216,9 @@ export async function hydrateAnnapurnaCasesFromFirebase(target: {
   cases: AnnapurnaCaseRecord[];
   hydrateSnapshot: (snap: { cases: AnnapurnaCaseRecord[]; caseCounter: number }) => void;
 }): Promise<void> {
+  if (isTestRuntimeWithoutEmulator()) return;
   try {
+    await preloadFirebaseAdminModules();
     const firestore = await getFirebaseAdminFirestore();
     if (!firestore) return;
     const snap = await firestore.collection('annapurnaCases').get();

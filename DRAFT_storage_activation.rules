@@ -79,7 +79,7 @@ service firebase.storage {
     }
 
     function isActiveUser() {
-      return hasUserDoc() && userDoc().status == 'ACTIVE';
+      return isEmailVerified() && hasUserDoc() && userDoc().status == 'ACTIVE';
     }
 
     function isMasterAdmin() {
@@ -133,7 +133,17 @@ service firebase.storage {
         seg.matches('^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$');
     }
 
-    function isValidFileName(name) {
+    function isValidDocumentFileName(name) {
+      return name is string &&
+        name.size() >= 3 &&
+        name.size() <= 140 &&
+        name != '.' &&
+        name != '..' &&
+        !name.matches('.*\\.\\..*') &&
+        name.matches('^[A-Za-z0-9][A-Za-z0-9._-]{1,138}\\.(pdf|jpg|jpeg|png|webp)$');
+    }
+
+    function isValidFinanceFileName(name) {
       return name is string &&
         name.size() >= 3 &&
         name.size() <= 140 &&
@@ -147,6 +157,8 @@ service firebase.storage {
       return name is string &&
         name.size() >= 3 &&
         name.size() <= 140 &&
+        name != '.' &&
+        name != '..' &&
         !name.matches('.*\\.\\..*') &&
         name.matches('^[A-Za-z0-9][A-Za-z0-9._-]{1,138}\\.(jpg|jpeg|png|webp)$');
     }
@@ -212,6 +224,30 @@ service firebase.storage {
       return firestore.get(/databases/(default)/documents/applications/$(applicationNo)).data;
     }
 
+    function isCustomerAssignedToStaff(customerId) {
+      return isStaffOperator() &&
+        customerRecordExists(customerId) &&
+        ('createdByUid' in customerRecord(customerId) &&
+          customerRecord(customerId).createdByUid == request.auth.uid);
+    }
+
+    function cscOrderExists(orderId) {
+      return firestore.exists(/databases/(default)/documents/cscOrders/$(orderId));
+    }
+
+    function cscOrderRecord(orderId) {
+      return firestore.get(/databases/(default)/documents/cscOrders/$(orderId)).data;
+    }
+
+    function isCscOrderAssignedToStaff(customerId, orderId) {
+      return isStaffOperator() &&
+        cscOrderExists(orderId) &&
+        cscOrderRecord(orderId).customerId == customerId && (
+          ('assignedStaffUid' in cscOrderRecord(orderId) && cscOrderRecord(orderId).assignedStaffUid == request.auth.uid) ||
+          ('createdByUid' in cscOrderRecord(orderId) && cscOrderRecord(orderId).createdByUid == request.auth.uid)
+        );
+    }
+
     function isApplicationAssignedToStaff(applicationNo) {
       return isStaffOperator() &&
         applicationRecordExists(applicationNo) && (
@@ -248,14 +284,13 @@ service firebase.storage {
     match /customers/{customerId}/{fileName} {
       allow list: if false;
       allow get: if isValidId(customerId) &&
-        isValidFileName(fileName) && (
+        isValidDocumentFileName(fileName) && (
           isAdmin() ||
           isManager() ||
           isVerifiedCustomerOwner(customerId) ||
-          (isStaffOperator() && customerRecordExists(customerId) &&
-            ('createdByUid' in customerRecord(customerId) && customerRecord(customerId).createdByUid == request.auth.uid))
+          isCustomerAssignedToStaff(customerId)
         );
-      allow create: if (resource == null || isAdmin() || isManager()) &&
+      allow create: if resource == null &&
         isValidId(customerId) &&
         isValidImageFileName(fileName) &&
         isValidImageUpload() &&
@@ -263,14 +298,17 @@ service firebase.storage {
         customerRecordExists(customerId) && (
           isAdmin() ||
           isManager() ||
-          isStaffOperator() ||
+          isCustomerAssignedToStaff(customerId) ||
           isVerifiedCustomerOwner(customerId)
         );
       // Prevent overwrite/clobbering by customers or unprivileged staff
-      allow update: if isValidId(customerId) &&
+      allow update: if resource != null &&
+        isValidId(customerId) &&
         isValidImageFileName(fileName) &&
         isValidImageUpload() &&
         hasValidOwnerMetadata(customerId) &&
+        resource.metadata != null &&
+        'customerId' in resource.metadata &&
         resource.metadata.customerId == customerId &&
         (isAdmin() || isManager());
       // SL-18: Only Master Admin may hard-delete objects directly
@@ -285,22 +323,24 @@ service firebase.storage {
       allow list: if false;
       allow get: if isValidId(customerId) &&
         isValidId(orderId) &&
-        isValidFileName(fileName) && (
+        isValidDocumentFileName(fileName) && (
           isAdmin() ||
           isManager() ||
           isVerifiedCustomerOwner(customerId) ||
-          (isStaffOperator() && customerRecordExists(customerId))
+          isCustomerAssignedToStaff(customerId) ||
+          isCscOrderAssignedToStaff(customerId, orderId)
         );
       allow create: if resource == null &&
         isValidId(customerId) &&
         isValidId(orderId) &&
-        isValidFileName(fileName) &&
+        isValidDocumentFileName(fileName) &&
         isValidDocumentUpload() &&
         hasValidOwnerMetadata(customerId) &&
         customerRecordExists(customerId) && (
           isAdmin() ||
           isManager() ||
-          isStaffOperator() ||
+          isCustomerAssignedToStaff(customerId) ||
+          isCscOrderAssignedToStaff(customerId, orderId) ||
           isVerifiedCustomerOwner(customerId)
         );
       // No overwrite allowed on submitted customer documents (use new versioned filename)
@@ -316,7 +356,7 @@ service firebase.storage {
       allow list: if false;
       allow get: if isValidId(customerId) &&
         isValidId(applicationNo) &&
-        isValidFileName(fileName) &&
+        isValidDocumentFileName(fileName) &&
         applicationRecordExists(applicationNo) &&
         applicationRecord(applicationNo).customerId == customerId && (
           isAdmin() ||
@@ -325,10 +365,10 @@ service firebase.storage {
           isApplicationAssignedToStaff(applicationNo) ||
           isVerifiedCustomerOwner(customerId)
         );
-      allow create: if (resource == null || isAdmin() || isManager()) &&
+      allow create: if resource == null &&
         isValidId(customerId) &&
         isValidId(applicationNo) &&
-        isValidFileName(fileName) &&
+        isValidDocumentFileName(fileName) &&
         isValidDocumentUpload() &&
         hasValidOwnerMetadata(customerId) &&
         applicationRecordExists(applicationNo) &&
@@ -339,9 +379,10 @@ service firebase.storage {
           isVerifiedCustomerOwner(customerId)
         );
       // Prevent unauthorized overwrite; only Admin/Manager may replace in place
-      allow update: if isValidId(customerId) &&
+      allow update: if resource != null &&
+        isValidId(customerId) &&
         isValidId(applicationNo) &&
-        isValidFileName(fileName) &&
+        isValidDocumentFileName(fileName) &&
         isValidDocumentUpload() &&
         hasValidOwnerMetadata(customerId) &&
         applicationRecordExists(applicationNo) &&
@@ -359,11 +400,11 @@ service firebase.storage {
     match /financeAttachments/{recordId}/{fileName} {
       allow list: if false;
       allow get: if isValidId(recordId) &&
-        isValidFileName(fileName) &&
+        isValidFinanceFileName(fileName) &&
         (isAdmin() || isManager() || isAuditor());
       allow create: if resource == null &&
         isValidId(recordId) &&
-        isValidFileName(fileName) &&
+        isValidFinanceFileName(fileName) &&
         isValidFinanceAttachmentUpload() &&
         hasValidStaffMetadata() &&
         (isAdmin() || isManager());
@@ -379,7 +420,14 @@ service firebase.storage {
     match /employees/{empId}/{fileName} {
       allow list: if false;
       allow get: if isValidId(empId) && isValidImageFileName(fileName) && (isAdmin() || isManager());
-      allow create, update: if isValidId(empId) &&
+      allow create: if resource == null &&
+        isValidId(empId) &&
+        isValidImageFileName(fileName) &&
+        isValidImageUpload() &&
+        hasValidStaffMetadata() &&
+        (isAdmin() || isManager());
+      allow update: if resource != null &&
+        isValidId(empId) &&
         isValidImageFileName(fileName) &&
         isValidImageUpload() &&
         hasValidStaffMetadata() &&
@@ -405,11 +453,11 @@ service firebase.storage {
     match /documents/{category}/{fileName} {
       allow list: if false;
       allow get: if isValidId(category) &&
-        isValidFileName(fileName) &&
+        isValidDocumentFileName(fileName) &&
         (isAdmin() || isManager() || isAuditor());
       allow create: if resource == null &&
         isValidId(category) &&
-        isValidFileName(fileName) &&
+        isValidDocumentFileName(fileName) &&
         isValidDocumentUpload() &&
         hasValidStaffMetadata() &&
         (isAdmin() || isManager());

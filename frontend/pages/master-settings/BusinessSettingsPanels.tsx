@@ -31,6 +31,7 @@ import {
 } from '../../services/masterSettingsFirestore';
 import { uploadImageAssetToFirebaseStorage } from '../../services/storageService';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
+import { saveRuntimeSnapshotNow } from '../../services/runtimeSync';
 
 const inputCls =
   'w-full h-9 px-3 text-xs bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-950 dark:text-neutral-100 focus:outline-none focus:border-blue-800';
@@ -359,7 +360,6 @@ export const ServiceRatesPanel: React.FC<{
           }),
         });
         await saveServiceRateToFirestore(res.data);
-        const { saveRuntimeSnapshotNow } = await import('../../services/runtimeSync');
         await saveRuntimeSnapshotNow().catch(() => false);
         await onRefresh();
         onShowToast('success', 'Service Rate Saved', `${serviceCode} saved and synced with version snapshot.`);
@@ -381,7 +381,6 @@ export const ServiceRatesPanel: React.FC<{
           }),
         });
         await saveSettingsProposalToFirestore(res.data);
-        const { saveRuntimeSnapshotNow } = await import('../../services/runtimeSync');
         await saveRuntimeSnapshotNow().catch(() => false);
         await onRefresh();
         onShowToast(

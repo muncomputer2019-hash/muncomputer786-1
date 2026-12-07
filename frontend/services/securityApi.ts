@@ -492,4 +492,92 @@ export async function securityRequest<T>(
   return payload;
 }
 
+export async function securityDownloadText(
+  path: string,
+  options: SecurityRequestOptions = {}
+): Promise<{ text: string; filename?: string; contentType: string }> {
+  const {
+    timeoutMs: overrideTimeoutMs,
+    suppressNetworkErrorLog = false,
+    ...fetchOptions
+  } = options;
+  const method = (fetchOptions.method || 'GET').toUpperCase();
+  const endpoint = `${method} ${path}`;
+  const targetUrl = resolveApiUrl(path);
+  const timeoutMs = overrideTimeoutMs ?? Number(import.meta.env?.VITE_API_TIMEOUT_MS || 20000);
+
+  const executeDownload = async (): Promise<Response> => {
+    const authToken = getAuthToken();
+    const csrf = getCsrfToken();
+    return performFetchWithTimeout(
+      targetUrl,
+      {
+        ...fetchOptions,
+        method,
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+          ...(csrf && method !== 'GET' ? { 'X-CSRF-Token': csrf } : {}),
+          ...fetchOptions.headers,
+        },
+      },
+      timeoutMs
+    );
+  };
+
+  let response: Response;
+  try {
+    response = await executeDownload();
+    if (response.status === 401 && !fetchOptions.signal?.aborted) {
+      const refreshed = await attemptServerSessionRefresh();
+      if (refreshed) {
+        response = await executeDownload();
+        if (response.status === 401 && lastRefreshUsedCache && !fetchOptions.signal?.aborted) {
+          const forced = await attemptServerSessionRefresh({ force: true });
+          if (forced) {
+            response = await executeDownload();
+          }
+        }
+      }
+    }
+  } catch (err) {
+    throw buildNetworkError(
+      endpoint,
+      err,
+      suppressNetworkErrorLog,
+      Boolean(fetchOptions.signal?.aborted)
+    );
+  }
+
+  const contentType = (response.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+  const rawText = await response.text();
+  if (!response.ok) {
+    let message = `Download failed (HTTP ${response.status})`;
+    let code = `HTTP_${response.status}`;
+    try {
+      const parsedErr = JSON.parse(rawText) as { message?: string; error?: { message?: string; code?: string } };
+      message = parsedErr?.message || parsedErr?.error?.message || message;
+      if (parsedErr?.error?.code) code = String(parsedErr.error.code);
+    } catch {
+      // Preserve default message if non-JSON error body
+    }
+    if (response.status === 401 && !lastRefreshFailureTransient) {
+      setAuthToken(null);
+      setCsrfToken(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('mun:auth-expired', { detail: message }));
+      }
+    }
+    throw new SecurityApiError(message, { status: response.status, code, endpoint });
+  }
+
+  const disposition = response.headers.get('content-disposition') || '';
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  return {
+    text: rawText,
+    filename: match?.[1]?.trim(),
+    contentType,
+  };
+}
+
 export { attemptServerSessionRefresh };

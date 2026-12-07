@@ -34185,7 +34185,7 @@ function isTestOrEmulatorDevRuntime() {
   return !isProd;
 }
 function getServerSecret() {
-  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || process.env.TOTP_ENCRYPTION_KEY || "").trim();
+  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || "").trim();
   if (configured) {
     return configured;
   }
@@ -34195,6 +34195,10 @@ function getServerSecret() {
   throw new Error(
     "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
   );
+}
+function redactSensitiveErrorText(raw) {
+  const str = raw instanceof Error ? raw.message : String(raw ?? "");
+  return str.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]").replace(/("?(?:private_key|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[REDACTED]");
 }
 function getPreviousServerSecrets() {
   const raw = (process.env.SESSION_SECRET_PREVIOUS || "").trim();
@@ -39610,7 +39614,7 @@ async function syncSecurityLogToFirebase(log) {
   if (!enabled || !firestore) return;
   const key = `log_${String(log.id).padStart(8, "0")}_${Date.now().toString(36)}`;
   try {
-    await firestore.collection("auth_audit_logs").doc(key).set(log);
+    await firestore.collection("auth_audit_logs").doc(key).set(stripUndefinedDeep({ ...log }));
   } catch (err) {
     console.warn("[Firestore security log sync error]", err instanceof Error ? err.message : String(err));
   }
@@ -39766,6 +39770,200 @@ async function runGlobalDeviceQuotaTransaction(params) {
     releaseChain();
   }
 }
+function applyFirestoreUserRecord(target, rec) {
+  if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) return void 0;
+  const upperId = rec.userId.toUpperCase();
+  if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
+    return void 0;
+  }
+  const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  if (existing) {
+    const seededHashes = /* @__PURE__ */ new Set([
+      "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
+      "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
+    ]);
+    const existingIsSeed = seededHashes.has(existing.passwordHash);
+    const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
+    const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
+    const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
+    const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
+    const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
+    const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
+    if (canOverwritePassword) {
+      if (typeof rec.passwordHash === "string" && rec.passwordHash) {
+        existing.passwordHash = rec.passwordHash;
+      }
+      if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
+      if (typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+        existing.passwordChangedAt = rec.passwordChangedAt;
+      }
+      if (typeof rec.mustChangePassword === "boolean") {
+        existing.mustChangePassword = rec.mustChangePassword;
+      }
+      if (typeof rec.passwordMigrationRequired === "boolean") {
+        existing.passwordMigrationRequired = rec.passwordMigrationRequired;
+      }
+      if (typeof rec.isFirstLogin === "boolean") {
+        existing.isFirstLogin = rec.isFirstLogin;
+      }
+      if (typeof rec.passwordChanged === "boolean") {
+        existing.passwordChanged = rec.passwordChanged;
+      }
+    }
+    if (typeof rec.totpEnabled === "boolean") existing.totpEnabled = rec.totpEnabled;
+    if (typeof rec.totpSecretEncrypted === "string") {
+      existing.totpSecretEncrypted = rec.totpSecretEncrypted || void 0;
+    }
+    if (typeof rec.totpEnrolledAt === "string") {
+      existing.totpEnrolledAt = rec.totpEnrolledAt || void 0;
+    }
+    if (rec.lastTotpStepUsed !== void 0) {
+      existing.lastTotpStepUsed = typeof rec.lastTotpStepUsed === "number" ? rec.lastTotpStepUsed : void 0;
+    }
+    if (Array.isArray(rec.recoveryCodeHashes)) {
+      existing.recoveryCodeHashes = rec.recoveryCodeHashes;
+    }
+    if (rec.status) existing.status = rec.status;
+    const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
+    if (normalizedExistingMobile && !existing.mobile) {
+      existing.mobile = normalizedExistingMobile;
+    }
+    if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
+      existing.firebaseUid = rec.firebaseUid;
+    }
+    if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
+    if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
+    if (typeof rec.failedLoginAttempts === "number") {
+      existing.failedLoginAttempts = rec.failedLoginAttempts;
+    }
+    if (rec.lockedUntil !== void 0) {
+      existing.lockedUntil = rec.lockedUntil ?? null;
+    }
+    if (rec.customPermissions && typeof rec.customPermissions === "object") {
+      existing.customPermissions = rec.customPermissions;
+    }
+    if (typeof rec.customRoleCode === "string") {
+      existing.customRoleCode = rec.customRoleCode || void 0;
+    }
+    if (typeof rec.designation === "string" && rec.designation) {
+      existing.designation = rec.designation;
+    }
+    if (typeof rec.departmentCode === "string" && rec.departmentCode) {
+      existing.departmentCode = rec.departmentCode;
+    }
+    if (typeof rec.joiningDate === "string" && rec.joiningDate) {
+      existing.joiningDate = rec.joiningDate;
+    }
+    if (typeof rec.branch === "string" && rec.branch) {
+      existing.branch = rec.branch;
+    }
+    if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
+      existing.emergencyContact = rec.emergencyContact;
+    }
+    if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
+      existing.aadhaarEncrypted = rec.aadhaarEncrypted;
+    }
+    if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
+      existing.aadhaarLast4 = rec.aadhaarLast4;
+    }
+    if (typeof rec.createdAt === "string" && rec.createdAt) {
+      existing.createdAt = rec.createdAt;
+    }
+    if (typeof rec.updatedAt === "string" && rec.updatedAt) {
+      existing.updatedAt = rec.updatedAt;
+    }
+    if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+      existing.passwordChangedAt = rec.passwordChangedAt;
+    }
+    if (upperId === "MC2627110001") {
+      existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
+      existing.role = "ADMIN";
+      existing.isMasterAdmin = true;
+      existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
+      existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+      existing.address = SINGLE_DESIGNATED_ADDRESS;
+      existing.status = "ACTIVE";
+    } else if (upperId === "MC2627110002") {
+      existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
+      existing.role = "MANAGER";
+      existing.isMasterAdmin = false;
+      existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
+      existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+      existing.address = SINGLE_DESIGNATED_ADDRESS;
+      existing.status = "ACTIVE";
+    }
+    return existing;
+  }
+  if (typeof rec.passwordHash === "string" && rec.passwordHash && typeof rec.role === "string" && typeof rec.fullName === "string") {
+    const normalizedMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
+    const isCoreAdmin = upperId === "MC2627110001";
+    const isCoreManager = upperId === "MC2627110002";
+    const rawEmail = typeof rec.email === "string" ? rec.email.trim() : "";
+    const pushed = {
+      id: Number(rec.id || target.users.length + 1),
+      userId: isCoreAdmin ? "MC2627110001" : isCoreManager ? "MC2627110002" : rec.userId,
+      isMasterAdmin: isCoreAdmin ? true : false,
+      fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
+      role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
+      mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
+      email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
+      address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
+      designation: typeof rec.designation === "string" ? rec.designation : "",
+      departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
+      joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
+      ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
+      ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
+      ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
+      branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
+      status: rec.status || "ACTIVE",
+      mobileVerified: Boolean(rec.mobileVerified),
+      emailVerified: Boolean(rec.emailVerified),
+      passwordHash: rec.passwordHash,
+      passwordAlgo: rec.passwordAlgo || "bcrypt-12",
+      mustChangePassword: Boolean(rec.mustChangePassword),
+      passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
+      isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
+      passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
+      failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
+      lockedUntil: rec.lockedUntil ?? null,
+      createdBy: rec.createdBy ?? null,
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+      passwordChangedAt: typeof rec.passwordChangedAt === "string" ? rec.passwordChangedAt : (/* @__PURE__ */ new Date()).toISOString(),
+      customPermissions: rec.customPermissions && typeof rec.customPermissions === "object" ? rec.customPermissions : {},
+      customRoleCode: typeof rec.customRoleCode === "string" ? rec.customRoleCode || void 0 : void 0,
+      firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
+      totpEnabled: Boolean(rec.totpEnabled),
+      totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
+      totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
+      lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
+      recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
+    };
+    target.users.push(pushed);
+    return pushed;
+  }
+  return void 0;
+}
+async function refreshUserRecordFromFirebase(target, userId) {
+  const cleanId = String(userId || "").trim();
+  if (!cleanId) return void 0;
+  const upperId = cleanId.toUpperCase();
+  const localMatch = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return localMatch;
+  }
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return localMatch;
+  try {
+    const snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
+    if (!snap.exists) return localMatch;
+    return applyFirestoreUserRecord(target, snap.data()) ?? localMatch;
+  } catch (err) {
+    logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
+    return localMatch;
+  }
+}
 var authHydrationPromises = /* @__PURE__ */ new WeakMap();
 var hydratedAuthTargets = /* @__PURE__ */ new WeakSet();
 async function hydrateAuthStateFromFirebase(target, opts) {
@@ -39812,173 +40010,7 @@ async function hydrateAuthStateFromFirebase(target, opts) {
         rawChallenges[d.id] = d.data();
       });
       for (const rec of Object.values(rawUsers)) {
-        if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) continue;
-        const upperId = rec.userId.toUpperCase();
-        if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
-          continue;
-        }
-        const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
-        if (existing) {
-          const seededHashes = /* @__PURE__ */ new Set([
-            "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
-            "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
-          ]);
-          const existingIsSeed = seededHashes.has(existing.passwordHash);
-          const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
-          const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
-          const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
-          const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
-          const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
-          const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
-          if (canOverwritePassword) {
-            if (typeof rec.passwordHash === "string" && rec.passwordHash) {
-              existing.passwordHash = rec.passwordHash;
-            }
-            if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
-            if (typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
-              existing.passwordChangedAt = rec.passwordChangedAt;
-            }
-            if (typeof rec.mustChangePassword === "boolean") {
-              existing.mustChangePassword = rec.mustChangePassword;
-            }
-            if (typeof rec.passwordMigrationRequired === "boolean") {
-              existing.passwordMigrationRequired = rec.passwordMigrationRequired;
-            }
-            if (typeof rec.isFirstLogin === "boolean") {
-              existing.isFirstLogin = rec.isFirstLogin;
-            }
-            if (typeof rec.passwordChanged === "boolean") {
-              existing.passwordChanged = rec.passwordChanged;
-            }
-          }
-          if (typeof rec.totpEnabled === "boolean") existing.totpEnabled = rec.totpEnabled;
-          if (typeof rec.totpSecretEncrypted === "string" && rec.totpSecretEncrypted) {
-            existing.totpSecretEncrypted = rec.totpSecretEncrypted;
-          }
-          if (typeof rec.totpEnrolledAt === "string" && rec.totpEnrolledAt) {
-            existing.totpEnrolledAt = rec.totpEnrolledAt;
-          }
-          if (typeof rec.lastTotpStepUsed === "number") {
-            existing.lastTotpStepUsed = rec.lastTotpStepUsed;
-          }
-          if (Array.isArray(rec.recoveryCodeHashes)) {
-            existing.recoveryCodeHashes = rec.recoveryCodeHashes;
-          }
-          if (rec.status) existing.status = rec.status;
-          const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-          if (normalizedExistingMobile && !existing.mobile) {
-            existing.mobile = normalizedExistingMobile;
-          }
-          if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
-            existing.firebaseUid = rec.firebaseUid;
-          }
-          if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
-          if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
-          if (typeof rec.failedLoginAttempts === "number") {
-            existing.failedLoginAttempts = rec.failedLoginAttempts;
-          }
-          if (rec.lockedUntil !== void 0) {
-            existing.lockedUntil = rec.lockedUntil ?? null;
-          }
-          if (rec.customPermissions && typeof rec.customPermissions === "object") {
-            existing.customPermissions = rec.customPermissions;
-          }
-          if (typeof rec.customRoleCode === "string") {
-            existing.customRoleCode = rec.customRoleCode || void 0;
-          }
-          if (typeof rec.designation === "string" && rec.designation) {
-            existing.designation = rec.designation;
-          }
-          if (typeof rec.departmentCode === "string" && rec.departmentCode) {
-            existing.departmentCode = rec.departmentCode;
-          }
-          if (typeof rec.joiningDate === "string" && rec.joiningDate) {
-            existing.joiningDate = rec.joiningDate;
-          }
-          if (typeof rec.branch === "string" && rec.branch) {
-            existing.branch = rec.branch;
-          }
-          if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
-            existing.emergencyContact = rec.emergencyContact;
-          }
-          if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
-            existing.aadhaarEncrypted = rec.aadhaarEncrypted;
-          }
-          if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
-            existing.aadhaarLast4 = rec.aadhaarLast4;
-          }
-          if (typeof rec.createdAt === "string" && rec.createdAt) {
-            existing.createdAt = rec.createdAt;
-          }
-          if (typeof rec.updatedAt === "string" && rec.updatedAt) {
-            existing.updatedAt = rec.updatedAt;
-          }
-          if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
-            existing.passwordChangedAt = rec.passwordChangedAt;
-          }
-          if (upperId === "MC2627110001") {
-            existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
-            existing.role = "ADMIN";
-            existing.isMasterAdmin = true;
-            existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
-            existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
-            existing.address = SINGLE_DESIGNATED_ADDRESS;
-            existing.status = "ACTIVE";
-          } else if (upperId === "MC2627110002") {
-            existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
-            existing.role = "MANAGER";
-            existing.isMasterAdmin = false;
-            existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
-            existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
-            existing.address = SINGLE_DESIGNATED_ADDRESS;
-            existing.status = "ACTIVE";
-          }
-        } else if (typeof rec.passwordHash === "string" && rec.passwordHash && typeof rec.role === "string" && typeof rec.fullName === "string") {
-          const normalizedMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-          const isCoreAdmin = upperId === "MC2627110001";
-          const isCoreManager = upperId === "MC2627110002";
-          const rawEmail = typeof rec.email === "string" ? rec.email.trim() : "";
-          target.users.push({
-            id: Number(rec.id || target.users.length + 1),
-            userId: isCoreAdmin ? "MC2627110001" : isCoreManager ? "MC2627110002" : rec.userId,
-            isMasterAdmin: isCoreAdmin ? true : false,
-            fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
-            role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
-            mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
-            email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
-            address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
-            designation: typeof rec.designation === "string" ? rec.designation : "",
-            departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
-            joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
-            ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
-            ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
-            ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
-            branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
-            status: rec.status || "ACTIVE",
-            mobileVerified: Boolean(rec.mobileVerified),
-            emailVerified: Boolean(rec.emailVerified),
-            passwordHash: rec.passwordHash,
-            passwordAlgo: rec.passwordAlgo || "bcrypt-12",
-            mustChangePassword: Boolean(rec.mustChangePassword),
-            passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
-            isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
-            passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
-            failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
-            lockedUntil: rec.lockedUntil ?? null,
-            createdBy: rec.createdBy ?? null,
-            createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
-            updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
-            passwordChangedAt: typeof rec.passwordChangedAt === "string" ? rec.passwordChangedAt : (/* @__PURE__ */ new Date()).toISOString(),
-            customPermissions: rec.customPermissions && typeof rec.customPermissions === "object" ? rec.customPermissions : {},
-            customRoleCode: typeof rec.customRoleCode === "string" ? rec.customRoleCode || void 0 : void 0,
-            firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
-            totpEnabled: Boolean(rec.totpEnabled),
-            totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
-            totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
-            lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
-            recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
-          });
-        }
+        applyFirestoreUserRecord(target, rec);
       }
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
@@ -40202,7 +40234,7 @@ async function syncAppointmentToFirebase(appointment) {
   const safeId = sanitizeKey(appointment.appointmentId);
   try {
     const { trackingTokenHash: _omitHash, ...safePayload } = appointment;
-    await firestore.collection("appointments").doc(safeId).set(safePayload, { merge: true });
+    await firestore.collection("appointments").doc(safeId).set(stripUndefinedDeep(safePayload), { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`appointments/${safeId}`, err);
   }
@@ -40377,14 +40409,14 @@ async function syncBranchToFirebase(branch, actorUid = "SYSTEM") {
   const now = (/* @__PURE__ */ new Date()).toISOString();
   try {
     await firestore.collection("branches").doc(safeId).set(
-      {
+      stripUndefinedDeep({
         ...branch,
         recordId: branch.branchCode,
         businessId: branch.branchCode,
         createdByUid: actorUid,
         createdAt: now,
         updatedAt: now
-      },
+      }),
       { merge: true }
     );
   } catch (err) {
@@ -47839,12 +47871,13 @@ function registerAuthRoutes(deps) {
   const respondWithAuthServerError = (req, res, context, fallbackMessage, err) => {
     const errorName = err instanceof Error ? err.name : "UnknownError";
     const errorCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
-    const errorMessage = err instanceof Error ? err.message : String(err);
+    const errorMessage = redactSensitiveErrorText(err);
+    const safeStack = err instanceof Error && err.stack ? redactSensitiveErrorText(err.stack) : void 0;
     console.error(`[${context}] ${req.method} ${req.originalUrl}`, {
       errorName,
       errorCode: errorCode || void 0,
       errorMessage,
-      stack: err instanceof Error ? err.stack : void 0
+      stack: safeStack
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
@@ -48039,7 +48072,12 @@ function registerAuthRoutes(deps) {
           ...!cleanPassword ? { password: ["Password is required."] } : {}
         });
       }
-      const user = store.findUserByIdentifier(rawIdentifier);
+      let user = store.findUserByIdentifier(rawIdentifier);
+      if (user) {
+        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
+      } else if (/^mc/i.test(rawIdentifier)) {
+        user = await refreshUserRecordFromFirebase(store, rawIdentifier);
+      }
       store.pruneExpiredSecurityState();
       if (!user) {
         verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
@@ -48268,7 +48306,7 @@ function registerAuthRoutes(deps) {
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "CAPTCHA", req, res);
       if (!challenge) return;
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -48488,7 +48526,7 @@ function registerAuthRoutes(deps) {
           const waitSec = Math.ceil((authChallenge.otpResendAvailableAt - Date.now()) / 1e3);
           return apiError2(res, `Please wait ${waitSec}s before requesting another OTP.`, 429);
         }
-        const user = store.findUserByUserId(authChallenge.userId);
+        const user = await refreshUserRecordFromFirebase(store, authChallenge.userId) || store.findUserByUserId(authChallenge.userId);
         if (!user) return apiError2(res, "User account not found.", 404);
         const cleanMobile = String(user.mobile || "").trim();
         if (!cleanMobile) {
@@ -48835,7 +48873,7 @@ function registerAuthRoutes(deps) {
           401
         );
       }
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -48956,7 +48994,7 @@ function registerAuthRoutes(deps) {
       if (!challenge.captchaVerifiedAt || !challenge.otpVerifiedAt) {
         return apiError2(res, "Mandatory Step 2/Step 3 verification missing.", 403);
       }
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -49588,7 +49626,12 @@ function registerAuthRoutes(deps) {
         });
       }
       const genericResetMessage = "If an eligible account matches the provided identifier, a password reset OTP has been dispatched.";
-      const user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
+      let user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
+      if (user) {
+        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
+      } else if (/^mc/i.test(cleanIdentifier)) {
+        user = await refreshUserRecordFromFirebase(store, cleanIdentifier);
+      }
       const cleanMobile = user ? String(user.mobile || "").trim() : "";
       if (!user || !cleanMobile || user.status !== "ACTIVE") {
         verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
@@ -49706,7 +49749,7 @@ function registerAuthRoutes(deps) {
         genericResetMessage
       );
     } catch (err) {
-      console.error("[Auth Forgot Password Error]", err);
+      console.error("[Auth Forgot Password Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError2(res, "Internal server error during password reset request.", 500);
       }
@@ -49812,7 +49855,7 @@ function registerAuthRoutes(deps) {
         }
         return apiError2(res, "Invalid password reset OTP.", 401);
       }
-      const user = challenge.userId ? store.findUserByUserId(challenge.userId) : void 0;
+      const user = challenge.userId ? await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId) : void 0;
       if (!user) {
         return apiError2(res, "User account not found.", 404);
       }
@@ -50315,7 +50358,7 @@ function registerAuthRoutes(deps) {
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
         return apiError2(res, "Forbidden: Missing users.MANAGE permission to reset another user authenticator.", 403);
       }
-      const target = store.findUserByUserId(req.params.userId);
+      const target = await refreshUserRecordFromFirebase(store, req.params.userId) || store.findUserByUserId(req.params.userId);
       if (!target) {
         return apiError2(res, "Target user not found.", 404);
       }
@@ -58309,6 +58352,20 @@ function registerErpRoutes(app, securityStore, p3, erp, requireAuth, financeStor
       }
       if (declaredBytes <= 0 || declaredBytes > MAX_UPLOAD_BYTES) {
         return fail(res, `File "${name}" exceeds 10 MB limit or is empty.`, 422);
+      }
+      const rawStorageUrl = typeof d?.storageUrl === "string" ? d.storageUrl.trim() : "";
+      if (rawStorageUrl && !/^https:\/\/[^\s"'<>]+$/i.test(rawStorageUrl)) {
+        return fail(res, `File "${name}" rejected: invalid storageUrl (HTTPS only).`, 422);
+      }
+      const rawStoragePath = typeof d?.storagePath === "string" ? d.storagePath.trim() : "";
+      if (rawStoragePath) {
+        if (!isSafeRelativeStoragePath(rawStoragePath, /* @__PURE__ */ new Set(["applications", "documents", "customers"]))) {
+          return fail(res, `File "${name}" rejected: invalid storagePath (path traversal or disallowed root).`, 422);
+        }
+        const allowedInitPrefixes = ["applications/", `customers/${customer.customerId}/`];
+        if (!allowedInitPrefixes.some((p) => rawStoragePath.startsWith(p))) {
+          return fail(res, `File "${name}" forbidden: storagePath must be scoped to this application or owning customer.`, 403);
+        }
       }
       const hasInlineBinary = typeof d?.contentBase64 === "string" && d.contentBase64.trim().length > 0;
       if (hasInlineBinary) {
@@ -87288,6 +87345,18 @@ function apiError(res, message2, status = 400, errors) {
     ...errors ? { errors } : {}
   });
 }
+function sanitizeSafeProfilePhotoUrl(raw) {
+  if (raw === void 0 || raw === null) return { valid: true, value: void 0 };
+  const cleaned = sanitizeText(String(raw)).trim();
+  if (!cleaned) return { valid: true, value: void 0 };
+  if (/^https:\/\/[^\s]+$/i.test(cleaned)) return { valid: true, value: cleaned };
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/[^\s]*)?$/i.test(cleaned)) return { valid: true, value: cleaned };
+  if (/^\/(?!\/)[^\s]*$/.test(cleaned)) return { valid: true, value: cleaned };
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(cleaned)) {
+    return { valid: true, value: cleaned };
+  }
+  return { valid: false };
+}
 function createApp(store = new SecurityStore(), options = {}) {
   const app = (0, import_express3.default)();
   app.set("trust proxy", false);
@@ -88647,6 +88716,10 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           201
         );
       }
+      const safePhotoCheck = sanitizeSafeProfilePhotoUrl(profilePhotoUrl);
+      if (!safePhotoCheck.valid) {
+        return apiError(res, "Invalid profilePhotoUrl scheme. Only HTTPS, relative paths, or safe image data URIs are permitted.", 422);
+      }
       const generatedUserId = await store.sequenceService.allocateNext(
         targetRole,
         void 0,
@@ -88672,7 +88745,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         departmentCode: resolvedDept,
         joiningDate: resolvedJoinDate,
         emergencyContact: emergencyContact ? sanitizeText(String(emergencyContact)) : void 0,
-        profilePhotoUrl: profilePhotoUrl ? sanitizeText(String(profilePhotoUrl)) : void 0,
+        profilePhotoUrl: safePhotoCheck.value,
         aadhaarEncrypted,
         aadhaarLast4,
         aadhaarConsentAt,
@@ -88840,7 +88913,11 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       target.emergencyContact = sanitizeText(emergencyContact) || target.emergencyContact;
     }
     if (typeof profilePhotoUrl === "string") {
-      target.profilePhotoUrl = sanitizeText(profilePhotoUrl) || target.profilePhotoUrl;
+      const safePhotoCheck = sanitizeSafeProfilePhotoUrl(profilePhotoUrl);
+      if (!safePhotoCheck.valid) {
+        return apiError(res, "Invalid profilePhotoUrl scheme. Only HTTPS, relative paths, or safe image data URIs are permitted.", 422);
+      }
+      target.profilePhotoUrl = safePhotoCheck.value || target.profilePhotoUrl;
     }
     if (isProtectedCore) {
       store.ensureCoreUsersIntegrity();
@@ -88960,11 +89037,12 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
             }
           );
         }
-        const existingHistory = phase08Store.passwordHistory.get(target.userId) ?? [];
+        const existingHistory = [...phase08Store.passwordHistory.get(target.userId) ?? []];
         if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
           phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
         }
         if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+          phase08Store.passwordHistory.set(target.userId, existingHistory);
           return apiError(
             res,
             `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -89032,7 +89110,19 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           ).toString("base64url");
           refreshedRawToken = `sess1.${refreshedSealed}`;
           const nextTokenHash = sha256(refreshedRawToken);
+          const oldTokenHash = currentSess.tokenHash;
+          if (oldTokenHash && oldTokenHash !== nextTokenHash) {
+            store.sessions.delete(oldTokenHash);
+            store.revokedTokenHashes.add(oldTokenHash);
+            sessionsToSync.push({
+              ...structuredClone(currentSess),
+              tokenHash: oldTokenHash,
+              status: "REVOKED"
+            });
+          }
           currentSess.tokenHash = nextTokenHash;
+          currentSess.rotatedFromSessionId = currentSess.id;
+          currentSess.lastActiveAt = (/* @__PURE__ */ new Date()).toISOString();
           store.sessions.set(nextTokenHash, currentSess);
           if (!sessionsToSync.includes(currentSess)) {
             sessionsToSync.push(currentSess);
@@ -90557,7 +90647,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   app.use("/api", (err, req, res, _next) => {
     const rawStatus = err && typeof err === "object" ? Number(err.status ?? err.statusCode) : NaN;
     const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-    const safeMsg = err instanceof Error && err.message ? err.message.replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
+    const safeMsg = err instanceof Error && err.message ? redactSensitiveErrorText(err.message).replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
     console.error(`[API Error] ${req.method} ${req.originalUrl} (${status}): ${safeMsg}`);
     if (res.headersSent) return;
     const errCode = err instanceof FirestorePersistenceError ? err.code : void 0;

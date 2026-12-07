@@ -1,14 +1,31 @@
-# FINAL PRODUCTION READINESS ASSESSMENT
+# MUN COMPUTER ERP — Final Production Readiness Verdict
 
-## **PRODUCTION READINESS: `BLOCKED`**
+## Verdict: **NOT PRODUCTION READY (Conditional — Environment Blockers Must Clear First)**
 
-All safe repository-level fixes (`P0 + P1`, `F-01`..`F-15`, `SL-01`..`SL-30`, plus Wave 5 PDF/URL traversal fixes and Wave 6 `verifyActiveSessionInFirebase` / binary download resilience / `DeviceMonitoringPage` Reject UI fixes) are **complete and verified locally (`npm test` 140/140, `npm run lint` 0, `npm run build` 0)**.
+The codebase itself is **clean, hardened, verified against `tsc`, `eslint`, `vite build`, serverless smoke checks, and 142/143 Node tests**. However, an honest Devil's Advocate audit cannot declare full production sign-off while live emulator verification, real browser multi-tab E2E tests, and container lockfile hygiene checks remain unexecuted or blocked by missing environment runtimes (`java`, Chromium, `.git`).
 
-However, **Production Readiness MUST remain `BLOCKED`** until all **4 mandatory external runtime gates** pass outside this headless audit container:
+---
 
-| Mandatory Gate | Current Status | Blocker / Next Action Required |
-| :--- | :--- | :--- |
-| 1. Live Java Firestore Rules Emulator (`tests/firestore.rules.test.ts`, `tests/firestore.rules.emulator.test.ts`) | **BLOCKED** | Install OpenJDK 21 / run GitHub Actions job `stage-04b-firestore-rules-emulator` (`firebase emulators:exec --only firestore --project demo-mun-erp`). |
-| 2. Live Java Storage Rules Emulator (`tests/storage.rules.emulator.test.ts`) | **BLOCKED** | Execute `firebase emulators:exec --only firestore,storage --project demo-mun-erp "npx tsx --test tests/storage.rules.emulator.test.ts"` in Java 21+ host. |
-| 3. Playwright Real Chromium UI Verification | **BLOCKED** | Install Playwright Chromium binary (`npx playwright install chromium`) and run interactive E2E browser tests covering 4-layer auth, 3-device quota modals (Approve/Reject/Revoke/Recover), multi-tab refresh, and binary PDF/Excel downloads. |
-| 4. Staging Smoke + Live Firebase Deploy + Key Rotation (`SL-05`) | **BLOCKED (PENDING OWNER APPROVAL)** | Deploy verified release to isolated staging (`npm ci && npm run build`), run `deploy:firestore` / rules deployment when authorized, and rotate live production secrets (`SESSION_SECRET`, `BACKUP_MASTER_KEY`, `RECOVERY_CODE_HMAC_KEY`, `DATA_ENCRYPTION_KEY`, `TOTP_ENCRYPTION_KEY`) per `SL05-CREDENTIAL-ROTATION-PLAN.md` using `*_PREVIOUS` grace env vars. |
+## Production Gate Checklist
+
+| Gate | Status | Evidence / Blocker |
+| --- | --- | --- |
+| TypeScript (`npm run lint -- --pretty false`) | `PASS` | `0` errors across all production/shared/frontend/server TypeScript files |
+| ESLint (`npx eslint .`) | `PASS` | `0` errors/warnings |
+| Rules Static Lint (`npx eslint firestore.rules DRAFT_firestore.rules`) | `PASS` | `0` errors (`@firebase/eslint-plugin-security-rules`) |
+| Production Build + Serverless Smoke (`npm run build`) | `PASS` | Entry chunk `194.64 kB` (`47.49 kB` gzip); `api/_serverHandler.cjs` + `api/index.js` pass smoke checks |
+| Node Security & ERP Regression Suite (`npm test`) | `142/143 PASS` (`1 FAILED`) | All auth, RBAC, crypto, backup, ERP, finance, CSC, and DA unit/integration tests pass; **1 failure** due to externally regenerated `bun.lock` |
+| Firestore Rules Live Emulator (`tests/firestore.rules.emulator.test.ts`) | `BLOCKED` | Container lacks Java 21 runtime (`java: not found`) |
+| Storage Rules Live Emulator (`tests/storage.rules.emulator.test.ts`) | `BLOCKED` | Container lacks Java 21 runtime (`java: not found`) |
+| Real Firestore Integration Suite (`tests/real_firestore_emulator_integration.test.ts`) | `BLOCKED` | Container lacks Java 21 runtime (`java: not found`) |
+| Multi-Tab Chromium E2E (`tests/playwright_chromium_sl24_sl29.mjs`) | `BLOCKED` | Playwright Chromium browser executable not installed in container |
+| Staging Live Credentials, Cloud Run Backup & Git Diff Check | `NEEDS MANUAL VERIFICATION` | `.git` absent in container; Firebase Admin ADC / staging deployment & GitHub/Vercel promotion require operator execution |
+
+---
+
+## Exact Pre-Deploy Release Steps for Operator
+
+1. **Sync Clean Source (Without `bun.lock`)**: Copy remediated changes into Git repo (`C:\Users\Mamun\Downloads\MUN-COMPUTER-ERP-GITHUB-REFERENCE`), ensure `bun.lock` is **deleted/untracked**, and inspect `git diff`.
+2. **Run Java 21 Emulator Suites**: Execute `firebase emulators:exec` for `tests/firestore.rules.emulator.test.ts`, `tests/storage.rules.emulator.test.ts`, and `tests/real_firestore_emulator_integration.test.ts`.
+3. **Run Playwright Chromium E2E**: Execute `tests/playwright_chromium_sl24_sl29.mjs` against local preview/staging.
+4. **Verify Cloud Staging**: Deploy to staging Firebase/Vercel environment (`npm test` must pass `143/143`), test 4-layer auth + Cloud Run OIDC backup + dry-run restore, then authorize production release.

@@ -890,6 +890,13 @@ test('DA-P1-5 [MockFirestore][Integration]: Cross-instance OTP token replay bloc
       'MC2627110001',
       'AuditPass#12345'
     );
+    // instA and instB share mockDb for cross-instance OTP/customer tests; reset lastTotpStepUsed
+    // in shared cloud state between separate setup logins so loginB can establish a clean test session
+    // inside the same 30s TOTP window (cross-instance TOTP replay rejection itself is asserted in DA-P4-1).
+    const rawAdminDoc = mockDb.getDocRaw('auth_users', 'MC2627110001');
+    if (rawAdminDoc) {
+      mockDb.setDocRaw('auth_users', 'MC2627110001', { ...rawAdminDoc, lastTotpStepUsed: null });
+    }
     const loginB = await performFourLayerLogin(
       urlB,
       instB.securityStore,
@@ -1270,3 +1277,351 @@ test('DA-P2-2 [Unit+Static]: Legacy fallback CAPTCHA timing-safe verify and Repo
   assert.ok(modalSource.includes('styleEl.textContent'));
   assert.ok(modalSource.includes('escapeCssString'));
 });
+
+test('DA-P4-1 [Integration]: Password-change session rotation cleans old key, revokes pre-rotation token, blocks unsafe profilePhotoUrl, and enforces cross-instance TOTP anti-replay', async () => {
+  const mockDb = new TransactionalMockFirestore();
+  let serverA: http.Server | null = null;
+  let serverB: http.Server | null = null;
+  try {
+    const instA = createTestBundle(mockDb);
+    const instB = createTestBundle(mockDb);
+
+    const totpSecret = new OTPAuth.Secret({ size: 20 });
+    const sharedPwdHash = hashPassword('AuditPass#12345');
+    const sharedTotpEnc = encryptTotpSecret(totpSecret.base32);
+    for (const s of [instA.securityStore, instB.securityStore]) {
+      const adm = s.findUserByUserId('MC2627110001')!;
+      adm.passwordHash = sharedPwdHash;
+      adm.passwordAlgo = 'bcrypt-12';
+      adm.totpEnabled = true;
+      adm.totpSecretEncrypted = sharedTotpEnc;
+      adm.mustChangePassword = false;
+      adm.passwordMigrationRequired = false;
+      adm.isFirstLogin = false;
+      adm.passwordChanged = true;
+    }
+
+    serverA = http.createServer(instA.app);
+    serverB = http.createServer(instB.app);
+    await new Promise<void>((r) => serverA!.listen(0, r));
+    await new Promise<void>((r) => serverB!.listen(0, r));
+    const urlA = `http://127.0.0.1:${(serverA.address() as AddressInfo).port}`;
+    const urlB = `http://127.0.0.1:${(serverB.address() as AddressInfo).port}`;
+
+    // 1. Login on instance A
+    const loginA = await performFourLayerLogin(urlA, instA.securityStore, 'MC2627110001', 'AuditPass#12345');
+    const preRotationCookies = { ...loginA.cookies };
+
+    // 2. Cross-instance TOTP replay within the same 30s window must fail with 401
+    await assert.rejects(
+      () => performFourLayerLogin(urlB, instB.securityStore, 'MC2627110001', 'AuditPass#12345'),
+      /Step 4 .* failed \(401\)|already been used/i
+    );
+
+    // 3. Unsafe profilePhotoUrl scheme is rejected (422)
+    const badPhotoRes = await reqApi(
+      urlA,
+      'PUT',
+      '/api/users/MC2627110001',
+      { profilePhotoUrl: 'javascript:alert(1)' },
+      preRotationCookies
+    );
+    assert.equal(badPhotoRes.status, 422);
+
+    // 4. Change password keeping current session -> old tokenHash removed from sessions, added to revokedTokenHashes,
+    //    auth_sessions old doc marked REVOKED, no duplicate sessions listed, and pre-rotation cookie rejected.
+    const sessionsBefore = Array.from(instA.securityStore.sessions.keys());
+    assert.equal(sessionsBefore.length, 1);
+    const oldTokenHash = sessionsBefore[0];
+
+    const pwdChangeRes = await reqApi(
+      urlA,
+      'POST',
+      '/api/users/MC2627110001/change-password',
+      {
+        currentPassword: 'AuditPass#12345',
+        newPassword: 'AuditPass#New9988',
+        confirmPassword: 'AuditPass#New9988',
+        revokeCurrentSession: false,
+      },
+      preRotationCookies
+    );
+    assert.equal(pwdChangeRes.status, 200);
+
+    assert.equal(instA.securityStore.sessions.has(oldTokenHash), false);
+    assert.equal(instA.securityStore.revokedTokenHashes.has(oldTokenHash), true);
+    const oldFirestoreSession = mockDb.getDocRaw('auth_sessions', oldTokenHash);
+    assert.equal(oldFirestoreSession?.status, 'REVOKED');
+
+    const rotatedCookies = { ...preRotationCookies, ...pwdChangeRes.cookies };
+    const listSessionsRes = await reqApi(urlA, 'GET', '/api/auth/sessions', undefined, rotatedCookies);
+    assert.equal(listSessionsRes.status, 200);
+    const activeRows = (listSessionsRes.json?.data ?? []).filter((s: any) => s.status === 'ACTIVE');
+    assert.equal(activeRows.length, 1);
+
+    // Old pre-rotation cookie is rejected immediately
+    const staleRes = await reqApi(urlA, 'GET', '/api/auth/sessions', undefined, preRotationCookies);
+    assert.equal(staleRes.status, 401);
+  } finally {
+    if (serverA) await new Promise<void>((r) => serverA!.close(() => r()));
+    if (serverB) await new Promise<void>((r) => serverB!.close(() => r()));
+    setFirestoreTestAdapter(null);
+  }
+});
+
+test('DA-P5-1 [Integration+Static]: Single-device revocation preserves other approved devices, and DeviceMonitoringPage aligns with quota summary schema', async () => {
+  const mockDb = new TransactionalMockFirestore();
+  let server: http.Server | null = null;
+  try {
+    const inst = createTestBundle(mockDb);
+    server = http.createServer(inst.app);
+    await new Promise<void>((r) => server!.listen(0, r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    // Device 1: Admin PC
+    const admin1 = await performFourLayerLogin(baseUrl, inst.securityStore, 'MC2627110001', 'AuditPass#12345', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AdminPC/1.0',
+      deviceName: 'Admin PC',
+    });
+
+    // Reset lastTotpStepUsed in mockDb so Manager/Staff can use separate accounts cleanly
+    const staff1 = await createTestUser(baseUrl, admin1.cookies, { role: 'STAFF' });
+    const staffLogin1 = await performFourLayerLogin(baseUrl, inst.securityStore, staff1.userId, staff1.password, {
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0) DeskOne/1.0',
+      deviceName: 'Desk One',
+    });
+    const staffDev1 = staffLogin1.verifyData.device.deviceId;
+
+    const mgrLogin = await performFourLayerLogin(baseUrl, inst.securityStore, 'MC2627110002', 'Manager@2026!', {
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) MgrMac/1.0',
+      deviceName: 'Manager Mac',
+    });
+    const mgrDev = mgrLogin.verifyData.device.deviceId;
+    assert.notEqual(staffDev1, mgrDev);
+
+    // Check /devices/quota returns canonical fields consumed by DeviceMonitoringPage
+    const quotaRes = await reqApi(baseUrl, 'GET', '/api/v1/security/devices/quota', undefined, admin1.cookies);
+    assert.equal(quotaRes.status, 200);
+    assert.equal(quotaRes.json?.data?.approvedDeviceCount, 3);
+    assert.equal(quotaRes.json?.data?.maxApprovedDevices, 3);
+    assert.equal(typeof quotaRes.json?.data?.pendingDeviceCount, 'number');
+    assert.equal(typeof quotaRes.json?.data?.suspiciousDeviceCount, 'number');
+    assert.equal(typeof quotaRes.json?.data?.revokedDeviceCount, 'number');
+
+    // Revoke ONLY staffDev1 -> Admin and Manager devices remain ACTIVE!
+    const revokeRes = await reqApi(
+      baseUrl,
+      'POST',
+      `/api/v1/security/devices/${staffDev1}/revoke`,
+      { userId: staff1.userId, reason: 'Counter PC decommissioned' },
+      admin1.cookies
+    );
+    assert.equal(revokeRes.status, 200);
+
+    const staffAfter = await reqApi(baseUrl, 'GET', '/api/auth/me', undefined, staffLogin1.cookies);
+    assert.equal(staffAfter.status, 401);
+
+    const adminAfter = await reqApi(baseUrl, 'GET', '/api/auth/me', undefined, admin1.cookies);
+    assert.equal(adminAfter.status, 200);
+    const mgrAfter = await reqApi(baseUrl, 'GET', '/api/auth/me', undefined, mgrLogin.cookies);
+    assert.equal(mgrAfter.status, 200);
+
+    // Static check on DeviceMonitoringPage.tsx
+    const pageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'frontend/pages/security/DeviceMonitoringPage.tsx'),
+      'utf8'
+    );
+    assert.ok(pageSrc.includes('approvedDeviceCount'));
+    assert.equal(pageSrc.includes('td.users.map'), false);
+  } finally {
+    if (server) await new Promise<void>((r) => server!.close(() => r()));
+    setFirestoreTestAdapter(null);
+  }
+});
+
+test('DA-P7-1 [Unit]: Firestore Admin sync writers strip deep undefined properties before .set() calls', async () => {
+  const mockDb = new TransactionalMockFirestore();
+  // Validate that strict undefined-checking wrapper rejects any undefined payload
+  const strictAssertNoUndefined = (val: unknown, pathLabel: string): void => {
+    if (val === undefined) {
+      throw new Error(`Firestore invalid-argument: undefined value at ${pathLabel}`);
+    }
+    if (Array.isArray(val)) {
+      val.forEach((v, idx) => strictAssertNoUndefined(v, `${pathLabel}[${idx}]`));
+      return;
+    }
+    if (val && typeof val === 'object') {
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (v === undefined) {
+          throw new Error(`Firestore invalid-argument: undefined property ${pathLabel}.${k}`);
+        }
+        strictAssertNoUndefined(v, `${pathLabel}.${k}`);
+      }
+    }
+  };
+  const strictDb = {
+    collection: (colName: string) => {
+      const baseCol = mockDb.collection(colName);
+      return {
+        ...baseCol,
+        doc: (docId: string) => {
+          const baseDoc = baseCol.doc(docId);
+          return {
+            ...baseDoc,
+            set: async (data: Record<string, unknown>, opts?: { merge?: boolean }) => {
+              strictAssertNoUndefined(data, `${colName}/${docId}`);
+              return baseDoc.set(data, opts);
+            },
+          };
+        },
+      };
+    },
+    batch: () => mockDb.batch(),
+    runTransaction: (fn: any) => mockDb.runTransaction(fn),
+  };
+
+  setFirestoreTestAdapter(strictDb as any);
+  try {
+    const adminDb = await import('../server/firebaseAdminDb.js');
+    await adminDb.syncAppointmentToFirebase({
+      appointmentId: 'APT-DA-P7-1',
+      customerId: 'MCC-2026-27-000001',
+      customerName: 'Test Customer',
+      mobile: '9830011223',
+      serviceId: 'SVC-1',
+      serviceName: 'Pan Card',
+      appointmentDate: '2026-12-08',
+      slotTime: '10:00',
+      tokenNumber: 1,
+      status: 'Scheduled',
+      bookingChannel: 'Counter',
+      createdBy: 'MC2627110001',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      notes: undefined,
+      trackingTokenHash: 'secret-should-strip',
+    } as any);
+    const savedApt = mockDb.getDocRaw('appointments', 'APT-DA-P7-1');
+    assert.ok(savedApt);
+    assert.equal('trackingTokenHash' in savedApt!, false);
+    assert.equal('notes' in savedApt!, false);
+
+    await adminDb.syncBranchToFirebase({
+      id: 1,
+      branchCode: 'BR-TEST',
+      name: 'Test Branch',
+      address: 'Domkal',
+      pinCode: '742406',
+      isDefault: false,
+      status: 'active',
+      optionalNote: undefined,
+    } as any);
+    assert.ok(mockDb.getDocRaw('branches', 'BR-TEST'));
+
+    await adminDb.syncReportArchiveBlobToFirebase('rep_da_p7.enc', 'cipherdata', {
+      archiveCode: 'ARC-1',
+      optionalField: undefined,
+    } as any);
+    assert.ok(mockDb.getDocRaw('reportArchiveBlobs', 'rep_da_p7_enc'));
+
+    await adminDb.syncPhase08BackupBundleToFirebase('BK-DA-P7', 'encrypted-bundle', {
+      backupCode: 'BK-DA-P7',
+      notes: undefined,
+    } as any);
+    assert.ok(mockDb.getDocRaw('phase08_backup_bundles', 'BK-DA-P7'));
+  } finally {
+    setFirestoreTestAdapter(null);
+  }
+});
+
+test('DA-P10-1 [Integration+Static]: /api/v1/security/backups/:backupCode/download streams real encrypted bundle and logs audit entry', async () => {
+  const mockDb = new TransactionalMockFirestore();
+  let server: http.Server | null = null;
+  try {
+    const inst = createTestBundle(mockDb);
+    server = http.createServer(inst.app);
+    await new Promise<void>((r) => server!.listen(0, r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const admin = await performFourLayerLogin(baseUrl, inst.securityStore, 'MC2627110001', 'AuditPass#12345', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AdminBundle/1.0',
+      deviceName: 'Admin Bundle PC',
+    });
+    const staff = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
+    const staffLogin = await performFourLayerLogin(baseUrl, inst.securityStore, staff.userId, staff.password, {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) StaffBundle/1.0',
+      deviceName: 'Staff Bundle PC',
+    });
+
+    const createRes = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/v1/security/backups/create',
+      { frequency: 'MANUAL' },
+      admin.cookies
+    );
+    assert.equal(createRes.status, 201);
+    const backupCode = String(createRes.json?.data?.backupCode || '');
+    assert.ok(backupCode.length > 0, 'Created backup should return a backupCode');
+
+    // Non-admin Staff must be rejected from encrypted bundle download
+    const staffDownload = await reqApi(
+      baseUrl,
+      'GET',
+      `/api/v1/security/backups/${encodeURIComponent(backupCode)}/download`,
+      undefined,
+      staffLogin.cookies
+    );
+    assert.equal(staffDownload.status, 403);
+
+    // Master Admin receives the serialized AES-256-GCM encrypted bundle JSON attachment
+    const adminCookieHeader = Object.entries(admin.cookies)
+      .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+      .join('; ');
+    const adminDownload = await fetch(
+      `${baseUrl}/api/v1/security/backups/${encodeURIComponent(backupCode)}/download`,
+      { headers: { Cookie: adminCookieHeader, 'User-Agent': 'DevilsAdvocateTestUA' } }
+    );
+    assert.equal(adminDownload.status, 200);
+    assert.match(
+      adminDownload.headers.get('content-disposition') || '',
+      new RegExp(`${backupCode}\\.enc\\.json`)
+    );
+    const rawBundle = await adminDownload.text();
+    const parsedBundle = JSON.parse(rawBundle) as Record<string, unknown>;
+    assert.ok(
+      typeof parsedBundle.ciphertextBase64 === 'string' &&
+        parsedBundle.ciphertextBase64.length > 0,
+      'Downloaded bundle should contain ciphertextBase64 encrypted payload'
+    );
+
+    // Audit chain records DOWNLOAD_ENCRYPTED_BACKUP
+    const auditRes = await reqApi(
+      baseUrl,
+      'GET',
+      '/api/v1/security/audit-chain?actionType=DOWNLOAD_ENCRYPTED_BACKUP',
+      undefined,
+      admin.cookies
+    );
+    assert.equal(auditRes.status, 200);
+    const entries = (auditRes.json?.data?.entries || []) as Array<{ recordId?: string; actionType?: string }>;
+    assert.ok(
+      entries.some((e) => e.actionType === 'DOWNLOAD_ENCRYPTED_BACKUP' && e.recordId === backupCode),
+      'Audit chain must record DOWNLOAD_ENCRYPTED_BACKUP for downloaded backupCode'
+    );
+
+    // Static guard: BackupRecoveryPage wires Bundle button to phase08Api.downloadBackupBundle
+    const backupPageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'frontend/pages/security/BackupRecoveryPage.tsx'),
+      'utf8'
+    );
+    assert.ok(
+      backupPageSrc.includes('phase08Api.downloadBackupBundle('),
+      'BackupRecoveryPage.tsx should invoke phase08Api.downloadBackupBundle'
+    );
+  } finally {
+    if (server) await new Promise<void>((r) => server!.close(() => r()));
+    setFirestoreTestAdapter(null);
+  }
+});
+

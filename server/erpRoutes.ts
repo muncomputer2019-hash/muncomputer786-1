@@ -4613,6 +4613,20 @@ export function registerErpRoutes(
       if (declaredBytes <= 0 || declaredBytes > MAX_UPLOAD_BYTES) {
         return fail(res, `File "${name}" exceeds 10 MB limit or is empty.`, 422);
       }
+      const rawStorageUrl = typeof d?.storageUrl === 'string' ? d.storageUrl.trim() : '';
+      if (rawStorageUrl && !/^https:\/\/[^\s"'<>]+$/i.test(rawStorageUrl)) {
+        return fail(res, `File "${name}" rejected: invalid storageUrl (HTTPS only).`, 422);
+      }
+      const rawStoragePath = typeof d?.storagePath === 'string' ? d.storagePath.trim() : '';
+      if (rawStoragePath) {
+        if (!isSafeRelativeStoragePath(rawStoragePath, new Set(['applications', 'documents', 'customers']))) {
+          return fail(res, `File "${name}" rejected: invalid storagePath (path traversal or disallowed root).`, 422);
+        }
+        const allowedInitPrefixes = ['applications/', `customers/${customer.customerId}/`];
+        if (!allowedInitPrefixes.some((p) => rawStoragePath.startsWith(p))) {
+          return fail(res, `File "${name}" forbidden: storagePath must be scoped to this application or owning customer.`, 403);
+        }
+      }
       const hasInlineBinary =
         typeof d?.contentBase64 === 'string' && d.contentBase64.trim().length > 0;
       if (hasInlineBinary) {

@@ -16,6 +16,7 @@ import { ApplicationProfileView } from './ApplicationProfileView';
 import { useCloudSync } from '../../services/cloudSync';
 import { extractFriendlyErrorMessage } from '../../services/firebase';
 import { subscribeApplicationsFromFirestore } from '../../services/erpFirestore';
+import { saveRuntimeSnapshotNow } from '../../services/runtimeSync';
 
 interface ApplicationsWorkspacePageProps {
   currentUser: UserProfile;
@@ -495,7 +496,6 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
               onClick={async () => {
                 try {
                   await erpApi.createReferenceField(newRefForm);
-                  const { saveRuntimeSnapshotNow } = await import('../../services/runtimeSync');
                   await saveRuntimeSnapshotNow().catch(() => false);
                   setNewRefForm({ fieldKey: '', label: '', uniqueScope: 'NONE' });
                   await loadData();
@@ -522,7 +522,6 @@ export const ApplicationsWorkspacePage: React.FC<ApplicationsWorkspacePageProps>
                   onClick={async () => {
                     try {
                       await erpApi.updateReferenceField(rf.id, { enabled: !rf.enabled });
-                      const { saveRuntimeSnapshotNow } = await import('../../services/runtimeSync');
                       await saveRuntimeSnapshotNow().catch(() => false);
                       await loadData();
                       onShowToast('success', 'Reference Field Updated', `${rf.label} ${!rf.enabled ? 'enabled' : 'disabled'}.`);

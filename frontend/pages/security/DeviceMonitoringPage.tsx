@@ -77,8 +77,51 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
     loadAll();
   }, [loadAll]);
 
-  const trustedDeviceChoices = quota?.approvedDevices ?? [];
-  const quotaIsFull = Boolean(quota && quota.approvedCount >= quota.maxApprovedDevices);
+  const approvedCount = quota
+    ? Number(quota.approvedDeviceCount ?? quota.approvedCount ?? 0)
+    : 0;
+  const pendingCount = quota
+    ? Number(quota.pendingDeviceCount ?? quota.pendingCount ?? 0)
+    : 0;
+  const suspiciousCount = quota
+    ? Number(quota.suspiciousDeviceCount ?? quota.suspiciousCount ?? 0)
+    : 0;
+  const revokedCount = quota
+    ? Number(quota.revokedDeviceCount ?? quota.revokedCount ?? 0)
+    : 0;
+  const maxApprovedDevices = quota?.maxApprovedDevices ?? 3;
+
+  const trustedDeviceChoices = React.useMemo(() => {
+    const byDevice = new Map<
+      string,
+      {
+        deviceId: string;
+        deviceName: string;
+        userIds: string[];
+      }
+    >();
+    for (const d of quota?.approvedDevices ?? []) {
+      const existing = byDevice.get(d.deviceId) ?? {
+        deviceId: d.deviceId,
+        deviceName: d.deviceName,
+        userIds: [],
+      };
+      if (Array.isArray(d.users)) {
+        for (const u of d.users) {
+          if (u?.userId && !existing.userIds.includes(u.userId)) {
+            existing.userIds.push(u.userId);
+          }
+        }
+      }
+      if (d.userId && !existing.userIds.includes(d.userId)) {
+        existing.userIds.push(d.userId);
+      }
+      byDevice.set(d.deviceId, existing);
+    }
+    return Array.from(byDevice.values());
+  }, [quota]);
+
+  const quotaIsFull = Boolean(quota && approvedCount >= maxApprovedDevices);
 
   const openApprovalModal = (device: RegisteredDeviceItem, mode: 'approve' | 'recover') => {
     setApprovalModalDevice({ device, mode });
@@ -100,7 +143,7 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
       onShowToast(
         'error',
         'Replacement Device Required',
-        `All ${quota?.maxApprovedDevices ?? 3} approved device slots are full. Select an active device to replace.`
+        `All ${maxApprovedDevices} approved device slots are full. Select an active device to replace.`
       );
       return;
     }
@@ -360,21 +403,21 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
           <div className="p-3.5 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800">
             <div className="text-[11px] text-neutral-500">Global Approved Quota</div>
             <div className="mt-1 text-lg font-bold font-mono text-neutral-950 dark:text-white">
-              {quota.approvedCount} / {quota.maxApprovedDevices}
+              {approvedCount} / {maxApprovedDevices}
             </div>
           </div>
           <div className="p-3.5 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800">
             <div className="text-[11px] text-neutral-500">Pending Approval</div>
-            <div className="mt-1 text-lg font-bold font-mono text-amber-600">{quota.pendingCount}</div>
+            <div className="mt-1 text-lg font-bold font-mono text-amber-600">{pendingCount}</div>
           </div>
           <div className="p-3.5 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800">
             <div className="text-[11px] text-neutral-500">Suspicious</div>
-            <div className="mt-1 text-lg font-bold font-mono text-red-600">{quota.suspiciousCount}</div>
+            <div className="mt-1 text-lg font-bold font-mono text-red-600">{suspiciousCount}</div>
           </div>
           <div className="p-3.5 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800">
             <div className="text-[11px] text-neutral-500">Revoked</div>
             <div className="mt-1 text-lg font-bold font-mono text-neutral-600 dark:text-neutral-300">
-              {quota.revokedCount}
+              {revokedCount}
             </div>
           </div>
         </div>
@@ -446,7 +489,7 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
                 !trustedDeviceChoices.some((d) => d.deviceId === approvalModalDevice.device.deviceId) && (
                   <div>
                     <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
-                      Global Limit Full ({quota?.approvedCount}/{quota?.maxApprovedDevices}) — Replace Device
+                      Global Limit Full ({approvedCount}/{maxApprovedDevices}) — Replace Device
                     </label>
                     <select
                       required
@@ -456,7 +499,7 @@ export const DeviceMonitoringPage: React.FC<DeviceMonitoringPageProps> = ({
                     >
                       {trustedDeviceChoices.map((td) => (
                         <option key={td.deviceId} value={td.deviceId}>
-                          {td.deviceName} ({td.deviceId}) — {td.users.map((u) => u.userId).join(', ')}
+                          {td.deviceName} ({td.deviceId}) — {td.userIds.join(', ') || 'Registered User'}
                         </option>
                       ))}
                     </select>
