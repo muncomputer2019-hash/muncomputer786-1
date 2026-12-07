@@ -30,7 +30,8 @@ import { cleanFast2SmsApiKey } from './fast2smsService.js';
 import {
   FAST2SMS_TEMPLATE_PURPOSES,
   Fast2SmsTemplatePurpose,
-  getDefaultFast2SmsGatewayConfig,
+  readFast2SmsTemplateEnv,
+  resolveLoginOtpEnvTemplateId,
 } from './smsDefaults.js';
 
 export class DocumentSequenceGenerator {
@@ -543,15 +544,11 @@ export class Phase03Store {
       )
         ? (process.env.FAST2SMS_ROUTE || '').trim().toLowerCase()
         : 'dlt') as 'dlt' | 'dlt_manual' | 'otp' | 'q',
-      dltTemplateId: (
-        process.env.FAST2SMS_TEMPLATE_ID ||
-        process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-        ''
-      ).trim(),
+      dltTemplateId: resolveLoginOtpEnvTemplateId(),
       dltTemplates: Object.fromEntries(
         FAST2SMS_TEMPLATE_PURPOSES.map(({ key }) => [
           key,
-          (process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || '').trim(),
+          readFast2SmsTemplateEnv(key),
         ]).filter(([, val]) => Boolean(val))
       ) as Partial<Record<Fast2SmsTemplatePurpose, string>>,
       isConfigured: Boolean(
@@ -789,8 +786,7 @@ export class Phase03Store {
           );
           if (!target.dltTemplateId) {
             target.dltTemplateId = (
-              process.env.FAST2SMS_TEMPLATE_ID ||
-              process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
+              resolveLoginOtpEnvTemplateId() ||
               target.dltTemplates?.LOGIN_OTP ||
               ''
             ).trim();
@@ -827,11 +823,9 @@ export class Phase03Store {
     for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
       const val = (
         overrides?.[key] ||
-        process.env[`FAST2SMS_TEMPLATE_ID_${key}`] ||
+        readFast2SmsTemplateEnv(key) ||
         (key === 'PORTAL_LOGIN_OTP'
-          ? overrides?.LOGIN_OTP ||
-            process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-            ''
+          ? overrides?.LOGIN_OTP || readFast2SmsTemplateEnv('LOGIN_OTP')
           : '')
       ).trim();
       if (val) {
@@ -876,8 +870,7 @@ export class Phase03Store {
         .toLowerCase(),
       dltTemplateId: (
         sms?.dltTemplateId?.trim() ||
-        process.env.FAST2SMS_TEMPLATE_ID ||
-        process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
+        resolveLoginOtpEnvTemplateId() ||
         dltTemplates.LOGIN_OTP ||
         ''
       ).trim(),

@@ -34185,7 +34185,7 @@ function isTestOrEmulatorDevRuntime() {
   return !isProd;
 }
 function getServerSecret() {
-  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || process.env.TOTP_ENCRYPTION_KEY || "").trim();
+  const configured = (process.env.SESSION_SECRET || process.env.JWT_SECRET || "").trim();
   if (configured) {
     return configured;
   }
@@ -34195,6 +34195,10 @@ function getServerSecret() {
   throw new Error(
     "Production security secret is missing: configure SESSION_SECRET (or JWT_SECRET) in server environment variables."
   );
+}
+function redactSensitiveErrorText(raw) {
+  const str = raw instanceof Error ? raw.message : String(raw ?? "");
+  return str.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]").replace(/("?(?:private_key|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[REDACTED]");
 }
 function getPreviousServerSecrets() {
   const raw = (process.env.SESSION_SECRET_PREVIOUS || "").trim();
@@ -39766,6 +39770,200 @@ async function runGlobalDeviceQuotaTransaction(params) {
     releaseChain();
   }
 }
+function applyFirestoreUserRecord(target, rec) {
+  if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) return void 0;
+  const upperId = rec.userId.toUpperCase();
+  if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
+    return void 0;
+  }
+  const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  if (existing) {
+    const seededHashes = /* @__PURE__ */ new Set([
+      "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
+      "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
+    ]);
+    const existingIsSeed = seededHashes.has(existing.passwordHash);
+    const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
+    const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
+    const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
+    const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
+    const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
+    const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
+    if (canOverwritePassword) {
+      if (typeof rec.passwordHash === "string" && rec.passwordHash) {
+        existing.passwordHash = rec.passwordHash;
+      }
+      if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
+      if (typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+        existing.passwordChangedAt = rec.passwordChangedAt;
+      }
+      if (typeof rec.mustChangePassword === "boolean") {
+        existing.mustChangePassword = rec.mustChangePassword;
+      }
+      if (typeof rec.passwordMigrationRequired === "boolean") {
+        existing.passwordMigrationRequired = rec.passwordMigrationRequired;
+      }
+      if (typeof rec.isFirstLogin === "boolean") {
+        existing.isFirstLogin = rec.isFirstLogin;
+      }
+      if (typeof rec.passwordChanged === "boolean") {
+        existing.passwordChanged = rec.passwordChanged;
+      }
+    }
+    if (typeof rec.totpEnabled === "boolean") existing.totpEnabled = rec.totpEnabled;
+    if (typeof rec.totpSecretEncrypted === "string") {
+      existing.totpSecretEncrypted = rec.totpSecretEncrypted || void 0;
+    }
+    if (typeof rec.totpEnrolledAt === "string") {
+      existing.totpEnrolledAt = rec.totpEnrolledAt || void 0;
+    }
+    if (rec.lastTotpStepUsed !== void 0) {
+      existing.lastTotpStepUsed = typeof rec.lastTotpStepUsed === "number" ? rec.lastTotpStepUsed : void 0;
+    }
+    if (Array.isArray(rec.recoveryCodeHashes)) {
+      existing.recoveryCodeHashes = rec.recoveryCodeHashes;
+    }
+    if (rec.status) existing.status = rec.status;
+    const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
+    if (normalizedExistingMobile && !existing.mobile) {
+      existing.mobile = normalizedExistingMobile;
+    }
+    if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
+      existing.firebaseUid = rec.firebaseUid;
+    }
+    if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
+    if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
+    if (typeof rec.failedLoginAttempts === "number") {
+      existing.failedLoginAttempts = rec.failedLoginAttempts;
+    }
+    if (rec.lockedUntil !== void 0) {
+      existing.lockedUntil = rec.lockedUntil ?? null;
+    }
+    if (rec.customPermissions && typeof rec.customPermissions === "object") {
+      existing.customPermissions = rec.customPermissions;
+    }
+    if (typeof rec.customRoleCode === "string") {
+      existing.customRoleCode = rec.customRoleCode || void 0;
+    }
+    if (typeof rec.designation === "string" && rec.designation) {
+      existing.designation = rec.designation;
+    }
+    if (typeof rec.departmentCode === "string" && rec.departmentCode) {
+      existing.departmentCode = rec.departmentCode;
+    }
+    if (typeof rec.joiningDate === "string" && rec.joiningDate) {
+      existing.joiningDate = rec.joiningDate;
+    }
+    if (typeof rec.branch === "string" && rec.branch) {
+      existing.branch = rec.branch;
+    }
+    if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
+      existing.emergencyContact = rec.emergencyContact;
+    }
+    if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
+      existing.aadhaarEncrypted = rec.aadhaarEncrypted;
+    }
+    if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
+      existing.aadhaarLast4 = rec.aadhaarLast4;
+    }
+    if (typeof rec.createdAt === "string" && rec.createdAt) {
+      existing.createdAt = rec.createdAt;
+    }
+    if (typeof rec.updatedAt === "string" && rec.updatedAt) {
+      existing.updatedAt = rec.updatedAt;
+    }
+    if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
+      existing.passwordChangedAt = rec.passwordChangedAt;
+    }
+    if (upperId === "MC2627110001") {
+      existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
+      existing.role = "ADMIN";
+      existing.isMasterAdmin = true;
+      existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
+      existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
+      existing.address = SINGLE_DESIGNATED_ADDRESS;
+      existing.status = "ACTIVE";
+    } else if (upperId === "MC2627110002") {
+      existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
+      existing.role = "MANAGER";
+      existing.isMasterAdmin = false;
+      existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
+      existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
+      existing.address = SINGLE_DESIGNATED_ADDRESS;
+      existing.status = "ACTIVE";
+    }
+    return existing;
+  }
+  if (typeof rec.passwordHash === "string" && rec.passwordHash && typeof rec.role === "string" && typeof rec.fullName === "string") {
+    const normalizedMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
+    const isCoreAdmin = upperId === "MC2627110001";
+    const isCoreManager = upperId === "MC2627110002";
+    const rawEmail = typeof rec.email === "string" ? rec.email.trim() : "";
+    const pushed = {
+      id: Number(rec.id || target.users.length + 1),
+      userId: isCoreAdmin ? "MC2627110001" : isCoreManager ? "MC2627110002" : rec.userId,
+      isMasterAdmin: isCoreAdmin ? true : false,
+      fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
+      role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
+      mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
+      email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
+      address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
+      designation: typeof rec.designation === "string" ? rec.designation : "",
+      departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
+      joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
+      ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
+      ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
+      ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
+      branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
+      status: rec.status || "ACTIVE",
+      mobileVerified: Boolean(rec.mobileVerified),
+      emailVerified: Boolean(rec.emailVerified),
+      passwordHash: rec.passwordHash,
+      passwordAlgo: rec.passwordAlgo || "bcrypt-12",
+      mustChangePassword: Boolean(rec.mustChangePassword),
+      passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
+      isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
+      passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
+      failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
+      lockedUntil: rec.lockedUntil ?? null,
+      createdBy: rec.createdBy ?? null,
+      createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+      passwordChangedAt: typeof rec.passwordChangedAt === "string" ? rec.passwordChangedAt : (/* @__PURE__ */ new Date()).toISOString(),
+      customPermissions: rec.customPermissions && typeof rec.customPermissions === "object" ? rec.customPermissions : {},
+      customRoleCode: typeof rec.customRoleCode === "string" ? rec.customRoleCode || void 0 : void 0,
+      firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
+      totpEnabled: Boolean(rec.totpEnabled),
+      totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
+      totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
+      lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
+      recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
+    };
+    target.users.push(pushed);
+    return pushed;
+  }
+  return void 0;
+}
+async function refreshUserRecordFromFirebase(target, userId) {
+  const cleanId = String(userId || "").trim();
+  if (!cleanId) return void 0;
+  const upperId = cleanId.toUpperCase();
+  const localMatch = target.users.find((u) => u.userId.toUpperCase() === upperId);
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return localMatch;
+  }
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) return localMatch;
+  try {
+    const snap = await firestore.collection("auth_users").doc(sanitizeKey(upperId)).get();
+    if (!snap.exists) return localMatch;
+    return applyFirestoreUserRecord(target, snap.data()) ?? localMatch;
+  } catch (err) {
+    logSafeFirestoreSyncError(`auth_users refresh ${upperId}`, err);
+    return localMatch;
+  }
+}
 var authHydrationPromises = /* @__PURE__ */ new WeakMap();
 var hydratedAuthTargets = /* @__PURE__ */ new WeakSet();
 async function hydrateAuthStateFromFirebase(target, opts) {
@@ -39812,173 +40010,7 @@ async function hydrateAuthStateFromFirebase(target, opts) {
         rawChallenges[d.id] = d.data();
       });
       for (const rec of Object.values(rawUsers)) {
-        if (!rec || typeof rec.userId !== "string" || !rec.userId.trim()) continue;
-        const upperId = rec.userId.toUpperCase();
-        if ((upperId === "MC2627110003" || upperId === "MC2627110004" || upperId === "MC2627110005") && (rec.createdBy === "SYSTEM" || !rec.createdBy)) {
-          continue;
-        }
-        const existing = target.users.find((u) => u.userId.toUpperCase() === upperId);
-        if (existing) {
-          const seededHashes = /* @__PURE__ */ new Set([
-            "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
-            "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
-          ]);
-          const existingIsSeed = seededHashes.has(existing.passwordHash);
-          const existingChanged = !existingIsSeed && (existing.passwordChanged === true || !existing.mustChangePassword && !existing.passwordMigrationRequired && !existing.isFirstLogin);
-          const recIsSeed = typeof rec.passwordHash === "string" && seededHashes.has(rec.passwordHash) || (Boolean(rec.mustChangePassword) || Boolean(rec.passwordMigrationRequired) || Boolean(rec.isFirstLogin)) && rec.passwordChanged !== true;
-          const recHasChangedPwd = typeof rec.passwordHash === "string" && rec.passwordHash.length > 0 && !seededHashes.has(rec.passwordHash) || rec.passwordChanged === true || rec.mustChangePassword === false && rec.isFirstLogin === false;
-          const recPwdTime = Date.parse(String(rec.passwordChangedAt || ""));
-          const curPwdTime = Date.parse(String(existing.passwordChangedAt || ""));
-          const canOverwritePassword = existingChanged ? !recIsSeed && (!Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime) : recHasChangedPwd || !Number.isFinite(curPwdTime) || Number.isFinite(recPwdTime) && recPwdTime > curPwdTime;
-          if (canOverwritePassword) {
-            if (typeof rec.passwordHash === "string" && rec.passwordHash) {
-              existing.passwordHash = rec.passwordHash;
-            }
-            if (rec.passwordAlgo) existing.passwordAlgo = rec.passwordAlgo;
-            if (typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
-              existing.passwordChangedAt = rec.passwordChangedAt;
-            }
-            if (typeof rec.mustChangePassword === "boolean") {
-              existing.mustChangePassword = rec.mustChangePassword;
-            }
-            if (typeof rec.passwordMigrationRequired === "boolean") {
-              existing.passwordMigrationRequired = rec.passwordMigrationRequired;
-            }
-            if (typeof rec.isFirstLogin === "boolean") {
-              existing.isFirstLogin = rec.isFirstLogin;
-            }
-            if (typeof rec.passwordChanged === "boolean") {
-              existing.passwordChanged = rec.passwordChanged;
-            }
-          }
-          if (typeof rec.totpEnabled === "boolean") existing.totpEnabled = rec.totpEnabled;
-          if (typeof rec.totpSecretEncrypted === "string" && rec.totpSecretEncrypted) {
-            existing.totpSecretEncrypted = rec.totpSecretEncrypted;
-          }
-          if (typeof rec.totpEnrolledAt === "string" && rec.totpEnrolledAt) {
-            existing.totpEnrolledAt = rec.totpEnrolledAt;
-          }
-          if (typeof rec.lastTotpStepUsed === "number") {
-            existing.lastTotpStepUsed = rec.lastTotpStepUsed;
-          }
-          if (Array.isArray(rec.recoveryCodeHashes)) {
-            existing.recoveryCodeHashes = rec.recoveryCodeHashes;
-          }
-          if (rec.status) existing.status = rec.status;
-          const normalizedExistingMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-          if (normalizedExistingMobile && !existing.mobile) {
-            existing.mobile = normalizedExistingMobile;
-          }
-          if (typeof rec.firebaseUid === "string" && rec.firebaseUid && !existing.firebaseUid) {
-            existing.firebaseUid = rec.firebaseUid;
-          }
-          if (typeof rec.mobileVerified === "boolean") existing.mobileVerified = rec.mobileVerified;
-          if (typeof rec.emailVerified === "boolean") existing.emailVerified = rec.emailVerified;
-          if (typeof rec.failedLoginAttempts === "number") {
-            existing.failedLoginAttempts = rec.failedLoginAttempts;
-          }
-          if (rec.lockedUntil !== void 0) {
-            existing.lockedUntil = rec.lockedUntil ?? null;
-          }
-          if (rec.customPermissions && typeof rec.customPermissions === "object") {
-            existing.customPermissions = rec.customPermissions;
-          }
-          if (typeof rec.customRoleCode === "string") {
-            existing.customRoleCode = rec.customRoleCode || void 0;
-          }
-          if (typeof rec.designation === "string" && rec.designation) {
-            existing.designation = rec.designation;
-          }
-          if (typeof rec.departmentCode === "string" && rec.departmentCode) {
-            existing.departmentCode = rec.departmentCode;
-          }
-          if (typeof rec.joiningDate === "string" && rec.joiningDate) {
-            existing.joiningDate = rec.joiningDate;
-          }
-          if (typeof rec.branch === "string" && rec.branch) {
-            existing.branch = rec.branch;
-          }
-          if (typeof rec.emergencyContact === "string" && rec.emergencyContact) {
-            existing.emergencyContact = rec.emergencyContact;
-          }
-          if (typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted) {
-            existing.aadhaarEncrypted = rec.aadhaarEncrypted;
-          }
-          if (typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4) {
-            existing.aadhaarLast4 = rec.aadhaarLast4;
-          }
-          if (typeof rec.createdAt === "string" && rec.createdAt) {
-            existing.createdAt = rec.createdAt;
-          }
-          if (typeof rec.updatedAt === "string" && rec.updatedAt) {
-            existing.updatedAt = rec.updatedAt;
-          }
-          if (!canOverwritePassword && existingIsSeed && recIsSeed && typeof rec.passwordChangedAt === "string" && rec.passwordChangedAt) {
-            existing.passwordChangedAt = rec.passwordChangedAt;
-          }
-          if (upperId === "MC2627110001") {
-            existing.fullName = SINGLE_DESIGNATED_ADMIN_NAME;
-            existing.role = "ADMIN";
-            existing.isMasterAdmin = true;
-            existing.mobile = SINGLE_DESIGNATED_ADMIN_MOBILE;
-            existing.email = SINGLE_DESIGNATED_ADMIN_EMAIL;
-            existing.address = SINGLE_DESIGNATED_ADDRESS;
-            existing.status = "ACTIVE";
-          } else if (upperId === "MC2627110002") {
-            existing.fullName = SINGLE_DESIGNATED_MANAGER_NAME;
-            existing.role = "MANAGER";
-            existing.isMasterAdmin = false;
-            existing.mobile = SINGLE_DESIGNATED_MANAGER_MOBILE;
-            existing.email = SINGLE_DESIGNATED_MANAGER_EMAIL;
-            existing.address = SINGLE_DESIGNATED_ADDRESS;
-            existing.status = "ACTIVE";
-          }
-        } else if (typeof rec.passwordHash === "string" && rec.passwordHash && typeof rec.role === "string" && typeof rec.fullName === "string") {
-          const normalizedMobile = typeof rec.mobile === "string" ? rec.mobile.trim() : typeof rec.mobile === "number" ? String(rec.mobile).trim() : "";
-          const isCoreAdmin = upperId === "MC2627110001";
-          const isCoreManager = upperId === "MC2627110002";
-          const rawEmail = typeof rec.email === "string" ? rec.email.trim() : "";
-          target.users.push({
-            id: Number(rec.id || target.users.length + 1),
-            userId: isCoreAdmin ? "MC2627110001" : isCoreManager ? "MC2627110002" : rec.userId,
-            isMasterAdmin: isCoreAdmin ? true : false,
-            fullName: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_NAME : isCoreManager ? SINGLE_DESIGNATED_MANAGER_NAME : rec.fullName,
-            role: isCoreAdmin ? "ADMIN" : isCoreManager ? "MANAGER" : rec.role === "ADMIN" ? "STAFF" : rec.role,
-            mobile: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_MOBILE : isCoreManager ? SINGLE_DESIGNATED_MANAGER_MOBILE : normalizedMobile,
-            email: isCoreAdmin ? SINGLE_DESIGNATED_ADMIN_EMAIL : isCoreManager ? SINGLE_DESIGNATED_MANAGER_EMAIL : rawEmail.toLowerCase() === SINGLE_DESIGNATED_ADMIN_EMAIL ? "staff@muncomputer.local" : rawEmail,
-            address: isCoreAdmin || isCoreManager ? SINGLE_DESIGNATED_ADDRESS : typeof rec.address === "string" ? rec.address : "",
-            designation: typeof rec.designation === "string" ? rec.designation : "",
-            departmentCode: typeof rec.departmentCode === "string" && rec.departmentCode ? rec.departmentCode : "DEPT-CSC",
-            joiningDate: typeof rec.joiningDate === "string" ? rec.joiningDate : "",
-            ...typeof rec.emergencyContact === "string" && rec.emergencyContact ? { emergencyContact: rec.emergencyContact } : {},
-            ...typeof rec.aadhaarEncrypted === "string" && rec.aadhaarEncrypted ? { aadhaarEncrypted: rec.aadhaarEncrypted } : {},
-            ...typeof rec.aadhaarLast4 === "string" && rec.aadhaarLast4 ? { aadhaarLast4: rec.aadhaarLast4 } : {},
-            branch: typeof rec.branch === "string" && rec.branch ? rec.branch : "Main Service Center",
-            status: rec.status || "ACTIVE",
-            mobileVerified: Boolean(rec.mobileVerified),
-            emailVerified: Boolean(rec.emailVerified),
-            passwordHash: rec.passwordHash,
-            passwordAlgo: rec.passwordAlgo || "bcrypt-12",
-            mustChangePassword: Boolean(rec.mustChangePassword),
-            passwordMigrationRequired: Boolean(rec.passwordMigrationRequired),
-            isFirstLogin: typeof rec.isFirstLogin === "boolean" ? rec.isFirstLogin : Boolean(rec.mustChangePassword || rec.passwordMigrationRequired),
-            passwordChanged: typeof rec.passwordChanged === "boolean" ? rec.passwordChanged : !(rec.mustChangePassword || rec.passwordMigrationRequired),
-            failedLoginAttempts: Number(rec.failedLoginAttempts || 0),
-            lockedUntil: rec.lockedUntil ?? null,
-            createdBy: rec.createdBy ?? null,
-            createdAt: typeof rec.createdAt === "string" ? rec.createdAt : (/* @__PURE__ */ new Date()).toISOString(),
-            updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
-            passwordChangedAt: typeof rec.passwordChangedAt === "string" ? rec.passwordChangedAt : (/* @__PURE__ */ new Date()).toISOString(),
-            customPermissions: rec.customPermissions && typeof rec.customPermissions === "object" ? rec.customPermissions : {},
-            customRoleCode: typeof rec.customRoleCode === "string" ? rec.customRoleCode || void 0 : void 0,
-            firebaseUid: typeof rec.firebaseUid === "string" ? rec.firebaseUid || void 0 : void 0,
-            totpEnabled: Boolean(rec.totpEnabled),
-            totpSecretEncrypted: typeof rec.totpSecretEncrypted === "string" ? rec.totpSecretEncrypted || void 0 : void 0,
-            totpEnrolledAt: typeof rec.totpEnrolledAt === "string" ? rec.totpEnrolledAt || void 0 : void 0,
-            lastTotpStepUsed: rec.lastTotpStepUsed ?? void 0,
-            recoveryCodeHashes: Array.isArray(rec.recoveryCodeHashes) ? rec.recoveryCodeHashes : void 0
-          });
-        }
+        applyFirestoreUserRecord(target, rec);
       }
       const now = Date.now();
       for (const sess of Object.values(rawSessions)) {
@@ -40977,8 +41009,8 @@ var UserIdSequenceService = class {
 
 // server/securityStore.ts
 var SEEDED_HASHES = {
-  admin: "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
-  manager: "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
+  admin: "$2b$12$CcP75sjyv2CyuzahN2rCauaa.grqgI7aDtgQxW20/rDfmsz3YXYhK",
+  manager: "$2b$12$tmoZDVr/jYAEHkz6zs18LufdvWBGk2hnnTs5YDBYu35cT6Pkj0jea"
 };
 function isSeededDefaultPasswordHash(hash2) {
   return hash2 === SEEDED_HASHES.admin || hash2 === SEEDED_HASHES.manager;
@@ -41532,6 +41564,8 @@ var SecurityStore = class {
         ...managerAadhaar,
         passwordHash: SEEDED_HASHES.manager,
         passwordAlgo: "bcrypt-12",
+        mustChangePassword: true,
+        passwordMigrationRequired: true,
         branch: "Main Service Center",
         status: "ACTIVE",
         mobileVerified: true,
@@ -41650,6 +41684,8 @@ var SecurityStore = class {
       ...managerAadhaar,
       passwordHash: SEEDED_HASHES.manager,
       passwordAlgo: "bcrypt-12",
+      mustChangePassword: true,
+      passwordMigrationRequired: true,
       branch: "Main Service Center",
       status: "ACTIVE",
       mobileVerified: true,
@@ -43586,6 +43622,43 @@ async function verifyServerCaptcha(params) {
   return { valid: true };
 }
 
+// server/smsDefaults.ts
+var FAST2SMS_TEMPLATE_PURPOSES = [
+  { key: "SERVICE_REQUEST", label: "Service Request Registration" },
+  { key: "LOGIN_OTP", label: "Login OTP Verification" },
+  { key: "ACCOUNT_REGISTRATION", label: "Account Registration / User ID" },
+  { key: "PASSWORD_CHANGED", label: "Password Change Notification" },
+  { key: "TASK_COMPLETED", label: "Task Completion Notice" },
+  { key: "PAYMENT_RECEIVED", label: "Payment Received Confirmation" },
+  { key: "PORTAL_LOGIN_OTP", label: "Portal Login OTP" }
+];
+var FAST2SMS_TEMPLATE_ENV_KEYS = {
+  LOGIN_OTP: ["FAST2SMS_TPL_LOGIN_OTP", "FAST2SMS_TEMPLATE_ID_LOGIN_OTP"],
+  PORTAL_LOGIN_OTP: [
+    "FAST2SMS_TPL_PORTAL_LOGIN_OTP",
+    "FAST2SMS_TEMPLATE_ID_PORTAL_LOGIN_OTP",
+    "FAST2SMS_TPL_LOGIN_OTP",
+    "FAST2SMS_TEMPLATE_ID_LOGIN_OTP"
+  ],
+  PAYMENT_RECEIVED: ["FAST2SMS_TPL_PAYMENT_REC", "FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED"],
+  TASK_COMPLETED: ["FAST2SMS_TPL_TASK_DONE", "FAST2SMS_TEMPLATE_ID_TASK_COMPLETED"],
+  SERVICE_REQUEST: ["FAST2SMS_TPL_SERVICE_REG", "FAST2SMS_TEMPLATE_ID_SERVICE_REQUEST"],
+  ACCOUNT_REGISTRATION: ["FAST2SMS_TPL_ACCOUNT_REG", "FAST2SMS_TEMPLATE_ID_ACCOUNT_REGISTRATION"],
+  PASSWORD_CHANGED: ["FAST2SMS_TPL_PASSWORD_CHANGED", "FAST2SMS_TEMPLATE_ID_PASSWORD_CHANGED"]
+};
+function readFast2SmsTemplateEnv(purpose) {
+  for (const envKey of FAST2SMS_TEMPLATE_ENV_KEYS[purpose]) {
+    const val = (process.env[envKey] || "").trim();
+    if (val) {
+      return val;
+    }
+  }
+  return "";
+}
+function resolveLoginOtpEnvTemplateId() {
+  return (process.env.FAST2SMS_TPL_LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID || "").trim();
+}
+
 // server/fast2smsService.ts
 function normalizeIndianMobile(rawMobile) {
   const digits = rawMobile.replace(/\D/g, "");
@@ -43624,14 +43697,20 @@ function normalizeFast2SmsEndpoint(raw) {
   }
   return "https://www.fast2sms.com/dev/bulkV2";
 }
+function isOtpTemplatePurpose(purpose) {
+  return !purpose || purpose === "LOGIN_OTP" || purpose === "PORTAL_LOGIN_OTP";
+}
 function resolveFast2SmsTemplateId(purpose, runtime) {
   if (purpose) {
-    const purposeSpecific = (runtime?.dltTemplates?.[purpose] || process.env[`FAST2SMS_TEMPLATE_ID_${purpose}`] || (purpose === "PORTAL_LOGIN_OTP" ? runtime?.dltTemplates?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "" : "")).trim();
+    const purposeSpecific = (runtime?.dltTemplates?.[purpose] || readFast2SmsTemplateEnv(purpose) || (purpose === "PORTAL_LOGIN_OTP" ? runtime?.dltTemplates?.LOGIN_OTP || readFast2SmsTemplateEnv("LOGIN_OTP") : "")).trim();
     if (purposeSpecific) {
       return purposeSpecific;
     }
+    if (!isOtpTemplatePurpose(purpose)) {
+      return "";
+    }
   }
-  return (runtime?.dltTemplateId || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "").trim();
+  return (runtime?.dltTemplateId || resolveLoginOtpEnvTemplateId()).trim();
 }
 function resolveFast2SmsConfig(runtime, purpose) {
   const apiKey = cleanFast2SmsApiKey(
@@ -43904,8 +43983,9 @@ async function sendFast2SmsOtp(params) {
         detail: "Fast2SMS DLT Sender ID (FAST2SMS_SENDER_ID) must be 3\u201311 alphanumeric characters."
       };
     }
-    if (!templateId || !isValidDltTemplateId(templateId)) {
-      const missingTplMsg = `Fast2SMS DLT route (${senderId}) requires FAST2SMS_TEMPLATE_ID (your Fast2SMS DLT approved Template Message ID). Enter it in Master Settings \u2192 API Integrations, or switch Fast2SMS Route to Quick SMS (q) if you do not have DLT approved yet.`;
+    const otpEnvHint = params.purpose === "PORTAL_LOGIN_OTP" ? "FAST2SMS_TPL_PORTAL_LOGIN_OTP / FAST2SMS_TPL_LOGIN_OTP (or FAST2SMS_TEMPLATE_ID)" : "FAST2SMS_TPL_LOGIN_OTP (or FAST2SMS_TEMPLATE_ID)";
+    if (!templateId) {
+      const missingTplMsg = `Fast2SMS DLT route (${senderId}) requires ${otpEnvHint} with your Fast2SMS DLT approved Template Message ID. Configure it in server environment variables or Master Settings \u2192 API Integrations (Quick SMS (q) is only for non-DLT accounts).`;
       if (isProviderErrorSandboxFallbackAllowed()) {
         return {
           sent: true,
@@ -43922,6 +44002,26 @@ async function sendFast2SmsOtp(params) {
         sandboxMode: false,
         routeUsed: route,
         detail: missingTplMsg
+      };
+    }
+    if (!isValidDltTemplateId(templateId)) {
+      const invalidTplMsg = `Fast2SMS DLT template ID for ${params.purpose || "LOGIN_OTP"} (${otpEnvHint}) is invalid. It must be 3\u201340 alphanumeric, underscore, or hyphen characters.`;
+      if (isProviderErrorSandboxFallbackAllowed()) {
+        return {
+          sent: true,
+          providerConfigured: true,
+          sandboxMode: true,
+          sandboxOtpPreview: params.otp,
+          routeUsed: route,
+          detail: `${invalidTplMsg} Sandbox OTP preview active (ALLOW_SANDBOX_OTP=true).`
+        };
+      }
+      return {
+        sent: false,
+        providerConfigured: true,
+        sandboxMode: false,
+        routeUsed: route,
+        detail: invalidTplMsg
       };
     }
   }
@@ -44030,16 +44130,46 @@ async function sendFast2SmsTemplateMessage(params) {
     };
   }
   const normalizedVars = (params.variables ?? []).map((v) => String(v ?? "").trim().replace(/\|/g, "/").replace(/\{[^{}]*\}/g, "")).filter((v) => v.length > 0).join("|");
-  if ((route === "dlt" || route === "dlt_manual") && !templateId) {
+  const expectedEnvVars = FAST2SMS_TEMPLATE_ENV_KEYS[params.purpose].join(" / ");
+  if (route === "dlt" || route === "dlt_manual") {
+    if (!isValidDltSenderId(senderId)) {
+      return {
+        sent: false,
+        providerConfigured: true,
+        sandboxMode: false,
+        routeUsed: route,
+        detail: "Fast2SMS DLT Sender ID (FAST2SMS_SENDER_ID) must be 3\u201311 alphanumeric characters."
+      };
+    }
+    if (!templateId) {
+      return {
+        sent: false,
+        providerConfigured: true,
+        sandboxMode: false,
+        routeUsed: route,
+        detail: `Fast2SMS DLT template ID is missing for ${params.purpose}. Configure ${expectedEnvVars} on the server or in Master Settings \u2192 API Integrations.`
+      };
+    }
+    if (!isValidDltTemplateId(templateId)) {
+      return {
+        sent: false,
+        providerConfigured: true,
+        sandboxMode: false,
+        routeUsed: route,
+        detail: `Fast2SMS DLT template ID for ${params.purpose} (${expectedEnvVars}) is invalid. It must be 3\u201340 alphanumeric, underscore, or hyphen characters.`
+      };
+    }
+  }
+  if (route === "otp" && !templateId) {
     return {
       sent: false,
       providerConfigured: true,
       sandboxMode: false,
-      routeUsed: route,
-      detail: `Fast2SMS DLT template ID is missing for ${params.purpose}.`
+      routeUsed: "dlt",
+      detail: `Fast2SMS DLT template ID is missing for ${params.purpose}. Configure ${expectedEnvVars} to send DLT notifications.`
     };
   }
-  const activeRoute = route === "otp" ? templateId ? "dlt" : "q" : route;
+  const activeRoute = route === "otp" ? "dlt" : route;
   const payload = activeRoute === "dlt" ? {
     route: "dlt",
     sender_id: senderId || "MUNCMP",
@@ -47839,12 +47969,13 @@ function registerAuthRoutes(deps) {
   const respondWithAuthServerError = (req, res, context, fallbackMessage, err) => {
     const errorName = err instanceof Error ? err.name : "UnknownError";
     const errorCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
-    const errorMessage = err instanceof Error ? err.message : String(err);
+    const errorMessage = redactSensitiveErrorText(err);
+    const safeStack = err instanceof Error && err.stack ? redactSensitiveErrorText(err.stack) : void 0;
     console.error(`[${context}] ${req.method} ${req.originalUrl}`, {
       errorName,
       errorCode: errorCode || void 0,
       errorMessage,
-      stack: err instanceof Error ? err.stack : void 0
+      stack: safeStack
     });
     if (!res.headersSent) {
       const safeDetail = formatSafeAuthErrorDetail(err);
@@ -48039,7 +48170,12 @@ function registerAuthRoutes(deps) {
           ...!cleanPassword ? { password: ["Password is required."] } : {}
         });
       }
-      const user = store.findUserByIdentifier(rawIdentifier);
+      let user = store.findUserByIdentifier(rawIdentifier);
+      if (user) {
+        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
+      } else if (/^mc/i.test(rawIdentifier)) {
+        user = await refreshUserRecordFromFirebase(store, rawIdentifier);
+      }
       store.pruneExpiredSecurityState();
       if (!user) {
         verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
@@ -48268,7 +48404,7 @@ function registerAuthRoutes(deps) {
       const { challengeId, captchaId, captchaAnswer, captchaToken } = req.body ?? {};
       const challenge = await loadValidChallenge(challengeId, "CAPTCHA", req, res);
       if (!challenge) return;
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -48488,7 +48624,7 @@ function registerAuthRoutes(deps) {
           const waitSec = Math.ceil((authChallenge.otpResendAvailableAt - Date.now()) / 1e3);
           return apiError2(res, `Please wait ${waitSec}s before requesting another OTP.`, 429);
         }
-        const user = store.findUserByUserId(authChallenge.userId);
+        const user = await refreshUserRecordFromFirebase(store, authChallenge.userId) || store.findUserByUserId(authChallenge.userId);
         if (!user) return apiError2(res, "User account not found.", 404);
         const cleanMobile = String(user.mobile || "").trim();
         if (!cleanMobile) {
@@ -48835,7 +48971,7 @@ function registerAuthRoutes(deps) {
           401
         );
       }
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -48956,7 +49092,7 @@ function registerAuthRoutes(deps) {
       if (!challenge.captchaVerifiedAt || !challenge.otpVerifiedAt) {
         return apiError2(res, "Mandatory Step 2/Step 3 verification missing.", 403);
       }
-      const user = store.findUserByUserId(challenge.userId);
+      const user = await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId);
       if (!user || user.status !== "ACTIVE") {
         return apiError2(res, "User account is unavailable.", 403);
       }
@@ -49588,7 +49724,12 @@ function registerAuthRoutes(deps) {
         });
       }
       const genericResetMessage = "If an eligible account matches the provided identifier, a password reset OTP has been dispatched.";
-      const user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
+      let user = store.findUserByUserId(cleanIdentifier) || store.users.find((u) => u.email?.trim().toLowerCase() === cleanIdentifier.toLowerCase());
+      if (user) {
+        user = await refreshUserRecordFromFirebase(store, user.userId) || user;
+      } else if (/^mc/i.test(cleanIdentifier)) {
+        user = await refreshUserRecordFromFirebase(store, cleanIdentifier);
+      }
       const cleanMobile = user ? String(user.mobile || "").trim() : "";
       if (!user || !cleanMobile || user.status !== "ACTIVE") {
         verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
@@ -49706,7 +49847,7 @@ function registerAuthRoutes(deps) {
         genericResetMessage
       );
     } catch (err) {
-      console.error("[Auth Forgot Password Error]", err);
+      console.error("[Auth Forgot Password Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError2(res, "Internal server error during password reset request.", 500);
       }
@@ -49812,7 +49953,7 @@ function registerAuthRoutes(deps) {
         }
         return apiError2(res, "Invalid password reset OTP.", 401);
       }
-      const user = challenge.userId ? store.findUserByUserId(challenge.userId) : void 0;
+      const user = challenge.userId ? await refreshUserRecordFromFirebase(store, challenge.userId) || store.findUserByUserId(challenge.userId) : void 0;
       if (!user) {
         return apiError2(res, "User account not found.", 404);
       }
@@ -50315,7 +50456,7 @@ function registerAuthRoutes(deps) {
       if (!store.isMasterAdminUser(actor) && !store.hasPermission(actor, "users", "MANAGE")) {
         return apiError2(res, "Forbidden: Missing users.MANAGE permission to reset another user authenticator.", 403);
       }
-      const target = store.findUserByUserId(req.params.userId);
+      const target = await refreshUserRecordFromFirebase(store, req.params.userId) || store.findUserByUserId(req.params.userId);
       if (!target) {
         return apiError2(res, "Target user not found.", 404);
       }
@@ -50899,19 +51040,6 @@ function registerAuthRoutes(deps) {
 
 // server/phase03Store.ts
 var import_node_crypto8 = __toESM(require("node:crypto"), 1);
-
-// server/smsDefaults.ts
-var FAST2SMS_TEMPLATE_PURPOSES = [
-  { key: "SERVICE_REQUEST", label: "Service Request Registration" },
-  { key: "LOGIN_OTP", label: "Login OTP Verification" },
-  { key: "ACCOUNT_REGISTRATION", label: "Account Registration / User ID" },
-  { key: "PASSWORD_CHANGED", label: "Password Change Notification" },
-  { key: "TASK_COMPLETED", label: "Task Completion Notice" },
-  { key: "PAYMENT_RECEIVED", label: "Payment Received Confirmation" },
-  { key: "PORTAL_LOGIN_OTP", label: "Portal Login OTP" }
-];
-
-// server/phase03Store.ts
 var DocumentSequenceGenerator = class {
   constructor() {
     this.counters = /* @__PURE__ */ new Map();
@@ -51379,11 +51507,11 @@ var Phase03Store = class {
         smsRoute: ["dlt", "dlt_manual", "otp", "q"].includes(
           (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase()
         ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : "dlt",
-        dltTemplateId: (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "").trim(),
+        dltTemplateId: resolveLoginOtpEnvTemplateId(),
         dltTemplates: Object.fromEntries(
           FAST2SMS_TEMPLATE_PURPOSES.map(({ key }) => [
             key,
-            (process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || "").trim()
+            readFast2SmsTemplateEnv(key)
           ]).filter(([, val]) => Boolean(val))
         ),
         isConfigured: Boolean(
@@ -51578,7 +51706,7 @@ var Phase03Store = class {
             saved.dltTemplates
           );
           if (!target.dltTemplateId) {
-            target.dltTemplateId = (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || target.dltTemplates?.LOGIN_OTP || "").trim();
+            target.dltTemplateId = (resolveLoginOtpEnvTemplateId() || target.dltTemplates?.LOGIN_OTP || "").trim();
           }
         }
         const hasDecryptedSecret = Boolean(this.getIntegrationCredential(target.channel));
@@ -51601,7 +51729,7 @@ var Phase03Store = class {
   buildMergedDltTemplates(overrides) {
     const merged = {};
     for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
-      const val = (overrides?.[key] || process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || (key === "PORTAL_LOGIN_OTP" ? overrides?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "" : "")).trim();
+      const val = (overrides?.[key] || readFast2SmsTemplateEnv(key) || (key === "PORTAL_LOGIN_OTP" ? overrides?.LOGIN_OTP || readFast2SmsTemplateEnv("LOGIN_OTP") : "")).trim();
       if (val) {
         merged[key] = val;
       }
@@ -51619,7 +51747,7 @@ var Phase03Store = class {
       apiKey: resolvedApiKey || void 0,
       senderId: (sms?.senderOrFrom?.trim() || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP").trim(),
       route: (sms?.smsRoute || process.env.FAST2SMS_ROUTE || "dlt").trim().toLowerCase(),
-      dltTemplateId: (sms?.dltTemplateId?.trim() || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || dltTemplates.LOGIN_OTP || "").trim(),
+      dltTemplateId: (sms?.dltTemplateId?.trim() || resolveLoginOtpEnvTemplateId() || dltTemplates.LOGIN_OTP || "").trim(),
       dltTemplates,
       endpoint: (sms?.endpointOrHost || "https://www.fast2sms.com/dev/bulkV2").trim()
     };
@@ -52777,14 +52905,30 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         }
       }
       if (typeof dltTemplateId === "string") {
-        item.dltTemplateId = sanitizeText(dltTemplateId);
+        const cleanTpl = sanitizeText(dltTemplateId);
+        if (cleanTpl && !isValidDltTemplateId(cleanTpl)) {
+          return apiFail(
+            res,
+            "Invalid Fast2SMS DLT Template ID (FAST2SMS_TPL_LOGIN_OTP / FAST2SMS_TEMPLATE_ID). It must be 3\u201340 alphanumeric, underscore, or hyphen characters.",
+            400
+          );
+        }
+        item.dltTemplateId = cleanTpl;
       }
       if (dltTemplates && typeof dltTemplates === "object") {
         const cleanedMap = {};
         for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
           const rawVal = dltTemplates[key];
           if (typeof rawVal === "string" && rawVal.trim()) {
-            cleanedMap[key] = sanitizeText(rawVal);
+            const cleanVal = sanitizeText(rawVal);
+            if (!isValidDltTemplateId(cleanVal)) {
+              return apiFail(
+                res,
+                `Invalid Fast2SMS DLT Template ID for ${key}. It must be 3\u201340 alphanumeric, underscore, or hyphen characters.`,
+                400
+              );
+            }
+            cleanedMap[key] = cleanVal;
           }
         }
         item.dltTemplates = p3.buildMergedDltTemplates(cleanedMap);
@@ -52860,7 +53004,16 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           persistSecurityState?.();
           return apiFail(
             res,
-            `${walletCheck.detail} However, DLT route (${effectiveSenderId}) requires your Fast2SMS DLT Template Message ID \u2014 or switch Fast2SMS Route to Quick SMS (q).`,
+            `${walletCheck.detail} However, DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TPL_LOGIN_OTP or FAST2SMS_TEMPLATE_ID).`,
+            400
+          );
+        }
+        if ((effectiveRoute === "dlt" || effectiveRoute === "dlt_manual") && effectiveTemplateId && !isValidDltTemplateId(effectiveTemplateId)) {
+          item.lastTestStatus = "Failed";
+          persistSecurityState?.();
+          return apiFail(
+            res,
+            "Invalid Fast2SMS DLT Template Message ID format (must be 3\u201340 alphanumeric, underscore, or hyphen characters).",
             400
           );
         }
@@ -52941,7 +53094,16 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         persistSecurityState?.();
         return apiFail(
           res,
-          `Fast2SMS DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TEMPLATE_ID). Enter it in DLT Template ID before testing.`,
+          `Fast2SMS DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TPL_LOGIN_OTP or FAST2SMS_TEMPLATE_ID). Enter it in DLT Template ID before testing.`,
+          400
+        );
+      }
+      if ((effectiveRoute === "dlt" || effectiveRoute === "dlt_manual") && effectiveTemplateId && !isValidDltTemplateId(effectiveTemplateId)) {
+        item.lastTestStatus = "Failed";
+        persistSecurityState?.();
+        return apiFail(
+          res,
+          "Invalid Fast2SMS DLT Template Message ID format (must be 3\u201340 alphanumeric, underscore, or hyphen characters).",
           400
         );
       }
@@ -90557,7 +90719,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
   app.use("/api", (err, req, res, _next) => {
     const rawStatus = err && typeof err === "object" ? Number(err.status ?? err.statusCode) : NaN;
     const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-    const safeMsg = err instanceof Error && err.message ? err.message.replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
+    const safeMsg = err instanceof Error && err.message ? redactSensitiveErrorText(err.message).replace(/[\r\n]+/g, " ").replace(/\/[^\s]+/g, "[path]").slice(0, 180) : "Internal API server error.";
     console.error(`[API Error] ${req.method} ${req.originalUrl} (${status}): ${safeMsg}`);
     if (res.headersSent) return;
     const errCode = err instanceof FirestorePersistenceError ? err.code : void 0;

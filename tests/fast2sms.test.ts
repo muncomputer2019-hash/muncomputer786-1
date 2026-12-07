@@ -1031,3 +1031,172 @@ test('Fast2SMS validates DLT senderId/templateId/mobile, retries transient 5xx/t
     process.env = originalEnv;
   }
 });
+
+test('Production FAST2SMS_TPL_* vars resolve all 4 DLT templates without FAST2SMS_TEMPLATE_ID and preserve MUNCMP DLT route', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  const sentPayloads: any[] = [];
+
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  process.env.FAST2SMS_API_KEY = 'prod-dlt-secret-key-xyz';
+  process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
+  delete process.env.FAST2SMS_ROUTE;
+  delete process.env.FAST2SMS_TEMPLATE_ID;
+  delete process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP;
+  delete process.env.FAST2SMS_TEMPLATE_ID_PORTAL_LOGIN_OTP;
+  delete process.env.FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED;
+  delete process.env.FAST2SMS_TEMPLATE_ID_TASK_COMPLETED;
+  delete process.env.FAST2SMS_TEMPLATE_ID_SERVICE_REQUEST;
+
+  process.env.FAST2SMS_TPL_LOGIN_OTP = '232252';
+  process.env.FAST2SMS_TPL_PAYMENT_REC = '232253';
+  process.env.FAST2SMS_TPL_TASK_DONE = '232254';
+  process.env.FAST2SMS_TPL_SERVICE_REG = '232255';
+
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sentPayloads.push(init?.body ? JSON.parse(String(init.body)) : null);
+    return new Response(
+      JSON.stringify({ return: true, request_id: `req-tpl-${sentPayloads.length}` }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const { Phase03Store } = await import('../server/phase03Store.js');
+    const p3 = new Phase03Store();
+    const cfg = p3.getSmsGatewayConfig();
+
+    assert.equal(cfg.route, 'dlt');
+    assert.equal(cfg.senderId, 'MUNCMP');
+    assert.equal(cfg.dltTemplateId, '232252');
+    assert.equal(cfg.dltTemplates.LOGIN_OTP, '232252');
+    assert.equal(cfg.dltTemplates.PORTAL_LOGIN_OTP, '232252');
+    assert.equal(cfg.dltTemplates.PAYMENT_RECEIVED, '232253');
+    assert.equal(cfg.dltTemplates.TASK_COMPLETED, '232254');
+    assert.equal(cfg.dltTemplates.SERVICE_REQUEST, '232255');
+
+    const loginRes = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '123456',
+      purpose: 'LOGIN_OTP',
+      runtimeConfig: cfg,
+    });
+    assert.equal(loginRes.sent, true);
+    assert.equal(loginRes.routeUsed, 'dlt');
+    assert.equal(loginRes.templateIdUsed, '232252');
+
+    const payRes = await sendFast2SmsTemplateMessage({
+      mobile: '9876543210',
+      purpose: 'PAYMENT_RECEIVED',
+      variables: ['500', 'MCR-01', 'MCA-01'],
+      fallbackText: 'Payment received',
+      runtimeConfig: cfg,
+    });
+    assert.equal(payRes.sent, true);
+    assert.equal(payRes.routeUsed, 'dlt');
+    assert.equal(payRes.templateIdUsed, '232253');
+
+    const taskRes = await sendFast2SmsTemplateMessage({
+      mobile: '9876543210',
+      purpose: 'TASK_COMPLETED',
+      variables: ['MCA-01', 'PAN Card'],
+      fallbackText: 'Task completed',
+      runtimeConfig: cfg,
+    });
+    assert.equal(taskRes.sent, true);
+    assert.equal(taskRes.routeUsed, 'dlt');
+    assert.equal(taskRes.templateIdUsed, '232254');
+
+    const svcRes = await sendFast2SmsTemplateMessage({
+      mobile: '9876543210',
+      purpose: 'SERVICE_REQUEST',
+      variables: ['MCA-01', 'PAN Card'],
+      fallbackText: 'Service registered',
+      runtimeConfig: cfg,
+    });
+    assert.equal(svcRes.sent, true);
+    assert.equal(svcRes.routeUsed, 'dlt');
+    assert.equal(svcRes.templateIdUsed, '232255');
+
+    assert.deepEqual(
+      sentPayloads.map((p) => ({ route: p.route, sender_id: p.sender_id, message: p.message })),
+      [
+        { route: 'dlt', sender_id: 'MUNCMP', message: '232252' },
+        { route: 'dlt', sender_id: 'MUNCMP', message: '232253' },
+        { route: 'dlt', sender_id: 'MUNCMP', message: '232254' },
+        { route: 'dlt', sender_id: 'MUNCMP', message: '232255' },
+      ]
+    );
+    assert.equal(JSON.stringify([loginRes, payRes, taskRes, svcRes]).includes('prod-dlt-secret-key-xyz'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+
+test('FAST2SMS_TPL_LOGIN_OTP takes priority over FAST2SMS_TEMPLATE_ID and non-OTP templates fail cleanly when missing or invalid', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalEnv = { ...process.env };
+  let networkCalls = 0;
+
+  process.env.NODE_ENV = 'production';
+  process.env.ALLOW_SANDBOX_OTP = 'false';
+  process.env.FAST2SMS_API_KEY = 'prod-dlt-secret-key-abc';
+  process.env.FAST2SMS_SENDER_ID = 'MUNCMP';
+  delete process.env.FAST2SMS_ROUTE;
+  process.env.FAST2SMS_TPL_LOGIN_OTP = '232252';
+  process.env.FAST2SMS_TEMPLATE_ID = '999999';
+  delete process.env.FAST2SMS_TPL_PAYMENT_REC;
+  delete process.env.FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED;
+  process.env.FAST2SMS_TPL_TASK_DONE = 'bad tpl!';
+  delete process.env.FAST2SMS_TPL_SERVICE_REG;
+
+  globalThis.fetch = (async () => {
+    networkCalls += 1;
+    return new Response(
+      JSON.stringify({ return: true, request_id: `req-compat-${networkCalls}` }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const loginRes = await sendFast2SmsOtp({
+      mobile: '9876543210',
+      otp: '123456',
+      purpose: 'LOGIN_OTP',
+    });
+    assert.equal(loginRes.sent, true);
+    assert.equal(loginRes.templateIdUsed, '232252');
+    assert.equal(networkCalls, 1);
+
+    // Missing dedicated payment template must NOT fall back to LOGIN_OTP or Quick SMS
+    const missingPay = await sendFast2SmsTemplateMessage({
+      mobile: '9876543210',
+      purpose: 'PAYMENT_RECEIVED',
+      variables: ['500', 'MCR-01'],
+      fallbackText: 'Payment received',
+    });
+    assert.equal(missingPay.sent, false);
+    assert.equal(missingPay.routeUsed, 'dlt');
+    assert.match(missingPay.detail, /FAST2SMS_TPL_PAYMENT_REC/);
+    assert.equal(networkCalls, 1);
+
+    // Invalid task template must fail validation before hitting Fast2SMS
+    const invalidTask = await sendFast2SmsTemplateMessage({
+      mobile: '9876543210',
+      purpose: 'TASK_COMPLETED',
+      variables: ['MCA-01'],
+      fallbackText: 'Task done',
+    });
+    assert.equal(invalidTask.sent, false);
+    assert.equal(invalidTask.routeUsed, 'dlt');
+    assert.match(invalidTask.detail, /FAST2SMS_TPL_TASK_DONE/);
+    assert.match(invalidTask.detail, /invalid/i);
+    assert.equal(networkCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.env = originalEnv;
+  }
+});
+

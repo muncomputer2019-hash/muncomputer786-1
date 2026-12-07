@@ -951,7 +951,7 @@ export const IntegrationsPanel: React.FC<{
                       DLT Template Message ID{' '}
                       {activeSmsRoute === 'q' || activeSmsRoute === 'otp'
                         ? '(Not required for this route)'
-                        : '(FAST2SMS_TEMPLATE_ID)'}
+                        : '(FAST2SMS_TPL_LOGIN_OTP / FAST2SMS_TEMPLATE_ID)'}
                     </label>
                     <input
                       value={activeDltTemplateId}
