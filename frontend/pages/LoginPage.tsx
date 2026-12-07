@@ -42,9 +42,7 @@ interface LoginPageProps {
 }
 
 type AuthStep =
-  | 'CREDENTIALS'
-  | 'CAPTCHA'
-  | 'SMS_OTP'
+  | 'PAGE1'
   | 'TOTP'
   | 'RECOVERY_SAVE'
   | 'DEVICE_APPROVAL'
@@ -76,7 +74,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   onLoginSuccess,
   onShowToast,
 }) => {
-  const [step, setStep] = useState<AuthStep>('CREDENTIALS');
+  const [step, setStep] = useState<AuthStep>('PAGE1');
   const [userId, setUserId] = useState(initialUserId);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -85,13 +83,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(initialSuccessBanner);
 
-  // Sequential server challenge state (Layers 1 -> 2 -> 3 -> 4)
+  // Sequential server challenge state (Page 1: Password -> CAPTCHA -> SMS OTP; Page 2: Authenticator)
   const [challengeId, setChallengeId] = useState<string>('');
+  const [ch1State, setCh1State] = useState<{ challengeId: string; credKey: string } | null>(null);
   const [captchaData, setCaptchaData] = useState<CaptchaChallengePayload | null>(null);
   const [captchaAnswer, setCaptchaAnswer] = useState('');
   const [maskedMobile, setMaskedMobile] = useState('');
 
-  // Layer 3: Fast2SMS OTP state
+  // Fast2SMS OTP state
+  const [otpSent, setOtpSent] = useState(false);
+  const [sendingOtp, setSendingOtp] = useState(false);
   const [smsOtp, setSmsOtp] = useState('');
   const [otpSecondsLeft, setOtpSecondsLeft] = useState(0);
   const [resendCooldownLeft, setResendCooldownLeft] = useState(0);
@@ -147,35 +148,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   }, [onClearResetOobCode]);
 
   useEffect(() => {
-    if (step !== 'SMS_OTP') return;
+    if (step !== 'PAGE1' || !otpSent) return;
     const timer = setInterval(() => {
       setOtpSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
       setResendCooldownLeft((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => clearInterval(timer);
-  }, [step]);
+  }, [step, otpSent]);
 
-  const resetToCredentials = (keepUserId = true) => {
-    setStep('CREDENTIALS');
-    if (!keepUserId) setUserId('');
-    setPassword('');
-    setChallengeId('');
-    setCaptchaData(null);
-    setCaptchaAnswer('');
-    setSmsOtp('');
-    setSandboxOtpPreview(null);
-    setOtpDeliveryDetail(null);
-    setTotpCode('');
-    setRecoveryCodeInput('');
-    setUseRecoveryMode(false);
-    setTotpQrDataUrl(null);
-    setTotpManualSecret(null);
-    setPendingDevice(null);
-    setErrorMsg(null);
-  };
-
-  const refreshServerCaptcha = async () => {
-    setErrorMsg(null);
+  const refreshServerCaptcha = async (clearError = true) => {
+    if (clearError) setErrorMsg(null);
     try {
       const res = await securityRequest<CaptchaChallengePayload>('/api/auth/captcha');
       setCaptchaData(res.data);
@@ -185,15 +167,46 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
   };
 
-  // LAYER 1: User ID + Password
-  const handleLayer1Credentials = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    void refreshServerCaptcha(false);
+  }, []);
+
+  const invalidateOtpFlow = () => {
+    setOtpSent(false);
+    setChallengeId('');
+    setCh1State(null);
+    setSmsOtp('');
+    setSandboxOtpPreview(null);
+    setOtpDeliveryDetail(null);
+    setOtpSecondsLeft(0);
+    setResendCooldownLeft(0);
+  };
+
+  const resetToCredentials = (keepUserId = true) => {
+    setStep('PAGE1');
+    if (!keepUserId) setUserId('');
+    setPassword('');
+    setMaskedMobile('');
+    invalidateOtpFlow();
+    setTotpCode('');
+    setRecoveryCodeInput('');
+    setUseRecoveryMode(false);
+    setTotpQrDataUrl(null);
+    setTotpManualSecret(null);
+    setPendingDevice(null);
+    setErrorMsg(null);
+    void refreshServerCaptcha(false);
+  };
+
+  // Page 1 Step A+B: Verify Credentials + CAPTCHA -> Dispatch SMS OTP right on Page 1
+  const handleSendPage1SmsOtp = async () => {
     setErrorMsg(null);
     setSuccessMsg(null);
 
     const trimmed = userId.trim();
     const cleanId = isEmailIdentifier(trimmed) ? trimmed.toLowerCase() : trimmed.toUpperCase();
     const cleanPwd = password.trim();
+    const cleanAnswer = captchaAnswer.trim();
 
     if (!cleanId) {
       setErrorMsg('Enter your registered User ID or Email Address.');
@@ -203,54 +216,45 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setErrorMsg('Enter your password.');
       return;
     }
-
-    setLoading(true);
-    try {
-      const res = await securityRequest<{
-        challengeId: string;
-        nextStep: 'CAPTCHA';
-        maskedMobile: string;
-        captcha: CaptchaChallengePayload;
-      }>('/api/auth/login-credentials', {
-        method: 'POST',
-        body: JSON.stringify({
-          userId: cleanId,
-          password: cleanPwd,
-          rememberMe,
-        }),
-      });
-
-      setChallengeId(res.data.challengeId);
-      setMaskedMobile(res.data.maskedMobile || '');
-      setCaptchaData(res.data.captcha);
-      setCaptchaAnswer('');
-      setStep('CAPTCHA');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Authentication failed.';
-      setErrorMsg(msg);
-      onShowToast('error', 'Sign-In Rejected', msg);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // LAYER 2: CAPTCHA Verification -> Dispatches Layer 3 Fast2SMS OTP
-  const handleLayer2Captcha = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    if (!captchaData || !challengeId) {
-      resetToCredentials();
+    if (!captchaData?.challengeId) {
+      await refreshServerCaptcha(false);
+      setErrorMsg('Security CAPTCHA refreshed. Please enter the code shown.');
       return;
     }
-    const cleanAnswer = captchaAnswer.trim();
     if (!cleanAnswer) {
       setErrorMsg('Enter the characters shown in the CAPTCHA image.');
       return;
     }
 
+    setSendingOtp(true);
     setLoading(true);
     try {
-      const res = await securityRequest<{
+      const credKey = `${cleanId}:${cleanPwd}:${rememberMe ? '1' : '0'}`;
+      let activeCh1Id = ch1State && ch1State.credKey === credKey ? ch1State.challengeId : '';
+
+      if (!activeCh1Id) {
+        const credRes = await securityRequest<{
+          challengeId: string;
+          nextStep: 'CAPTCHA';
+          maskedMobile: string;
+          captcha: CaptchaChallengePayload;
+        }>('/api/auth/login-credentials', {
+          method: 'POST',
+          body: JSON.stringify({
+            userId: cleanId,
+            password: cleanPwd,
+            rememberMe,
+          }),
+        });
+        activeCh1Id = credRes.data.challengeId;
+        setCh1State({ challengeId: activeCh1Id, credKey });
+        setChallengeId(activeCh1Id);
+        if (credRes.data.maskedMobile) {
+          setMaskedMobile(credRes.data.maskedMobile);
+        }
+      }
+
+      const capRes = await securityRequest<{
         challengeId: string;
         nextStep: 'SMS_OTP';
         maskedMobile: string;
@@ -261,21 +265,22 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       }>('/api/auth/verify-captcha', {
         method: 'POST',
         body: JSON.stringify({
-          challengeId,
+          challengeId: activeCh1Id,
           captchaId: captchaData.challengeId,
           captchaAnswer: cleanAnswer,
         }),
       });
 
-      setChallengeId(res.data.challengeId);
-      setMaskedMobile(res.data.maskedMobile || maskedMobile);
-      setOtpSecondsLeft(res.data.expiresInSeconds || 300);
-      setResendCooldownLeft(res.data.resendCooldownSeconds || 30);
-      setOtpDeliveryDetail(res.data.deliveryDetail || null);
-      setSandboxOtpPreview(res.data.sandboxOtpPreview || null);
+      setCh1State(null);
+      setChallengeId(capRes.data.challengeId);
+      setMaskedMobile(capRes.data.maskedMobile || maskedMobile);
+      setOtpSecondsLeft(capRes.data.expiresInSeconds || 300);
+      setResendCooldownLeft(capRes.data.resendCooldownSeconds || 30);
+      setOtpDeliveryDetail(capRes.data.deliveryDetail || null);
+      setSandboxOtpPreview(capRes.data.sandboxOtpPreview || null);
       setSmsOtp('');
-      setStep('SMS_OTP');
-      onShowToast('success', 'CAPTCHA Verified', `OTP sent to ${res.data.maskedMobile || 'registered mobile'}.`);
+      setOtpSent(true);
+      onShowToast('success', 'SMS OTP Sent', `OTP sent to ${capRes.data.maskedMobile || 'registered mobile'}.`);
     } catch (err) {
       if (err instanceof SecurityApiError && err.data && typeof err.data === 'object') {
         const maybeCaptcha = (err.data as { captcha?: CaptchaChallengePayload }).captcha;
@@ -284,14 +289,17 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           setCaptchaAnswer('');
         }
       }
-      const msg = err instanceof Error ? err.message : 'CAPTCHA verification failed.';
+      const msg = err instanceof Error ? err.message : 'Verification failed.';
       setErrorMsg(msg);
+      if (!ch1State) {
+        onShowToast('error', 'Verification Failed', msg);
+      }
     } finally {
+      setSendingOtp(false);
       setLoading(false);
     }
   };
 
-  // LAYER 3: Fast2SMS OTP Verification -> Advances to Layer 4 TOTP
   const handleResendOtp = async () => {
     if (resendCooldownLeft > 0 || !challengeId || resendingOtp) return;
     setErrorMsg(null);
@@ -321,8 +329,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
   };
 
-  const handleLayer3SmsOtp = async (e: React.FormEvent) => {
+  const handlePage1Submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!otpSent) {
+      await handleSendPage1SmsOtp();
+      return;
+    }
     setErrorMsg(null);
     const cleanOtp = smsOtp.trim();
     if (!/^\d{6}$/.test(cleanOtp)) {
@@ -571,58 +583,23 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   };
 
   const looksLikeEmail = userId.includes('@');
-  const activeStepNumber =
-    step === 'CREDENTIALS'
-      ? 1
-      : step === 'CAPTCHA'
-        ? 2
-        : step === 'SMS_OTP'
-          ? 3
-          : step === 'TOTP' || step === 'RECOVERY_SAVE'
-            ? 4
-            : 0;
 
   return (
     <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950 flex flex-col justify-center py-8 px-4 sm:px-6 lg:px-8">
       <div className="sm:mx-auto sm:w-full sm:max-w-md">
-        <div className="flex justify-center">
-          <BrandLogo size="lg" className="justify-center" />
+        <div className="relative flex justify-center">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -inset-x-6 -inset-y-3 rounded-full bg-gradient-to-r from-blue-600/10 via-indigo-500/10 to-red-500/10 blur-2xl"
+          />
+          <BrandLogo size="xl" showWordmark={false} className="relative justify-center" />
         </div>
-        <h1 className="mt-5 text-center text-2xl font-bold tracking-tight text-neutral-950 dark:text-white">
+        <h1 className="mt-5 text-center text-3xl sm:text-4xl font-extrabold tracking-tight text-neutral-950 dark:text-white">
           {BRAND.name}
         </h1>
-        <p className="mt-1.5 text-center text-xs text-neutral-500 dark:text-neutral-400">
-          4-Layer Enterprise Security Gateway · HTTP-Only Encrypted Session
+        <p className="mt-1.5 text-center text-xs sm:text-sm font-semibold uppercase tracking-[0.22em] text-neutral-600 dark:text-neutral-400">
+          SECURE LOGIN PORTAL
         </p>
-
-        {activeStepNumber > 0 && (
-          <div className="mt-4 flex items-center justify-center gap-2 text-[11px] font-medium">
-            {[
-              { n: 1, label: 'Password' },
-              { n: 2, label: 'CAPTCHA' },
-              { n: 3, label: 'SMS OTP' },
-              { n: 4, label: 'Authenticator' },
-            ].map((item) => {
-              const done = activeStepNumber > item.n;
-              const current = activeStepNumber === item.n;
-              return (
-                <div
-                  key={item.n}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded border ${
-                    current
-                      ? 'border-neutral-900 bg-neutral-900 text-white dark:border-white dark:bg-white dark:text-neutral-950'
-                      : done
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
-                        : 'border-neutral-200 bg-white text-neutral-400 dark:border-neutral-800 dark:bg-neutral-900'
-                  }`}
-                >
-                  {done ? <Check className="h-3 w-3" /> : <span>{item.n}.</span>}
-                  <span>{item.label}</span>
-                </div>
-              );
-            })}
-          </div>
-        )}
       </div>
 
       <div className="mt-6 sm:mx-auto sm:w-full sm:max-w-md">
@@ -647,68 +624,200 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             </div>
           )}
 
-          {step === 'CREDENTIALS' && (
-            <form onSubmit={handleLayer1Credentials} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="erp-user-id"
-                  className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5"
-                >
-                  User ID or Registered Email
-                </label>
-                <div className="relative">
-                  <User className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="erp-user-id"
-                    name="userId"
-                    type="text"
-                    autoComplete="username"
-                    autoCapitalize="none"
-                    required
-                    value={userId}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      setUserId(nextVal.includes('@') ? nextVal.trimStart() : nextVal.toUpperCase());
-                    }}
-                    placeholder="Enter User ID or Email"
-                    className={`w-full h-10 pl-9 pr-3 text-sm bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white ${
-                      looksLikeEmail ? '' : 'font-mono'
-                    }`}
-                  />
+          {step === 'PAGE1' && (
+            <form onSubmit={handlePage1Submit} className="space-y-4">
+              {/* Password Section */}
+              <div className="space-y-3.5">
+                <div>
+                  <label
+                    htmlFor="erp-user-id"
+                    className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5"
+                  >
+                    User ID or Registered Email
+                  </label>
+                  <div className="relative">
+                    <User className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="erp-user-id"
+                      name="userId"
+                      type="text"
+                      autoComplete="username"
+                      autoCapitalize="none"
+                      required
+                      value={userId}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setUserId(nextVal.includes('@') ? nextVal.trimStart() : nextVal.toUpperCase());
+                        if (otpSent) invalidateOtpFlow();
+                      }}
+                      placeholder="Enter User ID or Email"
+                      className={`w-full h-10 pl-9 pr-3 text-sm bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white ${
+                        looksLikeEmail ? '' : 'font-mono'
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="erp-password"
+                    className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5"
+                  >
+                    Password
+                  </label>
+                  <div className="relative">
+                    <Lock className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="erp-password"
+                      name="password"
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      required
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (otpSent) invalidateOtpFlow();
+                      }}
+                      placeholder="Enter your password"
+                      className="w-full h-10 pl-9 pr-10 text-sm bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white"
+                    />
+                    <button
+                      type="button"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              <div>
-                <label
-                  htmlFor="erp-password"
-                  className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5"
-                >
-                  Password
-                </label>
-                <div className="relative">
-                  <Lock className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="erp-password"
-                    name="password"
-                    type={showPassword ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    className="w-full h-10 pl-9 pr-10 text-sm bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white"
-                  />
+              {/* CAPTCHA Section (Single inline line: CAPTCHA image + Refresh + CAPTCHA fill input) */}
+              <div className="border-t border-neutral-200 dark:border-neutral-800 pt-3.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="erp-captcha-answer"
+                    className="text-xs font-medium text-neutral-700 dark:text-neutral-300"
+                  >
+                    CAPTCHA{' '}
+                    {captchaData?.questionHint ? (
+                      <span className="font-normal text-neutral-500">({captchaData.questionHint})</span>
+                    ) : null}
+                  </label>
+                  {otpSent && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                      <Check className="h-3 w-3" />
+                      Verified
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {captchaData?.svg && (
+                    <div className="h-10 shrink-0 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white px-1 flex items-center justify-center overflow-hidden">
+                      <img
+                        src={`data:image/svg+xml;utf8,${encodeURIComponent(captchaData.svg)}`}
+                        alt="Security CAPTCHA Challenge"
+                        className="h-9 w-auto object-contain"
+                      />
+                    </div>
+                  )}
                   <button
                     type="button"
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 cursor-pointer"
+                    aria-label="Refresh CAPTCHA"
+                    title="Refresh CAPTCHA"
+                    disabled={loading || otpSent}
+                    onClick={() => refreshServerCaptcha(true)}
+                    className="h-10 w-10 shrink-0 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 flex items-center justify-center text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer disabled:opacity-50"
                   >
-                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    <RefreshCw className="h-4 w-4" />
                   </button>
+                  <input
+                    id="erp-captcha-answer"
+                    type="text"
+                    autoComplete="off"
+                    disabled={otpSent}
+                    required={!otpSent}
+                    value={captchaAnswer}
+                    onChange={(e) => setCaptchaAnswer(e.target.value)}
+                    placeholder="Enter characters shown above"
+                    className="flex-1 min-w-0 h-10 px-3 text-sm font-mono tracking-wider bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white disabled:opacity-60 placeholder:tracking-normal placeholder:font-sans placeholder:text-xs"
+                  />
                 </div>
               </div>
 
+              {/* SMS OTP Section (Single inline line: Send OTP option + 6-Digit SMS OTP fill input) */}
+              <div className="border-t border-neutral-200 dark:border-neutral-800 pt-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="erp-sms-otp"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-300"
+                  >
+                    <Smartphone className="h-3.5 w-3.5 text-blue-600" />
+                    <span>SMS OTP</span>
+                  </label>
+                  {otpSent && (
+                    <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                      Sent to <span className="font-mono font-semibold">{maskedMobile}</span> · {otpSecondsLeft}s
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {!otpSent ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-10 px-3.5 shrink-0 whitespace-nowrap"
+                      loading={sendingOtp}
+                      disabled={loading}
+                      onClick={handleSendPage1SmsOtp}
+                    >
+                      Send OTP
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-10 px-3 shrink-0 whitespace-nowrap"
+                      loading={resendingOtp}
+                      disabled={resendCooldownLeft > 0}
+                      onClick={handleResendOtp}
+                    >
+                      {resendCooldownLeft > 0 ? `Resend (${resendCooldownLeft}s)` : 'Resend OTP'}
+                    </Button>
+                  )}
+
+                  <input
+                    id="erp-sms-otp"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    disabled={!otpSent}
+                    required={otpSent}
+                    value={smsOtp}
+                    onChange={(e) => setSmsOtp(e.target.value.replace(/\D/g, ''))}
+                    placeholder="6-Digit SMS OTP"
+                    className="flex-1 min-w-0 h-10 px-3 text-center text-sm tracking-[0.3em] font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white disabled:opacity-60 placeholder:tracking-normal placeholder:font-sans placeholder:text-xs"
+                  />
+                </div>
+
+                {otpDeliveryDetail && (
+                  <div className="p-2.5 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 text-[11px] text-neutral-600 dark:text-neutral-300">
+                    {otpDeliveryDetail}
+                  </div>
+                )}
+
+                {sandboxOtpPreview && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 font-mono">
+                    Development OTP Preview: <span className="font-bold">{sandboxOtpPreview}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Keep session active & Forgot password below SMS OTP */}
               <div className="flex items-center justify-between text-xs pt-0.5">
                 <label className="inline-flex items-center gap-2 text-neutral-600 dark:text-neutral-300 cursor-pointer">
                   <input
@@ -731,6 +840,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 </button>
               </div>
 
+              {/* Primary Login Button below Forgot password */}
               <Button
                 type="submit"
                 variant="primary"
@@ -738,157 +848,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 loading={loading}
                 icon={<ArrowRight className="h-4 w-4" />}
               >
-                Continue to Security CAPTCHA
-              </Button>
-            </form>
-          )}
-
-          {step === 'CAPTCHA' && (
-            <form onSubmit={handleLayer2Captcha} className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-sm font-semibold text-neutral-950 dark:text-white">
-                    Step 2: Human Verification (CAPTCHA)
-                  </h2>
-                  <p className="text-xs text-neutral-500 mt-0.5">
-                    Solve the security check to dispatch your SMS OTP to {maskedMobile || 'registered mobile'}.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => resetToCredentials(true)}
-                  className="text-xs text-neutral-500 hover:text-neutral-900 dark:hover:text-white inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  Back
-                </button>
-              </div>
-
-              {captchaData?.svg && (
-                <div className="p-3 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3">
-                  <img
-                    src={`data:image/svg+xml;utf8,${encodeURIComponent(captchaData.svg)}`}
-                    alt="Security CAPTCHA Challenge"
-                    className="h-14 rounded border border-neutral-200 bg-white"
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={refreshServerCaptcha}
-                    icon={<RefreshCw className="h-3.5 w-3.5" />}
-                  >
-                    Refresh
-                  </Button>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
-                  CAPTCHA Code {captchaData?.questionHint ? `(${captchaData.questionHint})` : ''}
-                </label>
-                <input
-                  type="text"
-                  autoFocus
-                  autoComplete="off"
-                  required
-                  value={captchaAnswer}
-                  onChange={(e) => setCaptchaAnswer(e.target.value)}
-                  placeholder="Enter characters shown above"
-                  className="w-full h-10 px-3 text-sm font-mono tracking-widest bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white"
-                />
-              </div>
-
-              <Button
-                type="submit"
-                variant="primary"
-                className="w-full justify-center h-10"
-                loading={loading}
-                icon={<ArrowRight className="h-4 w-4" />}
-              >
-                Verify CAPTCHA &amp; Send SMS OTP
-              </Button>
-            </form>
-          )}
-
-          {step === 'SMS_OTP' && (
-            <form onSubmit={handleLayer3SmsOtp} className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Smartphone className="h-4 w-4 text-blue-600" />
-                  <h2 className="text-sm font-semibold text-neutral-950 dark:text-white">
-                    Step 3: Fast2SMS Mobile OTP
-                  </h2>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => resetToCredentials(true)}
-                  className="text-xs text-neutral-500 hover:text-neutral-900 dark:hover:text-white inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  Restart
-                </button>
-              </div>
-
-              <p className="text-xs text-neutral-600 dark:text-neutral-300">
-                Enter the 6-digit OTP sent to <span className="font-mono font-semibold">{maskedMobile}</span>.
-                Expires in <span className="font-mono font-semibold">{otpSecondsLeft}s</span>.
-              </p>
-
-              {otpDeliveryDetail && (
-                <div className="p-2.5 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 text-[11px] text-neutral-600 dark:text-neutral-300">
-                  {otpDeliveryDetail}
-                </div>
-              )}
-
-              {sandboxOtpPreview && (
-                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 font-mono">
-                  Development OTP Preview: <span className="font-bold">{sandboxOtpPreview}</span>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1.5">
-                  6-Digit SMS OTP
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  maxLength={6}
-                  autoFocus
-                  required
-                  value={smsOtp}
-                  onChange={(e) => setSmsOtp(e.target.value.replace(/\D/g, ''))}
-                  placeholder="000000"
-                  className="w-full h-11 px-3 text-center text-lg tracking-[0.4em] font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white"
-                />
-              </div>
-
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-neutral-500">Didn&apos;t receive SMS?</span>
-                <button
-                  type="button"
-                  disabled={resendCooldownLeft > 0 || resendingOtp}
-                  onClick={handleResendOtp}
-                  className="text-blue-700 dark:text-blue-400 font-medium hover:underline cursor-pointer disabled:opacity-50"
-                >
-                  {resendingOtp
-                    ? 'Sending...'
-                    : resendCooldownLeft > 0
-                      ? `Resend in ${resendCooldownLeft}s`
-                      : 'Resend OTP'}
-                </button>
-              </div>
-
-              <Button
-                type="submit"
-                variant="primary"
-                className="w-full justify-center h-10"
-                loading={loading}
-                icon={<ArrowRight className="h-4 w-4" />}
-              >
-                Verify OTP &amp; Continue
+                {otpSent ? 'Login & Continue to Authenticator' : 'Send OTP & Login'}
               </Button>
             </form>
           )}
@@ -899,7 +859,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4 text-emerald-600" />
                   <h2 className="text-sm font-semibold text-neutral-950 dark:text-white">
-                    Step 4: Google Authenticator (TOTP)
+                    Google Authenticator
                   </h2>
                 </div>
                 <button
@@ -1170,9 +1130,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           )}
         </div>
 
-        <p className="mt-4 text-center text-[11px] text-neutral-400 dark:text-neutral-500">
-          Protected by 4-Layer Sequential Verification, Encrypted HTTP-Only Cookies &amp; Device Trust Policy
-        </p>
+        <div className="mt-5 text-center space-y-1.5">
+          <p className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+            Version v{BRAND.baseVersion}
+          </p>
+          <p className="text-[11px] text-neutral-400 dark:text-neutral-500">
+            © 2026 MUN COMPUTER. All Rights Reserved.
+          </p>
+        </div>
       </div>
     </div>
   );

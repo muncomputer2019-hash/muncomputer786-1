@@ -1,7 +1,5 @@
 import { Express, Request, Response } from 'express';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { SecurityStore } from './securityStore.js';
 import { Phase03Store } from './phase03Store.js';
 import {
@@ -7983,20 +7981,12 @@ export function registerErpRoutes(
   });
 
   // ==========================================================================
-  // Fully Functional Server-Side Storage Endpoints
+  // Storage Endpoints Disabled (STORAGE_NOT_ENABLED)
   // ==========================================================================
-  const uploadsDir = process.env.MUN_UPLOADS_DIR || path.resolve(process.cwd(), 'uploads');
-  if (!fs.existsSync(uploadsDir)) {
-    try {
-      fs.mkdirSync(uploadsDir, { recursive: true });
-    } catch {
-      // ignore
-    }
-  }
-
   app.post('/api/erp/storage/upload', requireAuth, (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const rawFolderStr = String(req.body?.folder || '').trim();
+    // SL-15/SL-19: Explicitly reject path traversal, backslashes, null bytes & encoded traversal
     if (
       !rawFolderStr ||
       rawFolderStr.includes('\0') ||
@@ -8018,6 +8008,40 @@ export function registerErpRoutes(
     if (!rootFolder || !allowedRoots.has(rootFolder)) {
       return fail(res, 'Invalid or unpermitted storage folder.', 403);
     }
+    if (
+      rootFolder === 'financeAttachments' &&
+      !securityStore.hasPermission(actor, 'finance_engine', 'ADD') &&
+      !securityStore.hasPermission(actor, 'transactions', 'FINANCIAL')
+    ) {
+      return fail(res, 'Forbidden: financeAttachments requires finance_engine.ADD or transactions.FINANCIAL permission.', 403);
+    }
+    if (
+      rootFolder === 'companyAssets' &&
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'settings', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: companyAssets requires Master Admin or settings.EDIT permission.', 403);
+    }
+    if (actor.role === 'CUSTOMER') {
+      if (rootFolder !== 'documents' && rootFolder !== 'customers' && rootFolder !== 'csc-documents') {
+        return fail(res, 'Forbidden: customers cannot upload to this folder.', 403);
+      }
+      const ownCust = resolveCustomerRecordForActor(actor);
+      const targetOwnerSeg = rawFolder[1] || '';
+      if (!ownCust || !targetOwnerSeg || targetOwnerSeg !== ownCust.customerId) {
+        return fail(res, 'Forbidden: customers can only target their own customerId folder.', 403);
+      }
+    } else if (
+      (rootFolder === 'customers' || rootFolder === 'applications' || rootFolder === 'documents' || rootFolder === 'csc-documents') &&
+      !securityStore.isMasterAdminUser(actor) &&
+      !securityStore.hasPermission(actor, 'documents', 'ADD') &&
+      !securityStore.hasPermission(actor, 'customers', 'ADD') &&
+      !securityStore.hasPermission(actor, 'customers', 'EDIT') &&
+      !securityStore.hasPermission(actor, 'applications', 'ADD') &&
+      !securityStore.hasPermission(actor, 'applications', 'EDIT')
+    ) {
+      return fail(res, 'Forbidden: missing document upload permission for this storage folder.', 403);
+    }
 
     const rawFileNameInput = String(req.body?.fileName || `file_${Date.now()}.png`).trim();
     if (rawFileNameInput.includes('..') || rawFileNameInput.includes('/') || rawFileNameInput.includes('\\') || rawFileNameInput.includes('\0')) {
@@ -8027,81 +8051,39 @@ export function registerErpRoutes(
     if (reqExt && BLOCKED_EXECUTABLE_EXTS.has(reqExt)) {
       return fail(res, `Forbidden file extension (.${reqExt}).`, 422);
     }
+    const folder = rawFolder.join('/');
+    const safeFileName = sanitizeText(rawFileNameInput)
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 80);
+    const storagePath = `${folder}/${safeFileName || 'upload.bin'}`;
 
-    const base64Payload = String(req.body?.base64 || '').trim();
-    if (!base64Payload) {
-      return fail(res, 'Missing file base64 payload for upload.', 400);
-    }
-
-    try {
-      const folder = rawFolder.join('/');
-      const safeFileName = sanitizeText(rawFileNameInput)
-        .replace(/[^a-zA-Z0-9._-]/g, '_')
-        .slice(0, 80);
-      const storagePath = `${folder}/${safeFileName || 'upload.bin'}`;
-
-      const targetDir = path.join(uploadsDir, folder);
-      if (!fs.existsSync(targetDir)) {
-        fs.mkdirSync(targetDir, { recursive: true });
-      }
-
-      const match = /^data:([^;]+);base64,(.+)$/.exec(base64Payload);
-      const mimeType = match ? match[1] : (req.body?.contentType || 'application/octet-stream');
-      const b64Data = match ? match[2] : base64Payload.replace(/^data:[^;]+;base64,/, '');
-      const buffer = Buffer.from(b64Data, 'base64');
-
-      if (buffer.length > 15 * 1024 * 1024) {
-        return fail(res, 'File size exceeds 15MB upload limit.', 422);
-      }
-
-      const absoluteFilePath = path.join(uploadsDir, storagePath);
-      fs.writeFileSync(absoluteFilePath, buffer);
-
-      return ok(
-        res,
-        {
-          storagePath,
-          downloadUrl: `/api/erp/storage/files/${storagePath}`,
-          fileSizeBytes: buffer.length,
-          mimeType,
-        },
-        'File uploaded successfully and stored on server.',
-        201
-      );
-    } catch (err) {
-      return fail(res, `Storage upload error: ${err instanceof Error ? err.message : String(err)}`, 500);
-    }
+    return res.status(503).json({
+      success: false,
+      message:
+        'Firebase Storage is not enabled (STORAGE_NOT_ENABLED). Enable billing and bucket before uploading files.',
+      data: {
+        code: 'STORAGE_NOT_ENABLED',
+        storagePathRequested: storagePath,
+      },
+      meta: { timestamp: new Date().toISOString() },
+    });
   });
 
-  app.get('/api/erp/storage/files/*', requireAuth, (req: AuthedRequest, res) => {
-    try {
-      const relPath = req.params[0] || '';
-      if (
-        !relPath ||
-        relPath.includes('..') ||
-        relPath.includes('\0') ||
-        /%2e|%2f|%5c/i.test(relPath)
-      ) {
-        return fail(res, 'Invalid storage file path.', 403);
-      }
-      const absoluteFilePath = path.resolve(uploadsDir, relPath);
-      if (!absoluteFilePath.startsWith(uploadsDir) || !fs.existsSync(absoluteFilePath)) {
-        return fail(res, 'File not found.', 404);
-      }
-      return res.sendFile(absoluteFilePath);
-    } catch (err) {
-      return fail(res, `Storage download error: ${err instanceof Error ? err.message : String(err)}`, 500);
-    }
+  app.use('/api/erp/storage/files', (_req: AuthedRequest, res) => {
+    return res.status(503).json({
+      success: false,
+      message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+      data: { code: 'STORAGE_NOT_ENABLED' },
+      meta: { timestamp: new Date().toISOString() },
+    });
   });
 
-  app.get('/api/erp/storage/proxy-image', requireAuth, (req: AuthedRequest, res) => {
-    const url = String(req.query?.url || '').trim();
-    if (!url || (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('data:'))) {
-      return fail(res, 'Invalid proxy image URL.', 400);
-    }
-    if (url.startsWith('data:')) {
-      return res.redirect(url);
-    }
-    return res.redirect(url);
+  app.get('/api/erp/storage/proxy-image', requireAuth, (_req: AuthedRequest, res) => {
+    return res.status(503).json({
+      success: false,
+      message: 'Firebase Storage is not enabled (STORAGE_NOT_ENABLED).',
+      data: { code: 'STORAGE_NOT_ENABLED' },
+      meta: { timestamp: new Date().toISOString() },
+    });
   });
 }

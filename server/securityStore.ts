@@ -29,9 +29,12 @@ import {
 } from './firebaseAdminDb.js';
 
 // Precomputed bcrypt-12 hashes avoid 3.5s+ synchronous hashing during serverless cold starts
+// Standardized default passwords: Mc#<UserID_Last_4>@<Mobile_Last_4>#26
+// Admin (MC2627110001, +919735407045): Mc#0001@7045#26
+// Manager (MC2627110002, +918101352105): Mc#0002@2105#26
 export const SEEDED_HASHES = {
-  admin: '$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS',
-  manager: '$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe',
+  admin: '$2b$12$CcP75sjyv2CyuzahN2rCauaa.grqgI7aDtgQxW20/rDfmsz3YXYhK',
+  manager: '$2b$12$tmoZDVr/jYAEHkz6zs18LufdvWBGk2hnnTs5YDBYu35cT6Pkj0jea',
 } as const;
 
 export function isSeededDefaultPasswordHash(hash: unknown): boolean {
@@ -646,6 +649,8 @@ export class SecurityStore {
         ...managerAadhaar,
         passwordHash: SEEDED_HASHES.manager,
         passwordAlgo: 'bcrypt-12',
+        mustChangePassword: true,
+        passwordMigrationRequired: true,
         branch: 'Main Service Center',
         status: 'ACTIVE',
         mobileVerified: true,
@@ -770,6 +775,8 @@ export class SecurityStore {
       ...managerAadhaar,
       passwordHash: SEEDED_HASHES.manager,
       passwordAlgo: 'bcrypt-12',
+      mustChangePassword: true,
+      passwordMigrationRequired: true,
       branch: 'Main Service Center',
       status: 'ACTIVE',
       mobileVerified: true,
