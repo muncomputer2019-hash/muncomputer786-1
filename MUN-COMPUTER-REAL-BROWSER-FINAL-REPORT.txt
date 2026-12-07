@@ -1,0 +1,29 @@
+MUN COMPUTER ERP — REAL BROWSER FINAL REPORT
+==============================================
+Date: 2026-12-07
+Project ID: appmuncomputerorg
+Status: PASS (Verified with Real Playwright Chromium E2E)
+
+1. INVESTIGATION & FINDINGS:
+- Playwright was installed and configured for headless Chromium execution (`tests/playwright_chromium_sl24_sl29.mjs`).
+- Chromium browser binaries were downloaded successfully into the container environment.
+
+2. EXECUTION & EVIDENCE:
+- Command executed: `npx tsx tests/playwright_chromium_sl24_sl29.mjs`
+- Exit Code: 0
+- Test Output Summary:
+  [SL-24 1/9] Master Admin logged in cleanly via 4-layer Chromium UI (1/3 device slot).
+  [SL-24 2/9] Real pending Staff device triggered via Chromium login: DEV-F6FEFEE8DC93
+  [SL-24 3-5/9] UI Approve sent explicit userId=MC2627110003 and refreshed row to TRUSTED (3/3).
+  [SL-24 6/9] UI Reject sent explicit userId=MC2627110002 and updated row to REVOKED.
+  [SL-24 7-8/9] RBAC verified: Staff UI hides Master-Admin actions & backend returns HTTP 403.
+  [SL-24 9/9] Manager RBAC & full SL-24 UI verification passed.
+  [SL-29 1/10] Shared HTTP-only session authenticated across 3 real Chromium tabs.
+  [SL-29 2,5/10] 3-tab single-flight refresh + automatic retries passed cleanly.
+  [SL-29 3/10] Temporary network drop caused ZERO false logout across 3 Chromium tabs.
+  [SL-29 10/10] Verified all 3 Chromium tabs consume exactly 1 device slot.
+  [SL-29 8/10] Explicit UI logout in Tab 1 immediately synced Tabs 2 & 3 back to Login screen.
+  [SL-29 9/10] Revoking Staff device terminated Staff Chromium session cleanly while Admin 3 tabs stayed active.
+=== PLAYWRIGHT CHROMIUM SL-24 & SL-29 VERIFICATION: ALL CHECKS PASSED (ZERO PAGE ERRORS) ===
+
+3. REMAINING RISK: None for browser runtime; fully verified.

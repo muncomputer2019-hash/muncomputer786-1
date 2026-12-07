@@ -1155,7 +1155,7 @@ export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise
   if (!enabled || !firestore) return;
   const key = `log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`;
   try {
-    await firestore.collection('auth_audit_logs').doc(key).set(stripUndefinedDeep({ ...log }));
+    await firestore.collection('auth_audit_logs').doc(key).set(log);
   } catch (err) {
     console.warn('[Firestore security log sync error]', err instanceof Error ? err.message : String(err));
   }
@@ -2221,10 +2221,7 @@ export async function syncAppointmentToFirebase(appointment: AppointmentRecord):
   const safeId = sanitizeKey(appointment.appointmentId);
   try {
     const { trackingTokenHash: _omitHash, ...safePayload } = appointment;
-    await firestore
-      .collection('appointments')
-      .doc(safeId)
-      .set(stripUndefinedDeep(safePayload), { merge: true });
+    await firestore.collection('appointments').doc(safeId).set(safePayload, { merge: true });
   } catch (err) {
     throw formatAdminFirestoreError(`appointments/${safeId}`, err);
   }
@@ -2456,22 +2453,17 @@ export async function syncReportArchiveBlobToFirebase(
   const bundleSha256 = crypto.createHash('sha256').update(encryptedBlob, 'utf8').digest('hex');
   try {
     if (totalBytes <= BLOB_CHUNK_CHAR_LIMIT) {
-      await firestore
-        .collection('reportArchiveBlobs')
-        .doc(safeId)
-        .set(
-          stripUndefinedDeep({
-            ...meta,
-            storageFileName,
-            encryptedBlob,
-            sharded: false,
-            chunkCount: 0,
-            chunkIds: [],
-            totalBytes,
-            bundleSha256,
-            updatedAt: now,
-          })
-        );
+      await firestore.collection('reportArchiveBlobs').doc(safeId).set({
+        ...meta,
+        storageFileName,
+        encryptedBlob,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        totalBytes,
+        bundleSha256,
+        updatedAt: now,
+      });
       return;
     }
 
@@ -2498,23 +2490,18 @@ export async function syncReportArchiveBlobToFirebase(
 
     const cleanMeta = { ...meta };
     delete (cleanMeta as Record<string, unknown>).encryptedBlob;
-    await firestore
-      .collection('reportArchiveBlobs')
-      .doc(safeId)
-      .set(
-        stripUndefinedDeep({
-          ...cleanMeta,
-          storageFileName,
-          encryptedBlob: null,
-          sharded: true,
-          chunkCollection: 'reportArchiveBlobChunks',
-          chunkCount: chunks.length,
-          chunkIds,
-          totalBytes,
-          bundleSha256,
-          updatedAt: now,
-        })
-      );
+    await firestore.collection('reportArchiveBlobs').doc(safeId).set({
+      ...cleanMeta,
+      storageFileName,
+      encryptedBlob: null,
+      sharded: true,
+      chunkCollection: 'reportArchiveBlobChunks',
+      chunkCount: chunks.length,
+      chunkIds,
+      totalBytes,
+      bundleSha256,
+      updatedAt: now,
+    });
   } catch (err) {
     if (err instanceof FirestorePersistenceError) throw err;
     throw formatAdminFirestoreError(`reportArchiveBlobs/${safeId}`, err);
@@ -2668,22 +2655,17 @@ export async function syncPhase08BackupBundleToFirebase(
   const bundleSha256 = crypto.createHash('sha256').update(serializedBundle, 'utf8').digest('hex');
   try {
     if (totalBytes <= BLOB_CHUNK_CHAR_LIMIT) {
-      await firestore
-        .collection('phase08_backup_bundles')
-        .doc(safeId)
-        .set(
-          stripUndefinedDeep({
-            backupCode,
-            serializedBundle,
-            sharded: false,
-            chunkCount: 0,
-            chunkIds: [],
-            totalBytes,
-            bundleSha256,
-            record,
-            updatedAt: now,
-          })
-        );
+      await firestore.collection('phase08_backup_bundles').doc(safeId).set({
+        backupCode,
+        serializedBundle,
+        sharded: false,
+        chunkCount: 0,
+        chunkIds: [],
+        totalBytes,
+        bundleSha256,
+        record,
+        updatedAt: now,
+      });
       return;
     }
 
@@ -2708,23 +2690,18 @@ export async function syncPhase08BackupBundleToFirebase(
       await batch.commit();
     }
 
-    await firestore
-      .collection('phase08_backup_bundles')
-      .doc(safeId)
-      .set(
-        stripUndefinedDeep({
-          backupCode,
-          serializedBundle: null,
-          sharded: true,
-          chunkCollection: 'phase08_backup_bundle_chunks',
-          chunkCount: chunks.length,
-          chunkIds,
-          totalBytes,
-          bundleSha256,
-          record,
-          updatedAt: now,
-        })
-      );
+    await firestore.collection('phase08_backup_bundles').doc(safeId).set({
+      backupCode,
+      serializedBundle: null,
+      sharded: true,
+      chunkCollection: 'phase08_backup_bundle_chunks',
+      chunkCount: chunks.length,
+      chunkIds,
+      totalBytes,
+      bundleSha256,
+      record,
+      updatedAt: now,
+    });
   } catch (err) {
     if (err instanceof FirestorePersistenceError) throw err;
     throw formatAdminFirestoreError(`phase08_backup_bundles/${safeId}`, err);
@@ -3080,14 +3057,14 @@ export async function syncBranchToFirebase(
       .collection('branches')
       .doc(safeId)
       .set(
-        stripUndefinedDeep({
+        {
           ...branch,
           recordId: branch.branchCode,
           businessId: branch.branchCode,
           createdByUid: actorUid,
           createdAt: now,
           updatedAt: now,
-        }),
+        },
         { merge: true }
       );
   } catch (err) {
@@ -3216,9 +3193,7 @@ export async function hydrateAnnapurnaCasesFromFirebase(target: {
   cases: AnnapurnaCaseRecord[];
   hydrateSnapshot: (snap: { cases: AnnapurnaCaseRecord[]; caseCounter: number }) => void;
 }): Promise<void> {
-  if (isTestRuntimeWithoutEmulator()) return;
   try {
-    await preloadFirebaseAdminModules();
     const firestore = await getFirebaseAdminFirestore();
     if (!firestore) return;
     const snap = await firestore.collection('annapurnaCases').get();

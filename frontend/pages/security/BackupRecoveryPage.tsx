@@ -24,7 +24,7 @@ import {
 import { Button } from '../../components/Button';
 import { StatusText } from '../../components/StatusText';
 import { Modal } from '../../components/Modal';
-import { triggerClientBlobDownload } from '../../services/clientExportService';
+import { exportBackupBundleJson } from '../../services/clientExportService';
 import { FirebaseCloudBackupPanel } from './FirebaseCloudBackupPanel';
 
 interface BackupRecoveryPageProps {
@@ -474,11 +474,10 @@ export const BackupRecoveryPage: React.FC<BackupRecoveryPageProps> = ({
                             size="sm"
                             onClick={async () => {
                               try {
-                                const downloaded = await phase08Api.downloadBackupBundle(b.backupCode);
-                                const filename = downloaded.filename || `${b.backupCode}.enc.json`;
-                                triggerClientBlobDownload(
-                                  new Blob([downloaded.text], { type: 'application/json;charset=utf-8;' }),
-                                  filename
+                                const preview = await phase08Api.previewRestore(b.backupCode, 'FULL');
+                                const filename = exportBackupBundleJson(
+                                  { backup: b, integrity: preview.data },
+                                  b.backupCode
                                 );
                                 onShowToast('success', 'Encrypted Bundle Downloaded', filename);
                               } catch (err) {

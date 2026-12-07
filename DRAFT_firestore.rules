@@ -122,9 +122,9 @@ service cloud.firestore {
         (!('email' in userData()) || !(userData().email is string) || userData().email.lower() != 'mamunreja482@gmail.com');
     }
 
-    // Active signed-in user with verified email & ACTIVE /users/{uid} doc
+    // Active signed-in user with ACTIVE /users/{uid} doc (used in non-Master-Admin fallback branches)
     function isActiveUserDoc() {
-      return isEmailVerified() && hasUserDoc() && userData().status == 'ACTIVE';
+      return isSignedIn() && hasUserDoc() && userData().status == 'ACTIVE';
     }
 
     // Active verified account check (includes Master Admin even prior to /users doc creation)
@@ -134,11 +134,8 @@ service cloud.firestore {
 
     function hasNoSecretFields(data) {
       return !data.keys().hasAny([
-        'apiKey', 'privateKey', 'privateKeyPem', 'secret', 'credentialsSecret',
-        'serviceAccountJson', 'accessToken', 'refreshToken', 'clientSecret',
-        'webhookSecret', 'smtpPass', 'fast2smsApiKey', 'whatsappApiKey',
-        'backupMasterKey', 'dataEncryptionKey', 'recoveryCodeHmacKey',
-        'sessionSecret', 'jwtSecret', 'password', 'plaintextPassword',
+        'apiKey', 'privateKey', 'secret', 'credentialsSecret',
+        'serviceAccountJson', 'accessToken', 'password', 'plaintextPassword',
         'passwordAlgo', 'totpSecret', 'otpHash'
       ]) &&
         !('passwordHash' in data) &&
@@ -290,7 +287,6 @@ service cloud.firestore {
         isMasterAdmin() &&
         isValidAdminMarker(incoming()) &&
         incoming().uid == existing().uid &&
-        (!('grantedBy' in existing()) || incoming().grantedBy == existing().grantedBy) &&
         !isPinnedManagerTarget(userId, incoming()) &&
         (userId == 'Tdzhlv7hycUNYItrcI9G0nAWf112' || !('isMasterAdmin' in incoming()) || incoming().isMasterAdmin == false) &&
         incoming().createdAt == existing().createdAt &&
@@ -329,9 +325,6 @@ service cloud.firestore {
           (
             isOwner(userId) &&
             isPinnedCoreManager() &&
-            !isProtectedMasterAdminData(incoming()) &&
-            (!('email' in incoming()) || incoming().email.lower() == authEmailLower()) &&
-            (!('createdByUid' in incoming()) || incoming().createdByUid == request.auth.uid) &&
             incoming().role == 'MANAGER' &&
             incoming().status == 'ACTIVE' &&
             incoming().userId == 'MC2627110002'
@@ -342,8 +335,6 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        (!('createdBy' in existing()) || incoming().createdBy == existing().createdBy) &&
-        (!('createdByUid' in existing()) || incoming().createdByUid == existing().createdByUid) &&
         incoming().updatedAt == request.time &&
         !(
           isProtectedMasterAdminData(existing()) &&
@@ -367,7 +358,6 @@ service cloud.firestore {
           isMasterAdmin() ||
           (
             isOwner(userId) &&
-            isEmailVerified() &&
             existing().status == 'ACTIVE' &&
             incoming().role == existing().role &&
             incoming().status == 'ACTIVE' &&

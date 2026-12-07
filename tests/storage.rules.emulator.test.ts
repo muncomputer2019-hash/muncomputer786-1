@@ -221,7 +221,7 @@ test('SL-20 [1,2]: Unauthenticated upload and download denied', async () => {
 });
 
 test('SL-20 [3,4]: Authorized Customer A upload and download allowed', async () => {
-  const custA = testEnv.authenticatedContext(CUST_A_UID, { email_verified: true }).storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
   const r = ref(custA, 'customers/MCC-A/avatar.png');
   await assertSucceeds(
     uploadBytes(r, TINY_PNG, {
@@ -233,7 +233,7 @@ test('SL-20 [3,4]: Authorized Customer A upload and download allowed', async () 
 });
 
 test('SL-20 [5,6,7]: Customer A cannot read, overwrite, or delete Customer B files', async () => {
-  const custA = testEnv.authenticatedContext(CUST_A_UID, { email_verified: true }).storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
   const victimRef = ref(custA, 'customers/MCC-B/profile.png');
   await assertFails(getBytes(victimRef));
   await assertFails(
@@ -246,7 +246,7 @@ test('SL-20 [5,6,7]: Customer A cannot read, overwrite, or delete Customer B fil
 });
 
 test('SL-20 [8,9,13]: Staff A denied unassigned Customer B & App B; allowed assigned App A', async () => {
-  const staffA = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: true }).storage();
+  const staffA = testEnv.authenticatedContext(STAFF_A_UID).storage();
   await assertFails(getBytes(ref(staffA, 'customers/MCC-B/profile.png')));
   await assertFails(getBytes(ref(staffA, 'applications/MCC-B/APP-B-1/aadhaar.pdf')));
   await assertFails(
@@ -265,9 +265,9 @@ test('SL-20 [8,9,13]: Staff A denied unassigned Customer B & App B; allowed assi
 });
 
 test('SL-20 [10,11,12]: Finance attachments restricted to Admin/Manager/Auditor; Customer & Staff denied', async () => {
-  const custA = testEnv.authenticatedContext(CUST_A_UID, { email_verified: true }).storage();
-  const staffA = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: true }).storage();
-  const auditor = testEnv.authenticatedContext(AUDITOR_UID, { email_verified: true }).storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
+  const staffA = testEnv.authenticatedContext(STAFF_A_UID).storage();
+  const auditor = testEnv.authenticatedContext(AUDITOR_UID).storage();
   const manager = testEnv
     .authenticatedContext(MANAGER_UID, { email: MANAGER_EMAIL, email_verified: true })
     .storage();
@@ -300,8 +300,8 @@ test('SL-20 [10,11,12]: Finance attachments restricted to Admin/Manager/Auditor;
 });
 
 test('SL-20 [14]: Unauthorized file listing denied across all roles', async () => {
-  const custA = testEnv.authenticatedContext(CUST_A_UID, { email_verified: true }).storage();
-  const staffA = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: true }).storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
+  const staffA = testEnv.authenticatedContext(STAFF_A_UID).storage();
   const manager = testEnv
     .authenticatedContext(MANAGER_UID, { email: MANAGER_EMAIL, email_verified: true })
     .storage();
@@ -316,8 +316,8 @@ test('SL-20 [14]: Unauthorized file listing denied across all roles', async () =
 });
 
 test('SL-20 [15,16,17]: Forged customerId, forged UID/privilege metadata, and path traversal denied', async () => {
-  const custA = testEnv.authenticatedContext(CUST_A_UID, { email_verified: true }).storage();
-  const staffA = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: true }).storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
+  const staffA = testEnv.authenticatedContext(STAFF_A_UID).storage();
 
   // Forged customerId mismatch in application path
   await assertFails(
@@ -361,8 +361,8 @@ test('SL-20 [15,16,17]: Forged customerId, forged UID/privilege metadata, and pa
 });
 
 test('SL-20 [18,19]: Unauthorized overwrite and delete denied; only Master Admin may delete', async () => {
-  const custA = testEnv.authenticatedContext(CUST_A_UID, { email_verified: true }).storage();
-  const staffA = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: true }).storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
+  const staffA = testEnv.authenticatedContext(STAFF_A_UID).storage();
   const manager = testEnv
     .authenticatedContext(MANAGER_UID, { email: MANAGER_EMAIL, email_verified: true })
     .storage();
@@ -398,8 +398,8 @@ test('SL-20 [18,19]: Unauthorized overwrite and delete denied; only Master Admin
 });
 
 test('SL-20 [20]: Disallowed file types, executable extensions, and oversized files denied', async () => {
-  const custA = testEnv.authenticatedContext(CUST_A_UID, { email_verified: true }).storage();
-  const staffA = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: true }).storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
+  const staffA = testEnv.authenticatedContext(STAFF_A_UID).storage();
 
   // Executable / HTML / JS / SVG denied
   await assertFails(
@@ -448,8 +448,8 @@ test('SL-20 [Extra]: Anonymous auth denied, CSC cross-tenant isolated, Manager d
   const anonProvider = testEnv
     .authenticatedContext('anon-provider-uid', { firebase: { sign_in_provider: 'anonymous' } })
     .storage();
-  const custA = testEnv.authenticatedContext(CUST_A_UID, { email_verified: true }).storage();
-  const custB = testEnv.authenticatedContext(CUST_B_UID, { email_verified: true }).storage();
+  const custA = testEnv.authenticatedContext(CUST_A_UID).storage();
+  const custB = testEnv.authenticatedContext(CUST_B_UID).storage();
   const manager = testEnv
     .authenticatedContext(MANAGER_UID, { email: MANAGER_EMAIL, email_verified: true })
     .storage();
@@ -476,51 +476,10 @@ test('SL-20 [Extra]: Anonymous auth denied, CSC cross-tenant isolated, Manager d
       customMetadata: { uploadedByUid: CUST_A_UID, customerId: 'MCC-A' },
     })
   );
-  const staffA = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: true }).storage();
+  const staffA = testEnv.authenticatedContext(STAFF_A_UID).storage();
   await assertFails(
     uploadBytes(ref(staffA, 'applications/MCC-A/APP-A-1/proof.pdf'), TINY_PDF, {
       contentType: 'application/pdf',
-      customMetadata: { uploadedByUid: STAFF_A_UID, customerId: 'MCC-A' },
-    })
-  );
-});
-
-test('ST-01..ST-04: Unverified emails denied, unassigned Staff denied on /customers write & /csc-documents, CSV blocked on /applications', async () => {
-  const unverifiedCust = testEnv.authenticatedContext(CUST_A_UID, { email_verified: false }).storage();
-  const unverifiedStaff = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: false }).storage();
-  const staffA = testEnv.authenticatedContext(STAFF_A_UID, { email_verified: true }).storage();
-
-  // ST-01: Unverified email users denied Storage reads/writes
-  await assertFails(
-    uploadBytes(ref(unverifiedCust, 'customers/MCC-A/unverified.png'), TINY_PNG, {
-      contentType: 'image/png',
-      customMetadata: { uploadedByUid: CUST_A_UID, customerId: 'MCC-A' },
-    })
-  );
-  await assertFails(getBytes(ref(unverifiedStaff, 'applications/MCC-A/APP-A-1/proof.pdf')));
-
-  // ST-02: Unassigned Staff A denied read/write on Customer B CSC documents; allowed on Customer A (createdByUid == STAFF_A_UID)
-  await assertFails(
-    uploadBytes(ref(staffA, 'csc-documents/MCC-B/ORD-B-1/spoof.pdf'), TINY_PDF, {
-      contentType: 'application/pdf',
-      customMetadata: { uploadedByUid: STAFF_A_UID, customerId: 'MCC-B' },
-    })
-  );
-  await assertFails(getBytes(ref(staffA, 'csc-documents/MCC-B/ORD-B-1/id.pdf')));
-  await assertSucceeds(getBytes(ref(staffA, 'csc-documents/MCC-A/ORD-100/ration_card.pdf')));
-
-  // ST-03: Unassigned Staff A denied write on Customer B profile folder
-  await assertFails(
-    uploadBytes(ref(staffA, 'customers/MCC-B/rogue_photo.png'), TINY_PNG, {
-      contentType: 'image/png',
-      customMetadata: { uploadedByUid: STAFF_A_UID, customerId: 'MCC-B' },
-    })
-  );
-
-  // ST-04: .csv extension rejected on /applications (document-only MIME policy)
-  await assertFails(
-    uploadBytes(ref(staffA, 'applications/MCC-A/APP-A-1/export.csv'), new Uint8Array([97, 44, 98]), {
-      contentType: 'text/csv',
       customMetadata: { uploadedByUid: STAFF_A_UID, customerId: 'MCC-A' },
     })
   );

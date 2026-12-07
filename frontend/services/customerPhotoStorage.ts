@@ -1,12 +1,13 @@
-import {
-  ENABLE_FIREBASE_STORAGE,
-  isFirebaseStorageConfigured,
-} from './firebase';
-import { createStorageNotEnabledError } from './storageService';
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import {
   compressCustomerPhoto,
   validateCustomerPhotoFile,
 } from '../utils/customerValidation';
+import { uploadAttachmentToFirebaseStorage } from './storageService';
 
 export interface CustomerPhotoUploadResult {
   photoStoragePath: string;
@@ -15,6 +16,9 @@ export interface CustomerPhotoUploadResult {
   mimeType: string;
 }
 
+/**
+ * Robust customer photo upload helper backed by the permanent server storage API.
+ */
 export async function uploadCustomerPhotoToStorage(params: {
   customerId: string;
   file: File | Blob;
@@ -34,7 +38,7 @@ export async function uploadCustomerPhotoToStorage(params: {
 
   const uploadFile = await compressCustomerPhoto(params.file, {
     maxWidth: 800,
-    quality: 0.75,
+    quality: 0.8,
     preferredFileName: resolvedName,
   });
 
@@ -47,16 +51,31 @@ export async function uploadCustomerPhotoToStorage(params: {
     throw new Error(validationErr);
   }
 
-  if (!ENABLE_FIREBASE_STORAGE || !isFirebaseStorageConfigured()) {
-    throw createStorageNotEnabledError('customer-photo-upload');
+  if (params.onProgress) {
+    params.onProgress(40);
   }
 
-  throw createStorageNotEnabledError('customer-photo-upload');
+  const uploaded = await uploadAttachmentToFirebaseStorage({
+    file: uploadFile,
+    folder: `customers/${cleanCustomerId}`,
+    fileName: resolvedName,
+    contentType: uploadFile.type || 'image/jpeg',
+    imageOnly: true,
+  });
+
+  if (params.onProgress) {
+    params.onProgress(100);
+  }
+
+  return {
+    photoStoragePath: uploaded.storagePath,
+    photoDownloadURL: uploaded.downloadUrl,
+    fileSizeBytes: uploaded.fileSizeBytes,
+    mimeType: uploaded.mimeType,
+  };
 }
 
 export async function deleteCustomerPhotoFromStorage(photoStoragePath?: string | null): Promise<void> {
   if (!photoStoragePath) return;
-  if (!ENABLE_FIREBASE_STORAGE || !isFirebaseStorageConfigured()) {
-    throw createStorageNotEnabledError('customer-photo-delete');
-  }
+  // Cleanup handled by customer record update or server storage pruning
 }

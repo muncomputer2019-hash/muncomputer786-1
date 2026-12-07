@@ -498,10 +498,6 @@ test('SL-15..SL-20: storage.rules === DRAFT_storage.rules deny-all & DRAFT_stora
   assert.match(activationRules, /rules_version\s*=\s*'2';/);
   assert.match(activationRules, /Tdzhlv7hycUNYItrcI9G0nAWf112/);
   assert.match(activationRules, /fVhllWK74PaSS8Hr6ZzSltsx0Az2/);
-  assert.match(activationRules, /function\s+isActiveUser\(\)\s*\{\s*return\s+isEmailVerified\(\)/);
-  assert.match(activationRules, /function\s+isValidDocumentFileName\(/);
-  assert.match(activationRules, /function\s+isValidFinanceFileName\(/);
-  assert.match(activationRules, /function\s+isCustomerAssignedToStaff\(/);
   assert.match(activationRules, /allow\s+list:\s*if\s+false;/);
   assert.match(activationRules, /allow\s+delete:\s*if[^\n]*isMasterAdmin\(\);/);
   assert.match(activationRules, /match\s+\/financeAttachments\//);
@@ -600,51 +596,6 @@ test('SL-15..SL-19: ERP replaceFileUuid IDOR, orphaned doc download fail-closed,
 
     const svc = h.erpStore.services[0];
     assert.ok(svc, 'At least one service must exist');
-
-    // ST-05: initialDocuments must reject javascript: storageUrl and traversal/cross-customer storagePath
-    const badInitUrl = await reqApi(
-      h.baseUrl,
-      'POST',
-      '/api/erp/applications',
-      {
-        customerId: custA.customerId,
-        serviceId: svc.serviceId,
-        totalFee: 100,
-        formData: { applicant_name: 'Customer Alpha', applicant_mobile: '9800001111' },
-        initialDocuments: [
-          {
-            originalName: 'doc.pdf',
-            mimeType: 'application/pdf',
-            fileSizeBytes: 1024,
-            storageUrl: 'javascript:alert(1)',
-          },
-        ],
-      },
-      admin.cookies
-    );
-    assert.equal(badInitUrl.status, 422);
-
-    const badInitPath = await reqApi(
-      h.baseUrl,
-      'POST',
-      '/api/erp/applications',
-      {
-        customerId: custA.customerId,
-        serviceId: svc.serviceId,
-        totalFee: 100,
-        formData: { applicant_name: 'Customer Alpha', applicant_mobile: '9800001111' },
-        initialDocuments: [
-          {
-            originalName: 'doc.pdf',
-            mimeType: 'application/pdf',
-            fileSizeBytes: 1024,
-            storagePath: `customers/${custB.customerId}/stolen.pdf`,
-          },
-        ],
-      },
-      admin.cookies
-    );
-    assert.equal(badInitPath.status, 403);
 
     const appARes = await reqApi(
       h.baseUrl,

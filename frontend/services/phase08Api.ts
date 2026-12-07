@@ -1,4 +1,4 @@
-import { securityDownloadText, securityRequest } from './securityApi';
+import { securityRequest } from './securityApi';
 
 export type OtpChannel = 'EMAIL' | 'SMS' | 'WHATSAPP';
 
@@ -84,15 +84,7 @@ export interface SecurityIncidentItem {
 }
 
 export interface DeviceHistoryEntry {
-  action:
-    | 'REGISTERED'
-    | 'TRUSTED'
-    | 'PENDING_APPROVAL'
-    | 'APPROVED'
-    | 'REVOKED'
-    | 'FLAGGED_SUSPICIOUS'
-    | 'RECOVERED'
-    | 'REPLACED';
+  action: 'REGISTERED' | 'APPROVED' | 'REVOKED' | 'FLAGGED_SUSPICIOUS' | 'RECOVERED' | 'REPLACED';
   actorUserId: string;
   timestamp: string;
   reason?: string;
@@ -123,23 +115,17 @@ export interface RegisteredDeviceItem {
 
 export interface DeviceQuotaSummary {
   maxApprovedDevices: number;
-  approvedDeviceCount?: number;
-  approvedCount?: number;
-  approvedDeviceIds?: string[];
-  pendingDeviceCount?: number;
-  pendingCount?: number;
-  suspiciousDeviceCount?: number;
-  suspiciousCount?: number;
-  revokedDeviceCount?: number;
-  revokedCount?: number;
-  remainingSlots?: number;
+  approvedCount: number;
+  pendingCount: number;
+  suspiciousCount: number;
+  revokedCount: number;
+  remainingSlots: number;
   approvedDevices: Array<{
     deviceId: string;
     deviceName: string;
     browserInfo: string;
     osInfo: string;
-    userId?: string;
-    users?: Array<{ userId: string; role?: string }>;
+    users: Array<{ userId: string; role: string }>;
     lastActiveAt: string;
   }>;
 }
@@ -474,8 +460,6 @@ export const phase08Api = {
     securityRequest<{ backups: Phase08BackupItem[]; integrityLogs: unknown[]; retentionPolicy: string }>('/api/v1/security/backups/history'),
   verifyBackup: (backupCode: string) =>
     securityRequest<{ verified: boolean }>(`/api/v1/security/backups/${backupCode}/verify`, { method: 'POST', body: '{}' }),
-  downloadBackupBundle: (backupCode: string) =>
-    securityDownloadText(`/api/v1/security/backups/${encodeURIComponent(backupCode)}/download`),
   compareBackups: (base: string, target: string) =>
     securityRequest<{
       base: { backupCode: string; versionNo: number; keyVersion: string; completedAt: string };

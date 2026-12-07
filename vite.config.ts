@@ -3,10 +3,7 @@ import react from '@vitejs/plugin-react';
 import {execSync} from 'node:child_process';
 import fs from 'fs';
 import path from 'path';
-import {fileURLToPath} from 'node:url';
 import {defineConfig} from 'vite';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function resolveBaseVersion(): string {
   try {
@@ -151,37 +148,6 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
-      },
-    },
-    build: {
-      rolldownOptions: {
-        output: {
-          manualChunks(id: string) {
-            const normalized = id.replace(/\\/g, '/');
-            if (normalized.includes('/@firebase/firestore/')) {
-              return 'vendor-firebase-firestore';
-            }
-            if (normalized.includes('/@firebase/auth/')) {
-              return 'vendor-firebase-auth';
-            }
-            if (normalized.includes('/firebase/') || normalized.includes('/@firebase/')) {
-              return 'vendor-firebase';
-            }
-            if (
-              normalized.includes('/node_modules/react/') ||
-              normalized.includes('/node_modules/react-dom/') ||
-              normalized.includes('/node_modules/scheduler/')
-            ) {
-              return 'vendor-react';
-            }
-            if (normalized.includes('/node_modules/lucide-react/')) {
-              return 'vendor-icons';
-            }
-            if (normalized.includes('/node_modules/exceljs/')) {
-              return 'vendor-exceljs';
-            }
-          },
-        },
       },
     },
     server: {

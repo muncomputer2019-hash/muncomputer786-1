@@ -207,19 +207,6 @@ function apiError(
   });
 }
 
-function sanitizeSafeProfilePhotoUrl(raw: unknown): { valid: boolean; value?: string } {
-  if (raw === undefined || raw === null) return { valid: true, value: undefined };
-  const cleaned = sanitizeText(String(raw)).trim();
-  if (!cleaned) return { valid: true, value: undefined };
-  if (/^https:\/\/[^\s]+$/i.test(cleaned)) return { valid: true, value: cleaned };
-  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/[^\s]*)?$/i.test(cleaned)) return { valid: true, value: cleaned };
-  if (/^\/(?!\/)[^\s]*$/.test(cleaned)) return { valid: true, value: cleaned };
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(cleaned)) {
-    return { valid: true, value: cleaned };
-  }
-  return { valid: false };
-}
-
 export function createApp(
   store: SecurityStore = new SecurityStore(),
   options: CreateAppOptions = {}
@@ -1885,11 +1872,6 @@ export function createApp(
         );
       }
 
-      const safePhotoCheck = sanitizeSafeProfilePhotoUrl(profilePhotoUrl);
-      if (!safePhotoCheck.valid) {
-        return apiError(res, 'Invalid profilePhotoUrl scheme. Only HTTPS, relative paths, or safe image data URIs are permitted.', 422);
-      }
-
       // Admin direct creation -> atomic User ID allocation (MCYYFFMMSSSS)
       const generatedUserId = await store.sequenceService.allocateNext(
         targetRole,
@@ -1921,7 +1903,7 @@ export function createApp(
         departmentCode: resolvedDept,
         joiningDate: resolvedJoinDate,
         emergencyContact: emergencyContact ? sanitizeText(String(emergencyContact)) : undefined,
-        profilePhotoUrl: safePhotoCheck.value,
+        profilePhotoUrl: profilePhotoUrl ? sanitizeText(String(profilePhotoUrl)) : undefined,
         aadhaarEncrypted,
         aadhaarLast4,
         aadhaarConsentAt,
@@ -2105,11 +2087,7 @@ export function createApp(
       target.emergencyContact = sanitizeText(emergencyContact) || target.emergencyContact;
     }
     if (typeof profilePhotoUrl === 'string') {
-      const safePhotoCheck = sanitizeSafeProfilePhotoUrl(profilePhotoUrl);
-      if (!safePhotoCheck.valid) {
-        return apiError(res, 'Invalid profilePhotoUrl scheme. Only HTTPS, relative paths, or safe image data URIs are permitted.', 422);
-      }
-      target.profilePhotoUrl = safePhotoCheck.value || target.profilePhotoUrl;
+      target.profilePhotoUrl = sanitizeText(profilePhotoUrl) || target.profilePhotoUrl;
     }
     if (isProtectedCore) {
       store.ensureCoreUsersIntegrity();
@@ -2244,12 +2222,11 @@ export function createApp(
         }
       );
     }
-    const existingHistory = [...(phase08Store.passwordHistory.get(target.userId) ?? [])];
+    const existingHistory = phase08Store.passwordHistory.get(target.userId) ?? [];
     if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
       phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
     }
     if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
-      phase08Store.passwordHistory.set(target.userId, existingHistory);
       return apiError(
         res,
         `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -2326,19 +2303,7 @@ export function createApp(
       ).toString('base64url');
       refreshedRawToken = `sess1.${refreshedSealed}`;
       const nextTokenHash = sha256(refreshedRawToken);
-      const oldTokenHash = currentSess.tokenHash;
-      if (oldTokenHash && oldTokenHash !== nextTokenHash) {
-        store.sessions.delete(oldTokenHash);
-        store.revokedTokenHashes.add(oldTokenHash);
-        sessionsToSync.push({
-          ...structuredClone(currentSess),
-          tokenHash: oldTokenHash,
-          status: 'REVOKED',
-        });
-      }
       currentSess.tokenHash = nextTokenHash;
-      currentSess.rotatedFromSessionId = currentSess.id;
-      currentSess.lastActiveAt = new Date().toISOString();
       store.sessions.set(nextTokenHash, currentSess);
       if (!sessionsToSync.includes(currentSess)) {
         sessionsToSync.push(currentSess);
