@@ -36,7 +36,12 @@ import {
   type StoreBundle,
 } from '../server/firestoreRepo.js';
 import { validateCloudRunForwardUrl, tryForwardToCloudRun } from '../server/backup/backupRoutes.js';
-import { performFourLayerLogin, createTestUser, extractCookiesFromHeaders } from './testAuthHelper.js';
+import {
+  performFourLayerLogin,
+  createTestUser,
+  seedLegacyTestUser,
+  extractCookiesFromHeaders,
+} from './testAuthHelper.js';
 import type { OtpChallenge, ServerUser } from '../server/types.js';
 
 class TransactionalMockFirestore {
@@ -1619,6 +1624,187 @@ test('DA-P10-1 [Integration+Static]: /api/v1/security/backups/:backupCode/downlo
       backupPageSrc.includes('phase08Api.downloadBackupBundle('),
       'BackupRecoveryPage.tsx should invoke phase08Api.downloadBackupBundle'
     );
+  } finally {
+    if (server) await new Promise<void>((r) => server!.close(() => r()));
+    setFirestoreTestAdapter(null);
+  }
+});
+
+test('DA-CUST-SEC-1 [Customer Data Security]: Zero isVerifiedUser() rules, full Customer RBAC matrix, immutable fields, invalid payload rejection, and portal self-service isolation', async () => {
+  const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  const draftRulesText = fs.readFileSync(path.resolve(process.cwd(), 'DRAFT_firestore.rules'), 'utf8');
+  assert.equal(rulesText, draftRulesText, 'firestore.rules and DRAFT_firestore.rules must stay identical');
+  assert.equal(rulesText.includes('isVerifiedUser'), false, 'Legacy isVerifiedUser() helper must not exist in firestore.rules');
+  assert.match(rulesText, /match \/customers\/\{customerId\}\s*\{\s*allow read, write: if false;\s*\}/);
+  assert.match(rulesText, /match \/erp_customers\/\{docId\}\s*\{\s*allow read, write: if false;\s*\}/);
+
+  const mockDb = new TransactionalMockFirestore();
+  let server: http.Server | null = null;
+  try {
+    const inst = createTestBundle(mockDb);
+    server = http.createServer(inst.app);
+    await new Promise<void>((r) => server!.listen(0, r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    // Login canonical personas
+    const admin = await performFourLayerLogin(baseUrl, inst.securityStore, 'MC2627110001', 'AuditPass#12345', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AdminCustSec/1.0',
+      deviceName: 'Admin CustSec PC',
+    });
+    const manager = await performFourLayerLogin(baseUrl, inst.securityStore, 'MC2627110002', 'Manager@2026!', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) MgrCustSec/1.0',
+      deviceName: 'Mgr CustSec PC',
+    });
+
+    const staffAcc = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
+    const staff = await performFourLayerLogin(baseUrl, inst.securityStore, staffAcc.userId, staffAcc.password, {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) StaffCustSec/1.0',
+      deviceName: 'Staff CustSec PC',
+    });
+
+    const auditorAcc = seedLegacyTestUser(inst.securityStore, { role: 'AUDITOR' });
+    const auditor = await performFourLayerLogin(baseUrl, inst.securityStore, auditorAcc.userId, auditorAcc.password, {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AuditorCustSec/1.0',
+      deviceName: 'Auditor CustSec PC',
+    });
+
+    // Seed Customer A & Customer B sharing a household phone number; bind portalUid to distinct CUSTOMER accounts
+    const custAcc = seedLegacyTestUser(inst.securityStore, { role: 'CUSTOMER', mobile: '9830001122' });
+    const custLogin = await performFourLayerLogin(baseUrl, inst.securityStore, custAcc.userId, custAcc.password, {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) CustomerCustSec/1.0',
+      deviceName: 'Customer CustSec PC',
+    });
+
+    const cscStore = inst.app.locals.storeBundle.cscStore as CscStore;
+    cscStore.customers.unshift(
+      {
+        customerId: 'CSC-CUST-OTHER',
+        fullName: 'Other Portal User',
+        mobile: '9830001122',
+        portalUid: 'OTHER_PORTAL_USER_UID',
+        accountStatus: 'Active',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        customerId: 'CSC-CUST-OWN',
+        fullName: 'Own Portal User',
+        mobile: '9830001122',
+        portalUid: custAcc.userId,
+        accountStatus: 'Active',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }
+    );
+
+    // 1. Unauthenticated access rejected (401)
+    assert.equal((await reqApi(baseUrl, 'GET', '/api/erp/customers')).status, 401);
+    assert.equal((await reqApi(baseUrl, 'POST', '/api/erp/customers', { fullName: 'Anon', mobile: '9800000001', village: 'Domkal' })).status, 401);
+
+    // 2. ADMIN & MANAGER create + update + read Customer
+    const createdRes = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      { fullName: 'Customer Matrix Alpha', mobile: '9831112233', village: 'Domkal', pinCode: '742406' },
+      manager.cookies
+    );
+    assert.equal(createdRes.status, 201);
+    const cid = String(createdRes.json?.data?.customerId || '');
+    const origCreatedAt = String(createdRes.json?.data?.createdAt || '');
+    assert.ok(cid.startsWith('MCC-'));
+
+    // 3. Invalid document rejection (422)
+    const invalidRes = await reqApi(
+      baseUrl,
+      'POST',
+      '/api/erp/customers',
+      { fullName: 'A', mobile: '123', village: '' },
+      admin.cookies
+    );
+    assert.equal(invalidRes.status, 422);
+
+    // 4. Immutable customerId & createdAt tampering rejected (403)
+    const tamperIdRes = await reqApi(
+      baseUrl,
+      'PUT',
+      `/api/erp/customers/${cid}`,
+      { fullName: 'Tampered ID', customerId: 'MCC-2026-27-999999' },
+      admin.cookies
+    );
+    assert.equal(tamperIdRes.status, 403);
+    const tamperCreatedAtRes = await reqApi(
+      baseUrl,
+      'PUT',
+      `/api/erp/customers/${cid}`,
+      { fullName: 'Tampered Timestamp', createdAt: '1999-01-01T00:00:00.000Z' },
+      admin.cookies
+    );
+    assert.equal(tamperCreatedAtRes.status, 403);
+    // Legitimate update succeeds without altering customerId/createdAt
+    const legitUpdateRes = await reqApi(
+      baseUrl,
+      'PUT',
+      `/api/erp/customers/${cid}`,
+      { fullName: 'Customer Matrix Alpha Updated', village: 'Juginda' },
+      manager.cookies
+    );
+    assert.equal(legitUpdateRes.status, 200);
+    assert.equal(legitUpdateRes.json?.data?.customerId, cid);
+    assert.equal(legitUpdateRes.json?.data?.createdAt, origCreatedAt);
+
+    // 5. STAFF: VIEW & ADD allowed; EDIT, DELETE, AADHAAR decrypt denied (403)
+    assert.equal((await reqApi(baseUrl, 'GET', `/api/erp/customers/${cid}`, undefined, staff.cookies)).status, 200);
+    assert.equal(
+      (await reqApi(baseUrl, 'POST', '/api/erp/customers', { fullName: 'Staff Created', mobile: '9831112244', village: 'Domkal' }, staff.cookies)).status,
+      201
+    );
+    assert.equal((await reqApi(baseUrl, 'PUT', `/api/erp/customers/${cid}`, { village: 'StaffEdit' }, staff.cookies)).status, 403);
+    assert.equal((await reqApi(baseUrl, 'DELETE', `/api/erp/customers/${cid}`, undefined, staff.cookies)).status, 403);
+
+    // 6. AUDITOR: Read-only VIEW allowed; create/update/delete denied (403)
+    assert.equal((await reqApi(baseUrl, 'GET', '/api/erp/customers', undefined, auditor.cookies)).status, 200);
+    assert.equal((await reqApi(baseUrl, 'GET', `/api/erp/customers/${cid}`, undefined, auditor.cookies)).status, 200);
+    assert.equal(
+      (await reqApi(baseUrl, 'POST', '/api/erp/customers', { fullName: 'Auditor Create', mobile: '9831112255', village: 'Domkal' }, auditor.cookies)).status,
+      403
+    );
+    assert.equal((await reqApi(baseUrl, 'PUT', `/api/erp/customers/${cid}`, { village: 'AuditorEdit' }, auditor.cookies)).status, 403);
+    assert.equal((await reqApi(baseUrl, 'DELETE', `/api/erp/customers/${cid}`, undefined, auditor.cookies)).status, 403);
+
+    // 7. CUSTOMER role: denied /api/erp/customers*; isolated to own portalUid record on /api/csc/portal/me
+    assert.equal((await reqApi(baseUrl, 'GET', '/api/erp/customers', undefined, custLogin.cookies)).status, 403);
+    assert.equal((await reqApi(baseUrl, 'GET', `/api/erp/customers/${cid}`, undefined, custLogin.cookies)).status, 403);
+    assert.equal(
+      (await reqApi(baseUrl, 'POST', '/api/erp/customers', { fullName: 'Customer Self', mobile: '9831112266', village: 'Domkal' }, custLogin.cookies)).status,
+      403
+    );
+    const portalRes = await reqApi(baseUrl, 'GET', '/api/csc/portal/me', undefined, custLogin.cookies);
+    assert.equal(portalRes.status, 200);
+    assert.equal(portalRes.json?.data?.customer?.customerId, 'CSC-CUST-OWN');
+
+    // 8. SUSPENDED and unapproved PENDING accounts are blocked even with previously issued session cookies (401)
+    const suspAcc = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
+    const pendAcc = await createTestUser(baseUrl, admin.cookies, { role: 'STAFF' });
+    // Clear test device slots so both suspended & pending accounts complete 4-layer login prior to status flip
+    inst.phase08Store.registeredDevices.clear();
+    const suspLogin = await performFourLayerLogin(baseUrl, inst.securityStore, suspAcc.userId, suspAcc.password, {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) SuspCustSec/1.0',
+      deviceName: 'Susp CustSec PC',
+    });
+    inst.securityStore.findUserByUserId(suspAcc.userId)!.status = 'SUSPENDED';
+    assert.equal((await reqApi(baseUrl, 'GET', '/api/erp/customers', undefined, suspLogin.cookies)).status, 401);
+
+    const pendLogin = await performFourLayerLogin(baseUrl, inst.securityStore, pendAcc.userId, pendAcc.password, {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) PendCustSec/1.0',
+      deviceName: 'Pend CustSec PC',
+    });
+    inst.securityStore.findUserByUserId(pendAcc.userId)!.status = 'PENDING';
+    assert.equal((await reqApi(baseUrl, 'GET', '/api/erp/customers', undefined, pendLogin.cookies)).status, 401);
+
+    // 9. Authorized Admin permanent delete succeeds (200)
+    const delRes = await reqApi(baseUrl, 'DELETE', `/api/erp/customers/${cid}`, undefined, admin.cookies);
+    assert.equal(delRes.status, 200);
   } finally {
     if (server) await new Promise<void>((r) => server!.close(() => r()));
     setFirestoreTestAdapter(null);

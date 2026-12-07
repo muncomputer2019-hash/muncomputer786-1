@@ -1253,6 +1253,16 @@ export function registerErpRoutes(
     if (!customer) return fail(res, 'Customer not found.', 404);
 
     const b = req.body ?? {};
+    if (
+      (b.customerId !== undefined && String(b.customerId).trim() !== customer.customerId) ||
+      (b.createdAt !== undefined && String(b.createdAt).trim() !== customer.createdAt)
+    ) {
+      return fail(
+        res,
+        'Forbidden: Customer ID and createdAt timestamp are immutable and cannot be changed.',
+        403
+      );
+    }
     // Enforce permanent referral immutability once registered/locked
     const attemptedRefOwner =
       b.referredByCustomerId !== undefined

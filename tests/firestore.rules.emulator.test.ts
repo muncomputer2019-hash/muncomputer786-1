@@ -32,6 +32,8 @@ const EMPLOYEE_UID = 'emp_uid_01';
 const AUDITOR_UID = 'auditor_uid_01';
 const CUSTOMER_UID = 'cust_uid_01';
 const SUSPENDED_UID = 'suspended_uid_01';
+const PENDING_UID = 'pending_uid_01';
+const UNRELATED_VERIFIED_UID = 'unrelated_verified_uid_01';
 
 let testEnv: RulesTestEnvironment;
 
@@ -173,6 +175,17 @@ async function seedCanonicalFixtureData() {
         email: 'susp@muncomputer.local',
       })
     );
+    await setDoc(
+      doc(db, 'users', PENDING_UID),
+      makeValidUserPayload({
+        uid: PENDING_UID,
+        userId: 'MC2627110011',
+        fullName: 'Pending Approval User',
+        role: 'STAFF',
+        status: 'PENDING',
+        email: 'pending@muncomputer.local',
+      })
+    );
 
     // Nested private / OTP docs
     await setDoc(doc(db, 'users', STAFF_UID, 'private', 'totp'), {
@@ -268,6 +281,14 @@ function roleContexts() {
     }),
     suspended: testEnv.authenticatedContext(SUSPENDED_UID, {
       email: 'susp@muncomputer.local',
+      email_verified: true,
+    }),
+    pendingUser: testEnv.authenticatedContext(PENDING_UID, {
+      email: 'pending@muncomputer.local',
+      email_verified: true,
+    }),
+    unrelatedVerified: testEnv.authenticatedContext(UNRELATED_VERIFIED_UID, {
+      email: 'stranger.verified@gmail.com',
       email_verified: true,
     }),
     unverifiedMaster: testEnv.authenticatedContext(MASTER_ADMIN_UID, {
@@ -990,4 +1011,55 @@ test('5. All 12 Dirty Dozen Adversarial Security Payloads Rejected (PERMISSION_D
       updatedAt: serverTimestamp(),
     })
   );
+
+  // DD-18: Unrelated email-verified Firebase user (no /users doc) & unapproved PENDING user blocked from ALL /customers & /erp_customers operations (get, list, create, update, delete)
+  await testEnv.withSecurityRulesDisabled(async (disCtx) => {
+    const adminSdkDb = disCtx.firestore();
+    await setDoc(doc(adminSdkDb, 'customers', 'MCC_TEST_01'), {
+      customerId: 'MCC_TEST_01',
+      fullName: 'Seeded Customer',
+      mobile: '9876543210',
+      village: 'Domkal',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(doc(adminSdkDb, 'erp_customers', 'MCC_TEST_01'), {
+      customerId: 'MCC_TEST_01',
+      fullName: 'Seeded ERP Customer',
+      mobile: '9876543210',
+      village: 'Domkal',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  });
+
+  for (const attackerDb of [
+    ctx.unrelatedVerified.firestore(),
+    ctx.pendingUser.firestore(),
+    ctx.suspended.firestore(),
+    ctx.customer.firestore(),
+    ctx.auditor.firestore(),
+    ctx.unauthenticated.firestore(),
+  ]) {
+    for (const col of ['customers', 'erp_customers'] as const) {
+      await assertFails(getDoc(doc(attackerDb, col, 'MCC_TEST_01')));
+      await assertFails(getDocs(collection(attackerDb, col)));
+      await assertFails(
+        setDoc(doc(attackerDb, col, 'MCC_CREATED_BY_ATTACKER'), {
+          customerId: 'MCC_CREATED_BY_ATTACKER',
+          fullName: 'Unauthorized Create',
+          mobile: '9999999999',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(attackerDb, col, 'MCC_TEST_01'), {
+          fullName: 'Tampered Name',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(deleteDoc(doc(attackerDb, col, 'MCC_TEST_01')));
+    }
+  }
 });

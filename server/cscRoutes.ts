@@ -62,12 +62,35 @@ export function registerCscRoutes(
   erpStore?: ErpStore,
   onPersistRuntime?: () => void
 ): void {
-  const resolveCustomerForPortal = (actor: ServerUser) =>
-    cscStore.customers.find(
-      (c) => c.portalUid === actor.userId || (actor.mobile && c.mobile === actor.mobile)
-    );
-
   const norm10 = (m?: string) => String(m || '').replace(/\D/g, '').slice(-10);
+
+  const resolveCustomerForPortal = (actor: ServerUser) => {
+    const byUid = cscStore.customers.find((c) => c.portalUid === actor.userId);
+    if (byUid) return byUid;
+    const actorMob10 = norm10(actor.mobile);
+    if (!actorMob10) return undefined;
+    return cscStore.customers.find(
+      (c) => (!c.portalUid || c.portalUid === actor.userId) && norm10(c.mobile) === actorMob10
+    );
+  };
+
+  const isPortalRecordOwnedByActor = (
+    record: { customerId?: string; mobile?: string },
+    cust: CscCustomerExtended | undefined,
+    actor: ServerUser
+  ): boolean => {
+    if (cust && record.customerId === cust.customerId) return true;
+    const actorMob10 = norm10(actor.mobile);
+    if (!actorMob10 || norm10(record.mobile) !== actorMob10) return false;
+    if (record.customerId) {
+      if (cust && record.customerId !== cust.customerId) return false;
+      const linkedCsc = cscStore.customers.find((c) => c.customerId === record.customerId);
+      if (linkedCsc?.portalUid && linkedCsc.portalUid !== actor.userId) return false;
+      const linkedErp = erpStore?.customers.find((c) => !c.deletedAt && c.customerId === record.customerId);
+      if (linkedErp?.portalUid && linkedErp.portalUid !== actor.userId) return false;
+    }
+    return true;
+  };
 
   const findOrSyncErpCustomer = (
     cscCust: CscCustomerExtended,
@@ -744,9 +767,7 @@ export function registerCscRoutes(
       const cust = resolveCustomerForPortal(actor);
       return ok(
         res,
-        cscStore.pvcOrders.filter(
-          (o) => o.customerId === cust?.customerId || (actor.mobile && o.mobile === actor.mobile)
-        )
+        cscStore.pvcOrders.filter((o) => isPortalRecordOwnedByActor(o, cust, actor))
       );
     }
     if (
@@ -811,10 +832,7 @@ export function registerCscRoutes(
       const payload = cscStore.getPvcInvoicePayload(req.params.orderId);
       if (actor.role === 'CUSTOMER') {
         const cust = resolveCustomerForPortal(actor);
-        if (
-          payload.receipt.customerId !== cust?.customerId &&
-          payload.receipt.mobile !== actor.mobile
-        ) {
+        if (!isPortalRecordOwnedByActor(payload.receipt, cust, actor)) {
           return fail(res, 'Forbidden: customers can only view their own PVC invoices.', 403);
         }
       } else if (
@@ -1005,9 +1023,7 @@ export function registerCscRoutes(
       const cust = resolveCustomerForPortal(actor);
       return ok(
         res,
-        cscStore.orders.filter(
-          (o) => o.customerId === cust?.customerId || (actor.mobile && o.mobile === actor.mobile)
-        )
+        cscStore.orders.filter((o) => isPortalRecordOwnedByActor(o, cust, actor))
       );
     }
     if (
@@ -1418,9 +1434,7 @@ export function registerCscRoutes(
       const cust = resolveCustomerForPortal(actor);
       return ok(
         res,
-        cscStore.grievances.filter(
-          (g) => g.customerId === cust?.customerId || (actor.mobile && g.mobile === actor.mobile)
-        )
+        cscStore.grievances.filter((g) => isPortalRecordOwnedByActor(g, cust, actor))
       );
     }
     if (
@@ -1501,7 +1515,7 @@ export function registerCscRoutes(
       const cust = resolveCustomerForPortal(actor);
       return ok(
         res,
-        all.filter((r) => r.customerId === cust?.customerId || (actor.mobile && r.mobile === actor.mobile))
+        all.filter((r) => isPortalRecordOwnedByActor(r, cust, actor))
       );
     }
     if (
@@ -1520,10 +1534,7 @@ export function registerCscRoutes(
       const payload = cscStore.getReceiptPayload(req.params.receiptNumber, true);
       if (actor.role === 'CUSTOMER') {
         const cust = resolveCustomerForPortal(actor);
-        if (
-          payload.receipt.customerId !== cust?.customerId &&
-          payload.receipt.mobile !== actor.mobile
-        ) {
+        if (!isPortalRecordOwnedByActor(payload.receipt, cust, actor)) {
           return fail(res, 'Forbidden: customers can only print their own receipts.', 403);
         }
       } else if (!hasOperatorPerm(actor, 'csc.receiptPrint')) {
@@ -1562,28 +1573,26 @@ export function registerCscRoutes(
   app.get('/api/csc/portal/me', requireAuth, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
     const cust = resolveCustomerForPortal(actor);
-    const orders = cscStore.orders.filter(
-      (o) => o.customerId === cust?.customerId || (actor.mobile && o.mobile === actor.mobile)
-    );
-    const pvcOrders = cscStore.pvcOrders.filter(
-      (o) => o.customerId === cust?.customerId || (actor.mobile && o.mobile === actor.mobile)
-    );
-    const grievances = cscStore.grievances.filter(
-      (g) => g.customerId === cust?.customerId || (actor.mobile && g.mobile === actor.mobile)
-    );
+    const orders = cscStore.orders.filter((o) => isPortalRecordOwnedByActor(o, cust, actor));
+    const pvcOrders = cscStore.pvcOrders.filter((o) => isPortalRecordOwnedByActor(o, cust, actor));
+    const grievances = cscStore.grievances.filter((g) => isPortalRecordOwnedByActor(g, cust, actor));
     const documents = cscStore.documents.filter((d) => cust && d.customerId === cust.customerId);
     const receipts = cscStore
       .listAllReceipts()
-      .filter((r) => r.customerId === cust?.customerId || (actor.mobile && r.mobile === actor.mobile));
+      .filter((r) => isPortalRecordOwnedByActor(r, cust, actor));
 
+    const actorMob10 = norm10(actor.mobile);
     const erpCust = erpStore
-      ? erpStore.customers.find(
-          (c) =>
-            !c.deletedAt &&
-            (c.portalUid === actor.userId ||
-              (cust && c.customerId === cust.customerId) ||
-              (actor.mobile && norm10(c.mobile) === norm10(actor.mobile)))
-        )
+      ? erpStore.customers.find((c) => !c.deletedAt && c.portalUid === actor.userId) ||
+        (cust ? erpStore.customers.find((c) => !c.deletedAt && c.customerId === cust.customerId) : undefined) ||
+        (actorMob10
+          ? erpStore.customers.find(
+              (c) =>
+                !c.deletedAt &&
+                (!c.portalUid || c.portalUid === actor.userId) &&
+                norm10(c.mobile) === actorMob10
+            )
+          : undefined)
       : undefined;
 
     const rewardsOverview =
