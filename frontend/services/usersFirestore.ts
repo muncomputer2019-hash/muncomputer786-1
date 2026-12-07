@@ -19,7 +19,7 @@ import {
   cacheClientUserDirectoryEntry,
   isEmailIdentifier,
 } from './clientAuth';
-import { setAuthToken, setCsrfToken } from './authTokenStorage';
+import { setAuthToken, setBackendSessionActive, setCsrfToken } from './authTokenStorage';
 import {
   ensureFirestoreUserProfile,
   recordCloudSyncError,
@@ -582,6 +582,7 @@ export async function revokeActiveFirestoreSession(): Promise<void> {
   }).catch(() => {});
   setAuthToken(null);
   setCsrfToken(null);
+  setBackendSessionActive(false);
   clearActiveCloudUserContext();
   await signOutFirebase().catch(() => {});
 }

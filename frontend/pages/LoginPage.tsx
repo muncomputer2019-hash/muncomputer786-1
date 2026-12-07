@@ -20,7 +20,13 @@ import {
 import { BrandLogo } from '../components/BrandLogo';
 import { Button } from '../components/Button';
 import { BRAND } from '../assets/brand';
-import { securityRequest, SecurityApiError, setCsrfToken } from '../services/securityApi';
+import {
+  securityRequest,
+  SecurityApiError,
+  setAuthToken,
+  setBackendSessionActive,
+  setCsrfToken,
+} from '../services/securityApi';
 import { isEmailIdentifier } from '../services/clientAuth';
 import { UserProfile } from '../modules/types';
 
@@ -96,7 +102,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [smsOtp, setSmsOtp] = useState('');
   const [otpSecondsLeft, setOtpSecondsLeft] = useState(0);
   const [resendCooldownLeft, setResendCooldownLeft] = useState(0);
-  const [otpDeliveryDetail, setOtpDeliveryDetail] = useState<string | null>(null);
   const [sandboxOtpPreview, setSandboxOtpPreview] = useState<string | null>(null);
   const [resendingOtp, setResendingOtp] = useState(false);
 
@@ -177,7 +182,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     setCh1State(null);
     setSmsOtp('');
     setSandboxOtpPreview(null);
-    setOtpDeliveryDetail(null);
     setOtpSecondsLeft(0);
     setResendCooldownLeft(0);
   };
@@ -276,7 +280,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setMaskedMobile(capRes.data.maskedMobile || maskedMobile);
       setOtpSecondsLeft(capRes.data.expiresInSeconds || 300);
       setResendCooldownLeft(capRes.data.resendCooldownSeconds || 30);
-      setOtpDeliveryDetail(capRes.data.deliveryDetail || null);
       setSandboxOtpPreview(capRes.data.sandboxOtpPreview || null);
       setSmsOtp('');
       setOtpSent(true);
@@ -319,7 +322,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setChallengeId(res.data.challengeId);
       setOtpSecondsLeft(res.data.expiresInSeconds || 300);
       setResendCooldownLeft(res.data.resendCooldownSeconds || 30);
-      setOtpDeliveryDetail(res.data.deliveryDetail || null);
       setSandboxOtpPreview(res.data.sandboxOtpPreview || null);
       onShowToast('info', 'OTP Resent', `Fresh 6-digit OTP sent to ${res.data.maskedMobile}.`);
     } catch (err) {
@@ -394,6 +396,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         user: UserProfile;
         permissions: Record<string, boolean>;
         csrfToken: string;
+        accessToken?: string;
         recoveryCodes?: string[];
         session: {
           id: string;
@@ -410,9 +413,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         }),
       });
 
+      if (res.data.accessToken) {
+        setAuthToken(res.data.accessToken);
+      }
       if (res.data.csrfToken) {
         setCsrfToken(res.data.csrfToken);
       }
+      setBackendSessionActive(true);
 
       const initials = (res.data.user.fullName || 'MC')
         .split(' ')
@@ -803,12 +810,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     className="flex-1 min-w-0 h-10 px-3 text-center text-sm tracking-[0.3em] font-mono bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:border-neutral-950 dark:focus:border-white disabled:opacity-60 placeholder:tracking-normal placeholder:font-sans placeholder:text-xs"
                   />
                 </div>
-
-                {otpDeliveryDetail && (
-                  <div className="p-2.5 rounded-lg bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 text-[11px] text-neutral-600 dark:text-neutral-300">
-                    {otpDeliveryDetail}
-                  </div>
-                )}
 
                 {sandboxOtpPreview && (
                   <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 font-mono">

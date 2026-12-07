@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApplicationRecord,
   CustomerRecord,
@@ -67,6 +67,7 @@ import {
   SecurityApiError,
   securityRequest,
   setAuthToken,
+  setBackendSessionActive,
   setCsrfToken,
   wasSessionRefreshedRecently,
 } from './services/securityApi';
@@ -98,64 +99,201 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { DashboardLayout } from './layouts/DashboardLayout';
-import { DashboardPage } from './pages/DashboardPage';
-import { NotificationsPage } from './pages/DirectoryPages';
-import { CustomersCrmPage } from './pages/erp/CustomersCrmPage';
-import { ServicesCatalogPage } from './pages/erp/ServicesCatalogPage';
-import { CustomerFeedbackPage } from './pages/CustomerFeedbackPage';
-import { ApplicationsWorkspacePage } from './pages/erp/ApplicationsWorkspacePage';
-import { BillsReceiptsPage } from './pages/erp/BillsReceiptsPage';
-import { FinancialLedgerPage } from './pages/erp/FinancialLedgerPage';
-import { PayrollEmployeesPage } from './pages/erp/PayrollEmployeesPage';
-import { ProductsInventoryPage } from './pages/erp/ProductsInventoryPage';
-import { FinanceEngineHubPage } from './pages/finance/FinanceEngineHubPage';
-import { ChartOfAccountsPage } from './pages/finance/ChartOfAccountsPage';
-import { BankingAndCspPage } from './pages/finance/BankingAndCspPage';
-import { ReportsDashboardPage } from './pages/reports/ReportsDashboardPage';
-import { AllReportsCenterPage } from './pages/reports/AllReportsCenterPage';
-import { BusinessAnalyticsPage } from './pages/reports/BusinessAnalyticsPage';
-import { CustomReportBuilderPage } from './pages/reports/CustomReportBuilderPage';
-import { ScheduledReportsPage } from './pages/reports/ScheduledReportsPage';
-import { ReportArchiveAuditPage } from './pages/reports/ReportArchiveAuditPage';
-import { ModulePlaceholderPage } from './pages/ModulePlaceholderPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { MasterSettingsHub } from './pages/master-settings/MasterSettingsHub';
 import { LoginPage } from './pages/LoginPage';
-import { CustomerVerificationPage } from './pages/CustomerVerificationPage';
-import { PublicAppointmentBookingPage } from './pages/PublicAppointmentBookingPage';
-import { AppointmentsWorkspacePage } from './pages/erp/AppointmentsWorkspacePage';
-import {
-  AddUserPage,
-  UserProfilePage,
-  UsersPage,
-} from './pages/UserManagementPages';
-import { PermissionsPage, RolesPage } from './pages/AccessControlPages';
-import { ApprovalsManagementPage } from './pages/ApprovalsPages';
-import { SecurityLogsPage, SessionsPage } from './pages/SecurityAuditPages';
-import { SecurityDashboardPage } from './pages/security/SecurityDashboardPage';
-import { DeviceMonitoringPage } from './pages/security/DeviceMonitoringPage';
-import { BackupRecoveryPage } from './pages/security/BackupRecoveryPage';
-import { DataRecoveryPage } from './pages/security/DataRecoveryPage';
-import { QaDashboardPage } from './pages/qa/QaDashboardPage';
-import { TestExecutionWorkbenchPage } from './pages/qa/TestExecutionWorkbenchPage';
-import { BugAndRegressionPage } from './pages/qa/BugAndRegressionPage';
-import { ReleaseUatPage } from './pages/qa/ReleaseUatPage';
-import { CscServicesAndRatesPage } from './pages/csc/CscServicesAndRatesPage';
-import { PvcPrintingPage } from './pages/csc/PvcPrintingPage';
-import { CscOrdersPage } from './pages/csc/CscOrdersPage';
-import { GrievanceRtiPage } from './pages/csc/GrievanceRtiPage';
-import { OfficialSchemesHubPage } from './pages/csc/OfficialSchemesHubPage';
-import { OperatorControlPage } from './pages/csc/OperatorControlPage';
-import { AnnapurnaYojanaPage } from './pages/csc/AnnapurnaYojanaPage';
-import { CustomerPortalPage } from './pages/csc/CustomerPortalPage';
-import {
-  QuickCreateModal,
-  QuickCreateMode,
-} from './components/QuickCreateModal';
-import { ApplicationDetailModal } from './components/ApplicationDetailModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ToastContainer } from './components/ToastContainer';
 import { Button } from './components/Button';
+import type { QuickCreateMode } from './components/QuickCreateModal';
+
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }))
+);
+const NotificationsPage = lazy(() =>
+  import('./pages/DirectoryPages').then((m) => ({ default: m.NotificationsPage }))
+);
+const CustomersCrmPage = lazy(() =>
+  import('./pages/erp/CustomersCrmPage').then((m) => ({ default: m.CustomersCrmPage }))
+);
+const ServicesCatalogPage = lazy(() =>
+  import('./pages/erp/ServicesCatalogPage').then((m) => ({ default: m.ServicesCatalogPage }))
+);
+const CustomerFeedbackPage = lazy(() =>
+  import('./pages/CustomerFeedbackPage').then((m) => ({ default: m.CustomerFeedbackPage }))
+);
+const ApplicationsWorkspacePage = lazy(() =>
+  import('./pages/erp/ApplicationsWorkspacePage').then((m) => ({
+    default: m.ApplicationsWorkspacePage,
+  }))
+);
+const BillsReceiptsPage = lazy(() =>
+  import('./pages/erp/BillsReceiptsPage').then((m) => ({ default: m.BillsReceiptsPage }))
+);
+const FinancialLedgerPage = lazy(() =>
+  import('./pages/erp/FinancialLedgerPage').then((m) => ({ default: m.FinancialLedgerPage }))
+);
+const PayrollEmployeesPage = lazy(() =>
+  import('./pages/erp/PayrollEmployeesPage').then((m) => ({ default: m.PayrollEmployeesPage }))
+);
+const ProductsInventoryPage = lazy(() =>
+  import('./pages/erp/ProductsInventoryPage').then((m) => ({ default: m.ProductsInventoryPage }))
+);
+const FinanceEngineHubPage = lazy(() =>
+  import('./pages/finance/FinanceEngineHubPage').then((m) => ({ default: m.FinanceEngineHubPage }))
+);
+const ChartOfAccountsPage = lazy(() =>
+  import('./pages/finance/ChartOfAccountsPage').then((m) => ({ default: m.ChartOfAccountsPage }))
+);
+const BankingAndCspPage = lazy(() =>
+  import('./pages/finance/BankingAndCspPage').then((m) => ({ default: m.BankingAndCspPage }))
+);
+const ReportsDashboardPage = lazy(() =>
+  import('./pages/reports/ReportsDashboardPage').then((m) => ({ default: m.ReportsDashboardPage }))
+);
+const AllReportsCenterPage = lazy(() =>
+  import('./pages/reports/AllReportsCenterPage').then((m) => ({ default: m.AllReportsCenterPage }))
+);
+const BusinessAnalyticsPage = lazy(() =>
+  import('./pages/reports/BusinessAnalyticsPage').then((m) => ({ default: m.BusinessAnalyticsPage }))
+);
+const CustomReportBuilderPage = lazy(() =>
+  import('./pages/reports/CustomReportBuilderPage').then((m) => ({
+    default: m.CustomReportBuilderPage,
+  }))
+);
+const ScheduledReportsPage = lazy(() =>
+  import('./pages/reports/ScheduledReportsPage').then((m) => ({ default: m.ScheduledReportsPage }))
+);
+const ReportArchiveAuditPage = lazy(() =>
+  import('./pages/reports/ReportArchiveAuditPage').then((m) => ({
+    default: m.ReportArchiveAuditPage,
+  }))
+);
+const ModulePlaceholderPage = lazy(() =>
+  import('./pages/ModulePlaceholderPage').then((m) => ({ default: m.ModulePlaceholderPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+);
+const MasterSettingsHub = lazy(() =>
+  import('./pages/master-settings/MasterSettingsHub').then((m) => ({ default: m.MasterSettingsHub }))
+);
+const CustomerVerificationPage = lazy(() =>
+  import('./pages/CustomerVerificationPage').then((m) => ({
+    default: m.CustomerVerificationPage,
+  }))
+);
+const PublicAppointmentBookingPage = lazy(() =>
+  import('./pages/PublicAppointmentBookingPage').then((m) => ({
+    default: m.PublicAppointmentBookingPage,
+  }))
+);
+const AppointmentsWorkspacePage = lazy(() =>
+  import('./pages/erp/AppointmentsWorkspacePage').then((m) => ({
+    default: m.AppointmentsWorkspacePage,
+  }))
+);
+const AddUserPage = lazy(() =>
+  import('./pages/UserManagementPages').then((m) => ({ default: m.AddUserPage }))
+);
+const UserProfilePage = lazy(() =>
+  import('./pages/UserManagementPages').then((m) => ({ default: m.UserProfilePage }))
+);
+const UsersPage = lazy(() =>
+  import('./pages/UserManagementPages').then((m) => ({ default: m.UsersPage }))
+);
+const PermissionsPage = lazy(() =>
+  import('./pages/AccessControlPages').then((m) => ({ default: m.PermissionsPage }))
+);
+const RolesPage = lazy(() =>
+  import('./pages/AccessControlPages').then((m) => ({ default: m.RolesPage }))
+);
+const ApprovalsManagementPage = lazy(() =>
+  import('./pages/ApprovalsPages').then((m) => ({ default: m.ApprovalsManagementPage }))
+);
+const SecurityLogsPage = lazy(() =>
+  import('./pages/SecurityAuditPages').then((m) => ({ default: m.SecurityLogsPage }))
+);
+const SessionsPage = lazy(() =>
+  import('./pages/SecurityAuditPages').then((m) => ({ default: m.SessionsPage }))
+);
+const SecurityDashboardPage = lazy(() =>
+  import('./pages/security/SecurityDashboardPage').then((m) => ({
+    default: m.SecurityDashboardPage,
+  }))
+);
+const DeviceMonitoringPage = lazy(() =>
+  import('./pages/security/DeviceMonitoringPage').then((m) => ({
+    default: m.DeviceMonitoringPage,
+  }))
+);
+const BackupRecoveryPage = lazy(() =>
+  import('./pages/security/BackupRecoveryPage').then((m) => ({ default: m.BackupRecoveryPage }))
+);
+const DataRecoveryPage = lazy(() =>
+  import('./pages/security/DataRecoveryPage').then((m) => ({ default: m.DataRecoveryPage }))
+);
+const QaDashboardPage = lazy(() =>
+  import('./pages/qa/QaDashboardPage').then((m) => ({ default: m.QaDashboardPage }))
+);
+const TestExecutionWorkbenchPage = lazy(() =>
+  import('./pages/qa/TestExecutionWorkbenchPage').then((m) => ({
+    default: m.TestExecutionWorkbenchPage,
+  }))
+);
+const BugAndRegressionPage = lazy(() =>
+  import('./pages/qa/BugAndRegressionPage').then((m) => ({ default: m.BugAndRegressionPage }))
+);
+const ReleaseUatPage = lazy(() =>
+  import('./pages/qa/ReleaseUatPage').then((m) => ({ default: m.ReleaseUatPage }))
+);
+const CscServicesAndRatesPage = lazy(() =>
+  import('./pages/csc/CscServicesAndRatesPage').then((m) => ({
+    default: m.CscServicesAndRatesPage,
+  }))
+);
+const PvcPrintingPage = lazy(() =>
+  import('./pages/csc/PvcPrintingPage').then((m) => ({ default: m.PvcPrintingPage }))
+);
+const CscOrdersPage = lazy(() =>
+  import('./pages/csc/CscOrdersPage').then((m) => ({ default: m.CscOrdersPage }))
+);
+const GrievanceRtiPage = lazy(() =>
+  import('./pages/csc/GrievanceRtiPage').then((m) => ({ default: m.GrievanceRtiPage }))
+);
+const OfficialSchemesHubPage = lazy(() =>
+  import('./pages/csc/OfficialSchemesHubPage').then((m) => ({
+    default: m.OfficialSchemesHubPage,
+  }))
+);
+const OperatorControlPage = lazy(() =>
+  import('./pages/csc/OperatorControlPage').then((m) => ({ default: m.OperatorControlPage }))
+);
+const AnnapurnaYojanaPage = lazy(() =>
+  import('./pages/csc/AnnapurnaYojanaPage').then((m) => ({ default: m.AnnapurnaYojanaPage }))
+);
+const CustomerPortalPage = lazy(() =>
+  import('./pages/csc/CustomerPortalPage').then((m) => ({ default: m.CustomerPortalPage }))
+);
+const QuickCreateModal = lazy(() =>
+  import('./components/QuickCreateModal').then((m) => ({ default: m.QuickCreateModal }))
+);
+const ApplicationDetailModal = lazy(() =>
+  import('./components/ApplicationDetailModal').then((m) => ({
+    default: m.ApplicationDetailModal,
+  }))
+);
+
+const LazyRouteFallback: React.FC = () => (
+  <div className="p-6 space-y-4 animate-pulse">
+    <div className="h-7 w-48 rounded bg-neutral-200 dark:bg-neutral-800" />
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="h-24 rounded-lg bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800" />
+      <div className="h-24 rounded-lg bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800" />
+      <div className="h-24 rounded-lg bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800" />
+    </div>
+    <div className="h-64 rounded-lg bg-neutral-100 dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800" />
+  </div>
+);
 
 function parseVerifyCustomerIdFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
@@ -414,6 +552,7 @@ export function MunComputerApp() {
           if (!hasCompleteUser || !res.data.user) {
             setCustomerCacheSession({ authenticated: false });
             setRuntimeSyncSession({ authenticated: false });
+            setBackendSessionActive(false);
             wipeSensitiveUiState();
             setCsrfToken(null);
             setAuthToken(null);
@@ -424,6 +563,7 @@ export function MunComputerApp() {
             return;
           }
           setCsrfToken(res.data.csrfToken ?? null);
+          setBackendSessionActive(true);
           const initials = res.data.user.fullName
             .split(' ')
             .map((p) => p[0])
@@ -467,6 +607,7 @@ export function MunComputerApp() {
           }
           setCustomerCacheSession({ authenticated: false });
           setRuntimeSyncSession({ authenticated: false });
+          setBackendSessionActive(false);
           wipeSensitiveUiState();
           setCsrfToken(null);
           setAuthToken(null);
@@ -496,6 +637,7 @@ export function MunComputerApp() {
       emitCrossTabAuthEvent('LOGOUT');
       setCsrfToken(null);
       setAuthToken(null);
+      setBackendSessionActive(false);
       setCurrentUser(null);
       setAuthReadyForData(false);
       setSessionExpiresAt(null);
@@ -547,6 +689,7 @@ export function MunComputerApp() {
       wipeSensitiveUiState();
       setCsrfToken(null);
       setAuthToken(null);
+      setBackendSessionActive(false);
       setCurrentUser(null);
       setAuthReadyForData(false);
       setSessionExpiresAt(null);
@@ -1154,6 +1297,7 @@ export function MunComputerApp() {
         emitCrossTabAuthEvent('LOGOUT');
         setCsrfToken(null);
         setAuthToken(null);
+        setBackendSessionActive(false);
         setCurrentUser(null);
         setAuthReadyForData(false);
         setAuthChecking(false);
@@ -1287,6 +1431,7 @@ export function MunComputerApp() {
       userId: enrichedUser.userId,
       role: enrichedUser.role,
     });
+    setBackendSessionActive(true);
     setLoginSuccessBanner(null);
     setLoginPrefillUserId('');
     setCurrentUser(enrichedUser);
@@ -2000,16 +2145,18 @@ export function MunComputerApp() {
     return (
       <ErrorBoundary>
         <LanguageProvider language={language} onChangeLanguage={handleChangeLanguage}>
-          <CustomerVerificationPage
-            customerId={publicVerifyCustomerId}
-            isAuthenticatedSession={Boolean(currentUser)}
-            onExit={() => {
-              if (typeof window !== 'undefined') {
-                window.history.replaceState({}, '', '/');
-              }
-              setPublicVerifyCustomerId(null);
-            }}
-          />
+          <Suspense fallback={<LazyRouteFallback />}>
+            <CustomerVerificationPage
+              customerId={publicVerifyCustomerId}
+              isAuthenticatedSession={Boolean(currentUser)}
+              onExit={() => {
+                if (typeof window !== 'undefined') {
+                  window.history.replaceState({}, '', '/');
+                }
+                setPublicVerifyCustomerId(null);
+              }}
+            />
+          </Suspense>
           <ToastContainer toasts={toasts} onDismiss={dismissToast} />
         </LanguageProvider>
       </ErrorBoundary>
@@ -2020,17 +2167,19 @@ export function MunComputerApp() {
     return (
       <ErrorBoundary>
         <LanguageProvider language={language} onChangeLanguage={handleChangeLanguage}>
-          <PublicAppointmentBookingPage
-            initialMode={publicAppointmentRoute.mode}
-            initialTrackAppointmentId={publicAppointmentRoute.appointmentId}
-            initialTrackToken={publicAppointmentRoute.token}
-            onExitToPortal={() => {
-              if (typeof window !== 'undefined') {
-                window.history.replaceState({}, '', '/');
-              }
-              setPublicAppointmentRoute(null);
-            }}
-          />
+          <Suspense fallback={<LazyRouteFallback />}>
+            <PublicAppointmentBookingPage
+              initialMode={publicAppointmentRoute.mode}
+              initialTrackAppointmentId={publicAppointmentRoute.appointmentId}
+              initialTrackToken={publicAppointmentRoute.token}
+              onExitToPortal={() => {
+                if (typeof window !== 'undefined') {
+                  window.history.replaceState({}, '', '/');
+                }
+                setPublicAppointmentRoute(null);
+              }}
+            />
+          </Suspense>
           <ToastContainer toasts={toasts} onDismiss={dismissToast} />
         </LanguageProvider>
       </ErrorBoundary>
@@ -2086,6 +2235,7 @@ export function MunComputerApp() {
               emitCrossTabAuthEvent('LOGOUT');
               setCsrfToken(null);
               setAuthToken(null);
+              setBackendSessionActive(false);
               setCurrentUser(null);
               setAuthReadyForData(false);
               setAuthChecking(false);
@@ -2122,25 +2272,33 @@ export function MunComputerApp() {
             onMarkAllRead={handleMarkAllRead}
             onRequestLogout={() => setLogoutConfirmOpen(true)}
           >
-            {renderPage(currentUser)}
+            <Suspense fallback={<LazyRouteFallback />}>{renderPage(currentUser)}</Suspense>
           </DashboardLayout>
         )}
 
-        <QuickCreateModal
-          isOpen={quickCreateOpen}
-          mode={quickCreateMode}
-          customers={customers}
-          onClose={() => setQuickCreateOpen(false)}
-          onCreateCustomer={handleCreateCustomer}
-          onCreateApplication={handleCreateApplication}
-        />
+        {quickCreateOpen && (
+          <Suspense fallback={null}>
+            <QuickCreateModal
+              isOpen={quickCreateOpen}
+              mode={quickCreateMode}
+              customers={customers}
+              onClose={() => setQuickCreateOpen(false)}
+              onCreateCustomer={handleCreateCustomer}
+              onCreateApplication={handleCreateApplication}
+            />
+          </Suspense>
+        )}
 
-        <ApplicationDetailModal
-          application={selectedApplication}
-          onClose={() => setSelectedApplication(null)}
-          onUpdateStatus={handleUpdateApplicationStatus}
-          onOpenApplicationBill={handleOpenApplicationBill}
-        />
+        {selectedApplication && (
+          <Suspense fallback={null}>
+            <ApplicationDetailModal
+              application={selectedApplication}
+              onClose={() => setSelectedApplication(null)}
+              onUpdateStatus={handleUpdateApplicationStatus}
+              onOpenApplicationBill={handleOpenApplicationBill}
+            />
+          </Suspense>
+        )}
 
         <ConfirmDialog
           isOpen={logoutConfirmOpen}

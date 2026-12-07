@@ -1102,7 +1102,10 @@ export function extractFriendlyErrorMessage(
     return `[permission-denied] Firestore security rules rejected this client operation${pathSuffix}.`;
   }
   if (code === 'unauthenticated') {
-    return `[unauthenticated] Firebase client session is inactive${pathSuffix}. ERP operations continue via authenticated backend services.`;
+    if (/^\[unauthenticated\]/i.test(msg.trim())) {
+      return msg;
+    }
+    return `Authentication session expired or inactive${pathSuffix}. Please sign in again to continue.`;
   }
   if (code === 'unavailable') {
     return `[unavailable] Cloud Firestore service is unreachable or offline${pathSuffix}. Check internet connection and retry.`;

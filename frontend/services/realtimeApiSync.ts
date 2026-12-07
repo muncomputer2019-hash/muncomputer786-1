@@ -1,5 +1,5 @@
 import { auth } from './firebase';
-import { getAuthToken } from './securityApi';
+import { getAuthToken, getCsrfToken, isBackendSessionActive } from './securityApi';
 
 export const API_SYNC_TOPICS = {
   customers: 'mun:customers-changed',
@@ -36,7 +36,8 @@ export const API_SYNC_TOPICS = {
 } as const;
 
 export function hasActiveApiSession(): boolean {
-  if (getAuthToken()) return true;
+  if (getAuthToken() || isBackendSessionActive()) return true;
+  if (typeof window !== 'undefined' && getCsrfToken()) return true;
   const fbUser = auth?.currentUser ?? null;
   return Boolean(fbUser && !fbUser.isAnonymous);
 }
