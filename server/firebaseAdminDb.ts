@@ -24,6 +24,7 @@ import {
   applyPermanentOtpConsentLockToCustomer,
   isCustomerOtpConsentLocked,
 } from './erpStore.js';
+import { redactSensitiveErrorText } from './captchaCrypto.js';
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
 
 export const ENABLE_FIREBASE_STORAGE = false;
@@ -432,12 +433,13 @@ export function formatAdminFirestoreError(area: string, err: unknown): Firestore
   if (err instanceof FirestorePersistenceError) {
     return err;
   }
-  const msg = err instanceof Error ? err.message : String(err);
-  const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(msg);
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const msg = redactSensitiveErrorText(rawMsg);
+  const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(rawMsg);
   const permDenied =
-    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) ||
+    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(rawMsg) ||
     (err as { code?: number } | null)?.code === 7;
-  const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(msg);
+  const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(rawMsg);
 
   const friendly = serviceDisabled
     ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || 'appmuncomputerorg'}.`
@@ -461,11 +463,7 @@ export function logSafeFirestoreSyncError(context: string, err: unknown): void {
   if (code === 'FIRESTORE_UNCONFIGURED' && !isFirebaseAdminActive()) {
     return;
   }
-  const rawMsg = err instanceof Error ? err.message : String(err);
-  const safeMsg = rawMsg.replace(
-    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
-    '$1[REDACTED]'
-  );
+  const safeMsg = redactSensitiveErrorText(err);
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
 
@@ -1674,6 +1672,108 @@ const hydratedAuthTargets = new WeakSet<object>();
 
 export function isAuthStateHydrated(target: { users: ServerUser[] }): boolean {
   return hydratedAuthTargets.has(target.users);
+}
+
+const phase03IntegrationsHydrationPromises = new WeakMap<object, Promise<boolean>>();
+const hydratedPhase03Targets = new WeakSet<object>();
+
+export function isPhase03IntegrationsHydrated(phase03Store: object): boolean {
+  return hydratedPhase03Targets.has(phase03Store);
+}
+
+export async function hydratePhase03IntegrationsFromFirebase(
+  phase03Store: {
+    hydrateIntegrationsSnapshot: (snapshot?: {
+      apiIntegrations?: any[];
+      integrationSecrets?: Record<string, string>;
+    }) => void;
+    maintenanceSettings: {
+      maintenanceMode: boolean;
+      maintenanceMessage: string;
+      debugMode?: boolean;
+      errorAlertAdmin?: boolean;
+      errorAlertManager?: boolean;
+      lastHealthCheckAt?: string;
+    };
+  },
+  opts?: { force?: boolean; timeoutMs?: number }
+): Promise<boolean> {
+  if (!phase03Store) return false;
+  if (!testFirestoreAdapter && isTestRuntimeWithoutEmulator()) return false;
+  if (!opts?.force && hydratedPhase03Targets.has(phase03Store)) return true;
+  const existing = !opts?.force
+    ? phase03IntegrationsHydrationPromises.get(phase03Store)
+    : undefined;
+  if (existing) return existing;
+
+  if (!testFirestoreAdapter) {
+    await preloadFirebaseAdminModules();
+  }
+  const firestore = testFirestoreAdapter ?? ensureFirebaseAdminInitialized().firestore;
+  if (!firestore || (!testFirestoreAdapter && !isFirebaseAdminActive())) {
+    return false;
+  }
+
+  const timeoutMs = Math.max(4500, Number(opts?.timeoutMs ?? 12000));
+  const promise = (async (): Promise<boolean> => {
+    try {
+      const readAll = Promise.all([
+        firestore.collection('masterSettings').doc('integrationsConfig').get(),
+        firestore.collection('masterSettings').doc('maintenanceSettings').get(),
+      ]);
+      const [intSnap, maintSnap] = await Promise.race([
+        readAll,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new FirestorePersistenceError(
+                  `Phase 03 integrations hydration timed out after ${timeoutMs}ms.`,
+                  503,
+                  'FIRESTORE_HYDRATION_TIMEOUT'
+                )
+              ),
+            timeoutMs
+          )
+        ),
+      ]);
+
+      let hydratedAny = false;
+      if (intSnap.exists) {
+        const data = intSnap.data() as Record<string, unknown> | undefined;
+        if (data && typeof data === 'object') {
+          const { docId: _omit, ...rest } = data;
+          phase03Store.hydrateIntegrationsSnapshot(rest as {
+            apiIntegrations?: any[];
+            integrationSecrets?: Record<string, string>;
+          });
+          hydratedAny = true;
+        }
+      }
+      if (maintSnap.exists) {
+        const mData = maintSnap.data() as Record<string, unknown> | undefined;
+        if (mData && typeof mData === 'object') {
+          const { docId: _omit, ...rest } = mData;
+          Object.assign(phase03Store.maintenanceSettings, rest);
+          hydratedAny = true;
+        }
+      }
+      hydratedPhase03Targets.add(phase03Store);
+      return hydratedAny;
+    } catch (err) {
+      phase03IntegrationsHydrationPromises.delete(phase03Store);
+      hydratedPhase03Targets.delete(phase03Store);
+      if (err instanceof FirestorePersistenceError) {
+        throw err;
+      }
+      const formatted = formatAdminFirestoreError('phase03 integrations hydration', err);
+      console.error('[Firestore Phase03 Integrations Hydration Error]', formatted.message);
+      throw new FirestorePersistenceError(formatted.message, 503, 'FIRESTORE_HYDRATION_FAILED');
+    }
+  })();
+
+  phase03IntegrationsHydrationPromises.set(phase03Store, promise);
+  return promise;
 }
 
 export async function hydrateAuthStateFromFirebase(

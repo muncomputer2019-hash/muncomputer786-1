@@ -5779,13 +5779,31 @@ export function registerErpRoutes(
         `applications/${application.applicationNo}/`,
         `applications/${application.customerId}/${application.applicationNo}/`,
         `customers/${application.customerId}/`,
+        `documents/${application.applicationNo}/`,
+        `documents/${application.customerId}/`,
       ];
-      if (!allowedAppPrefixes.some((p) => rawStoragePath.startsWith(p))) {
-        return fail(
-          res,
-          'Forbidden: storagePath must be scoped to this application or its owning customer.',
-          403
-        );
+      const matchesExplicitOwnerPrefix = allowedAppPrefixes.some((p) => rawStoragePath.startsWith(p));
+      if (!matchesExplicitOwnerPrefix) {
+        let allowGeneralAdminDocPath = false;
+        if (
+          rawStoragePath.startsWith('documents/') &&
+          (actor.role === 'ADMIN' || actor.role === 'MANAGER')
+        ) {
+          const docSegments = rawStoragePath.split('/').slice(1).filter(Boolean);
+          const firstSeg = docSegments[0] || '';
+          const looksLikeScopedEntityId =
+            /^(MCA|MC|CUST-|APP-)/i.test(firstSeg) &&
+            firstSeg !== application.applicationNo &&
+            firstSeg !== application.customerId;
+          allowGeneralAdminDocPath = docSegments.length >= 1 && !looksLikeScopedEntityId;
+        }
+        if (!allowGeneralAdminDocPath) {
+          return fail(
+            res,
+            'Forbidden: storagePath must be scoped to this application or its owning customer.',
+            403
+          );
+        }
       }
     }
     const cleanStoragePath = rawStoragePath ? sanitizeText(rawStoragePath).slice(0, 300) : undefined;

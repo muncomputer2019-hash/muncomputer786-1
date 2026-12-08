@@ -437,20 +437,8 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                         icon={<CheckCircle2 className="h-3 w-3" />}
                         onClick={async () => {
                           try {
-                            let updated: ErpPaymentItem | null = null;
-                            try {
-                              const res = await erpApi.verifyPayment(p.transactionId, 'Confirmed');
-                              updated = res.data;
-                            } catch (apiErr) {
-                              const msg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-                              if (!(msg.includes('not found') || msg.includes('404'))) throw apiErr;
-                              updated = {
-                                ...p,
-                                verificationStatus: 'Confirmed',
-                                verifiedBy: currentUser.userId,
-                              };
-                            }
-                            const saved = await savePaymentToFirestore(updated);
+                            const res = await erpApi.verifyPayment(p.transactionId, 'Confirmed');
+                            const saved = await savePaymentToFirestore(res.data);
                             setCloudPayments((prev) => [
                               saved,
                               ...prev.filter((item) => item.transactionId !== saved.transactionId),
@@ -608,22 +596,8 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
                           variant="primary"
                           onClick={async () => {
                             try {
-                              let updated: ErpRefundItem | null = null;
-                              try {
-                                const res = await erpApi.processRefund(r.refundId, 'Processed');
-                                updated = res.data;
-                              } catch (apiErr) {
-                                const msg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-                                if (!(msg.includes('not found') || msg.includes('404'))) throw apiErr;
-                                updated = {
-                                  ...r,
-                                  status: 'Processed',
-                                  approvedBy: r.approvedBy || currentUser.userId,
-                                  processedBy: currentUser.userId,
-                                  processedAt: new Date().toISOString(),
-                                };
-                              }
-                              const saved = await saveRefundToFirestore(updated);
+                              const res = await erpApi.processRefund(r.refundId, 'Processed');
+                              const saved = await saveRefundToFirestore(res.data);
                               setCloudRefunds((prev) => [
                                 saved,
                                 ...prev.filter((item) => item.refundId !== saved.refundId),
@@ -899,96 +873,25 @@ export const FinancialLedgerPage: React.FC<FinancialLedgerPageProps> = ({
 
                 setSavingPayEdit(true);
                 try {
-                  let updatedPay: ErpPaymentItem;
-                  let updatedApp: ErpApplicationItem | null = null;
-                  try {
-                    const res = await erpApi.updatePayment(editingPayment.transactionId, {
-                      paymentMethod: editPayForm.paymentMethod,
-                      upiReference:
-                        editPayForm.paymentMethod === 'UPI'
-                          ? editPayForm.upiReference.trim()
-                          : editPayForm.upiReference.trim() || undefined,
-                      amount: Math.round(amt * 100) / 100,
-                      serviceName: editPayForm.serviceName.trim() || editingPayment.serviceName,
-                      notes: editPayForm.notes.trim(),
-                      verificationStatus: editPayForm.verificationStatus,
-                      counterCode: canManage ? editPayForm.counterCode.trim() : undefined,
-                      recordedAt: canManage ? editPayForm.recordedAt : undefined,
-                      discountType: linkedApp ? editPayForm.discountType : undefined,
-                      discountValue: linkedApp ? Number(editPayForm.discountValue || 0) : undefined,
-                      discountReason: linkedApp ? editPayForm.discountReason.trim() : undefined,
-                      editReason: editPayForm.editReason.trim() || 'Post-bill correction',
-                    });
-                    updatedPay = res.data.payment;
-                    updatedApp = res.data.application;
-                  } catch (apiErr) {
-                    const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
-                    if (!msg.includes('not found') && !msg.includes('404')) {
-                      throw apiErr;
-                    }
-                    // Cloud-only record fallback
-                    const nowIso = new Date().toISOString();
-                    const prevHistory = editingPayment.editHistory ?? [];
-                    updatedPay = {
-                      ...editingPayment,
-                      paymentMethod: editPayForm.paymentMethod,
-                      upiReference:
-                        editPayForm.paymentMethod === 'UPI' ? editPayForm.upiReference.trim() : undefined,
-                      amount: Math.round(amt * 100) / 100,
-                      serviceName: editPayForm.serviceName.trim() || editingPayment.serviceName,
-                      notes: editPayForm.notes.trim(),
-                      verificationStatus: editPayForm.verificationStatus,
-                      counterCode: canManage
-                        ? editPayForm.counterCode.trim() || editingPayment.counterCode
-                        : editingPayment.counterCode,
-                      recordedAt:
-                        canManage && editPayForm.recordedAt
-                          ? `${editPayForm.recordedAt}T12:00:00.000Z`
-                          : editingPayment.recordedAt,
-                      editedAt: nowIso,
-                      editedBy: currentUser.userId,
-                      editHistory: [
-                        {
-                          editedAt: nowIso,
-                          editedBy: currentUser.userId,
-                          editedByRole: currentUser.role,
-                          reason: editPayForm.editReason.trim() || 'Post-bill correction',
-                          changes: [
-                            {
-                              field: 'Amount',
-                              oldValue: String(editingPayment.amount),
-                              newValue: String(Math.round(amt * 100) / 100),
-                            },
-                            {
-                              field: 'Payment Mode',
-                              oldValue: editingPayment.paymentMethod,
-                              newValue: editPayForm.paymentMethod,
-                            },
-                          ],
-                        },
-                        ...prevHistory,
-                      ].slice(0, 30),
-                    };
-                    if (linkedApp && billingPreview) {
-                      updatedApp = {
-                        ...linkedApp,
-                        financialSummary: {
-                          ...linkedApp.financialSummary,
-                          serviceCharge: billingPreview.netPayable,
-                          discountType: editPayForm.discountType,
-                          discountValue: Number(editPayForm.discountValue || 0),
-                          discountAmount: billingPreview.discountAmount,
-                          discountReason: editPayForm.discountReason.trim() || undefined,
-                          netPayable: billingPreview.netPayable,
-                          totalPaid: totalAfterEdit,
-                          netCollected: Math.max(0, totalAfterEdit - linkedApp.financialSummary.totalRefunded),
-                          balanceDue: previewBalanceDue,
-                          paymentStatus: previewPaymentStatus,
-                        },
-                        updatedAt: nowIso,
-                      };
-                    }
-                  }
+                  const res = await erpApi.updatePayment(editingPayment.transactionId, {
+                    paymentMethod: editPayForm.paymentMethod,
+                    upiReference:
+                      editPayForm.paymentMethod === 'UPI'
+                        ? editPayForm.upiReference.trim()
+                        : editPayForm.upiReference.trim() || undefined,
+                    amount: Math.round(amt * 100) / 100,
+                    serviceName: editPayForm.serviceName.trim() || editingPayment.serviceName,
+                    notes: editPayForm.notes.trim(),
+                    verificationStatus: editPayForm.verificationStatus,
+                    counterCode: canManage ? editPayForm.counterCode.trim() : undefined,
+                    recordedAt: canManage ? editPayForm.recordedAt : undefined,
+                    discountType: linkedApp ? editPayForm.discountType : undefined,
+                    discountValue: linkedApp ? Number(editPayForm.discountValue || 0) : undefined,
+                    discountReason: linkedApp ? editPayForm.discountReason.trim() : undefined,
+                    editReason: editPayForm.editReason.trim() || 'Post-bill correction',
+                  });
+                  const updatedPay: ErpPaymentItem = res.data.payment;
+                  const updatedApp: ErpApplicationItem | null = res.data.application;
 
                   const savedPay = await savePaymentToFirestore(updatedPay, updatedApp || undefined);
                   if (updatedApp) {

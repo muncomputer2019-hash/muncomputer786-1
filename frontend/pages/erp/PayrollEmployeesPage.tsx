@@ -175,27 +175,8 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
     e.preventDefault();
     setSavingEmp(true);
     try {
-      let created: EmployeePayrollDoc;
-      try {
-        const res: any = await financeApi.createEmployee(empForm);
-        created = res.data;
-      } catch (apiErr) {
-        const msg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        if (!(msg.includes('not found') || msg.includes('404'))) throw apiErr;
-        created = {
-          empId: `EMP_${Date.now().toString().slice(-6)}`,
-          fullName: empForm.fullName.trim(),
-          designation: empForm.designation.trim(),
-          department: empForm.department.trim() || 'Operations',
-          mobile: empForm.mobile.trim(),
-          basicSalary: Number(empForm.basicSalary),
-          hra: Number(empForm.hra),
-          allowances: Number(empForm.allowances),
-          pfDeduction: Number(empForm.pfDeduction),
-          tdsDeduction: Number(empForm.tdsDeduction),
-          status: 'Active',
-        };
-      }
+      const res: any = await financeApi.createEmployee(empForm);
+      let created: EmployeePayrollDoc = res.data;
 
       if (empPhotoFile) {
         const uploaded = await uploadImageAssetToFirebaseStorage({
@@ -208,17 +189,12 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
           photoUrl: uploaded.downloadUrl,
           photoStoragePath: uploaded.storagePath,
         };
-        try {
-          const patchRes: any = await financeApi.updateEmployee(created.empId, {
-            photoUrl: uploaded.downloadUrl,
-            photoStoragePath: uploaded.storagePath,
-          });
-          if (patchRes?.data) {
-            created = { ...created, ...patchRes.data };
-          }
-        } catch (patchErr) {
-          const pmsg = patchErr instanceof Error ? patchErr.message.toLowerCase() : '';
-          if (!(pmsg.includes('not found') || pmsg.includes('404'))) throw patchErr;
+        const patchRes: any = await financeApi.updateEmployee(created.empId, {
+          photoUrl: uploaded.downloadUrl,
+          photoStoragePath: uploaded.storagePath,
+        });
+        if (patchRes?.data) {
+          created = { ...created, ...patchRes.data };
         }
       }
 
@@ -253,34 +229,16 @@ export const PayrollEmployeesPage: React.FC<PayrollEmployeesPageProps> = ({
   ) => {
     setSavingAttEmpId(emp.empId);
     try {
-      const attendanceId = `${attendanceDate}_${emp.empId}`;
       const existing = attendanceForDate.get(emp.empId);
-      let apiSaved: AttendanceDoc;
-      try {
-        const res = await financeApi.markAttendance({
-          date: attendanceDate,
-          empId: emp.empId,
-          employeeName: emp.fullName,
-          department: emp.department || 'Operations',
-          checkInTime: existing?.checkInTime || new Date().toISOString(),
-          status,
-        });
-        apiSaved = res.data;
-      } catch (apiErr) {
-        const msg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        if (!(msg.includes('not found') || msg.includes('404'))) throw apiErr;
-        apiSaved = {
-          attendanceId,
-          date: attendanceDate,
-          empId: emp.empId,
-          employeeName: emp.fullName,
-          department: emp.department || 'Operations',
-          checkInTime: existing?.checkInTime || new Date().toISOString(),
-          status,
-          markedBy: currentUser.userId,
-        };
-      }
-      const saved = await saveAttendanceToFirestore(apiSaved);
+      const res = await financeApi.markAttendance({
+        date: attendanceDate,
+        empId: emp.empId,
+        employeeName: emp.fullName,
+        department: emp.department || 'Operations',
+        checkInTime: existing?.checkInTime || new Date().toISOString(),
+        status,
+      });
+      const saved = await saveAttendanceToFirestore(res.data);
       setBaseAttendance((prev) => [
         saved,
         ...prev.filter((a) => a.attendanceId !== saved.attendanceId),

@@ -49,6 +49,7 @@ import {
   FirestorePersistenceError,
   getResolvedFirebaseAdminConfig,
   hydrateAuthStateFromFirebase,
+  hydratePhase03IntegrationsFromFirebase,
   inspectOtpChallengeInFirebase,
   isFirebaseAdminActive,
   isTestRuntimeWithoutEmulator,
@@ -160,6 +161,8 @@ export interface CreateAppOptions {
     remoteRole?: ServerUser['role'];
     remoteStatus?: ServerUser['status'];
     remotePasswordChangedAt?: string;
+    remoteExpiresAt?: number;
+    remoteMaxAllowedExpiresAt?: number;
   }>;
 }
 
@@ -357,7 +360,10 @@ export function createApp(
     if (domain === 'phase08') {
       persistSecurityState();
     }
-    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator() && coldHydrationStatus === 'ready') {
+    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
+      if (domain !== 'phase08' && coldHydrationStatus !== 'ready') {
+        await ensureColdHydratedFn();
+      }
       await commitDomainToFirestore(domain, storeBundle);
     }
   };
@@ -568,11 +574,21 @@ export function createApp(
             onFirestoreRollback?: Array<() => Promise<void>>;
           };
           try {
-            const commitDomains = domains.filter(
-              (dom) => dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'
+            const needsColdHydrationBeforeCommit = domains.some(
+              (dom) => dom !== 'security' && dom !== 'phase08'
             );
+            if (needsColdHydrationBeforeCommit && coldHydrationStatus !== 'ready') {
+              await ensureColdHydratedFn();
+              if ((coldHydrationStatus as 'idle' | 'hydrating' | 'ready' | 'failed') !== 'ready') {
+                throw new FirestorePersistenceError(
+                  'Cloud Firestore cold-start hydration did not complete; mutation rolled back.',
+                  503,
+                  'FIRESTORE_HYDRATION_FAILED'
+                );
+              }
+            }
             await Promise.all(
-              commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle))
+              domains.map((dom) => commitDomainToFirestore(dom, storeBundle))
             );
             if (Array.isArray(locals.onFirestoreCommit)) {
               for (const hook of locals.onFirestoreCommit) {
@@ -664,7 +680,10 @@ export function createApp(
       if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator()) {
         const isAuthEndpoint = cleanPath.startsWith('/auth/');
         if (isAuthEndpoint) {
-          await hydrateAuthStateFromFirebase(store);
+          await Promise.all([
+            hydrateAuthStateFromFirebase(store),
+            hydratePhase03IntegrationsFromFirebase(phase03Store),
+          ]);
         } else {
           await ensureColdHydratedFn();
         }

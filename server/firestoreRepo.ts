@@ -3096,6 +3096,8 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     repRunsDocs,
     repAuditDocs,
     auditLogsDocs,
+    securityLogsDocs,
+    authAuditLogsDocs,
     regDevicesDocs,
     deletedRecordsDocs,
     secAlertsDocs,
@@ -3188,6 +3190,8 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('reportScheduleRuns'),
     loadCol('reportAuditLogs'),
     loadCol('auditLogs'),
+    loadCol('securityLogs'),
+    loadCol('auth_audit_logs'),
     loadCol('registeredDevices'),
     loadCol('deletedRecords'),
     loadCol('securityAlerts'),
@@ -3359,6 +3363,38 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     );
   }
   await hydrateAuthStateFromFirebase(stores.securityStore);
+  const authSecLogDocs = authAuditLogsDocs.filter(
+    (d) => typeof d.data?.eventType === 'string' && typeof d.data?.summary === 'string'
+  );
+  const combinedSecLogs = [
+    ...securityLogsDocs.map((d) => ({ ...d.data, id: d.data?.id ?? d.id })),
+    ...authSecLogDocs.map((d) => ({ ...d.data, id: d.data?.id ?? d.id })),
+    ...stores.securityStore.securityLogs,
+  ];
+  if (combinedSecLogs.length > 0) {
+    const seenSecLogKeys = new Set<string>();
+    const dedupedSecLogs: typeof stores.securityStore.securityLogs = [];
+    for (const rawLog of combinedSecLogs) {
+      const rec = rawLog as Record<string, unknown>;
+      const idKey =
+        rec.id !== undefined && rec.id !== null && String(rec.id).trim() !== ''
+          ? String(rec.id).trim()
+          : `${String(rec.eventType || '')}:${String(rec.createdAt || '')}:${String(rec.actorUserId || '')}`;
+      if (seenSecLogKeys.has(idKey)) continue;
+      seenSecLogKeys.add(idKey);
+      dedupedSecLogs.push(rec as unknown as (typeof stores.securityStore.securityLogs)[number]);
+    }
+    dedupedSecLogs.sort((a, b) => {
+      const ta = Date.parse(String(a.createdAt || '')) || 0;
+      const tb = Date.parse(String(b.createdAt || '')) || 0;
+      return tb - ta;
+    });
+    stores.securityStore.securityLogs.splice(
+      0,
+      stores.securityStore.securityLogs.length,
+      ...dedupedSecLogs
+    );
+  }
   const userSeq = seqMap.get('userSequence');
   if (userSeq) {
     stores.securityStore.sequenceService.hydrateState(userSeq as never);

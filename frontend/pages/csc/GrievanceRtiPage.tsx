@@ -193,58 +193,14 @@ export const GrievanceRtiPage: React.FC<GrievanceRtiPageProps> = ({ currentUser,
     if (!selected) return;
     setSavingUpdate(true);
     try {
-      let updated: GrievanceRecord;
-      try {
-        const res = await cscApi.updateGrievanceStatus(selected.internalTrackingId, {
-          complaintStatus: nextStatus,
-          externalAckNo: externalAckNo || undefined,
-          replySummary: replySummary || undefined,
-          followUpNote: followUpNote || undefined,
-          paymentAmount: paymentAdd ? Number(paymentAdd) : undefined,
-        });
-        updated = res.data;
-      } catch (apiErr) {
-        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
-        const nowIso = new Date().toISOString();
-        const addAmt = paymentAdd ? Math.max(0, Number(paymentAdd)) : 0;
-        const nextPaid = selected.paidAmount + addAmt;
-        const nextDue = Math.max(0, selected.totalAmount - nextPaid);
-        updated = {
-          ...selected,
-          complaintStatus: nextStatus,
-          externalAckNo: externalAckNo || selected.externalAckNo,
-          replySummary: replySummary || selected.replySummary,
-          paidAmount: nextPaid,
-          remainingDue: nextDue,
-          paymentStatus: nextDue <= 0 ? 'Paid' : nextPaid > 0 ? 'Partial' : 'Unpaid',
-          followUps: followUpNote
-            ? [
-                ...(selected.followUps || []),
-                {
-                  id: `FU-${Date.now().toString(36).toUpperCase()}`,
-                  followUpDate: nowIso.slice(0, 10),
-                  notes: followUpNote,
-                  recordedBy: currentUser.userId,
-                  createdAt: nowIso,
-                },
-              ]
-            : selected.followUps || [],
-          statusHistory: [
-            ...(selected.statusHistory || []),
-            {
-              id: `GST-${Date.now().toString(36).toUpperCase()}`,
-              previousStatus: selected.complaintStatus,
-              newStatus: nextStatus,
-              changedBy: currentUser.userId,
-              changedAt: nowIso,
-              remarks: followUpNote || replySummary || 'Dossier updated',
-            },
-          ],
-          updatedAt: nowIso,
-        };
-      }
-      const saved = await saveCscGrievanceToFirestore(updated);
+      const res = await cscApi.updateGrievanceStatus(selected.internalTrackingId, {
+        complaintStatus: nextStatus,
+        externalAckNo: externalAckNo || undefined,
+        replySummary: replySummary || undefined,
+        followUpNote: followUpNote || undefined,
+        paymentAmount: paymentAdd ? Number(paymentAdd) : undefined,
+      });
+      const saved = await saveCscGrievanceToFirestore(res.data);
       setCloudGrievances((prev) => [
         saved,
         ...prev.filter((g) => g.internalTrackingId !== saved.internalTrackingId),

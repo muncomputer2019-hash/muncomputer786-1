@@ -3239,7 +3239,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
       return apiError(
         res,
-        err instanceof Error ? err.message : 'Unable to persist session logout to Cloud Firestore.',
+        err instanceof Error ? redactSensitiveErrorText(err.message) : 'Unable to persist session logout to Cloud Firestore.',
         status
       );
     }
@@ -3524,7 +3524,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(
           res,
           err instanceof Error
-            ? err.message
+            ? redactSensitiveErrorText(err.message)
             : 'Unable to persist refreshed session expiry to Cloud Firestore.',
           status
         );

@@ -258,41 +258,12 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
       trimmedReason || (nextStatus === 'Completed' ? 'Marked as Completed' : 'Status updated');
     setBusyAction('status');
     try {
-      let updatedFromExpress: ErpApplicationItem | null = null;
-      try {
-        const res = await erpApi.transitionStatus(app.applicationNo, {
-          nextStatus,
-          reason: effectiveReason,
-          remarks: effectiveReason,
-        });
-        updatedFromExpress = res.data;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message.toLowerCase() : '';
-        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-        const nowIso = new Date().toISOString();
-        const nextSt = nextStatus as ErpApplicationStatus;
-        updatedFromExpress = {
-          ...app,
-          status: nextSt,
-          submissionDate: app.status === 'Draft' && nextSt === 'Submitted' ? app.submissionDate || nowIso : app.submissionDate,
-          actualCompletionDate: nextSt === 'Completed' || nextSt === 'Approved' ? app.actualCompletionDate || nowIso : app.actualCompletionDate,
-          statusHistory: [
-            {
-              id: Date.now(),
-              previousStatus: app.status,
-              newStatus: nextSt,
-              changedBy: currentUser.userId,
-              changedByRole: currentUser.role,
-              remarks: effectiveReason,
-              reason: effectiveReason,
-              changedAt: nowIso,
-            },
-            ...app.statusHistory,
-          ],
-          updatedAt: nowIso,
-        };
-      }
-      const saved = await saveApplicationToFirestore(updatedFromExpress);
+      const res = await erpApi.transitionStatus(app.applicationNo, {
+        nextStatus,
+        reason: effectiveReason,
+        remarks: effectiveReason,
+      });
+      const saved = await saveApplicationToFirestore(res.data);
       await saveRuntimeSnapshotNow().catch(() => false);
       setApp(saved);
       const nextFollowupOpts = ALLOWED_TRANSITIONS[saved.status] ?? [];
@@ -313,66 +284,28 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
     try {
       const nowIso = new Date().toISOString();
       if (currentUser.role === 'STAFF') {
-        try {
-          await erpApi.requestReassignment(app.applicationNo, {
-            proposedStaffId: assignStaffId || null,
-            proposedCounterCode: assignCounterCode,
-            reason: reassignReason,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message.toLowerCase() : '';
-          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-        }
+        const reqRes = await erpApi.requestReassignment(app.applicationNo, {
+          proposedStaffId: assignStaffId || null,
+          proposedCounterCode: assignCounterCode,
+          reason: reassignReason,
+        });
         await syncMutatedApp((prev) => ({
           ...prev,
           reassignments: [
-            {
-              requestCode: `REASGN_${Date.now()}`,
-              applicationNo: prev.applicationNo,
-              requestedBy: currentUser.userId,
-              currentStaffId: prev.assignedStaffId,
-              proposedStaffId: assignStaffId || null,
-              proposedCounterCode: assignCounterCode,
-              reason: reassignReason,
-              status: 'Pending',
-              reviewedBy: null,
-              createdAt: nowIso,
-            },
+            reqRes.data,
             ...prev.reassignments,
           ],
           updatedAt: nowIso,
         }));
         onShowToast('success', 'Reassignment Request Saved', 'Pending Manager/Admin approval.');
       } else {
-        try {
-          await erpApi.assignApplication(app.applicationNo, {
-            assignedStaffId: assignStaffId || null,
-            assignedCounterCode: assignCounterCode,
-            reason: reassignReason || 'Supervisor assignment',
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message.toLowerCase() : '';
-          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-        }
-        await syncMutatedApp((prev) => ({
-          ...prev,
+        const assignRes = await erpApi.assignApplication(app.applicationNo, {
           assignedStaffId: assignStaffId || null,
           assignedCounterCode: assignCounterCode,
-          assignmentHistory: [
-            {
-              id: Date.now(),
-              previousStaffId: prev.assignedStaffId,
-              newStaffId: assignStaffId || null,
-              previousCounterCode: prev.assignedCounterCode,
-              newCounterCode: assignCounterCode,
-              assignedBy: currentUser.userId,
-              reason: reassignReason || 'Supervisor assignment',
-              assignedAt: nowIso,
-            },
-            ...prev.assignmentHistory,
-          ],
-          updatedAt: nowIso,
-        }));
+          reason: reassignReason || 'Supervisor assignment',
+        });
+        const saved = await saveApplicationToFirestore(assignRes.data);
+        setApp(saved);
         onShowToast('success', 'Application Assignment Saved');
       }
       setReassignReason('');
@@ -408,47 +341,22 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
         fileName: file.name,
         contentType: file.type,
       });
-      let uploadedDoc: ErpApplicationItem['documents'][0] | null = null;
-      try {
-        const upRes = await erpApi.uploadDocument(app.applicationNo, {
-          docKey,
-          category,
-          originalName: file.name,
-          mimeType: file.type,
-          contentBase64: '',
-          fileSizeBytes: cloudFile.fileSizeBytes,
-          storageUrl: cloudFile.downloadUrl,
-          storagePath: cloudFile.storagePath,
-          replaceFileUuid: replaceUuid,
-        });
-        const cleanedDoc = {
-          ...upRes.data.document,
-          storageUrl: cloudFile.downloadUrl,
-          storagePath: cloudFile.storagePath,
-        };
-        uploadedDoc = cleanedDoc;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message.toLowerCase() : '';
-        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-        uploadedDoc = {
-          id: Date.now(),
-          fileUuid: `DOC_${Date.now()}`,
-          applicationNo: app.applicationNo,
-          customerId: app.customerId,
-          docKey,
-          category,
-          originalName: file.name,
-          mimeType: (file.type as 'application/pdf' | 'image/jpeg' | 'image/png') || 'application/pdf',
-          fileSizeBytes: cloudFile.fileSizeBytes || file.size,
-          storageUrl: cloudFile.downloadUrl,
-          storagePath: cloudFile.storagePath,
-          verificationStatus: 'Pending',
-          versionNo: 1,
-          replacedFileUuid: replaceUuid ?? null,
-          uploadedBy: currentUser.userId,
-          uploadedAt: new Date().toISOString(),
-        };
-      }
+      const upRes = await erpApi.uploadDocument(app.applicationNo, {
+        docKey,
+        category,
+        originalName: file.name,
+        mimeType: file.type,
+        contentBase64: '',
+        fileSizeBytes: cloudFile.fileSizeBytes,
+        storageUrl: cloudFile.downloadUrl,
+        storagePath: cloudFile.storagePath,
+        replaceFileUuid: replaceUuid,
+      });
+      const uploadedDoc: ErpApplicationItem['documents'][0] = {
+        ...upRes.data.document,
+        storageUrl: cloudFile.downloadUrl,
+        storagePath: cloudFile.storagePath,
+      };
       await syncMutatedApp((prev) => ({
         ...prev,
         documents: uploadedDoc ? [uploadedDoc, ...prev.documents] : prev.documents,
@@ -711,18 +619,9 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 variant="primary"
                 onClick={async () => {
                   try {
-                    try {
-                      await erpApi.assignApplication(app.applicationNo, { action: 'CLAIM' });
-                    } catch (err) {
-                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                    }
-                    await syncMutatedApp((prev) => ({
-                      ...prev,
-                      assignedStaffId: currentUser.userId,
-                      assignedCounterCode: 'CTR-01',
-                      updatedAt: new Date().toISOString(),
-                    }));
+                    const claimRes = await erpApi.assignApplication(app.applicationNo, { action: 'CLAIM' });
+                    const saved = await saveApplicationToFirestore(claimRes.data);
+                    setApp(saved);
                     onShowToast('success', 'Application Claimed & Saved');
                     onUpdated();
                   } catch (err) {
@@ -743,12 +642,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 onClick={async () => {
                   setArchivingApp(true);
                   try {
-                    try {
-                      await erpApi.archiveApplication(app.applicationNo, 'Archived by Admin');
-                    } catch (err) {
-                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                    }
+                    await erpApi.archiveApplication(app.applicationNo, 'Archived by Admin');
                     await syncMutatedApp((prev) => ({
                       ...prev,
                       archivedAt: new Date().toISOString(),
@@ -1117,12 +1011,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                             onClick={async () => {
                               setBusyAction(`doc-verify:${doc.fileUuid}`);
                               try {
-                                try {
-                                  await erpApi.verifyDocument(doc.fileUuid, 'Verified', 'Verified clear scan');
-                                } catch (err) {
-                                  const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                                  if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                                }
+                                await erpApi.verifyDocument(doc.fileUuid, 'Verified', 'Verified clear scan');
                                 await syncMutatedApp((prev) => ({
                                   ...prev,
                                   documents: prev.documents.map((d) =>
@@ -1157,12 +1046,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                             onClick={async () => {
                               setBusyAction(`doc-reject:${doc.fileUuid}`);
                               try {
-                                try {
-                                  await erpApi.verifyDocument(doc.fileUuid, 'Rejected', 'Unclear or incomplete document scan');
-                                } catch (err) {
-                                  const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                                  if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                                }
+                                await erpApi.verifyDocument(doc.fileUuid, 'Rejected', 'Unclear or incomplete document scan');
                                 await syncMutatedApp((prev) => ({
                                   ...prev,
                                   documents: prev.documents.map((d) =>
@@ -1236,42 +1120,13 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 onClick={async () => {
                   setBusyAction('ref');
                   try {
-                    let updatedApp: ErpApplicationItem | null = null;
-                    try {
-                      const res = await erpApi.upsertReference(app.applicationNo, {
-                        fieldKey: refKey,
-                        value: refVal,
-                        reason: refReason,
-                      });
-                      updatedApp = res.data;
-                    } catch (err) {
-                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                    }
-                    const defLabel = refFields.find((r) => r.fieldKey === refKey)?.label || refKey;
-                    const nowIso = new Date().toISOString();
-                    if (updatedApp) {
-                      const saved = await saveApplicationToFirestore(updatedApp);
-                      setApp(saved);
-                    } else {
-                      await syncMutatedApp((prev) => ({
-                        ...prev,
-                        references: [
-                          ...prev.references.filter((r) => r.fieldKey !== refKey),
-                          {
-                            id: Date.now(),
-                            fieldKey: refKey,
-                            label: defLabel,
-                            value: refVal,
-                            addedBy: currentUser.userId,
-                            updatedBy: currentUser.userId,
-                            updatedAt: nowIso,
-                            history: [],
-                          },
-                        ],
-                        updatedAt: nowIso,
-                      }));
-                    }
+                    const res = await erpApi.upsertReference(app.applicationNo, {
+                      fieldKey: refKey,
+                      value: refVal,
+                      reason: refReason,
+                    });
+                    const saved = await saveApplicationToFirestore(res.data);
+                    setApp(saved);
                     setRefVal('');
                     setRefReason('');
                     onShowToast('success', 'Reference Number Saved to Cloud');
@@ -1339,12 +1194,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                     if (!noteContent.trim()) return;
                     setBusyAction('note');
                     try {
-                      try {
-                        await erpApi.addNote(app.applicationNo, noteType, noteContent);
-                      } catch (err) {
-                        const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                      }
+                      await erpApi.addNote(app.applicationNo, noteType, noteContent);
                       const nowIso = new Date().toISOString();
                       await syncMutatedApp((prev) => ({
                         ...prev,
@@ -1412,15 +1262,10 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   if (!fuDate || !fuReason) return;
                   setBusyAction('followup');
                   try {
-                    try {
-                      await erpApi.addFollowUp(app.applicationNo, {
-                        followUpDate: fuDate,
-                        reason: fuReason,
-                      });
-                    } catch (err) {
-                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                    }
+                    await erpApi.addFollowUp(app.applicationNo, {
+                      followUpDate: fuDate,
+                      reason: fuReason,
+                    });
                     const nowIso = new Date().toISOString();
                     await syncMutatedApp((prev) => ({
                       ...prev,
@@ -1470,12 +1315,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                         onClick={async () => {
                           setBusyAction(`followup-done:${f.id}`);
                           try {
-                            try {
-                              await erpApi.updateFollowUp(f.id, { status: 'Completed' });
-                            } catch (err) {
-                              const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                              if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                            }
+                            await erpApi.updateFollowUp(f.id, { status: 'Completed' });
                             await syncMutatedApp((prev) => ({
                               ...prev,
                               followUps: prev.followUps.map((item) =>
@@ -1606,51 +1446,16 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                       }
                       setSavingDiscount(true);
                       try {
-                        let updatedFromApi: ErpApplicationItem | null = null;
-                        try {
-                          const res = await erpApi.updateApplicationDiscount(app.applicationNo, {
-                            discountType: draftBillingPreview.discountType,
-                            discountValue: draftBillingPreview.discountValue,
-                            discountAmount: draftBillingPreview.discountAmount,
-                            discountReason: discountReasonDraft.trim(),
-                          });
-                          updatedFromApi = res.data;
-                        } catch (err) {
-                          const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                          if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                        }
-
+                        const res = await erpApi.updateApplicationDiscount(app.applicationNo, {
+                          discountType: draftBillingPreview.discountType,
+                          discountValue: draftBillingPreview.discountValue,
+                          discountAmount: draftBillingPreview.discountAmount,
+                          discountReason: discountReasonDraft.trim(),
+                        });
                         const nextBal = round2(
                           Math.max(0, draftBillingPreview.netPayable - acknowledgementFinancials.paidAmount)
                         );
-                        const saved = updatedFromApi
-                          ? await saveApplicationToFirestore(updatedFromApi)
-                          : await syncMutatedApp((prev) => ({
-                              ...prev,
-                              subtotalAmount: draftBillingPreview.subtotal,
-                              discountType: draftBillingPreview.discountType,
-                              discountValue: draftBillingPreview.discountValue,
-                              discountAmount: draftBillingPreview.discountAmount,
-                              discountReason: discountReasonDraft.trim(),
-                              financialSummary: {
-                                ...prev.financialSummary,
-                                serviceCharge: draftBillingPreview.netPayable,
-                                subtotalAmount: draftBillingPreview.subtotal,
-                                discountType: draftBillingPreview.discountType,
-                                discountValue: draftBillingPreview.discountValue,
-                                discountAmount: draftBillingPreview.discountAmount,
-                                discountReason: discountReasonDraft.trim(),
-                                netPayable: draftBillingPreview.netPayable,
-                                balanceDue: nextBal,
-                                paymentStatus:
-                                  nextBal <= 0
-                                    ? 'Paid'
-                                    : acknowledgementFinancials.paidAmount > 0
-                                      ? 'Partial'
-                                      : 'Unpaid',
-                              },
-                              updatedAt: new Date().toISOString(),
-                            }));
+                        const saved = await saveApplicationToFirestore(res.data);
                         setApp(saved);
                         setPayAmount(nextBal);
                         onShowToast(
@@ -1756,41 +1561,13 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   onClick={async () => {
                     setBusyAction('payment');
                     try {
-                      let paymentItem: ErpPaymentItem | null = null;
-                      try {
-                        const res = await erpApi.recordPayment({
-                          applicationNo: app.applicationNo,
-                          amount: payAmount,
-                          paymentMethod: payMethod,
-                          upiReference: payUpiRef,
-                        });
-                        paymentItem = res.data;
-                      } catch (err) {
-                        const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                        const nowIso = new Date().toISOString();
-                        const txnId = `TXN${Date.now()}`;
-                        paymentItem = {
-                          id: Date.now(),
-                          transactionId: txnId,
-                          receiptNo: `MCR${Date.now().toString().slice(-6)}`,
-                          applicationNo: app.applicationNo,
-                          customerId: app.customerId,
-                          customerName: app.customerSnapshot.fullName,
-                          serviceId: app.serviceId,
-                          serviceName: app.serviceSnapshot.name,
-                          counterCode: app.assignedCounterCode || 'CTR-01',
-                          collectedBy: currentUser.userId,
-                          paymentType: payAmount >= acknowledgementFinancials.balanceDue ? 'Full' : 'Partial',
-                          paymentMethod: payMethod,
-                          upiReference: payMethod === 'UPI' ? payUpiRef : undefined,
-                          amount: Number(payAmount),
-                          verificationStatus: payMethod === 'UPI' ? 'Pending Verification' : 'Confirmed',
-                          verifiedBy: payMethod === 'UPI' ? null : currentUser.userId,
-                          recordedAt: nowIso,
-                          notes: 'Counter collection',
-                        };
-                      }
+                      const res = await erpApi.recordPayment({
+                        applicationNo: app.applicationNo,
+                        amount: payAmount,
+                        paymentMethod: payMethod,
+                        upiReference: payUpiRef,
+                      });
+                      const paymentItem: ErpPaymentItem = res.data;
                       const updatedApp = await syncMutatedApp((prev) => {
                         const paid = prev.financialSummary.totalPaid + Number(paymentItem!.amount);
                         const net = paid - prev.financialSummary.totalRefunded;
@@ -1882,37 +1659,14 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                   onClick={async () => {
                     setBusyAction('refund');
                     try {
-                      let refundItem: ErpRefundItem | null = null;
-                      try {
-                        const res = await erpApi.createRefund({
-                          applicationNo: app.applicationNo,
-                          originalTransactionId: refundTxnId,
-                          refundAmount,
-                          refundMethod: 'Cash',
-                          refundReason,
-                        });
-                        refundItem = res.data;
-                      } catch (err) {
-                        const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                        if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                        refundItem = {
-                          id: Date.now(),
-                          refundId: `MCRF${Date.now().toString().slice(-6)}`,
-                          applicationNo: app.applicationNo,
-                          customerId: app.customerId,
-                          originalTransactionId: refundTxnId,
-                          refundType: refundAmount >= app.financialSummary.netCollected ? 'Full' : 'Partial',
-                          refundAmount: Number(refundAmount),
-                          refundMethod: 'Cash',
-                          refundReason: refundReason || 'Refund requested',
-                          status: 'Pending',
-                          requestedBy: currentUser.userId,
-                          approvedBy: null,
-                          processedBy: null,
-                          createdAt: new Date().toISOString(),
-                          processedAt: null,
-                        };
-                      }
+                      const res = await erpApi.createRefund({
+                        applicationNo: app.applicationNo,
+                        originalTransactionId: refundTxnId,
+                        refundAmount,
+                        refundMethod: 'Cash',
+                        refundReason,
+                      });
+                      const refundItem: ErpRefundItem = res.data;
                       const updatedApp = await syncMutatedApp((prev) => ({
                         ...prev,
                         refunds: [refundItem!, ...prev.refunds],
@@ -1986,20 +1740,14 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 onClick={async () => {
                   setBusyAction('delivery');
                   try {
-                    let deliveryId = `MCD_${Date.now().toString().slice(-6)}`;
-                    try {
-                      const res = await erpApi.saveDelivery(app.applicationNo, {
-                        deliverableType,
-                        deliveryMethod,
-                        receivedBy,
-                        handoverConfirmed,
-                        status: 'Delivered',
-                      });
-                      deliveryId = (res.data as { deliveryId: string }).deliveryId || deliveryId;
-                    } catch (err) {
-                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                    }
+                    const res = await erpApi.saveDelivery(app.applicationNo, {
+                      deliverableType,
+                      deliveryMethod,
+                      receivedBy,
+                      handoverConfirmed,
+                      status: 'Delivered',
+                    });
+                    const deliveryId = (res.data as { deliveryId: string }).deliveryId || '';
                     const nowIso = new Date().toISOString();
                     await syncMutatedApp((prev) => ({
                       ...prev,
@@ -2070,12 +1818,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                 onClick={async () => {
                   setBusyAction('cancel-req');
                   try {
-                    try {
-                      await erpApi.requestCancellation(app.applicationNo, cancelReason);
-                    } catch (err) {
-                      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                      if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                    }
+                    await erpApi.requestCancellation(app.applicationNo, cancelReason);
                     const nowIso = new Date().toISOString();
                     await syncMutatedApp((prev) => ({
                       ...prev,
@@ -2116,12 +1859,7 @@ export const ApplicationProfileView: React.FC<ApplicationProfileViewProps> = ({
                       onClick={async () => {
                         setBusyAction(`cancel-approve:${c.requestCode}`);
                         try {
-                          try {
-                            await erpApi.reviewCancellation(c.requestCode, 'Approved', 'Approved via Profile');
-                          } catch (err) {
-                            const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                            if (!(msg.includes('not found') || msg.includes('404'))) throw err;
-                          }
+                          await erpApi.reviewCancellation(c.requestCode, 'Approved', 'Approved via Profile');
                           await syncMutatedApp((prev) => ({
                             ...prev,
                             status: 'Cancelled',

@@ -1013,112 +1013,26 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
 
       const computedDiscAmount = localQuoteForBilling?.discountAmount ?? quoteDiscount;
 
-      let createdOrder: PvcOrder;
-      try {
-        const res = await cscApi.createPvcOrder({
-          orderMode,
-          customerId: orderMode === 'INDIVIDUAL' ? resolvedCustomerId : undefined,
-          customerName: orderMode === 'INDIVIDUAL' ? custName : undefined,
-          mobile: orderMode === 'INDIVIDUAL' ? custMobile : undefined,
-          shopId: orderMode === 'WHOLESALE' ? selectedShopId : undefined,
-          address: effectiveAddress,
-          country: effectiveCountry,
-          pinCode: effectivePin || undefined,
-          items: validLines,
-          discountType,
-          discountValue: discVal,
-          discountAmount: computedDiscAmount,
-          discountReason: computedDiscAmount > 0 ? discountReason.trim() || 'Counter Discount' : undefined,
-          advancePayment: adv,
-          paymentMethod,
-          paymentReference,
-          remarks: orderRemarks,
-        });
-        createdOrder = res.data;
-      } catch (apiErr) {
-        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        const localQuote = localQuoteForBilling;
-        const shopObj = orderMode === 'WHOLESALE' ? shops.find((s) => s.id === selectedShopId) : undefined;
-        const canFallback =
-          Boolean(localQuote) &&
-          (orderMode === 'INDIVIDUAL' ? Boolean(custName.trim() && custMobile.trim().length >= 8) : Boolean(shopObj)) &&
-          (apiMsg.includes('not found') ||
-            apiMsg.includes('slab') ||
-            apiMsg.includes('shop') ||
-            apiMsg.includes('404'));
-        if (!canFallback || !localQuote) throw apiErr;
-        const nowIso = new Date().toISOString();
-        const orderId = `PVC-${Date.now().toString(36).toUpperCase()}`;
-        const paidNow = Math.min(localQuote.grandTotal, adv);
-        const remainingDue = Math.max(0, localQuote.grandTotal - paidNow);
-        const partyName = shopObj ? shopObj.ownerName : custName.trim();
-        const partyMobile = shopObj ? shopObj.mobile : custMobile.trim();
-        createdOrder = {
-          id: orderId,
-          orderId,
-          orderMode,
-          customerId: orderMode === 'INDIVIDUAL' ? resolvedCustomerId : undefined,
-          customerName: partyName,
-          mobile: partyMobile,
-          shopId: shopObj?.id,
-          shopName: shopObj?.shopName,
-          shopOwnerName: shopObj?.ownerName,
-          address: effectiveAddress,
-          country: effectiveCountry,
-          pinCode: effectivePin || undefined,
-          items: localQuote.items,
-          totalCards: localQuote.totalCards,
-          subtotalAmount: localQuote.subtotalAmount,
-          discountType: localQuote.discountType,
-          discountValue: localQuote.discountValue,
-          discountAmount: localQuote.discountAmount,
-          discountReason: localQuote.discountAmount > 0 ? discountReason.trim() || 'Counter Discount' : undefined,
-          appliedRateType:
-            localQuote.items[0]?.slabId === 'SHOP_CUSTOM'
-              ? 'SHOP_CUSTOM_RATE'
-              : orderMode === 'WHOLESALE'
-              ? 'WHOLESALE_SLAB'
-              : 'INDIVIDUAL_SLAB',
-          grandTotal: localQuote.grandTotal,
-          advancePayment: paidNow,
-          additionalPayments: 0,
-          totalPaid: paidNow,
-          remainingDue,
-          paymentStatus: paidNow >= localQuote.grandTotal ? 'Paid' : paidNow > 0 ? 'Partial' : 'Unpaid',
-          deliveryStatus: 'Pending',
-          orderDate: nowIso.slice(0, 10),
-          operatorId: currentUser.userId,
-          operatorName: currentUser.fullName,
-          remarks: orderRemarks,
-          payments:
-            paidNow > 0
-              ? [
-                  {
-                    receiptNumber: `PVCR-${Date.now().toString(36).toUpperCase()}`,
-                    orderId,
-                    orderType: 'PVC_ORDER',
-                    customerId: shopObj?.id || resolvedCustomerId || `WALKIN-${partyMobile.slice(-4)}`,
-                    customerName: shopObj?.shopName || partyName,
-                    mobile: partyMobile,
-                    amount: paidNow,
-                    paymentType: paidNow >= localQuote.grandTotal ? 'Full' : 'Advance',
-                    paymentMethod,
-                    paymentReference,
-                    paymentDate: nowIso.slice(0, 10),
-                    operatorId: currentUser.userId,
-                    operatorName: currentUser.fullName,
-                    remarks: orderRemarks,
-                    reprintCount: 0,
-                    createdAt: nowIso,
-                  },
-                ]
-              : [],
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-      }
-
-      const savedOrder = await savePvcOrderToFirestore(createdOrder);
+      const res = await cscApi.createPvcOrder({
+        orderMode,
+        customerId: orderMode === 'INDIVIDUAL' ? resolvedCustomerId : undefined,
+        customerName: orderMode === 'INDIVIDUAL' ? custName : undefined,
+        mobile: orderMode === 'INDIVIDUAL' ? custMobile : undefined,
+        shopId: orderMode === 'WHOLESALE' ? selectedShopId : undefined,
+        address: effectiveAddress,
+        country: effectiveCountry,
+        pinCode: effectivePin || undefined,
+        items: validLines,
+        discountType,
+        discountValue: discVal,
+        discountAmount: computedDiscAmount,
+        discountReason: computedDiscAmount > 0 ? discountReason.trim() || 'Counter Discount' : undefined,
+        advancePayment: adv,
+        paymentMethod,
+        paymentReference,
+        remarks: orderRemarks,
+      });
+      const savedOrder = await savePvcOrderToFirestore(res.data);
       setCloudOrders((prev) => [savedOrder, ...prev.filter((o) => o.orderId !== savedOrder.orderId)]);
       onShowToast(
         'success',
@@ -1178,35 +1092,16 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
     try {
       const existingSlab = editingSlabId ? slabs.find((s) => s.id === editingSlabId) : undefined;
       const reason = slabReason.trim() || (editingSlabId ? 'Slab rate/range updated' : 'New PVC slab configured');
-      let savedData: PvcRateSlab;
-      try {
-        const res = await cscApi.savePvcSlab({
-          id: editingSlabId || undefined,
-          mode: slabMode,
-          minQty,
-          maxQty,
-          ratePerCard,
-          active: true,
-          reason,
-        });
-        savedData = res.data;
-      } catch (apiErr) {
-        const msg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
-        savedData = {
-          id: editingSlabId || `SLAB-${slabMode === 'WHOLESALE' ? 'W' : 'I'}-${Date.now().toString(36).toUpperCase()}`,
-          mode: slabMode,
-          minQty,
-          maxQty,
-          ratePerCard,
-          active: true,
-          createdAt: existingSlab?.createdAt || new Date().toISOString(),
-          updatedBy: currentUser.userId,
-          updatedAt: new Date().toISOString(),
-        };
-      }
-
-      const savedSlab = await savePvcSlabToFirestore(savedData);
+      const res = await cscApi.savePvcSlab({
+        id: editingSlabId || undefined,
+        mode: slabMode,
+        minQty,
+        maxQty,
+        ratePerCard,
+        active: true,
+        reason,
+      });
+      const savedSlab = await savePvcSlabToFirestore(res.data);
       const historyEntry: PvcRateHistoryEntry = {
         id: `PVCRH-${Date.now().toString(36).toUpperCase()}`,
         targetType: slabMode === 'INDIVIDUAL' ? 'INDIVIDUAL_SLAB' : 'WHOLESALE_SLAB',
@@ -1239,7 +1134,7 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
 
   const handleDeleteSlab = async (id: string) => {
     try {
-      await cscApi.deletePvcSlab(id).catch(() => null);
+      await cscApi.deletePvcSlab(id);
       await deletePvcSlabFromFirestore(id);
       setDeletedSlabIds((prev) => Array.from(new Set([...prev, id])));
       setCloudSlabs((prev) => prev.filter((s) => s.id !== id));
@@ -1315,48 +1210,27 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
     try {
       let savedShopPayload: WholesaleShop;
       if (editingShop) {
-        try {
-          const res = await cscApi.updateWholesaleShop(editingShop.id, {
-            shopName: shopName.trim(),
-            ownerName: shopOwner.trim(),
-            mobile: shopMobile.trim(),
-            whatsapp: shopWhatsapp.trim() || shopMobile.trim(),
-            altMobile: shopAltMobile.trim(),
-            address: shopAddress.trim(),
-            country: shopCountry.trim() || 'India',
-            pinCode: shopPinCode.trim() || undefined,
-            gstNumber: shopGstNumber.trim().toUpperCase() || undefined,
-            registrationDate: shopRegDate,
-            remarks: shopRemarks.trim(),
-            ...(isAdmin
-              ? {
-                  customRatePerCard: parsedCustomRate,
-                  approvalStatus: shopApprovalStatus,
-                  reason: 'Updated via Wholesale Shop profile modal',
-                }
-              : {}),
-          });
-          savedShopPayload = res.data;
-        } catch (apiErr) {
-          const msg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-          if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
-          savedShopPayload = {
-            ...editingShop,
-            shopName: shopName.trim(),
-            ownerName: shopOwner.trim(),
-            mobile: shopMobile.trim(),
-            whatsapp: shopWhatsapp.trim() || shopMobile.trim(),
-            altMobile: shopAltMobile.trim(),
-            address: shopAddress.trim(),
-            country: shopCountry.trim() || 'India',
-            pinCode: shopPinCode.trim() || undefined,
-            gstNumber: shopGstNumber.trim().toUpperCase() || undefined,
-            registrationDate: shopRegDate,
-            remarks: shopRemarks.trim(),
-            customRatePerCard: isAdmin ? parsedCustomRate : editingShop.customRatePerCard,
-            approvalStatus: isAdmin ? shopApprovalStatus : editingShop.approvalStatus,
-          };
-        }
+        const res = await cscApi.updateWholesaleShop(editingShop.id, {
+          shopName: shopName.trim(),
+          ownerName: shopOwner.trim(),
+          mobile: shopMobile.trim(),
+          whatsapp: shopWhatsapp.trim() || shopMobile.trim(),
+          altMobile: shopAltMobile.trim(),
+          address: shopAddress.trim(),
+          country: shopCountry.trim() || 'India',
+          pinCode: shopPinCode.trim() || undefined,
+          gstNumber: shopGstNumber.trim().toUpperCase() || undefined,
+          registrationDate: shopRegDate,
+          remarks: shopRemarks.trim(),
+          ...(isAdmin
+            ? {
+                customRatePerCard: parsedCustomRate,
+                approvalStatus: shopApprovalStatus,
+                reason: 'Updated via Wholesale Shop profile modal',
+              }
+            : {}),
+        });
+        savedShopPayload = res.data;
       } else {
         const res = await cscApi.createWholesaleShop({
           shopName: shopName.trim(),
@@ -1419,24 +1293,12 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
     const reason = draft.reason.trim() || 'Admin wholesale rate/approval update';
     setSavingShopRateId(shop.id);
     try {
-      let updatedShop: WholesaleShop;
-      try {
-        const res = await cscApi.updateWholesaleShop(shop.id, {
-          customRatePerCard: nextRate,
-          approvalStatus: draft.approvalStatus,
-          reason,
-        });
-        updatedShop = res.data;
-      } catch (apiErr) {
-        const msg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
-        updatedShop = {
-          ...shop,
-          customRatePerCard: nextRate,
-          approvalStatus: draft.approvalStatus,
-        };
-      }
-      const saved = await saveWholesaleShopToFirestore(updatedShop);
+      const res = await cscApi.updateWholesaleShop(shop.id, {
+        customRatePerCard: nextRate,
+        approvalStatus: draft.approvalStatus,
+        reason,
+      });
+      const saved = await saveWholesaleShopToFirestore(res.data);
       const histEntry: PvcRateHistoryEntry = {
         id: `PVCRH-${Date.now().toString(36).toUpperCase()}`,
         targetType: 'SHOP_CUSTOM_RATE',
@@ -1521,55 +1383,13 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
     }
     setSavingPayment(true);
     try {
-      let updatedOrder: PvcOrder;
-      let receiptNo = '';
-      try {
-        const res = await cscApi.collectPvcPayment(payOrder.orderId, {
-          amount: amt,
-          paymentMethod: payMethod,
-          paymentReference: payRef.trim(),
-        });
-        updatedOrder = res.data.order;
-        receiptNo = res.data.receipt.receiptNumber;
-      } catch (apiErr) {
-        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-        if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
-        const nowIso = new Date().toISOString();
-        receiptNo = `PVCR-${Date.now().toString(36).toUpperCase()}`;
-        const nextPaid = payOrder.totalPaid + amt;
-        const nextDue = Math.max(0, payOrder.grandTotal - nextPaid);
-        updatedOrder = {
-          ...payOrder,
-          additionalPayments: payOrder.additionalPayments + amt,
-          totalPaid: nextPaid,
-          remainingDue: nextDue,
-          paymentStatus: nextDue <= 0 ? 'Paid' : 'Partial',
-          payments: [
-            ...(payOrder.payments || []),
-            {
-              receiptNumber: receiptNo,
-              orderId: payOrder.orderId,
-              orderType: 'PVC_ORDER',
-              customerId: payOrder.shopId || payOrder.customerId || 'WALKIN',
-              customerName: payOrder.shopName || payOrder.customerName,
-              mobile: payOrder.mobile,
-              amount: amt,
-              paymentType: 'Due Collection',
-              paymentMethod: payMethod,
-              paymentReference: payRef.trim(),
-              paymentDate: nowIso.slice(0, 10),
-              operatorId: currentUser.userId,
-              operatorName: currentUser.fullName,
-              remarks: '',
-              reprintCount: 0,
-              createdAt: nowIso,
-            },
-          ],
-          updatedAt: nowIso,
-        };
-      }
-
-      const savedOrder = await savePvcOrderToFirestore(updatedOrder);
+      const res = await cscApi.collectPvcPayment(payOrder.orderId, {
+        amount: amt,
+        paymentMethod: payMethod,
+        paymentReference: payRef.trim(),
+      });
+      const receiptNo = res.data.receipt.receiptNumber;
+      const savedOrder = await savePvcOrderToFirestore(res.data.order);
       setCloudOrders((prev) => [savedOrder, ...prev.filter((o) => o.orderId !== savedOrder.orderId)]);
       onShowToast('success', 'Payment Collected & Synced', `Receipt ${receiptNo}`);
       setPayOrder(null);
@@ -2247,20 +2067,8 @@ export const PvcPrintingPage: React.FC<PvcPrintingPageProps> = ({
                           onChange={async (e) => {
                             const nextDelivery = e.target.value as PvcOrder['deliveryStatus'];
                             try {
-                              let updatedOrder: PvcOrder;
-                              try {
-                                const res = await cscApi.updatePvcDelivery(o.orderId, nextDelivery);
-                                updatedOrder = res.data;
-                              } catch (apiErr) {
-                                const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
-                                if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
-                                updatedOrder = {
-                                  ...o,
-                                  deliveryStatus: nextDelivery,
-                                  updatedAt: new Date().toISOString(),
-                                };
-                              }
-                              const savedOrder = await savePvcOrderToFirestore(updatedOrder);
+                              const res = await cscApi.updatePvcDelivery(o.orderId, nextDelivery);
+                              const savedOrder = await savePvcOrderToFirestore(res.data);
                               setCloudOrders((prev) => [
                                 savedOrder,
                                 ...prev.filter((item) => item.orderId !== savedOrder.orderId),
