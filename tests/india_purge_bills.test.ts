@@ -119,6 +119,7 @@ test('Selective demo_only purge removes seeded demo records while preserving rea
       data: { purged: boolean };
     }>(baseUrl, 'POST', '/api/v1/security/purge-demo-data', authHeaders, {
       mode: 'demo_only',
+      confirmText: 'CLEAR DEMO DATA',
     });
     assert.equal(purgeRes.status, 200);
     assert.equal(purgeRes.body.data.purged, true);

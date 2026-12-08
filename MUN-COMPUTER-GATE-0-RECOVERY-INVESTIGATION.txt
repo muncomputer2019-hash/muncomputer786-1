@@ -1,0 +1,197 @@
+================================================================================
+MUN COMPUTER ERP — GATE 0 RECOVERY INVESTIGATION REPORT (READ-ONLY)
+================================================================================
+Timestamp (Local):       2026-12-07T19:16:47-08:00
+Project:                 MUN COMPUTER ERP (v1.1.0)
+Workspace Root:          /app/applet
+Execution Mode:          STRICT READ-ONLY (ZERO SOURCE EDITS / ZERO INSTALLS / ZERO PRODUCTION OPS)
+Overall Gate 0 Status:   BLOCKED (Source recovery point archived; live Firestore backup/emulator remain unverified)
+
+================================================================================
+EXECUTIVE CLASSIFICATION MATRIX
+================================================================================
+Task 1 — Source Repository Identification:       VERIFIED (muncomputer2019-hash/muncomputer786-1, branch: main)
+Task 1 — Last Production Source Commit SHA:      NOT VERIFIED (No .git directory; no 40-char commit SHA recorded)
+Task 1 — Cause of Missing .git Directory:        VERIFIED (AI Studio workspace import copies working files without .git)
+Task 2 — MANIFEST.sha256 5 File Mismatches:      MISMATCH (All 5 files directly or via build tied to Login UI Lock)
+Task 3 — Safe Source Archive Creation & Verify:  VERIFIED (/tmp/mun-computer-erp-source-recovery-20261207.tar.gz, 481 entries)
+Task 4 — Firebase Config Metadata Inspection:    VERIFIED (appmuncomputerorg / (default) / asia-south1)
+Task 4 — Live Firestore Backup Access/Verify:    BLOCKED (Credentials & gcloud absent; NOT VERIFIED)
+Task 5 — Java Requirement for Firebase Emulator: VERIFIED (firebase-tools 15.37.0 requires Java JDK >= 21)
+Task 5 — Local Emulator Execution Readiness:     BLOCKED (OpenJDK 21 absent in container; no software installed)
+
+================================================================================
+TASK 1 — SOURCE RECOVERY INVESTIGATION
+================================================================================
+1. Original GitHub Repository & Production Branch:
+   - Status: VERIFIED
+   - Original GitHub Repository: `muncomputer2019-hash/muncomputer786-1`
+     * Evidence: Workspace import record + `WINDOWS_SYNC_GUIDE_v1.1.0_20261205.md:45` (`$RepoPath = 'C:\Projects\muncomputer786-1'`).
+   - Production Branch: `main`
+     * Evidence: `.github/workflows/ci-cd-qa.yml:5,7,138` (`branches: [main, develop, 'release/**']` and production deploy job `stage-09-11-admin-approval-and-production-deploy` gated on `if: github.ref == 'refs/heads/main'`).
+
+2. Last Known Production Source Commit:
+   - Status: NOT VERIFIED
+   - Evidence:
+     * `git status` and `git log -n 3` returned:
+       `fatal: not a git repository (or any of the parent directories): .git`
+     * Regex scan across `README.md`, `WINDOWS_SYNC_GUIDE_v1.1.0_20261205.md`, `.github/workflows/ci-cd-qa.yml`, and root `*.md` / `*.txt` found zero 40-character Git commit SHAs.
+     * The latest on-disk baseline manifests correspond to release version `v1.1.0` and snapshot dates `2026-12-05` / `2026-12-06` (`MANIFEST.sha256`, `.backups/pre-final-sl01-sl43-20261206/`).
+
+3. Workspace Inspection & Why `.git` Is Missing:
+   - Status: VERIFIED
+   - Evidence:
+     * Parent directory `/app` contains container runtime directories (`applet`, `cloudsql`, `cloud_sql_proxy`, `control-plane-api`, `start.sh`, `.dev.pid`).
+     * `/app/applet` contains `.aistudio/` metadata and imported working-tree files without a `.git` folder. During AI Studio GitHub repository import, working-tree files are imported into `/app/applet` without cloning `.git` history.
+     * Compliance: No `git init` was executed and zero existing source files were overwritten.
+
+4. Recovery Action Required Outside Sandbox:
+   - Obtain `git rev-parse HEAD`, `git branch --show-current`, and `git status` from the canonical Git checkout of `muncomputer2019-hash/muncomputer786-1` (`main` branch) before applying production repairs.
+
+================================================================================
+TASK 2 — HASH MISMATCH INVESTIGATION (MANIFEST.sha256)
+================================================================================
+Manifest Verification Result: `422` files OK, `5` files MISMATCH (`sha256sum -c MANIFEST.sha256`).
+All 5 mismatched files exist on disk and were preserved untouched.
+
+1. `./frontend/pages/LoginPage.tsx` — Status: MISMATCH (Directly related to approved Login UI Lock)
+   - Exists: Yes | Size: 49,100 bytes | `mtime`: `2026-12-08 02:59:47.819430481 +0000`
+   - Expected SHA-256 (`MANIFEST.sha256`):
+     `923c157bbea38b8017820a87b81cdd34cd30adb00a80884658231914554d6253`
+   - Actual SHA-256:
+     `39ddc92bef0554d922c86a7eb8ed56080603d27fa54cdd56f448e385690639ab`
+   - Relationship to Login UI Lock: DIRECT. Rewritten to implement the canonical locked single-card Login UI while preserving 4-layer auth endpoints.
+
+2. `./src/index.css` — Status: MISMATCH (Directly related to approved Login UI Lock)
+   - Exists: Yes | Size: 151 bytes | `mtime`: `2026-12-08 02:58:54.740365535 +0000`
+   - Expected SHA-256 (`MANIFEST.sha256`):
+     `14b867f6deadd3098910b09f610aec3df4ac9984962837b9ce5c7ea9fd1ca36d`
+   - Actual SHA-256:
+     `fb41a435e1700dbcd082129bd488a53189e30ce34fe6407ca59d8745d5297949`
+   - Verified Diff vs `.backups/pre-final-sl01-sl43-20261206/src/index.css`:
+     Added `@import "../frontend/css/login-lock.css";` after `@import "../frontend/css/theme.css";`.
+   - Relationship to Login UI Lock: DIRECT.
+
+3. `./frontend/App.tsx` — Status: MISMATCH (Directly related to approved Login UI Lock)
+   - Exists: Yes | Size: 93,811 bytes | `mtime`: `2026-12-08 03:00:48.241371886 +0000`
+   - Expected SHA-256 (`MANIFEST.sha256`):
+     `a0598057d8061a9f195d28586f1d80f9c642409eb2fbdd64987ec99bbef17d59`
+   - Actual SHA-256:
+     `b68a2c3c89d20129d3e716d64b138a917d380f5690975ab172f8d104065f8afb`
+   - Verified Diff vs `.backups/pre-final-sl01-sl43-20261206/frontend/App.tsx`:
+     Imports `BRAND`, adds `isLoginPathname()`, scopes `.dark` root toggle to `Boolean(currentUser) && theme === 'dark'`, normalizes `/login` -> `/` on auth success, and aligns the pre-auth loading shell to `.mun-login-portal`.
+   - Relationship to Login UI Lock: DIRECT.
+
+4. `./package.json` — Status: MISMATCH (Directly related to Login UI Lock regression testing)
+   - Exists: Yes | Size: 2,737 bytes | `mtime`: `2026-12-08 03:01:16.198129074 +0000`
+   - Expected SHA-256 (`MANIFEST.sha256`):
+     `2bbc9893ca592b65464cca290064619e903de04276ddde24e40432a8b590e6e9`
+   - Actual SHA-256:
+     `cde2edb22f592b65464cca290064619e903de04276ddde24e40432a8b590e6e9`
+   - Verified Diff vs `.backups/pre-final-sl01-sl43-20261206/package.json`:
+     Appended `tests/login_ui_lock.test.ts` to the `"test"` npm script only (zero dependency changes).
+   - Relationship to Login UI Lock: DIRECT (test registration).
+
+5. `./api/_serverHandler.cjs` — Status: MISMATCH (Build output side-effect of Login UI Lock verification build)
+   - Exists: Yes | Size: 4,022,194 bytes | `mtime`: `2026-12-08 03:10:46.164697992 +0000`
+   - Expected SHA-256 (`MANIFEST.sha256`):
+     `7fd3945ad15e629089221e54e27f64d91dd3a2ec12ca8f22cb3cd83a07f9165d`
+   - Actual SHA-256:
+     `44e0a235543681cc5b09a2cbc5e93b728ea77cdc7a2ab9589e5cab5f0096f2f6`
+   - Forensic Verification:
+     Every TypeScript file under `server/` and `scripts/` matched `MANIFEST.sha256` (`OK` — zero mismatches in `server/*.ts`). Byte-level comparison against `.backups/pre-final-sl01-sl43-20261206/api/_serverHandler.cjs` (`4,020,138` B) shows the first difference at byte offset `1,182,722` inside bundled `node_modules` code (`negotiator` transitive package: `{ o: -1, q: 0, s: 0 }` vs `{ encoding, o: -1, q: 0, s: 0 }`) when `npm run build` (`scripts/build-api.mjs`) rebuilt the CJS bundle on `2026-12-08 03:10:46 UTC`.
+   - Relationship to Login UI Lock: INDIRECT (triggered by running `npm run build` after Login UI Lock changes; server TypeScript sources remain unchanged).
+
+Additional Files Created Since `MANIFEST.sha256` (Not Listed in Older Manifest):
+- `frontend/css/login-lock.css` (Login UI Lock protected tokens)
+- `tests/login_ui_lock.test.ts` (Login UI Lock verification tests)
+- `MUN-COMPUTER-CRITICAL-4-REPAIR-DEVIL-ADVOCATE-FINAL-REPORT.txt` (Gate 0 halt report)
+
+================================================================================
+TASK 3 — SAFE SOURCE BACKUP ARCHIVE VERIFICATION
+================================================================================
+- Archive Status: VERIFIED
+- Staging Archive Created Outside Repo Tree:
+  `/tmp/mun-computer-erp-source-recovery-20261207.tar.gz`
+- Size: `4.0M` | Entry Count: `481` paths
+- SHA-256 Checksum:
+  `919a4c3c4f13443cf2bbd2ee68feaceafe7782f8a59533dc075a8836919a9a7f`
+- Integrity Checks Executed:
+  1. `gzip -t /tmp/mun-computer-erp-source-recovery-20261207.tar.gz` -> exit `0` (valid gzip stream).
+  2. `tar -tzf /tmp/mun-computer-erp-source-recovery-20261207.tar.gz` verified inclusion of:
+     - All source code (`src/`, `frontend/`, `server/`, `api/`, `scripts/`, `shared/`, `tests/`, `cloud-run-backup/`, `deploy/`)
+     - Safe configuration templates & metadata (`./.env.example`, `./package.json`, `./metadata.json`, `./firebase.json`, `./.firebaserc`, `./firebase-applet-config.json`, `./firebase-blueprint.json`, `./firestore.rules`, `./storage.rules`, `./vercel.json`, `./tsconfig.json`, `./vite.config.ts`)
+  3. Exclusion Audit (`ARCHIVE_EXCLUSIONS_VERIFIED_CLEAN`):
+     Confirmed zero entries matching `node_modules/`, `dist/`, `.backups/`, `.aistudio/`, `.env` / `.env.local` / `.env.production*`, `*.pem`, `*.key`, `*serviceAccount*`, `*service-account*`, `*credentials*`, `*.zip`, or `*.tar.gz`.
+- IMPORTANT SCOPE DISCLAIMER:
+  **This source-code archive protects ONLY repository source, build config, and safe templates. It does NOT back up or protect Cloud Firestore production data, `auth_users`, customer records, or financial ledgers in `appmuncomputerorg`.**
+
+================================================================================
+TASK 4 — FIRESTORE RECOVERY PREPARATION
+================================================================================
+1. Verified Safe Firebase Project & Database Configuration Metadata:
+   - Status: VERIFIED (Metadata) | BLOCKED (Live Connection / Backup Access)
+   - Sources: `firebase-applet-config.json`, `.firebaserc`, `firebase.json`, `deploy/setup-cloud-backup.sh`, `docs/FIREBASE_BACKUP_RESTORE_DEPLOYMENT.md`, `firebase-blueprint.json`
+   - Configuration Summary (non-secret metadata only; keys/tokens omitted):
+     * Firebase Project ID: `appmuncomputerorg`
+     * Firestore Database ID: `(default)`
+     * Primary Cloud Region: `asia-south1` (Mumbai)
+     * Source Storage Bucket: `appmuncomputerorg.firebasestorage.app`
+     * Dedicated Backup GCS Bucket (configured target): `appmuncomputerorg-mun-backups`
+     * Firestore Rules Path: `firestore.rules`
+     * Storage Rules Path: `storage.rules`
+     * Client Config App ID / Auth Domain: `1:261637986016:web:1e10b0e1626dba16782285` / `appmuncomputerorg.firebaseapp.com`
+   - Current Runtime Access:
+     `FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_SERVICE_ACCOUNT`, `GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_PROJECT_ID`, `FIREBASE_DATABASE_ID`, and `ALLOW_FIRESTORE_EMULATOR` are all `UNSET`, and `gcloud` is not installed.
+
+2. Required Authorized Backup Permissions (Least-Privilege IAM):
+   - Status: VERIFIED (Documented from `deploy/setup-cloud-backup.sh`)
+   - Required GCP APIs: `firestore.googleapis.com`, `storage.googleapis.com`, `run.googleapis.com`, `cloudscheduler.googleapis.com`, `secretmanager.googleapis.com`, `iam.googleapis.com`.
+   - Required Backup Worker Service Account (`mun-backup-worker-sa@appmuncomputerorg.iam.gserviceaccount.com`) IAM Roles:
+     * `roles/datastore.importExportAdmin` on project `appmuncomputerorg` (managed native Firestore export/import).
+     * `roles/datastore.user` on project `appmuncomputerorg` (backup metadata & Phase 08 bundle/manifest tracking; NEVER run destructive delete/restore during verification).
+     * `roles/storage.objectViewer` on `gs://appmuncomputerorg.firebasestorage.app` (read-only source storage sync).
+     * `roles/storage.objectAdmin` on `gs://appmuncomputerorg-mun-backups` (write/verify encrypted backup objects; protect bucket with `--uniform-bucket-level-access`, `--public-access-prevention`, `--versioning`, and `--soft-delete-duration=30d`).
+     * `roles/secretmanager.secretAccessor` on secret `mun-backup-service-token`.
+   - Required Scheduler Service Account (`mun-backup-scheduler-sa@appmuncomputerorg.iam.gserviceaccount.com`):
+     * `roles/run.invoker` on Cloud Run worker (`mun-erp-backup-worker`) with OIDC JWT audience validation.
+   - Required Operator / Staging Verification Safety Rules:
+     * Export production Firestore read-only (`gcloud firestore export gs://appmuncomputerorg-mun-backups/pre-repair-YYYYMMDD/`) — NEVER run `import` against `appmuncomputerorg` `(default)`.
+     * Perform any test restore ONLY into a separate staging project/database or offline emulator.
+
+================================================================================
+TASK 5 — FIRESTORE EMULATOR PREPARATION
+================================================================================
+1. Installed Firebase CLI & Exact Java Version Requirement:
+   - Status: VERIFIED
+   - Installed CLI (`firebase --version`): `firebase-tools` **`15.37.0`** (`/usr/local/lib/node_modules/firebase-tools/lib/bin/firebase.js`).
+   - Exact Java Requirement Inspected in Installed Package (`/usr/local/lib/node_modules/firebase-tools/lib/emulator/commandUtils.js:479-481`):
+     * `exports.MIN_SUPPORTED_JAVA_MAJOR_VERSION = 21;`
+     * `JAVA_DEPRECATION_WARNING = "firebase-tools no longer supports Java version before 21. Please install a JDK at version 21 or above to get a compatible runtime.";`
+   - Current Container State:
+     * `which java` -> absent (`exit 1`)
+     * `/root/.cache/firebase/emulators/` -> does not exist (no pre-cached emulator JARs).
+     * Emulator config IS ready in `/firebase.json` (`firestore: 127.0.0.1:8080`, `storage: 127.0.0.1:9199`, `singleProjectMode: true`) and `.firebaserc` (`default: appmuncomputerorg`).
+
+2. Safe Installation & Isolated Testing Plan (Pending Explicit Approval — Not Executed):
+   - Step A (Install OpenJDK 21 LTS without modifying app source):
+     * Install headless OpenJDK 21 (e.g., `apt-get update && apt-get install -y openjdk-21-jre-headless` or Temurin JDK 21 matching `.github/workflows/ci-cd-qa.yml:72-76`) and verify `java -version` reports major version `>= 21`.
+   - Step B (Pre-download offline emulators cleanly):
+     * `firebase setup:emulators:firestore` and `firebase setup:emulators:storage`
+   - Step C (Run strict offline/isolated emulator tests using demo project ID only):
+     * Ensure `GOOGLE_APPLICATION_CREDENTIALS` and `FIREBASE_SERVICE_ACCOUNT_JSON` remain UNSET and `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080` + `ALLOW_FIRESTORE_EMULATOR=true` are scoped ONLY to the offline `demo-mun-erp` project:
+       1. `firebase emulators:exec --only firestore --project demo-mun-erp "npx tsx --test tests/firestore.rules.emulator.test.ts"`
+       2. `firebase emulators:exec --only storage --project demo-mun-erp "npx tsx --test tests/storage.rules.emulator.test.ts"`
+       3. `firebase emulators:exec --only firestore --project demo-mun-erp "ALLOW_FIRESTORE_EMULATOR=true npx tsx --test tests/real_firestore_emulator_integration.test.ts"`
+     * Note: These run 100% locally against `127.0.0.1` (`demo-mun-erp`), never touch production `appmuncomputerorg`, and verify Firestore rules, storage deny rules, and real Admin SDK multi-batch transactions / session checks.
+
+================================================================================
+STOP & AUTHORIZATION CHECKLIST
+================================================================================
+- Zero source files modified in `/app/applet`.
+- Zero packages or system runtimes installed.
+- Zero `.git` repositories initialized.
+- Zero Firebase / Vercel / GitHub mutations or purge operations executed.
+- Report saved to: `MUN-COMPUTER-GATE-0-RECOVERY-INVESTIGATION.txt`
+- Awaiting explicit owner authorization before any Gate 0 provisioning (e.g., JDK 21 installation, live GCP backup export verification, or waiving live-cloud checks for isolated local code repairs).
+================================================================================

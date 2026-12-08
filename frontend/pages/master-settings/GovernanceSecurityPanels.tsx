@@ -730,10 +730,7 @@ export const IntegrationsPanel: React.FC<{
     try {
       const cleanedEndpoint = (endpoints[item.channel] ?? item.endpointOrHost ?? '').trim();
       const cleanedSender = (senders[item.channel] ?? item.senderOrFrom ?? '').trim();
-      const activeRoute =
-        smsRoutes[item.channel] ??
-        item.smsRoute ??
-        ((item.dltTemplateId || item.dltTemplates?.LOGIN_OTP) ? 'dlt' : 'q');
+      const activeRoute = smsRoutes[item.channel] ?? item.smsRoute ?? 'dlt';
       const cleanedTemplateId = (
         dltTemplateIds[item.channel] ?? item.dltTemplateId ?? ''
       ).trim();
@@ -803,10 +800,7 @@ export const IntegrationsPanel: React.FC<{
           ? {
               endpointOrHost: (endpoints[item.channel] ?? item.endpointOrHost ?? '').trim(),
               senderOrFrom: (senders[item.channel] ?? item.senderOrFrom ?? '').trim(),
-              smsRoute:
-                smsRoutes[item.channel] ??
-                item.smsRoute ??
-                ((item.dltTemplateId || item.dltTemplates?.LOGIN_OTP) ? 'dlt' : 'q'),
+              smsRoute: smsRoutes[item.channel] ?? item.smsRoute ?? 'dlt',
               dltTemplateId: (
                 dltTemplateIds[item.channel] ?? item.dltTemplateId ?? ''
               ).trim(),
@@ -859,10 +853,7 @@ export const IntegrationsPanel: React.FC<{
   return (
     <div className="space-y-4">
       {integrations.map((item) => {
-        const activeSmsRoute =
-          smsRoutes[item.channel] ??
-          item.smsRoute ??
-          ((item.dltTemplateId || item.dltTemplates?.LOGIN_OTP) ? 'dlt' : 'q');
+        const activeSmsRoute = smsRoutes[item.channel] ?? item.smsRoute ?? 'dlt';
         const activeDltTemplateId =
           dltTemplateIds[item.channel] ?? item.dltTemplateId ?? '';
         const feedback = testFeedback[item.channel];
@@ -1120,7 +1111,7 @@ export const MaintenancePanel: React.FC<{
         firebaseAdmin?: { executed: boolean; deletedDocs: number; reason?: string };
       }>('/api/v1/security/purge-demo-data', {
         method: 'POST',
-        body: JSON.stringify({ mode: 'demo_only' }),
+        body: JSON.stringify({ mode: 'demo_only', confirmText: 'CLEAR DEMO DATA' }),
       });
 
       const clientRes = await purgeDemoDataFromClientFirestore({ demoOnly: true });
@@ -1242,6 +1233,7 @@ export const MaintenancePanel: React.FC<{
         title="Clear All Demo & Sample Data?"
         description="This will remove remaining demo/sample customers, test applications, sample receipts, and mock records from the backend, local cache, and Firestore. Real user-created records, Admin/Manager setup, and service catalogs remain completely intact."
         confirmLabel="Clear Demo Data"
+        requiredConfirmText="CLEAR DEMO DATA"
         variant="danger"
       />
     </div>

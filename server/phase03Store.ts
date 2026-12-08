@@ -538,15 +538,11 @@ export class Phase03Store {
         process.env.FAST2SMS_SENDER_ID ||
         process.env.SMS_SENDER_ID ||
         'MUNCMP',
-      smsRoute: ['dlt', 'dlt_manual', 'otp', 'q'].includes(
+      smsRoute: (['dlt', 'dlt_manual', 'otp', 'q'].includes(
         (process.env.FAST2SMS_ROUTE || '').trim().toLowerCase()
       )
-        ? ((process.env.FAST2SMS_ROUTE || '').trim().toLowerCase() as
-            | 'dlt'
-            | 'dlt_manual'
-            | 'otp'
-            | 'q')
-        : undefined,
+        ? (process.env.FAST2SMS_ROUTE || '').trim().toLowerCase()
+        : 'dlt') as 'dlt' | 'dlt_manual' | 'otp' | 'q',
       dltTemplateId: (
         process.env.FAST2SMS_TEMPLATE_ID ||
         process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
@@ -799,18 +795,6 @@ export class Phase03Store {
               ''
             ).trim();
           }
-          const hasAnyOtpTemplate = Boolean(
-            target.dltTemplateId ||
-              target.dltTemplates?.LOGIN_OTP ||
-              target.dltTemplates?.PORTAL_LOGIN_OTP
-          );
-          if (
-            (target.smsRoute === 'dlt' || target.smsRoute === 'dlt_manual') &&
-            !process.env.FAST2SMS_ROUTE &&
-            !hasAnyOtpTemplate
-          ) {
-            target.smsRoute = undefined;
-          }
         }
         const hasDecryptedSecret = Boolean(this.getIntegrationCredential(target.channel));
         const hasEnvSecret =
@@ -875,26 +859,6 @@ export class Phase03Store {
           process.env.SMS_API_KEY ||
           ''
       );
-    const effectiveTemplateId = (
-      sms?.dltTemplateId?.trim() ||
-      process.env.FAST2SMS_TEMPLATE_ID ||
-      process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
-      dltTemplates.LOGIN_OTP ||
-      ''
-    ).trim();
-    const hasAnyOtpTemplate = Boolean(effectiveTemplateId || dltTemplates.PORTAL_LOGIN_OTP);
-    const rawRoute = (sms?.smsRoute || process.env.FAST2SMS_ROUTE || '')
-      .trim()
-      .toLowerCase();
-    const effectiveRoute = ['dlt', 'dlt_manual', 'otp', 'q'].includes(rawRoute)
-      ? (rawRoute === 'dlt' || rawRoute === 'dlt_manual') &&
-        !process.env.FAST2SMS_ROUTE &&
-        !hasAnyOtpTemplate
-        ? 'q'
-        : rawRoute
-      : hasAnyOtpTemplate
-        ? 'dlt'
-        : 'q';
     return {
       apiKey: resolvedApiKey || undefined,
       senderId: (
@@ -903,8 +867,20 @@ export class Phase03Store {
         process.env.SMS_SENDER_ID ||
         'MUNCMP'
       ).trim(),
-      route: effectiveRoute,
-      dltTemplateId: effectiveTemplateId,
+      route: (
+        sms?.smsRoute ||
+        process.env.FAST2SMS_ROUTE ||
+        'dlt'
+      )
+        .trim()
+        .toLowerCase(),
+      dltTemplateId: (
+        sms?.dltTemplateId?.trim() ||
+        process.env.FAST2SMS_TEMPLATE_ID ||
+        process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
+        dltTemplates.LOGIN_OTP ||
+        ''
+      ).trim(),
       dltTemplates,
       endpoint: (sms?.endpointOrHost || 'https://www.fast2sms.com/dev/bulkV2').trim(),
     };

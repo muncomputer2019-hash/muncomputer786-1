@@ -1,0 +1,94 @@
+================================================================================
+02. MUN COMPUTER ERP — FIRESTORE BACKUP & DATA INVENTORY
+================================================================================
+Timestamp (Local):       2026-12-07T19:18:00-08:00
+Report File:             MUN-COMPUTER-FIRESTORE-BACKUP-INVENTORY.txt
+Firebase Project:        appmuncomputerorg
+Firestore Database:      (default) | Region: asia-south1
+Storage Bucket:          appmuncomputerorg.firebasestorage.app
+Backup Target Bucket:    appmuncomputerorg-mun-backups
+Mode:                    READ-ONLY INVENTORY AUDIT
+
+================================================================================
+1. ACCESSIBILITY & LIVE VERIFICATION STATUS
+================================================================================
+- Project / DB Metadata (`firebase-applet-config.json`, `.firebaserc`, `deploy/setup-cloud-backup.sh`): [VERIFIED]
+- Live Cloud Firestore Connection / Document Counts: [BLOCKED / NOT VERIFIED]
+  Reason: `FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_SERVICE_ACCOUNT`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_PROJECT_ID`, and `FIREBASE_DATABASE_ID`
+  are all `UNSET` in this container, and `gcloud` CLI is not installed.
+  Zero production Firestore reads or writes were attempted.
+
+================================================================================
+2. COMPLETE FIRESTORE COLLECTIONS INVENTORY (FROM server/firestoreRepo.ts & server/firebaseAdminDb.ts)
+================================================================================
+All 91+ collections hydrated in `hydrateAllStoresFromFirestore()` and synced via `DOMAIN_SYNCED_COLLECTIONS`:
+
+A. Authentication, Users, Devices & Security Audit Collections:
+  - `auth_users`                 (Canonical server-side user accounts, bcrypt password hashes, roles, status)
+  - `auth_sessions`              (Server-side sessions hashed by `tokenHash`, device binding, 4h max expiry)
+  - `auth_challenges`            (Pending login / TOTP / forgot-password challenges)
+  - `auth_captcha_nonces`        (Single-use stateless CAPTCHA anti-replay nonces)
+  - `otp_challenges`             (SMS OTP delivery & hashed OTP verification challenges)
+  - `auth_audit_logs`            (Authentication events — NOTE: written to Firestore, NOT hydrated in `hydrateAllStoresFromFirestore`)
+  - `registeredDevices`          (Global 3-device trust enforcement keyed `${userId}_${deviceId}`)
+  - `securityAlerts`, `securityIncidents`, `deletedRecords`
+  - `systemSecurity`, `systemSecurityConfig`, `systemSecurityChunks`
+  - `auditLogs`, `idempotencyKeys`, `system_runtime_states`
+
+B. Access Control & Master Configuration Collections:
+  - `departments`, `managerServiceAssignments`, `staffServiceRequests`, `staffServicePermissions`, `serviceApprovalLogs`
+  - `masterSettings`             (Includes `integrationsConfig` for Fast2SMS/DLT templates)
+  - `serviceRates`, `branches`, `counters`, `settingsProposals`, `dailyCashClosings`
+  - `settings`, `sequences`, `uploadedDocuments`
+
+C. Customer CRM, Applications & Service Collections:
+  - `erp_customers`              (Primary authoritative customer CRM records)
+  - `customers`                  (Legacy customer mirror reconciled via `server/customerIntegrity.ts`)
+  - `erp_customer_tombstones`    (Soft/hard deletion markers preventing stale re-sync)
+  - `serviceCategories`, `serviceSubcategories`, `services`, `deleted_services`
+  - `applications`, `deliveryRecords`, `feedbacks`, `notifications`, `appointments`
+
+D. Financial, Billing, Payroll & Inventory Collections:
+  - `payments`, `receipts`, `invoices`, `refunds`, `expenses`, `income`
+  - `financeAccounts`, `financeConfig`, `financeConfigChunks`
+  - `financeVouchers`, `financePeriods`, `pnbCspLedger`
+  - `financeSuppliers`, `financeSupplierBills`, `financeBankStatements`
+  - `financeAssetsLoans`, `financeVaultDocs`, `financeTasks`, `financeFraudAlerts`
+  - `employees`, `attendance`, `payrollRuns`, `products`
+
+E. CSC, PVC, Annapurna & Rewards Collections:
+  - `cscCustomCategories`, `cscServiceOverrides`, `cscRateHistory`
+  - `pvcSlabs`, `pvcRateHistory`, `wholesaleShops`, `pvcOrders`
+  - `cscOrders`, `cscGrievances`, `cscDocuments`, `annapurnaCases`
+  - `rewardSettings`, `rewardScratchCards`, `rewardReferralEarnings`, `rewardLedger`, `rewardAuditLogs`
+
+F. Reports, QA & Backup / Journal Collections:
+  - `reportTemplates`, `reportArchives`, `reportArchiveBlobs`, `reportArchiveBlobChunks`, `reportSchedules`, `reportScheduleRuns`, `reportAuditLogs`
+  - `qaTestCases`, `qaExecutions`, `qaBugs`, `qaReconciliations`, `qaBackupDrills`, `qaUatSessions`, `qaReleases`, `qaRegistry`, `qaRegistryShards`
+  - `firestore_operation_journals`, `firestore_operation_journal_chunks`
+  - `systemBackups`, `systemRestoreHistory`, `system_backup_config`, `system_backup_locks`
+  - `phase08_backup_bundles`, `phase08_backup_bundle_chunks`
+
+================================================================================
+3. USER ACCOUNTS, FINANCIAL RECORDS & LIVE DOCUMENT COUNTS
+================================================================================
+- Live `auth_users` count, UIDs, password hashes & active sessions: [NOT VERIFIED — BLOCKED]
+  (Default code seeds define protected core slots `MC2627110001` [ADMIN] and `MC2627110002` [MANAGER], hydrated/overridden by live `auth_users` on startup.)
+- Live Customer CRM (`erp_customers` / `customers`) & Financial Ledger (`payments`, `receipts`, `invoices`, `financeVouchers`, `dailyCashClosings`) counts: [NOT VERIFIED — BLOCKED]
+- Legacy Client `users/{uid}` collection (`frontend/services/cloudSync.ts`): [NOT VERIFIED — BLOCKED]
+
+================================================================================
+4. BACKUP COVERAGE ASSESSMENT
+================================================================================
+- Designed Schema Coverage (18 Modules + Auth/Config): [VERIFIED IN CODE]
+  * Phase 08 encrypted bundle engine (`server/phase08/`): Captures snapshots across 18 modules (`phase08_backup_bundles` + `phase08_backup_bundle_chunks`) with AES-256-GCM + HMAC-SHA256.
+  * Native Managed GCP Export (`deploy/setup-cloud-backup.sh` + `cloud-run-backup/server.ts` + `server/backup/`):
+    Designed for `02:00 AM IST` daily Firestore export (`roles/datastore.importExportAdmin`) and `02:30 AM IST` Storage backup to `gs://appmuncomputerorg-mun-backups` with 30-day soft delete & object versioning.
+- Known Coverage / Persistence Gaps Observed in Code:
+  1. Live execution of Cloud Scheduler / GCS bucket backups in `appmuncomputerorg`: [NOT VERIFIED — BLOCKED]
+  2. In-app scheduled backups (`server/phase08/backupScheduler.ts`) rely on `setInterval(120_000)`, which does not run across sleeping Vercel serverless instances (requires external Cloud Run + Cloud Scheduler).
+  3. Firebase Storage uploads are disabled (`ENABLE_FIREBASE_STORAGE = false`, `storage.rules` deny-all), so attachment binaries stored outside Firestore are not actively persisted via Firebase Storage.
+  4. `auth_audit_logs` and `securityLogs` are written to Firestore but not hydrated back into memory on cold start (`hydrateAllStoresFromFirestore` hydrates `auditLogs` only).
+  5. CRITICAL DANGER (`AUD-006`): `POST /api/v1/security/purge-demo-data` currently deletes 23 collections + non-core `auth_users` if `req.body?.mode !== 'demo_only'`, and does NOT take a pre-purge backup snapshot.
+================================================================================

@@ -7,13 +7,12 @@ import {
   encryptSensitiveField,
   generateToken,
   hashPassword,
-  hashPasswordAsync,
   maskAadhaar,
   parseCookies,
   redactSensitiveErrorText,
   sanitizeText,
   sha256,
-  verifyPasswordAsync,
+  verifyPassword,
 } from './crypto.js';
 import { getClientIp } from './clientIp.js';
 import {
@@ -358,7 +357,21 @@ export function createApp(
     if (domain === 'phase08') {
       persistSecurityState();
     }
-    if (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator() && coldHydrationStatus === 'ready') {
+    if (!isTestRuntimeWithoutEmulator()) {
+      if (!isFirebaseAdminActive()) {
+        throw new FirestorePersistenceError(
+          `Firebase Admin is not active; unable to persist required domain "${domain}".`,
+          503,
+          'FIRESTORE_UNCONFIGURED'
+        );
+      }
+      if (coldHydrationStatus !== 'ready' && domain !== 'phase08') {
+        throw new FirestorePersistenceError(
+          `Firestore cold-start hydration is not ready (${coldHydrationStatus}); refusing partial commit for "${domain}".`,
+          503,
+          'FIRESTORE_HYDRATION_NOT_READY'
+        );
+      }
       await commitDomainToFirestore(domain, storeBundle);
     }
   };
@@ -501,9 +514,18 @@ export function createApp(
         !isPurgeRoute &&
         !isAuthOrIdentityRoute &&
         domains.some((d) => d !== 'security');
+      const requiresFirestoreWrite =
+        isWriteMethod &&
+        !isSystemRoute &&
+        !isPurgeRoute &&
+        domains.length > 0 &&
+        !isTestRuntimeWithoutEmulator();
       const shouldCommitFirestore =
         domains.length > 0 && isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();
-      const preSnap = shouldCommitFirestore ? captureDomainSnapshots(domains, storeBundle) : null;
+      const preSnap =
+        shouldCommitFirestore || requiresFirestoreWrite
+          ? captureDomainSnapshots(domains, storeBundle)
+          : null;
       const preRevision = runtimeRevision;
       const preWarm = runtimeWarm;
       const preSavedAt = runtimeSavedAt;
@@ -550,6 +572,28 @@ export function createApp(
           applyHeaders();
           return sendFn();
         }
+        if (requiresFirestoreWrite && !isFirebaseAdminActive()) {
+          restoreDomainSnapshots(storeBundle, preSnap);
+          runtimeRevision = preRevision;
+          runtimeWarm = preWarm;
+          runtimeSavedAt = preSavedAt;
+          if (!res.headersSent) {
+            res.removeHeader('Set-Cookie');
+            res.status(503);
+            applyHeaders();
+            return origJson({
+              success: false,
+              message:
+                'Firebase Admin persistence is unavailable; mutation aborted and rolled back.',
+              data: {
+                code: 'FIRESTORE_UNCONFIGURED',
+                rolledBack: true,
+              },
+              meta: { timestamp: new Date().toISOString() },
+            });
+          }
+          return res;
+        }
         if (!shouldCommitFirestore) {
           if (isRuntimeMutation || isSecurityMutation) {
             applySyncMetadata();
@@ -569,6 +613,16 @@ export function createApp(
             onFirestoreRollback?: Array<() => Promise<void>>;
           };
           try {
+            const unhydratedDomains = domains.filter(
+              (dom) => dom !== 'security' && dom !== 'phase08' && coldHydrationStatus !== 'ready'
+            );
+            if (isWriteMethod && unhydratedDomains.length > 0) {
+              throw new FirestorePersistenceError(
+                `Firestore cold-start hydration is not ready (${coldHydrationStatus}) for domain(s): ${unhydratedDomains.join(', ')}. Mutation aborted.`,
+                503,
+                'FIRESTORE_HYDRATION_NOT_READY'
+              );
+            }
             const commitDomains = domains.filter(
               (dom) => dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'
             );
@@ -1080,7 +1134,6 @@ export function createApp(
   };
 
   // Authentication & Session Expiration Middleware
-  const remoteSessionCheckAt = new Map<string, number>();
   const requireAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
     const resolved = resolveSessionFromRequest(req);
     if (!resolved.ok) {
@@ -1089,47 +1142,37 @@ export function createApp(
 
     const { user, session, rawToken, source, cookies } = resolved;
 
-    if (options.verifyRemoteSession || (isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator())) {
-      const reqPath = (req.originalUrl || req.path || '').split('?')[0];
-      const forceRemoteCheck =
-        reqPath.startsWith('/api/auth/') ||
-        reqPath.startsWith('/api/users') ||
-        reqPath.startsWith('/api/v1/security') ||
-        reqPath.startsWith('/api/security');
-      const lastChecked = remoteSessionCheckAt.get(session.tokenHash) ?? 0;
-      if (options.verifyRemoteSession || forceRemoteCheck || Date.now() - lastChecked > 3000) {
-        try {
-          const remote = options.verifyRemoteSession
-            ? await options.verifyRemoteSession(session.tokenHash, user.userId)
-            : await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId);
-          remoteSessionCheckAt.set(session.tokenHash, Date.now());
-          if (remote.checked) {
-            if (!remote.valid) {
-              session.status = 'REVOKED';
-              store.revokedTokenHashes.add(session.tokenHash);
-              store.revokedTokenHashes.add(sha256(rawToken));
-              return apiError(res, remote.reason || 'Session has been invalidated.', 401);
-            }
-            if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
-              user.role = remote.remoteRole;
-              session.role = remote.remoteRole;
-            }
-            if (remote.remotePasswordChangedAt) {
-              const rMs = Date.parse(remote.remotePasswordChangedAt);
-              const lMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
-              if (Number.isFinite(rMs) && (!Number.isFinite(lMs) || rMs > lMs)) {
-                user.passwordChangedAt = remote.remotePasswordChangedAt;
-                const recheck = evaluateSessionToken(req, rawToken);
-                if (!recheck.ok) {
-                  return apiError(res, recheck.message, recheck.status);
-                }
+    if (options.verifyRemoteSession || !isTestRuntimeWithoutEmulator()) {
+      try {
+        const remote = options.verifyRemoteSession
+          ? await options.verifyRemoteSession(session.tokenHash, user.userId)
+          : await verifyActiveSessionInFirebase(session.tokenHash, user.userId, session.deviceId);
+        if (remote.checked) {
+          if (!remote.valid) {
+            session.status = 'REVOKED';
+            store.revokedTokenHashes.add(session.tokenHash);
+            store.revokedTokenHashes.add(sha256(rawToken));
+            return apiError(res, remote.reason || 'Session has been invalidated.', 401);
+          }
+          if (remote.remoteRole && !store.isProtectedCoreUser(user)) {
+            user.role = remote.remoteRole;
+            session.role = remote.remoteRole;
+          }
+          if (remote.remotePasswordChangedAt) {
+            const rMs = Date.parse(remote.remotePasswordChangedAt);
+            const lMs = Date.parse(user.passwordChangedAt || '1970-01-01T00:00:00.000Z');
+            if (Number.isFinite(rMs) && (!Number.isFinite(lMs) || rMs > lMs)) {
+              user.passwordChangedAt = remote.remotePasswordChangedAt;
+              const recheck = evaluateSessionToken(req, rawToken);
+              if (!recheck.ok) {
+                return apiError(res, recheck.message, recheck.status);
               }
             }
           }
-        } catch (err) {
-          logSafeFirestoreSyncError('Remote Session Verification', err);
-          return apiError(res, 'Unable to verify active session state with Firestore.', 503);
         }
+      } catch (err) {
+        logSafeFirestoreSyncError('Remote Session Verification', err);
+        return apiError(res, 'Unable to verify active session state with Firestore.', 503);
       }
     }
 
@@ -2187,10 +2230,7 @@ export function createApp(
       }
     }
 
-    const currentPasswordMatches =
-      Boolean(cleanCurrent) &&
-      (firebasePasswordVerified || (await verifyPasswordAsync(cleanCurrent, target.passwordHash)));
-    if (!currentPasswordMatches) {
+    if (!cleanCurrent || (!verifyPassword(cleanCurrent, target.passwordHash) && !firebasePasswordVerified)) {
       return apiError(res, 'Current password is incorrect.', 401, {
         currentPassword: ['Current password did not match active credentials.'],
       });
@@ -2216,10 +2256,7 @@ export function createApp(
         confirmPassword: ['New password and confirmation do not match.'],
       });
     }
-    if (
-      cleanNew === cleanCurrent ||
-      (firebasePasswordVerified && (await verifyPasswordAsync(cleanNew, target.passwordHash)))
-    ) {
+    if (cleanNew === cleanCurrent || (!firebasePasswordVerified && verifyPassword(cleanNew, target.passwordHash))) {
       return apiError(
         res,
         'New password must be different from your current or default password.',
@@ -2233,8 +2270,7 @@ export function createApp(
     if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
       phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
     }
-    const skipHistoryHashes = new Set<string>(target.passwordHash ? [target.passwordHash] : []);
-    if (await phase08Store.checkPasswordAgainstHistoryAsync(target.userId, cleanNew, skipHistoryHashes)) {
+    if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
       return apiError(
         res,
         `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -2250,7 +2286,7 @@ export function createApp(
       Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
     );
 
-    const nextHash = await hashPasswordAsync(cleanNew);
+    const nextHash = hashPassword(cleanNew);
     target.passwordHash = nextHash;
     target.passwordAlgo = 'bcrypt-12';
     target.mustChangePassword = false;
@@ -2474,7 +2510,7 @@ export function createApp(
             422
           );
         }
-        if (await phase08Store.checkPasswordAgainstHistoryAsync(target.userId, cleanNew)) {
+        if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
           return apiError(
             res,
             `Password policy prohibits reusing any of the last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -2491,7 +2527,7 @@ export function createApp(
         Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
       );
 
-      const nextHash = await hashPasswordAsync(effectiveNewPassword);
+      const nextHash = hashPassword(effectiveNewPassword);
       const nowIso = new Date().toISOString();
       target.passwordHash = nextHash;
       target.passwordAlgo = 'bcrypt-12';
@@ -4006,34 +4042,110 @@ export function createApp(
     if (!store.isMasterAdminUser(actor)) {
       return apiError(res, 'Only Master Admin can trigger environment data purge.', 403);
     }
-    const demoOnly = req.body?.mode === 'demo_only';
-    erpStore.purgeDemoRecords(demoOnly);
-    if (demoOnly) {
-      cscStore.purgeDemoRecords();
-    } else {
-      cscStore.purgeOperationalRecords();
-      annapurnaStore.purgeOperationalRecords();
+
+    const isProdEnv =
+      process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
+    if (isProdEnv) {
+      store.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'SENSITIVE_ACTION',
+        result: 'BLOCKED',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: 'Blocked purge-demo-data attempt in production environment (AUD-006 protection).',
+      });
+      return apiError(
+        res,
+        'Data purge endpoint is permanently disabled in production environment.',
+        403
+      );
     }
-    financeStore.purgeDemoData(demoOnly);
+
+    const activeSession = req.authSession;
+    if (!activeSession?.reauthenticatedUntil || activeSession.reauthenticatedUntil <= Date.now()) {
+      store.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'SENSITIVE_ACTION',
+        result: 'BLOCKED',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: 'Blocked purge-demo-data attempt without fresh step-up re-authentication.',
+      });
+      return res.status(403).json({
+        success: false,
+        code: 'REAUTH_REQUIRED',
+        message: 'Fresh step-up re-authentication is required before running demo data cleanup.',
+        meta: { timestamp: new Date().toISOString() },
+      });
+    }
+
+    if (req.body?.mode !== 'demo_only') {
+      store.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'SENSITIVE_ACTION',
+        result: 'BLOCKED',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: `Blocked unsafe purge-demo-data call with mode=${String(req.body?.mode ?? 'missing')}.`,
+      });
+      return apiError(
+        res,
+        'Explicit mode="demo_only" is required. Full operational data purge is permanently disabled.',
+        400
+      );
+    }
+
+    if (String(req.body?.confirmText ?? '').trim() !== 'CLEAR DEMO DATA') {
+      store.addSecurityLog({
+        actorUserId: actor.userId,
+        eventType: 'SENSITIVE_ACTION',
+        result: 'BLOCKED',
+        ipAddress: getClientIp(req),
+        deviceInfo: getDeviceInfo(req),
+        summary: 'Blocked purge-demo-data call missing confirmation phrase "CLEAR DEMO DATA".',
+      });
+      return apiError(
+        res,
+        'Explicit confirmation text "CLEAR DEMO DATA" is required.',
+        400
+      );
+    }
+
+    const beforeErpCustomers = erpStore.customers.length;
+    const beforeErpApps = erpStore.applications.length;
+    const beforeErpPayments = erpStore.payments.length;
+
+    erpStore.purgeDemoRecords(true);
+    cscStore.purgeDemoRecords();
+    financeStore.purgeDemoData(true);
+
+    const removedCounts = {
+      erpCustomers: Math.max(0, beforeErpCustomers - erpStore.customers.length),
+      erpApplications: Math.max(0, beforeErpApps - erpStore.applications.length),
+      erpPayments: Math.max(0, beforeErpPayments - erpStore.payments.length),
+    };
+
     runtimePurgedAt = new Date().toISOString();
     persistRuntimeState();
     persistSecurityState();
 
-    const fbResult = await purgeDemoDataFromFirebaseAdmin({ demoOnly });
+    const fbResult = await purgeDemoDataFromFirebaseAdmin({ demoOnly: true });
     store.addSecurityLog({
       actorUserId: actor.userId,
       eventType: 'SENSITIVE_ACTION',
       result: 'SUCCESS',
       ipAddress: getClientIp(req),
       deviceInfo: getDeviceInfo(req),
-      summary: `Executed ${demoOnly ? 'selective demo-only' : 'full'} data purge (Firebase Admin executed=${fbResult.executed}, deletedDocs=${fbResult.deletedDocs}).`,
+      summary: `Executed selective demo-only cleanup (Firebase Admin executed=${fbResult.executed}, deletedDocs=${fbResult.deletedDocs}, removedErpCustomers=${removedCounts.erpCustomers}).`,
     });
     return apiSuccess(res, {
       purged: true,
+      mode: 'demo_only',
       purgedAt: runtimePurgedAt,
       revision: runtimeRevision,
+      removedCounts,
       firebaseAdmin: fbResult,
-    }, 'Environment cleanup completed.');
+    }, 'Selective demo-only cleanup completed.');
   });
 
   // Ensure unmatched /api/* paths always return structured JSON (never HTML SPA fallback)

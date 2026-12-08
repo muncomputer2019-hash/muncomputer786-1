@@ -468,8 +468,7 @@ export async function updateUserProfileInFirestore(
 export async function changeUserPasswordInFirestore(
   userId: string,
   currentPassword: string,
-  newPassword: string,
-  options?: { revokeCurrentSession?: boolean }
+  newPassword: string
 ): Promise<UserProfile> {
   assertAuthenticatedApiSession('change account password');
   const cleanId = normalizeUserId(userId);
@@ -479,33 +478,25 @@ export async function changeUserPasswordInFirestore(
     throw new Error('New password must be different from your current password.');
   }
 
-  const revokeCurrentSession = Boolean(options?.revokeCurrentSession);
   const res = await securityRequest<{
     user: UserProfile;
     accessToken?: string;
     csrfToken?: string;
-    requiresRelogin?: boolean;
   }>(`/api/users/${encodeURIComponent(cleanId)}/change-password`, {
     method: 'POST',
     body: JSON.stringify({
       currentPassword,
       newPassword,
       confirmPassword: newPassword,
-      revokeCurrentSession,
       firebaseAuthSyncStatus: 'EMAIL_PASSWORD_DISABLED',
     }),
   });
 
-  if (revokeCurrentSession) {
-    setAuthToken(null);
-    setCsrfToken(null);
-  } else {
-    if (res.data?.accessToken) {
-      setAuthToken(res.data.accessToken);
-    }
-    if (res.data?.csrfToken) {
-      setCsrfToken(res.data.csrfToken);
-    }
+  if (res.data?.accessToken) {
+    setAuthToken(res.data.accessToken);
+  }
+  if (res.data?.csrfToken) {
+    setCsrfToken(res.data.csrfToken);
   }
 
   emitApiSyncTopic(API_SYNC_TOPICS.users);

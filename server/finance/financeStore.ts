@@ -1281,8 +1281,11 @@ export class FinanceStore {
     this.recomputeCounterBalances();
   }
 
-  public purgeDemoData(demoOnly = false): void {
+  public purgeDemoData(demoOnly = true): void {
     if (!demoOnly) {
+      if (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') {
+        throw new Error('Full finance ledger purge is blocked in production.');
+      }
       this.vouchers = [];
       this.pnbCspLedger = [];
       this.cashTransfers = [];

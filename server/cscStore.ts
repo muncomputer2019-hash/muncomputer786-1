@@ -2619,6 +2619,9 @@ export class CscStore {
   }
 
   public purgeOperationalRecords(): void {
+    if (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') {
+      throw new Error('Full CSC operational purge is blocked in production.');
+    }
     this.customers = [];
     this.orders = [];
     this.pvcOrders = [];

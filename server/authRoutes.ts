@@ -12,7 +12,6 @@ import {
   generateRecoveryCodes,
   generateToken,
   hashPassword,
-  hashPasswordAsync,
   hashRecoveryCode,
   hmacOtp,
   parseCookies,
@@ -20,13 +19,11 @@ import {
   sanitizeText,
   sha256,
   verifyPassword,
-  verifyPasswordAsync,
   verifyTimingSafeHex,
 } from './crypto.js';
 import { getCaptchaConfig, issueSvgCaptcha, verifyServerCaptcha } from './captchaService.js';
 import {
   isFast2SmsConfigured,
-  isProductionRuntime,
   isSandboxOtpAllowed,
   sendFast2SmsOtp,
   sendFast2SmsTemplateMessage,
@@ -487,7 +484,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       // Prevent User ID enumeration while still applying constant-time bcrypt work
       if (!user) {
-        await verifyPasswordAsync(cleanPassword, DUMMY_BCRYPT_HASH);
+        verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
         store.addSecurityLog({
           actorUserId: rawIdentifier,
           eventType: 'LOGIN_FAILED',
@@ -505,7 +502,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       if (user.lockedUntil && user.lockedUntil > Date.now()) {
         // Perform constant-time bcrypt work to prevent lock timing oracle (SL-30)
-        await verifyPasswordAsync(cleanPassword, user.passwordHash || DUMMY_BCRYPT_HASH);
+        verifyPassword(cleanPassword, user.passwordHash || DUMMY_BCRYPT_HASH);
         const remainingMin = Math.ceil((user.lockedUntil - Date.now()) / 60_000);
         store.addSecurityLog({
           actorUserId: user.userId,
@@ -539,8 +536,8 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         // Always run constant-time password verification BEFORE revealing account status (SL-30)
         const nonActivePwdMatches =
           typeof user.passwordHash === 'string' && user.passwordHash.trim().length > 0
-            ? await verifyPasswordAsync(cleanPassword, user.passwordHash)
-            : (await verifyPasswordAsync(cleanPassword, DUMMY_BCRYPT_HASH), false);
+            ? verifyPassword(cleanPassword, user.passwordHash)
+            : (verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH), false);
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: 'LOGIN_FAILED',
@@ -560,7 +557,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       }
 
       if (typeof user.passwordHash !== 'string' || user.passwordHash.trim().length === 0) {
-        await verifyPasswordAsync(cleanPassword, DUMMY_BCRYPT_HASH);
+        verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
         console.error('[Auth Step 1 Error] Missing or invalid passwordHash on user record:', user.userId);
         return apiError(
           res,
@@ -569,7 +566,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         );
       }
 
-      const localPasswordMatches = await verifyPasswordAsync(cleanPassword, user.passwordHash);
+      const localPasswordMatches = verifyPassword(cleanPassword, user.passwordHash);
       const prevUserBeforeStep1 = structuredClone(user);
 
       if (!localPasswordMatches) {
@@ -849,9 +846,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         const freshCaptcha = issueSvgCaptcha(store);
         return res.status(502).json({
           success: false,
-          message: isProductionRuntime()
-            ? 'Unable to send OTP right now. Please try again shortly.'
-            : smsResult.detail || 'Failed to send Fast2SMS OTP.',
+          message: smsResult.detail || 'Failed to send Fast2SMS OTP.',
           data: {
             captcha: {
               provider: getCaptchaConfig().provider,
@@ -957,9 +952,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1000),
           providerConfigured: smsResult.providerConfigured,
           deliveryStatus: nextChallenge.otpDeliveryStatus,
-          deliveryDetail: isProductionRuntime()
-            ? 'OTP dispatched to your registered mobile number.'
-            : smsResult.detail,
+          deliveryDetail: smsResult.detail,
           ...(smsResult.sandboxMode && isSandboxOtpAllowed()
             ? { sandboxOtpPreview: smsResult.sandboxOtpPreview }
             : {}),
@@ -1024,13 +1017,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           runtimeConfig: phase03Store.getSmsGatewayConfig(),
         });
         if (!smsResult.sent) {
-          return apiError(
-            res,
-            isProductionRuntime()
-              ? 'Unable to send OTP right now. Please try again shortly.'
-              : smsResult.detail || 'Fast2SMS failed to resend OTP.',
-            502
-          );
+          return apiError(res, smsResult.detail || 'Fast2SMS failed to resend OTP.', 502);
         }
 
         const prevChallengeSnap = structuredClone(authChallenge);
@@ -1115,9 +1102,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
             resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1000),
             providerConfigured: smsResult.providerConfigured,
             deliveryStatus: updatedChallenge.otpDeliveryStatus,
-            deliveryDetail: isProductionRuntime()
-              ? 'OTP dispatched to your registered mobile number.'
-              : smsResult.detail,
+            deliveryDetail: smsResult.detail,
             ...(smsResult.sandboxMode && isSandboxOtpAllowed()
               ? { sandboxOtpPreview: smsResult.sandboxOtpPreview }
               : {}),
@@ -1206,13 +1191,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
       });
       if (!smsResult.sent) {
-        return apiError(
-          res,
-          isProductionRuntime()
-            ? 'Unable to send OTP right now. Please try again shortly.'
-            : smsResult.detail || 'Fast2SMS failed to resend OTP.',
-          502
-        );
+        return apiError(res, smsResult.detail || 'Fast2SMS failed to resend OTP.', 502);
       }
 
       recentSends.push(Date.now());
@@ -1308,9 +1287,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           maskedMobile: maskMobileNumber(existing.target),
           channel: existing.channel || 'SMS',
           deliveryStatus: smsResult.sandboxMode ? 'SANDBOX' : 'DELIVERED',
-          deliveryDetail: isProductionRuntime()
-            ? 'OTP dispatched to your registered mobile number.'
-            : smsResult.detail,
+          deliveryDetail: smsResult.detail,
           resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1000),
           providerConfigured: smsResult.providerConfigured,
           ...(smsResult.sandboxMode && isSandboxOtpAllowed()
@@ -2174,11 +2151,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
       });
       if (!smsRes.sent) {
+        const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL_ENV);
         return apiError(
           res,
-          isProductionRuntime()
-            ? 'Unable to dispatch verification OTP at this time. Please retry shortly.'
-            : smsRes.detail || 'Failed to dispatch Fast2SMS OTP.',
+          isProd ? 'Unable to dispatch verification OTP at this time. Please retry shortly.' : smsRes.detail || 'Failed to dispatch Fast2SMS OTP.',
           502
         );
       }
@@ -2257,7 +2233,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
 
       // Prevent account/mobile/status enumeration via uniform 200 + decoy sealed challenge (SL-30)
       if (!user || !cleanMobile || user.status !== 'ACTIVE') {
-        await verifyPasswordAsync(cleanIdentifier, DUMMY_BCRYPT_HASH);
+        verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
         const now = Date.now();
         const decoySealed = Buffer.from(
           encryptSensitiveField(
@@ -2302,11 +2278,10 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         runtimeConfig: phase03Store.getSmsGatewayConfig(),
       });
       if (!smsRes.sent) {
+        const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL_ENV);
         return apiError(
           res,
-          isProductionRuntime()
-            ? 'Unable to dispatch verification OTP at this time. Please retry shortly.'
-            : smsRes.detail || 'Fast2SMS failed to send reset OTP.',
+          isProd ? 'Unable to dispatch verification OTP at this time. Please retry shortly.' : smsRes.detail || 'Fast2SMS failed to send reset OTP.',
           502
         );
       }
@@ -2598,7 +2573,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           { newPassword: ['Choose a unique permanent password instead of the predictable temporary format.'] }
         );
       }
-      if (await verifyPasswordAsync(cleanNewPassword, user.passwordHash)) {
+      if (verifyPassword(cleanNewPassword, user.passwordHash)) {
         return apiError(
           res,
           'New password must be different from your current password.',
@@ -2610,14 +2585,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       if (user.passwordHash && !prevHistory.includes(user.passwordHash)) {
         phase08Store.pushPasswordHistory(user.userId, user.passwordHash);
       }
-      const skipHistoryHashes = new Set<string>(user.passwordHash ? [user.passwordHash] : []);
-      if (
-        await phase08Store.checkPasswordAgainstHistoryAsync(
-          user.userId,
-          cleanNewPassword,
-          skipHistoryHashes
-        )
-      ) {
+      if (phase08Store.checkPasswordAgainstHistory(user.userId, cleanNewPassword)) {
         phase08Store.passwordHistory.set(user.userId, prevHistory);
         return apiError(
           res,
@@ -2641,7 +2609,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       );
       const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
 
-      const nextHash = await hashPasswordAsync(cleanNewPassword);
+      const nextHash = hashPassword(cleanNewPassword);
       user.passwordHash = nextHash;
       user.passwordAlgo = 'bcrypt-12';
       user.mustChangePassword = false;

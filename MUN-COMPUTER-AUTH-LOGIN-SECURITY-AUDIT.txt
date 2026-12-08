@@ -1,0 +1,57 @@
+================================================================================
+05. MUN COMPUTER ERP — AUTHENTICATION & LOGIN SECURITY AUDIT
+================================================================================
+Timestamp (Local):       2026-12-07T19:21:00-08:00
+Report File:             MUN-COMPUTER-AUTH-LOGIN-SECURITY-AUDIT.txt
+Mode:                    READ-ONLY PRE-REPAIR AUDIT
+
+================================================================================
+1. VERIFIED AUTHENTICATION ARCHITECTURE (4-LAYER SERVER FLOW)
+================================================================================
+- Layer 1 — User ID / Email & Password:
+  * Route: `POST /api/auth/login-credentials` (`server/authRoutes.ts:463`)
+  * Password hashing: `bcrypt` (cost >= 12), account lockout after failed attempts, constant-time anti-enumeration on unknown/inactive accounts (`SL-04..SL-30`).
+  * Removed legacy endpoints (`/api/auth/login` & `/api/auth/firebase-session`): return HTTP `410 Gone`.
+- Layer 2 — CAPTCHA Challenge:
+  * Routes: `GET /api/auth/captcha` (`server/authRoutes.ts:432` + fast-path in `server/vercelHandler.ts`), `POST /api/auth/verify-captcha` (`server/authRoutes.ts:737`).
+  * Stateless HMAC-signed 5-character SVG challenge (`server/captchaService.ts`, `server/captchaCrypto.ts`) with single-use anti-replay tracking (`auth_captcha_nonces`).
+- Layer 3 — Fast2SMS 6-Digit OTP:
+  * Routes: `POST /api/auth/verify-captcha` (auto-dispatches initial login OTP), `POST /api/auth/send-otp` & `POST /api/auth/resend-otp` (`server/authRoutes.ts:1310-1311`), `POST /api/auth/verify-sms-otp` (`server/authRoutes.ts:1313`).
+  * SMS Service: `server/fast2smsService.ts` supporting `dlt`, `dlt_manual`, `otp`, and `q` routes with purpose-specific DLT templates (`LOGIN_OTP`, `PASSWORD_CHANGED`, etc.). No `VITE_FAST2SMS_*` client key leaks.
+  * **Pre-existing Risk (`AUD-001`)**: On cold start, `/api/auth/*` calls `hydrateAuthStateFromFirebase()` which loads `auth_users`/`auth_sessions`/`auth_challenges`/`otp_challenges` and does NOT hydrate `masterSettings/integrationsConfig` until a non-auth route warms the container.
+- Layer 4 — Google Authenticator (TOTP) & Recovery Codes:
+  * Route: `POST /api/auth/verify-totp` (`server/authRoutes.ts:1507`).
+  * Uses `otpauth` TOTP + AES-256-GCM encrypted TOTP secrets (`TOTP_ENCRYPTION_KEY`) + single-use HMAC recovery codes (`RECOVERY_CODE_HMAC_KEY`).
+- Password Recovery:
+  * `POST /api/auth/forgot-password` (`server/authRoutes.ts:2212`) + `POST /api/auth/reset-password` (`server/authRoutes.ts:2368`) enforce OTP + TOTP (when enrolled) + 5-password history.
+  * Firebase Email OOB reset wired into `LoginPage.tsx` (`FIREBASE_RESET` view) + `autoComplete="new-password"` verified.
+
+================================================================================
+2. SESSION MANAGEMENT & DEVICE REGISTRATION AUDIT
+================================================================================
+- Session Tokens & Cookies (`server/authRoutes.ts:3263, 3420`):
+  * HttpOnly `mun_session` + `mun_csrf` + signed `mun_device_id` cookies (`SameSite=None; Secure; Partitioned`).
+  * `GET /api/auth/session-status` strips raw `accessToken` (`accessToken: null`).
+  * Session Lifetime: Standard + `rememberMe` capped at max `240` minutes (4 hours: `rememberMeMaxMinutes: 240`).
+  * CSRF + Origin validation enforced on state-changing cookie requests and `/api/auth/refresh`.
+- Device Registration (`registeredDevices`):
+  * Global 3-approved-device limit enforced with signed `mun_device_id` cookie and Master Admin approval/revocation controls (`server/phase08/`).
+  * Device doc keys follow `${userId}_${deviceId}` in Firestore `registeredDevices`.
+- **Confirmed Vulnerabilities Requiring Repair / Follow-up**:
+  * **CRITICAL (`AUD-003`)**: `verifyActiveSessionInFirebase()` (`server/firebaseAdminDb.ts:1796-1866`) fails open (`valid: true`) when `auth_sessions/{tokenHash}` or `auth_users/{userId}` document does not exist, fails to validate session `userId`/`deviceId` binding, swallows `registeredDevices` read errors (`.catch(() => null)`), and returns `{ checked: false, valid: true }` if Admin SDK init returns disabled.
+  * **MEDIUM (`AUD-004` Context)**: `requireAuth` caches remote session checks for `3000ms` (`remoteSessionCheckAt` map in `server/app.ts:1082, 1099`), allowing up to a 3s window on non-`/auth/` endpoints after cross-container password change or revocation.
+
+================================================================================
+3. LOGIN UI LOCK VERIFICATION
+================================================================================
+- Canonical Component: `frontend/pages/LoginPage.tsx` [VERIFIED]
+- Protected Stylesheet: `frontend/css/login-lock.css` imported in `src/index.css` [VERIFIED]
+- Root Routing & Dark-Mode Isolation (`frontend/App.tsx`): [VERIFIED]
+  * `isLoginPathname()` handles `/login` -> `/` post-login normalization.
+  * Root `<html>` `.dark` toggle restricted to `Boolean(currentUser) && theme === 'dark'`.
+  * `.mun-login-portal` enforces `color-scheme: light` and isolated `--mun-login-*` design tokens.
+- Verified Checks (Executed Before Gate 0 Halt):
+  * `tests/login_ui_lock.test.ts`: 4 / 4 PASS
+  * `tests/security.test.ts`, `tests/client_auth.test.ts`, `tests/firebase_password_flow.test.ts`, `tests/firebase_backup.test.ts`: 38 / 38 PASS
+  * Headless Chromium `/login` verification across `1920x1080`, `1366x768`, `768x1024`, `390x844`, `360x800`: zero horizontal overflow, exact vertical field order (`User ID` -> `Password` + eye toggle -> `CAPTCHA` + Refresh -> `SMS OTP` + Send OTP -> `Keep session active (up to 4 hrs)` -> `Forgot password?` -> black `Send OTP & Login` button -> copyright + dynamic version), interactive 4-layer login pass.
+================================================================================

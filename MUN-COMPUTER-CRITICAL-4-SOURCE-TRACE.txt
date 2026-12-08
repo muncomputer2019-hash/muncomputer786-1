@@ -1,0 +1,122 @@
+================================================================================
+04. MUN COMPUTER ERP — CRITICAL 4 SOURCE CODE TRACE
+================================================================================
+Timestamp (Local):       2026-12-07T19:21:00-08:00
+Report File:             MUN-COMPUTER-CRITICAL-4-SOURCE-TRACE.txt
+Mode:                    READ-ONLY CODE & CALL-GRAPH TRACE (ZERO CODE EDITS)
+
+================================================================================
+1. AUD-006 — DANGEROUS PRODUCTION DATA PURGE ENDPOINT
+================================================================================
+Status: CONFIRMED / NOT FIXED
+Primary Files & Symbols:
+  - Backend Route: `server/app.ts:3996-4029`
+    `app.post('/api/v1/security/purge-demo-data', requireAuth, ...)`
+  - Domain Routing Bypass: `server/app.ts:484, 495-500` (`isPurgeRoute = req.path === '/api/v1/security/purge-demo-data'` -> skips `domains` & pre-mutation snapshot rollback)
+  - Firestore Purge Helper: `server/firebaseAdminDb.ts:1918-1980` (`purgeDemoDataFromFirebaseAdmin`)
+  - Demo Matcher: `server/firebaseAdminDb.ts:1868-1916` (`isAdminDemoDoc`)
+  - In-Memory Store Methods:
+    * `server/erpStore.ts:679` (`erpStore.purgeDemoRecords(demoOnly)`)
+    * `server/cscStore.ts:2631` (`cscStore.purgeDemoRecords()` vs `cscStore.purgeOperationalRecords()`)
+    * `server/annapurnaStore.ts` (`annapurnaStore.purgeOperationalRecords()`)
+    * `server/finance/financeStore.ts:1284` (`financeStore.purgeDemoData(demoOnly)`)
+  - Client Callers:
+    * `frontend/pages/master-settings/GovernanceSecurityPanels.tsx:1105-1117` (sends `{ mode: 'demo_only' }`)
+    * `frontend/pages/SettingsPage.tsx:132` (legacy `purgeDemoDataFromClientFirestore({ demoOnly: true })` stub -> `deletedDocs: 0`)
+    * `frontend/services/firebase.ts:1012-1024` (`purgeDemoDataFromClientFirestore` no-op stub)
+
+Execution Path Hazard:
+  1. `server/app.ts:4001`: `const demoOnly = req.body?.mode === 'demo_only';`
+  2. Sending `{}`, missing `mode`, `mode: null`, or any unexpected string sets `demoOnly = false`.
+  3. Only `store.isMasterAdminUser(actor)` is checked (no TOTP step-up, no signed confirmation token, no production env block).
+  4. Calls `erpStore.purgeDemoRecords(false)`, `cscStore.purgeOperationalRecords()`, `annapurnaStore.purgeOperationalRecords()`, `financeStore.purgeDemoData(false)`, and `purgeDemoDataFromFirebaseAdmin({ demoOnly: false })`.
+  5. `server/firebaseAdminDb.ts:1932-1977`: When `!demoOnly`, deletes EVERY document across 23 collections (`customers`, `erp_customers`, `applications`, `payments`, `expenses`, `refunds`, `dailyCashClosings`, `cscOrders`, `pvcOrders`, `cscGrievances`, `cscDocuments`, `annapurnaCases`, `wholesaleShops`, `managerServiceAssignments`, `staffServiceRequests`, `staffServicePermissions`, `serviceApprovalLogs`, `securityLogs`, `auditLogs`, `notifications`, `appointments`, `auth_challenges`, `auth_audit_logs`) AND deletes all `auth_users` except `MC2627110001` & `MC2627110002`.
+
+Related Tests:
+  - `server/firestoreRepo.ts:3982` references route path; `tests/` lacks fail-closed tests rejecting missing/malformed `mode` or production purge guard on `/api/v1/security/purge-demo-data`.
+
+================================================================================
+2. AUD-003 — FAIL-OPEN SESSION VERIFICATION
+================================================================================
+Status: CONFIRMED / NOT FIXED
+Primary Definition:
+  - `server/firebaseAdminDb.ts:1796-1866` (`verifyActiveSessionInFirebase(tokenHash, userId, deviceId)`)
+
+All Callers:
+  1. `server/app.ts:1083-1133` (`requireAuth` middleware, line `1103`; Note: skips remote check for 3,000ms on cached requests except `/api/auth/*`, `/api/users*`, `/api/v1/security*`, `/api/security*`; line `1620` wires default in `registerAuthRoutes`)
+  2. `server/authRoutes.ts:213` (`const verifyRemoteSess = customVerifyRemoteSession ?? verifyActiveSessionInFirebase`)
+  3. `server/authRoutes.ts:3333-3335` (`GET /api/auth/session-status`)
+  4. `server/authRoutes.ts:3451-3453` (`POST /api/auth/refresh`)
+
+Fail-Open Branches in `verifyActiveSessionInFirebase()`:
+  - Line `1813-1815`: If `!enabled || !firestore`, returns `{ checked: false, valid: true }` instead of failing closed when Firebase Admin is expected.
+  - Line `1827`: `registeredDevices` lookup catches errors (`catch(() => null)`), hiding Firestore failures during device revocation checks.
+  - Line `1840-1845`: `if (sessSnap.exists) { ... }` — if `!sessSnap.exists` (session doc missing/purged), code skips validation completely and proceeds! Also does NOT verify `sess.userId === userId` or `sess.deviceId === cleanDeviceId`.
+  - Line `1846-1865`: If `userSnap.exists` and active (or even if `!userSnap.exists` -> line `1865`), returns `{ checked: true, valid: true }`.
+
+Related Tests:
+  - `tests/phase2_phase3_sl15_30_remediation.test.ts` (Wave 6 check for underscore key `registeredDevices/{userId}_{deviceId}`).
+  - `tests/security.test.ts`, `tests/sl01_20_hardening.test.ts` (note: in-memory test runtime disables live Firebase Admin via `isTestRuntimeWithoutEmulator()` unless mocked/emulator active).
+
+================================================================================
+3. AUD-012 — SILENT DATABASE WRITE FAILURE / FALSE HTTP SUCCESS
+================================================================================
+Status: CONFIRMED / NOT FIXED
+Primary Write Gate:
+  - `server/app.ts:482-646` (`createApp()` global `/api/` middleware)
+  - Commit Engine: `server/firestoreRepo.ts:2743` (`commitDomainToFirestore`)
+
+Call Path:
+  1. `server/app.ts:503-504`: `shouldCommitFirestore = domains.length > 0 && isFirebaseAdminActive() && !isTestRuntimeWithoutEmulator();`
+  2. `server/app.ts:530-634`: `res.json` & `res.send` are wrapped by `flushAndRespond(sendFn)`.
+  3. `server/app.ts:571-576`:
+     ```ts
+     const commitDomains = domains.filter(
+       (dom) => dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'
+     );
+     await Promise.all(commitDomains.map((dom) => commitDomainToFirestore(dom, storeBundle)));
+     ```
+  4. Silent Skip / False HTTP 200 Risk:
+     - When `coldHydrationStatus !== 'ready'` (e.g., `'failed'` or `'pending'` on an ERP/CSC/Finance mutation route), `commitDomains` filters OUT the domain, `Promise.all([])` resolves cleanly, `applySyncMetadata()` runs, and HTTP 200/201 is sent WITHOUT writing to Firestore!
+     - If `!isFirebaseAdminActive()` in a misconfigured non-test production/staging process, `shouldCommitFirestore` evaluates to `false` (line `552`) and returns HTTP 200/201 without persistence.
+     - `res.on('finish')` (lines `638-645`) updates sync metadata if `res.statusCode < 400` without verifying `commitDomainToFirestore` succeeded.
+  5. Direct `commitDomainToFirestore` calls outside `flushAndRespond`:
+     - `server/app.ts:361`
+     - `server/authRoutes.ts:1735` (`phase08`)
+     - `server/phase08/phase08Routes.ts:494` (`phase08`)
+
+Related Tests:
+  - `tests/phase12_data_integrity.test.ts`, `tests/master_audit_security_and_journal.test.ts`, `tests/devils_advocate_remediation.test.ts` (verify `multi_batch_journals` rollback when `commitDomainToFirestore` throws, but do NOT cover `coldHydrationStatus !== 'ready'` silent skip or `!isFirebaseAdminActive()` non-test fail-closed).
+
+================================================================================
+4. AUD-002 — FAKE ID / PHANTOM LOCAL RECORD FALLBACKS
+================================================================================
+Status: CONFIRMED / NOT FIXED
+No-Op Persistence Shims Called as Fallbacks:
+  - `frontend/services/erpFirestore.ts` (`save*ToFirestore` functions emit browser sync events without Firestore/backend writes)
+  - `frontend/services/cscFirestore.ts` (`saveCscOrderToFirestore`, `savePvcOrderToFirestore`, `savePvcSlabToFirestore`, `saveCscCategoryToFirestore`, etc. emit `API_SYNC_TOPICS.csc` only)
+  - `frontend/services/runtimeSync.ts:58-60` (`saveRuntimeSnapshotNow` always returns `false`)
+
+Confirmed Client Synthetic `Date.now()` Fallback Locations:
+  1. `frontend/pages/erp/ApplicationCreateWizard.tsx:957, 996-998, 1020, 1065`
+     (`MCA2627...`, `TXN...`, `MCR...`)
+  2. `frontend/pages/erp/ApplicationProfileView.tsx:281, 330, 363, 434-435, 1262, 1353, 1429, 1772-1776, 1899-1900, 1989, 2084`
+     (`REASGN_...`, `DOC_...`, `TXN...`, `MCR...`, `MCRF...`, `MCD_...`, `CAN_...`)
+  3. `frontend/pages/csc/CscOrdersPage.tsx:317, 358, 422, 484, 528, 618, 632`
+     (`CSCO-...`, `CSCR-...`, `ST-...`, `DOC-...`, `DA-...`)
+  4. `frontend/pages/csc/PvcPrintingPage.tsx:668, 682, 1051, 1097, 1197, 1211, 1383, 1441, 1538`
+     (`PVCL-...`, `PVC-...`, `PVCR-...`, `SLAB-...`, `PVCRH-...`)
+  5. `frontend/pages/csc/CscServicesAndRatesPage.tsx:356, 527, 595`
+     (`RATE-...`, `CSVC-...`)
+  6. `frontend/pages/csc/GrievanceRtiPage.tsx:225, 236`
+     (`FU-...`, `GST-...`)
+  7. `frontend/pages/erp/PayrollEmployeesPage.tsx:186, 326, 328`
+     (`EMP_...`, `PAY_...`, `JV_PAY_...`)
+  8. `frontend/pages/erp/ProductsInventoryPage.tsx:290, 315, 431, 435`
+     (`POS_...`, `MOV_...`, `PUR_...`)
+  9. `frontend/pages/erp/CustomersCrmPage.tsx:1658`
+     (`id: Date.now()`)
+
+Related Tests:
+  - `tests/customer_crm_sync.test.ts`, `tests/erp.test.ts`, `tests/csc.test.ts` test backend routes, but client pages lack automated regression tests blocking phantom ID synthesis on HTTP 401/403/404/500/timeout.
+================================================================================

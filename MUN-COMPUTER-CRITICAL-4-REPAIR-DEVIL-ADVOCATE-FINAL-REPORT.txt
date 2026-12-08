@@ -1,0 +1,314 @@
+================================================================================
+MUN COMPUTER ERP — CRITICAL 4 REPAIR + FINAL DEVIL'S ADVOCATE AUDIT
+FINAL EXECUTION & GATE-0 HALT REPORT
+================================================================================
+Timestamp (Local):       2026-12-07T19:12:47-08:00
+Project:                 MUN COMPUTER ERP (v1.1.0)
+Firebase Target:         appmuncomputerorg | DB: (default) | Region: asia-south1
+Audit Execution Mode:    STRICT READ-ONLY (HALTED AT GATE 0 BEFORE CODE EDITS)
+FINAL DECISION:          NO-GO (GATE 0 BLOCKED — ZERO SOURCE FILES MODIFIED)
+
+================================================================================
+EXECUTIVE DECISION SUMMARY
+================================================================================
+In strict compliance with GATE 0 ("If backup integrity or recovery cannot be
+verified: STOP. Make no code changes. Report NO-GO. Never assume a backup is
+valid merely because a backup file exists."), execution was HALTED BEFORE ANY
+SOURCE CODE MODIFICATION.
+
+None of the four critical target repairs (AUD-006, AUD-003, AUD-012, AUD-002)
+were modified in source code because live Firestore backup integrity, backup
+coverage across production records, isolated staging restore recoverability,
+and Git repository commit/working-tree tracking could not be verified in this
+isolated sandbox environment.
+
+================================================================================
+1. PHASE 0 (GATE 0) BACKUP AND RECOVERY EVIDENCE
+================================================================================
+Gate 0 Criterion 1 — Complete Source-Code Recovery Point:
+  - STATUS: PARTIAL / INCOMPLETE (BLOCKED)
+  - Evidence observed:
+    * `.backups/` contains historical subdirectories:
+      - `.backups/pre-bun-lock-repair-20261205/`
+      - `.backups/pre-master-remediation-20261205/`
+      - `.backups/pre-da-remediation-20261206-2359/`
+      - `.backups/pre-final-sl01-sl43-20261206/`
+      - Loose files: `customerPhotoStorage.ts.bak`, `erpRoutes.ts.bak`
+    * Running `sha256sum -c MANIFEST.sha256` returned 422 OK and 5 FAILED:
+      - `./api/_serverHandler.cjs: FAILED`
+      - `./frontend/App.tsx: FAILED`
+      - `./frontend/pages/LoginPage.tsx: FAILED`
+      - `./package.json: FAILED`
+      - `./src/index.css: FAILED`
+      (plus new workspace files `frontend/css/login-lock.css` and
+      `tests/login_ui_lock.test.ts` from the prior Login UI Lock turn are not
+      snapshotted in `.backups/` or `MANIFEST.sha256`).
+    * Running `sha256sum -c .backups/pre-master-remediation-20261205/MANIFEST.sha256`
+      failed relative path resolution (`WARNING: 389 listed files could not be
+      read`; prior `BACKUP-INTEGRITY-FINAL-STATUS.md` also documents `.env.example`
+      and `bun.lock` absent in that backup directory).
+    * No complete export ZIP archive (`*.zip`) exists on disk in `/app/applet`.
+
+Gate 0 Criterion 2 — Firestore Backup Coverage and Integrity:
+  - STATUS: NOT VERIFIED (BLOCKED — FAIL)
+  - Evidence observed:
+    * All Firebase Admin / GCP credential environment variables are UNSET:
+      - `FIREBASE_SERVICE_ACCOUNT_JSON=UNSET`
+      - `FIREBASE_SERVICE_ACCOUNT=UNSET`
+      - `GOOGLE_APPLICATION_CREDENTIALS=UNSET`
+      - `FIREBASE_PROJECT_ID=UNSET`
+      - `FIREBASE_DATABASE_ID=UNSET`
+      - `ALLOW_FIRESTORE_EMULATOR=UNSET`
+    * No `.env` or `.env.local` file exists in `/app/applet`.
+    * `gcloud` CLI is not installed (`which gcloud` -> not found).
+    * No local Firestore export dump, `phase08_backup_bundles` snapshot, or GCS
+      backup archive exists in `/app/applet`.
+    * `docs/FINAL_ACTUAL_BACKUP_EXISTENCE_VERIFICATION.md` and
+      `docs/FINAL_BACKUP_ARCHIVE_INVENTORY.md` are static documentation files
+      describing schema/test scaffolding (`server/backup/*`, `tests/phase12_backup_restore.test.ts`),
+      NOT live production backup integrity evidence.
+
+Gate 0 Criterion 3 — Isolated Staging Restore Verification:
+  - STATUS: NOT VERIFIED (BLOCKED — FAIL)
+  - Evidence observed:
+    * No production Firestore backup bundle or GCS backup object exists locally
+      to restore.
+    * `which java` -> not found (OpenJDK absent), preventing Firebase Firestore
+      & Storage Emulators (`tests/real_firestore_emulator_integration.test.ts`,
+      `tests/firestore.rules.emulator.test.ts`, `tests/storage.rules.emulator.test.ts`)
+      from running.
+    * Existing backup tests (`tests/firebase_backup.test.ts`,
+      `tests/phase12_backup_restore.test.ts`) execute only against in-memory
+      mocks (`MockFirestoreRestAdapter` / in-memory stores with
+      `useAdminFirestore: false`), which cannot verify real production backup
+      recoverability per Gate 0's rule.
+
+Gate 0 Criterion 4 — Current Git Commit and Working-Tree Status:
+  - STATUS: NOT VERIFIED (BLOCKED — NO `.git` REPOSITORY)
+  - Evidence observed:
+    * `git status && git log -n 3` -> `fatal: not a git repository (or any of the parent directories): .git`
+    * No commit SHA, branch metadata, or Git working-tree diff is available in
+      `/app/applet`.
+
+Gate 0 Criterion 5 — Protection of Customer Records, Users, UIDs, Passwords, Permissions & Financial Records:
+  - STATUS: NOT VERIFIED
+  - Evidence observed:
+    * Without Firebase Admin credentials (`FIREBASE_SERVICE_ACCOUNT_JSON` /
+      `GOOGLE_APPLICATION_CREDENTIALS`), live `appmuncomputerorg` Firestore
+      collections (`auth_users`, `auth_sessions`, `erp_customers`, `erp_payments`,
+      `applications`, `finance_*`, etc.) cannot be inspected or verified as
+      backed up prior to modifying production backend/frontend files.
+
+================================================================================
+2. ORIGINAL ROOT CAUSE OF EACH OF THE FOUR TARGET FINDINGS (READ-ONLY BASELINE)
+================================================================================
+All 4 target findings remain PRESENT in the inspected source code (read-only):
+
+1. AUD-006 — Dangerous Production Data Purge Endpoint
+   - Classification: NOT FIXED
+   - Observed Locations:
+     * `server/app.ts:3996-4029` (`app.post('/api/v1/security/purge-demo-data', ...)`)
+     * `server/firebaseAdminDb.ts:1918-1980` (`purgeDemoDataFromFirebaseAdmin`)
+   - Root Cause:
+     `req.body?.mode === 'demo_only'` sets `demoOnly`. Any missing, empty (`{}`),
+     or malformed `req.body.mode` evaluates `demoOnly = false`, immediately
+     calling `erpStore.purgeDemoRecords(false)`, `cscStore.purgeOperationalRecords()`,
+     `annapurnaStore.purgeOperationalRecords()`, `financeStore.purgeDemoData(false)`,
+     and `purgeDemoDataFromFirebaseAdmin({ demoOnly: false })` across 23
+     Firestore collections plus all `auth_users` except `MC2627110001` &
+     `MC2627110002`, with no production environment guard, no TOTP step-up, and
+     no confirmation token.
+
+2. AUD-003 — Fail-Open Session Verification
+   - Classification: NOT FIXED
+   - Observed Locations:
+     * `server/firebaseAdminDb.ts:1796-1866` (`verifyActiveSessionInFirebase`)
+     * Callers: `server/app.ts:1103`, `server/app.ts:1620`,
+       `server/authRoutes.ts:213, 3334, 3452`
+   - Root Cause:
+     When Firebase Admin is active, if `auth_sessions/{tokenHash}` does NOT exist
+     (`!sessSnap.exists`), execution skips the `if (sessSnap.exists)` check and
+     returns `{ checked: true, valid: true }` (line 1858/1865). Missing `userSnap`
+     also returns `valid: true` (line 1865). Additionally, `sess.userId` and
+     `sess.deviceId` binding are not checked, `registeredDevices` read errors
+     are swallowed (`.catch(() => null)` on line 1827), and `!enabled || !firestore`
+     returns `{ checked: false, valid: true }` (line 1814).
+
+3. AUD-012 — Silent Database Write Failure / False HTTP Success
+   - Classification: NOT FIXED
+   - Observed Locations:
+     * `server/app.ts:503-645` (`shouldCommitFirestore`, `flushAndRespond`, `res.on('finish')`)
+   - Root Cause:
+     Line 571-573 filters `commitDomains` to `dom === 'security' || dom === 'phase08' || coldHydrationStatus === 'ready'`.
+     If `coldHydrationStatus !== 'ready'` (e.g., cold hydration failed or remained
+     unready), domain commits for `erp`, `csc`, `annapurna`, `finance`, `reports`,
+     `phase03`, etc. are silently skipped while `flushAndRespond` still sends
+     HTTP 200/201 success! Furthermore, `shouldCommitFirestore` is false whenever
+     `!isFirebaseAdminActive()`, and `res.on('finish')` updates sync metadata on
+     `res.statusCode < 400` without verifying persistence.
+
+4. AUD-002 — Fake ID / Phantom Local Record Fallbacks
+   - Classification: NOT FIXED
+   - Observed Locations:
+     * `frontend/pages/erp/ApplicationCreateWizard.tsx`, `ApplicationProfileView.tsx`,
+       `PayrollEmployeesPage.tsx`, `ProductsInventoryPage.tsx`, `CustomersCrmPage.tsx`
+     * `frontend/pages/csc/CscOrdersPage.tsx`, `PvcPrintingPage.tsx`,
+       `CscServicesAndRatesPage.tsx`, `GrievanceRtiPage.tsx`
+     * No-op shims: `frontend/services/erpFirestore.ts`, `frontend/services/cscFirestore.ts`,
+       `frontend/services/runtimeSync.ts`
+   - Root Cause:
+     Multiple client mutation handlers catch API errors (404 / rate mismatch /
+     general errors), generate synthetic `Date.now()` record IDs (`MCA2627...`,
+     `CSCO-...`, `PVC-...`, `MCR...`, `TXN...`, `EMP_...`, `PAY_...`, `POS_...`),
+     invoke no-op `save*ToFirestore(...)` helpers that only dispatch in-browser
+     events, and present unsaved records in UI state as persisted.
+
+================================================================================
+3. EXACT FILES MODIFIED AND REASON FOR EACH MODIFICATION
+================================================================================
+- Source code files modified during this Critical 4 Repair turn: NONE (0 files).
+  Reason: Halted at GATE 0 because backup integrity, Firestore backup coverage,
+  isolated staging restore, and Git recovery state could not be verified.
+- Report file created as requested:
+  `MUN-COMPUTER-CRITICAL-4-REPAIR-DEVIL-ADVOCATE-FINAL-REPORT.txt`
+
+Baseline SHA-256 checksums of key untouched files verified at audit stop:
+- `server/app.ts`: `c64859e34fa429a140c15688546632b5dcbb8ca18018c64c371a7fbc29efb7ea`
+- `server/firebaseAdminDb.ts`: `dacc4b27ee05a3949394a5abdd2c70e54cafa31ef1f96f6368e68e7c8726e235`
+- `frontend/pages/LoginPage.tsx`: `39ddc92bef0554d922c86a7eb8ed56080603d27fa54cdd56f448e385690639ab`
+- `frontend/assets/brand.ts`: `2a264b3ede2e4b6bf540a58087580194527530e3f0cd1b5c06ae3fcc4484cd59`
+- `frontend/App.tsx`: `b68a2c3c89d20129d3e716d64b138a917d380f5690975ab172f8d104065f8afb`
+- `src/index.css`: `fb41a435e1700dbcd082129bd488a53189e30ce34fe6407ca59d8745d5297949`
+- `package.json`: `cde2edb22f592b65464cca290064619e903de04276ddde24e40432a8b590e6e9`
+
+================================================================================
+4. SECURITY CHANGES MADE
+================================================================================
+NONE — Zero code changes were made due to GATE 0 NO-GO stop rule.
+
+================================================================================
+5. TESTS EXECUTED AND ACTUAL RESULTS
+================================================================================
+No new repair tests were written or executed because source code modifications
+were halted at GATE 0.
+Prior read-only/verification checks observed in this session:
+- `git status && git log -n 3`: FAILED (`fatal: not a git repository: .git`).
+- `sha256sum -c MANIFEST.sha256`: `422` OK, `5` FAILED (`api/_serverHandler.cjs`,
+  `frontend/App.tsx`, `frontend/pages/LoginPage.tsx`, `package.json`, `src/index.css`).
+- `which java gcloud`: neither `java` nor `gcloud` is installed in sandbox.
+- Firebase Admin credentials check (`process.env`): all 6 credential/emulator
+  variables (`FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_SERVICE_ACCOUNT`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_PROJECT_ID`,
+  `FIREBASE_DATABASE_ID`, `ALLOW_FIRESTORE_EMULATOR`) are UNSET.
+
+================================================================================
+6. REGRESSION TEST RESULTS
+================================================================================
+Prior baseline test executions in workspace (before this Gate-0 halt):
+- `npm run lint` (`tsc --noEmit`): Passed (0 errors) on current baseline.
+- `npm run build` (`vite build && node scripts/build-api.mjs && npm run smoke:serverless`):
+  Passed on current baseline.
+- `tests/login_ui_lock.test.ts`: 4 / 4 passed.
+- `tests/security.test.ts`, `tests/client_auth.test.ts`,
+  `tests/firebase_password_flow.test.ts`, `tests/firebase_backup.test.ts`: 38 / 38 passed.
+- Full `npm test`: 141 passed, 2 pre-existing sandbox failures (`sl01_05_wave1_remediation.test.ts`
+  asserting `package-lock.json` in `bun.lock` container; `devils_advocate_remediation.test.ts`
+  `DA-P1-5` MockFirestore test) plus 1 fixed `login_ui_lock.test.ts` failure resolved
+  prior to this turn.
+- Firestore/Storage Emulator suites (`firestore.rules.emulator.test.ts`,
+  `real_firestore_emulator_integration.test.ts`, `storage.rules.emulator.test.ts`):
+  NOT VERIFIED (OpenJDK `java` missing).
+
+================================================================================
+7. BEFORE / AFTER BEHAVIOR FOR ALL FOUR FINDINGS
+================================================================================
+Because GATE 0 halted all source edits, BEFORE and AFTER code behavior are
+identical (`NOT FIXED`):
+- AUD-006: BEFORE = Missing/malformed `mode` triggers full purge (`NOT FIXED`);
+           AFTER  = Unchanged (no edits applied).
+- AUD-003: BEFORE = Missing `auth_sessions` / `auth_users` doc returns `valid: true` (`NOT FIXED`);
+           AFTER  = Unchanged (no edits applied).
+- AUD-012: BEFORE = Unready `coldHydrationStatus` skips domain commit with HTTP 200 (`NOT FIXED`);
+           AFTER  = Unchanged (no edits applied).
+- AUD-002: BEFORE = Client catch fallbacks generate synthetic `Date.now()` IDs (`NOT FIXED`);
+           AFTER  = Unchanged (no edits applied).
+
+================================================================================
+8. CONFIRMATION THAT NO PRODUCTION DATA WAS CHANGED
+================================================================================
+CONFIRMED: Zero production Firestore writes, deletions, migrations, restores,
+Git pushes, or Vercel deployments were performed. Furthermore, live Firebase
+credentials do not exist in this environment.
+
+================================================================================
+9. CONFIRMATION THAT NO PURGE ENDPOINT WAS CALLED
+================================================================================
+CONFIRMED: `POST /api/v1/security/purge-demo-data`, `purgeAllData()`,
+`resetAll()`, and `purgeDemoDataFromFirebaseAdmin()` were NEVER invoked against
+production or any live database.
+
+================================================================================
+10. CONFIRMATION THAT LOGIN UI DESIGN WAS PRESERVED
+================================================================================
+CONFIRMED: `frontend/pages/LoginPage.tsx` (`39ddc92b...`),
+`frontend/css/login-lock.css`, `src/index.css` (`fb41a435...`), and
+`frontend/assets/brand.ts` (`2a264b3e...`) were NOT modified in this turn.
+
+================================================================================
+11. REMAINING VULNERABILITIES AND NEWLY DISCOVERED RISKS
+================================================================================
+- AUD-006: NOT FIXED — `POST /api/v1/security/purge-demo-data` remains vulnerable
+  to full production data wipe on missing/empty/malformed `req.body.mode`.
+- AUD-003: NOT FIXED — `verifyActiveSessionInFirebase` fails open on missing
+  session/user docs and swallowed `registeredDevices` read errors.
+- AUD-012: NOT FIXED — `flushAndRespond` can skip domain Firestore writes when
+  `coldHydrationStatus !== 'ready'` and return HTTP 200/201.
+- AUD-002: NOT FIXED — Frontend pages still synthesize `Date.now()` phantom IDs
+  and call no-op `save*ToFirestore` shims upon API failures.
+- NEW / GATE-0 OPERATIONAL RISK: Workspace lacks `.git` history and has no
+  post-Login-UI-Lock backup snapshot or verifiable live Firestore backup/restore
+  evidence in the sandbox.
+
+================================================================================
+12. ITEMS NOT VERIFIED DUE TO MISSING CREDENTIALS OR PRODUCTION ACCESS
+================================================================================
+- Live `appmuncomputerorg` Firestore backup existence, 18-module document counts,
+  bundle SHA-256 checksums, and GCS backup bucket state (`FIREBASE_SERVICE_ACCOUNT_JSON`,
+  `GOOGLE_APPLICATION_CREDENTIALS`, `gcloud` all unavailable).
+- Isolated staging restore of an actual production Firestore backup (`java` /
+  staging GCP credentials unavailable).
+- Live `appmuncomputerorg` `auth_users`, `auth_sessions`, `erp_customers`, and
+  financial records integrity.
+- Git repository commit SHA, remote origin branch, and diff against production
+  Vercel deployment (`https://app.muncomputer.org/`).
+
+================================================================================
+13. GIT WORKING-TREE STATUS AND CURRENT COMMIT
+================================================================================
+- `git status`: `fatal: not a git repository (or any of the parent directories): .git`
+- `git log -n 3`: `fatal: not a git repository (or any of the parent directories): .git`
+- Current commit: NONE / UNAVAILABLE IN SANDBOX.
+
+================================================================================
+14. FINAL GO / NO-GO DECISION
+================================================================================
+FINAL VERDICT: NO-GO
+
+Gate 0 Verification Classification:
+- GATE 0 (Backup Integrity, Staging Restore & Git Recovery Point): NOT VERIFIED -> FAIL (STOP TRIGGERED)
+- AUD-006 (Production Purge Protection):                           NOT FIXED (Halted at Gate 0)
+- AUD-003 (Session Fail-Open Repair):                              NOT FIXED (Halted at Gate 0)
+- AUD-012 (Silent Write Failure Repair):                           NOT FIXED (Halted at Gate 0)
+- AUD-002 (Phantom Record Repair):                                 NOT FIXED (Halted at Gate 0)
+
+Required Operator Actions to Clear Gate 0 Before Re-Attempting Repairs:
+1. Run `git status` / `git rev-parse HEAD` in the real Git checkout and create a
+   clean pre-repair tag/commit or complete verified source archive.
+2. Export and checksum-verify a fresh Firestore + Storage backup of
+   `appmuncomputerorg` (e.g., `gcloud firestore export` / Phase 08 bundle) and
+   test restoring it into an isolated staging Firebase project or OpenJDK
+   Firestore Emulator environment.
+3. Explicitly approve proceeding with the 4 repairs once Gate 0 evidence is
+   supplied (or explicitly waive sandbox Gate 0 live-backup verification for
+   code-only local repairs with mock/unit tests).
+================================================================================

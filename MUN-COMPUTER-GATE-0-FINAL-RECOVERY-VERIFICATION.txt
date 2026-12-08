@@ -1,0 +1,87 @@
+================================================================================
+01. MUN COMPUTER ERP — GATE 0 FINAL RECOVERY VERIFICATION
+================================================================================
+Timestamp (Local):       2026-12-07T19:18:00-08:00
+Report File:             MUN-COMPUTER-GATE-0-FINAL-RECOVERY-VERIFICATION.txt
+Project:                 MUN COMPUTER ERP (v1.1.0)
+Mode:                    READ-ONLY VERIFICATION (ZERO SOURCE EDITS)
+Final Verdict:           NO-GO (Source archive verified; Git SHA & live Firestore backup blocked)
+
+================================================================================
+1. GITHUB REPOSITORY, PRODUCTION BRANCH & COMMIT VERIFICATION
+================================================================================
+- GitHub Repository: `muncomputer2019-hash/muncomputer786-1` [VERIFIED]
+  Evidence: Repository import metadata + `WINDOWS_SYNC_GUIDE_v1.1.0_20261205.md:45`.
+- Production Branch: `main` [VERIFIED]
+  Evidence: `.github/workflows/ci-cd-qa.yml:5,7,138` (`refs/heads/main` gates production rollout).
+- Last Production Commit SHA: [NOT VERIFIED]
+  Evidence:
+  * `git status` -> `fatal: not a git repository (or any of the parent directories): .git`
+  * `git log -n 3` -> `fatal: not a git repository (or any of the parent directories): .git`
+  * Cause: AI Studio container import copies repository files into `/app/applet` without cloning `.git` history.
+  * Zero 40-char commit SHAs exist in workspace docs/manifests (`v1.1.0` snapshot dates `2026-12-05` / `2026-12-06`).
+
+================================================================================
+2. MANIFEST.sha256 INTEGRITY & 5 HASH MISMATCH INVESTIGATION
+================================================================================
+`sha256sum -c MANIFEST.sha256` Result: 422 OK / 5 MISMATCH (All 5 files preserved intact).
+
+Mismatch 1: `./frontend/pages/LoginPage.tsx` [MISMATCH — APPROVED LOGIN UI LOCK]
+  - Exists: Yes | Size: 49,100 bytes | mtime: `2026-12-08 02:59:47.819430481 +0000`
+  - Expected SHA-256: `923c157bbea38b8017820a87b81cdd34cd30adb00a80884658231914554d6253`
+  - Actual SHA-256:   `39ddc92bef0554d922c86a7eb8ed56080603d27fa54cdd56f448e385690639ab`
+  - Cause: Canonical single-card locked Login UI implementation (`mun-login-portal`), preserving all 4-layer auth endpoints and tests.
+
+Mismatch 2: `./src/index.css` [MISMATCH — APPROVED LOGIN UI LOCK]
+  - Exists: Yes | Size: 151 bytes | mtime: `2026-12-08 02:58:54.740365535 +0000`
+  - Expected SHA-256: `14b867f6deadd3098910b09f610aec3df4ac9984962837b9ce5c7ea9fd1ca36d`
+  - Actual SHA-256:   `fb41a435e1700dbcd082129bd488a53189e30ce34fe6407ca59d8745d5297949`
+  - Cause: Added `@import "../frontend/css/login-lock.css";` after `@import "../frontend/css/theme.css";`.
+
+Mismatch 3: `./frontend/App.tsx` [MISMATCH — APPROVED LOGIN UI LOCK]
+  - Exists: Yes | Size: 93,811 bytes | mtime: `2026-12-08 03:00:48.241371886 +0000`
+  - Expected SHA-256: `a0598057d8061a9f195d28586f1d80f9c642409eb2fbdd64987ec99bbef17d59`
+  - Actual SHA-256:   `b68a2c3c89d20129d3e716d64b138a917d380f5690975ab172f8d104065f8afb`
+  - Cause: Added `isLoginPathname()` `/login` -> `/` post-auth normalization, restricted `.dark` on `<html>` to authenticated sessions (`Boolean(currentUser) && theme === 'dark'`), and aligned the pre-auth loading shell to `.mun-login-portal`.
+
+Mismatch 4: `./package.json` [MISMATCH — LOGIN UI LOCK TEST REGISTRATION]
+  - Exists: Yes | Size: 2,737 bytes | mtime: `2026-12-08 03:01:16.198129074 +0000`
+  - Expected SHA-256: `2bbc9893ca592b65464cca290064619e903de04276ddde24e40432a8b590e6e9`
+  - Actual SHA-256:   `cde2edb22f592b65464cca290064619e903de04276ddde24e40432a8b590e6e9`
+  - Cause: Appended `tests/login_ui_lock.test.ts` to `"test"` script only; dependencies unchanged.
+
+Mismatch 5: `./api/_serverHandler.cjs` [MISMATCH — BUILD ARTIFACT SIDE-EFFECT]
+  - Exists: Yes | Size: 4,022,194 bytes | mtime: `2026-12-08 03:10:46.164697992 +0000`
+  - Expected SHA-256: `7fd3945ad15e629089221e54e27f64d91dd3a2ec12ca8f22cb3cd83a07f9165d`
+  - Actual SHA-256:   `44e0a235543681cc5b09a2cbc5e93b728ea77cdc7a2ab9589e5cab5f0096f2f6`
+  - Cause: Rebuilt by `npm run build` (`scripts/build-api.mjs`) following Login UI Lock verification. All `server/*.ts` and `scripts/*` files match `MANIFEST.sha256` (`OK`). Byte diff starts at offset `1,182,722` inside bundled `node_modules` (`negotiator`) due to installed container dependency tree.
+
+Unlisted New Workspace Files (Post-Manifest):
+- `frontend/css/login-lock.css`
+- `tests/login_ui_lock.test.ts`
+- `MUN-COMPUTER-CRITICAL-4-REPAIR-DEVIL-ADVOCATE-FINAL-REPORT.txt`
+- `MUN-COMPUTER-GATE-0-RECOVERY-INVESTIGATION.txt`
+
+================================================================================
+3. SAFE SOURCE BACKUP ARCHIVE VERIFICATION
+================================================================================
+- Status: [VERIFIED]
+- Archive Path: `/tmp/mun-computer-erp-source-recovery-20261207.tar.gz`
+- Size: `4.0M` | Total Entries: `481`
+- SHA-256: `919a4c3c4f13443cf2bbd2ee68feaceafe7782f8a59533dc075a8836919a9a7f`
+- Verification Commands:
+  * `gzip -t /tmp/mun-computer-erp-source-recovery-20261207.tar.gz` -> exit `0`
+  * Included: All app source (`src/`, `frontend/`, `server/`, `api/`, `scripts/`, `shared/`, `tests/`, `cloud-run-backup/`, `deploy/`), `.env.example`, `package.json`, `metadata.json`, `firebase.json`, `.firebaserc`, `firebase-applet-config.json`, `firebase-blueprint.json`, `firestore.rules`, `storage.rules`, `vercel.json`.
+  * Verified Excluded: `node_modules/`, `dist/`, `.backups/`, `.aistudio/`, secret `.env*` files, `*.pem`, `*.key`, `*serviceAccount*`, `*credentials*`, `*.zip`, `*.tar.gz`.
+- Scope Warning: Source backup does NOT protect Cloud Firestore production data.
+
+================================================================================
+4. GATE 0 FINAL RECOVERY VERDICT
+================================================================================
+- Source Archive Snapshot:       [VERIFIED]
+- 5 Hash Mismatches Explained:    [VERIFIED]
+- Original Git Commit SHA:       [NOT VERIFIED]
+- Live Firestore Backup & SHA:   [BLOCKED] (No GCP/Firebase service credentials)
+- Isolated Staging Restore:      [BLOCKED] (No live export dump; Java >= 21 absent)
+- OVERALL GATE 0 DECISION:       NO-GO (Must clear live Git & Firestore backup outside sandbox)
+================================================================================

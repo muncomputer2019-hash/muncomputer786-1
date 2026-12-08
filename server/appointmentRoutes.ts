@@ -21,7 +21,6 @@ import {
 } from './crypto.js';
 import {
   isFast2SmsConfigured,
-  isProductionRuntime,
   resolveFast2SmsTemplateId,
   sendFast2SmsOtp,
   sendFast2SmsTemplateMessage,
@@ -1135,16 +1134,11 @@ export function registerAppointmentRoutes(
         503
       );
     }
-    const hasPortalTpl = Boolean(resolveFast2SmsTemplateId('PORTAL_LOGIN_OTP', smsCfg));
-    const route = String(smsCfg.route || (hasPortalTpl ? 'dlt' : 'q'))
-      .trim()
-      .toLowerCase();
-    if ((route === 'dlt' || route === 'dlt_manual') && !hasPortalTpl) {
+    const route = String(smsCfg.route || 'dlt').trim().toLowerCase();
+    if ((route === 'dlt' || route === 'dlt_manual') && !resolveFast2SmsTemplateId('PORTAL_LOGIN_OTP', smsCfg)) {
       return fail(
         res,
-        isProductionRuntime()
-          ? 'Unable to send verification OTP right now. Please try again shortly.'
-          : 'SMS OTP DLT template is not configured on the server. Public OTP delivery cannot proceed.',
+        'SMS OTP DLT template is not configured on the server. Public OTP delivery cannot proceed.',
         503
       );
     }
@@ -1178,9 +1172,7 @@ export function registerAppointmentRoutes(
     if (!smsResult.sent || smsResult.sandboxMode) {
       return fail(
         res,
-        isProductionRuntime()
-          ? 'Unable to send verification OTP right now. Please try again shortly.'
-          : smsResult.detail || 'Unable to deliver SMS OTP via Fast2SMS gateway.',
+        smsResult.detail || 'Unable to deliver SMS OTP via Fast2SMS gateway.',
         smsResult.providerConfigured ? 502 : 503
       );
     }

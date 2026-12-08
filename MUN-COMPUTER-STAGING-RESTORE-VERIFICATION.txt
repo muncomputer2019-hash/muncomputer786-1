@@ -1,0 +1,59 @@
+================================================================================
+03. MUN COMPUTER ERP — STAGING RESTORE VERIFICATION
+================================================================================
+Timestamp (Local):       2026-12-07T19:18:00-08:00
+Report File:             MUN-COMPUTER-STAGING-RESTORE-VERIFICATION.txt
+Project:                 appmuncomputerorg
+Mode:                    READ-ONLY / ISOLATED TEST EXECUTION ONLY (ZERO PROD WRITES)
+
+================================================================================
+1. VERIFICATION SUMMARY MATRIX
+================================================================================
+- Live GCP Backup Download & Restore into Staging Project:  [BLOCKED / NOT VERIFIED]
+- Offline Java Firestore Emulator Restore Integration:      [BLOCKED] (OpenJDK >= 21 missing)
+- Isolated In-Memory / Mock Backup & Restore Test Suites:   [VERIFIED] (10 / 10 tests pass)
+- Pre-Restore Mandatory Safety Snapshot Architecture:       [VERIFIED IN phase08 / PARTIAL GAP IN gcp backupRoutes]
+
+================================================================================
+2. ISOLATED TEST SUITE EXECUTION RESULTS (EXECUTED 2026-12-07)
+================================================================================
+Command Executed:
+  `npx tsx --test tests/phase12_backup_restore.test.ts tests/firebase_backup.test.ts`
+Result: `10 / 10 PASS` (`0 fail`, duration `22,818 ms`, isolated in-memory stores only):
+
+- `tests/firebase_backup.test.ts` (5 / 5 PASS):
+  1. Zero Google OAuth UI/handlers & single Admin SDK config resolution (`PASS`)
+  2. Native Firestore export format, incremental Storage backup deltas, checksum verification, private ACLs & secret stripping (`PASS`)
+  3. Cloud Scheduler OIDC auth, idempotent delivery, retry backoff, distributed execution lock & PARTIAL failure semantics (`PASS`)
+  4. Retention preserves latest/only backup + failed logs; Restore requires verification, dry-run, explicit confirmation & supports selective/isolated restore (`PASS`)
+  5. Existing 4-layer auth passes & non-admin roles receive HTTP 403 on backup/restore endpoints (`PASS`)
+
+- `tests/phase12_backup_restore.test.ts` (5 / 5 PASS):
+  1. Full 18-module backup and FULL restore round-trip across ERP, CSC, Annapurna, Finance, Phase03, Reports & Security (`PASS`)
+  2. HMAC tampering (same-length & mismatched-length), ciphertext tampering & key rotation compatibility (`PASS`)
+  3. Primary storage failure discards incomplete payload & concurrent backup/restore locks return HTTP 409 (`PASS`)
+  4. True atomic rollback on simulated mid-restore failure & phase03 corruption preserves live records (`PASS`)
+  5. BackupOrchestrator preview single-use consumption, RBAC across all 6 roles & restore Firestore domain routing (`PASS`)
+
+================================================================================
+3. LIVE STAGING RESTORE & EMULATOR BLOCKERS
+================================================================================
+1. Live Cloud Firestore Backup Export / Staging Restore (`NOT VERIFIED` / `BLOCKED`):
+   - `FIREBASE_SERVICE_ACCOUNT_JSON`, `GOOGLE_APPLICATION_CREDENTIALS`, and `gcloud` are unavailable in this environment.
+   - Zero production export artifacts (`phase08_backup_bundles` JSON/binary or `gs://appmuncomputerorg-mun-backups/*` native exports) exist locally to stage-restore.
+2. Java Firestore Emulator Tests (`BLOCKED`):
+   - `firebase-tools` `15.37.0` requires Java JDK `>= 21` (`MIN_SUPPORTED_JAVA_MAJOR_VERSION = 21` in `commandUtils.js:479`).
+   - `java` binary is absent (`which java` -> not found), so `tests/real_firestore_emulator_integration.test.ts`, `tests/firestore.rules.emulator.test.ts`, and `tests/storage.rules.emulator.test.ts` could not run.
+3. Architectural Finding Relevant to Production Restore (`AUD-010` Context):
+   - Phase 08 encrypted restore (`server/phase08/phase08Routes.ts`) creates a pre-restore snapshot and performs atomic rollback on failure.
+   - However, `server/backup/backupOrchestrator.ts` & `cloud-run-backup/server.ts` native GCP Firestore managed import (`importDocuments`) targets `appmuncomputerorg/(default)` directly unless overridden with an isolated target database/project and does not enforce a mandatory fresh pre-restore Managed Export before triggering GCP `importDocuments`.
+
+================================================================================
+4. SAFE STAGING RESTORE PROCEDURE (REQUIRED OUTSIDE SANDBOX BEFORE REPAIRS)
+================================================================================
+1. Trigger read-only production backup export:
+   `gcloud firestore export gs://appmuncomputerorg-mun-backups/pre-repair-$(date +%Y%m%d-%H%M%S)/ --project=appmuncomputerorg --database='(default)'`
+2. Verify export metadata & object checksums (`overall_export_metadata`) in GCS.
+3. Import that snapshot ONLY into an isolated staging Firestore project or non-production database (`--project=<STAGING_PROJECT_ID>`) — NEVER into `appmuncomputerorg/(default)`.
+4. Verify restored counts across `auth_users`, `erp_customers`, `applications`, `payments`, `financeVouchers`, and `registeredDevices` in staging.
+================================================================================

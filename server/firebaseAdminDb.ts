@@ -1805,13 +1805,24 @@ export async function verifyActiveSessionInFirebase(
   remoteStatus?: ServerUser['status'];
   remotePasswordChangedAt?: string;
 }> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  if (isTestRuntimeWithoutEmulator()) {
     return { checked: false, valid: true };
+  }
+  if (!isFirebaseAdminActive()) {
+    throw new FirestorePersistenceError(
+      'Firebase Admin is unavailable to verify active session state.',
+      503,
+      'FIRESTORE_UNCONFIGURED'
+    );
   }
   await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
   if (!enabled || !firestore) {
-    return { checked: false, valid: true };
+    throw new FirestorePersistenceError(
+      'Firestore session store is unconfigured; failing closed.',
+      503,
+      'FIRESTORE_UNCONFIGURED'
+    );
   }
   const safeTokenKey = sanitizeKey(tokenHash);
   const safeUserKey = sanitizeKey(userId.toUpperCase());
@@ -1822,47 +1833,65 @@ export async function verifyActiveSessionInFirebase(
     cleanDeviceId
       ? firestore
           .collection('registeredDevices')
-          .doc(sanitizeKey(`${userId}_${cleanDeviceId}`))
+          .doc(sanitizeKey(`${userId.toUpperCase()}_${cleanDeviceId}`))
           .get()
-          .catch(() => null)
       : Promise.resolve(null),
   ]);
-  if (deviceSnap && deviceSnap.exists) {
+  if (deviceSnap) {
+    if (!deviceSnap.exists) {
+      return {
+        checked: true,
+        valid: false,
+        reason: `Device ${cleanDeviceId} registration record not found. Session terminated.`,
+      };
+    }
     const dev = deviceSnap.data() as { verificationStatus?: string; deviceId?: string };
-    if (dev.verificationStatus && dev.verificationStatus !== 'TRUSTED') {
+    if (dev.verificationStatus !== 'TRUSTED') {
       return {
         checked: true,
         valid: false,
-        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus}. Session terminated.`,
+        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus || 'UNTRUSTED'}. Session terminated.`,
       };
     }
   }
-  if (sessSnap.exists) {
-    const sess = sessSnap.data() as Partial<ServerSession>;
-    if (sess.status !== 'ACTIVE' || (typeof sess.expiresAt === 'number' && sess.expiresAt <= Date.now())) {
-      return { checked: true, valid: false, reason: 'Session has been invalidated.' };
-    }
+  if (!sessSnap.exists) {
+    return { checked: true, valid: false, reason: 'Session record not found.' };
   }
-  if (userSnap.exists) {
-    const u = userSnap.data() as Partial<ServerUser>;
-    if (u.status && u.status !== 'ACTIVE') {
-      return {
-        checked: true,
-        valid: false,
-        reason: 'User account is not active.',
-        remoteRole: u.role,
-        remoteStatus: u.status,
-      };
-    }
+  const sess = sessSnap.data() as Partial<ServerSession>;
+  const nowMs = Date.now();
+  if (sess.userId && sess.userId.toUpperCase() !== userId.toUpperCase()) {
+    return { checked: true, valid: false, reason: 'Session user binding mismatch.' };
+  }
+  if (cleanDeviceId && sess.deviceId && sess.deviceId !== cleanDeviceId) {
+    return { checked: true, valid: false, reason: 'Session device binding mismatch.' };
+  }
+  if (
+    sess.status !== 'ACTIVE' ||
+    (typeof sess.expiresAt === 'number' && sess.expiresAt <= nowMs) ||
+    (typeof sess.maxAllowedExpiresAt === 'number' && sess.maxAllowedExpiresAt <= nowMs)
+  ) {
+    return { checked: true, valid: false, reason: 'Session has been invalidated.' };
+  }
+  if (!userSnap.exists) {
+    return { checked: true, valid: false, reason: 'User account record not found.' };
+  }
+  const u = userSnap.data() as Partial<ServerUser>;
+  if (u.status !== 'ACTIVE') {
     return {
       checked: true,
-      valid: true,
+      valid: false,
+      reason: 'User account is not active.',
       remoteRole: u.role,
       remoteStatus: u.status,
-      remotePasswordChangedAt: u.passwordChangedAt,
     };
   }
-  return { checked: true, valid: true };
+  return {
+    checked: true,
+    valid: true,
+    remoteRole: u.role,
+    remoteStatus: u.status,
+    remotePasswordChangedAt: u.passwordChangedAt,
+  };
 }
 
 function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {
@@ -1917,15 +1946,24 @@ function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {
 
 export async function purgeDemoDataFromFirebaseAdmin(options?: {
   demoOnly?: boolean;
+  allowFullNonProdReset?: boolean;
 }): Promise<{
   executed: boolean;
   deletedDocs: number;
   reason?: string;
 }> {
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') {
+    throw new Error('purgeDemoDataFromFirebaseAdmin is permanently blocked in production.');
+  }
+  const demoOnly = options?.demoOnly !== false;
+  if (!demoOnly && options?.allowFullNonProdReset !== true) {
+    throw new Error(
+      'Full Firestore collection purge is disabled; explicit demoOnly: true is required.'
+    );
+  }
   if (isTestRuntimeWithoutEmulator()) {
     return { executed: true, deletedDocs: 0 };
   }
-  const demoOnly = options?.demoOnly === true;
   const firestore = await requireAdminFirestore('purge demo data');
   let deletedDocs = 0;
 

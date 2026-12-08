@@ -3,7 +3,6 @@ import {
   getAuthToken,
   getCsrfToken,
   resolveApiUrl,
-  setApiSessionAuthenticated,
   setAuthToken,
   setCsrfToken,
 } from './authTokenStorage';
@@ -466,7 +465,6 @@ export async function securityRequest<T>(
     }
 
     if (response.status === 401 && shouldAttemptSessionRefresh && !lastRefreshFailureTransient) {
-      setApiSessionAuthenticated(false);
       setAuthToken(null);
       setCsrfToken(null);
       if (typeof window !== 'undefined') {

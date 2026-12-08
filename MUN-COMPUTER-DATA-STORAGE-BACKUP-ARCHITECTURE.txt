@@ -1,0 +1,62 @@
+================================================================================
+06. MUN COMPUTER ERP — DATA STORAGE & BACKUP ARCHITECTURE AUDIT
+================================================================================
+Timestamp (Local):       2026-12-07T19:21:00-08:00
+Report File:             MUN-COMPUTER-DATA-STORAGE-BACKUP-ARCHITECTURE.txt
+Mode:                    READ-ONLY ARCHITECTURE AUDIT (ZERO CODE/DATA CHANGES)
+
+================================================================================
+1. CLOUD FIRESTORE & SERVER IN-MEMORY ARCHITECTURE
+================================================================================
+- Production Target: `appmuncomputerorg` | Database: `(default)` | Region: `asia-south1`.
+- Backend Execution Model (`vercel.json`, `api/index.js`, `server/vercelHandler.ts`, `server/app.ts`):
+  * Serverless Express app holds 9 in-memory TypeScript stores (`SecurityStore`, `Phase03Store`, `ErpStore`, `CscStore`, `AnnapurnaStore`, `FinanceStore`, `ReportStore`, `Phase08Store`, `QaStore`).
+  * Cold-Start Hydration:
+    - `/api/auth/*`: calls `hydrateAuthStateFromFirebase()` (4 auth collections only).
+    - Operational routes: calls `ensureColdHydratedFn()` -> `hydrateAllStoresFromFirestore()` (loads 91 collections in parallel; fails closed with HTTP 503 `FIRESTORE_HYDRATION_FAILED` if any collection read fails).
+  * Write Persistence (`server/firestoreRepo.ts`):
+    - Computes stable hashes per doc (`DOMAIN_SYNCED_COLLECTIONS`), splits oversized batch writes across `firestore_operation_journals` + `firestore_operation_journal_chunks`, and runs compensating rollback on partial multi-batch failure.
+  * **CRITICAL GAP (`AUD-012`)**: In `server/app.ts:571-576`, `flushAndRespond` filters out non-`security`/`phase08` domain commits when `coldHydrationStatus !== 'ready'`, risking HTTP 200/201 without persisting mutations. Also returns HTTP 200 without Firestore write if `!isFirebaseAdminActive()`.
+  * Multi-Container Concurrency Limitation: Warm serverless instances keep independent RAM caches (`globalThis.__munApp`) until cold start, unless routes explicitly re-read or lock via `withOperationLock` / `idempotencyKeys`.
+
+================================================================================
+2. FIREBASE STORAGE ARCHITECTURE
+================================================================================
+- Status: EXPLICITLY DISABLED IN CODE & RULES [VERIFIED]
+  * `server/firebaseAdminDb.ts:29`: `export const ENABLE_FIREBASE_STORAGE = false;`
+  * `storage.rules` & `DRAFT_storage.rules`: deny-all (`allow read, write: if false;`)
+  * Binary attachment uploads/downloads relying on Firebase Storage return disabled/503 (`AUD-009` context).
+
+================================================================================
+3. BROWSER LOCAL STORAGE & NO-OP FIRESTORE SHIM LAYER
+================================================================================
+- Runtime Snapshot & Customer Cache:
+  * `frontend/services/runtimeSync.ts`: `saveRuntimeSnapshotNow()` hardcoded `return false;`, `clearBrowserRuntimeSnapshot()` purges legacy `mun_runtime_*` localStorage keys.
+  * `frontend/services/customerLocalCache.ts`: session-scoped in-memory buffer only; clears legacy `mun_erp_customers_cache_v1` keys and blocks caching for unauthenticated/CUSTOMER roles.
+  * `frontend/services/authTokenStorage.ts` & `clientAuth.ts`: HttpOnly cookie + CSRF memory architecture; no JWTs or TOTP secrets in `localStorage`/`sessionStorage`.
+  * `mun_ui_prefs`: UI theme/language preference only (does not store business/auth records; isolated from `/login` via `login-lock.css`).
+- **CRITICAL GAP (`AUD-002`)**:
+  * `frontend/services/erpFirestore.ts` & `frontend/services/cscFirestore.ts` expose `save*ToFirestore()` helpers that ONLY call `emitApiSyncTopic(...)` and return the input object in memory without writing to Firestore or the backend.
+  * Nine frontend pages still catch API errors and create fake `Date.now()` records using these no-op shims, creating phantom UI records that vanish on refresh.
+
+================================================================================
+4. SERVER DISK PERSISTENCE
+================================================================================
+- Status: PERMANENTLY DISABLED [VERIFIED]
+  * `server/persistence.ts:52-54`: `isDiskPersistenceEnabled()` returns `false`.
+  * `hydrateSecurityStoreFromDisk()` returns `null`.
+  * Ephemeral Vercel `/tmp` / filesystem JSON persistence is not relied upon for business state.
+
+================================================================================
+5. AUTOMATIC BACKUP & DISASTER RECOVERY ARCHITECTURE
+================================================================================
+- Engine 1 — Phase 08 Encrypted Vault (`server/phase08/`):
+  * Stores AES-256-GCM encrypted + HMAC-SHA256 signed 18-module bundles in `phase08_backup_bundles` / `phase08_backup_bundle_chunks`.
+  * Restore (`tests/phase12_backup_restore.test.ts` verified 5/5 in memory) creates pre-restore snapshot and performs atomic rollback on error.
+  * Limitation (`AUD-013`): `server/phase08/backupScheduler.ts` & `server/reports/reportScheduler.ts` use `setInterval`, while `vercel.json` has no `crons` config — serverless idle sleep stops in-process timers.
+- Engine 2 — Managed GCP Cloud Run + Cloud Scheduler Worker (`deploy/setup-cloud-backup.sh`, `cloud-run-backup/server.ts`, `server/backup/`):
+  * Designed for scheduled Cloud Scheduler OIDC calls (`02:00 AM IST` Firestore export + `02:30 AM IST` Storage sync) into `gs://appmuncomputerorg-mun-backups` with bucket versioning and 30-day soft delete.
+  * Limitation (`AUD-010` Context): GCP Managed Import (`importDocuments`) needs an enforced pre-restore safety export check before overwriting live database state.
+- Live Cloud Backup Verification Status: [NOT VERIFIED / BLOCKED]
+  (Live GCP credentials & `gcloud` absent in sandbox; cannot verify active Cloud Run worker deployment or GCS bucket contents.)
+================================================================================

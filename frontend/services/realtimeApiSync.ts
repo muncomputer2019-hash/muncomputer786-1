@@ -1,5 +1,4 @@
 import { auth } from './firebase';
-import { getCsrfToken, isApiSessionAuthenticated } from './authTokenStorage';
 import { getAuthToken } from './securityApi';
 
 export const API_SYNC_TOPICS = {
@@ -37,9 +36,7 @@ export const API_SYNC_TOPICS = {
 } as const;
 
 export function hasActiveApiSession(): boolean {
-  if (isApiSessionAuthenticated()) return true;
   if (getAuthToken()) return true;
-  if (getCsrfToken()) return true;
   const fbUser = auth?.currentUser ?? null;
   return Boolean(fbUser && !fbUser.isAnonymous);
 }

@@ -121,12 +121,12 @@ function resolveFast2SmsConfig(
     'MUNCMP'
   ).trim();
 
-  // Use 'dlt' automatically when a DLT templateId is configured; otherwise default to Quick SMS ('q')
-  // so fresh deployments with FAST2SMS_API_KEY can send OTP immediately without DLT setup failures.
+  // Default to 'dlt' (DLT SMS API) so Fast2SMS does not reject with
+  // "Before using OTP Message API, complete website verification."
   const explicitRoute =
     normalizeRoute(runtime?.route) ||
     normalizeRoute(process.env.FAST2SMS_ROUTE);
-  const route: Fast2SmsRoute = explicitRoute ?? (templateId ? 'dlt' : 'q');
+  const route: Fast2SmsRoute = explicitRoute ?? 'dlt';
 
   const endpoint = normalizeFast2SmsEndpoint(runtime?.endpoint);
 

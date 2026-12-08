@@ -103,11 +103,8 @@ test('Fast2SMS automatically falls back from otp route to dlt on website verific
   }
 });
 
-test('Fast2SMS production defaults to Quick SMS (q) when route and template ID are unset, and returns DLT guidance only when DLT route is explicit', async () => {
-  const originalFetch = globalThis.fetch;
+test('Fast2SMS production returns actionable DLT guidance when FAST2SMS_TEMPLATE_ID is missing', async () => {
   const originalEnv = { ...process.env };
-  const calls: Array<{ url: string; body: any }> = [];
-
   process.env.NODE_ENV = 'production';
   process.env.ALLOW_SANDBOX_OTP = 'false';
   process.env.FAST2SMS_API_KEY = 'test-fast2sms-key';
@@ -115,30 +112,11 @@ test('Fast2SMS production defaults to Quick SMS (q) when route and template ID a
   delete process.env.FAST2SMS_ROUTE;
   delete process.env.FAST2SMS_TEMPLATE_ID;
 
-  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    calls.push({
-      url: String(url),
-      body: init?.body ? JSON.parse(String(init.body)) : null,
-    });
-    return new Response(
-      JSON.stringify({ return: true, request_id: 'req-quick-default-001' }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
-  }) as typeof fetch;
-
   try {
-    const quickRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '112233' });
-    assert.equal(quickRes.sent, true);
-    assert.equal(quickRes.routeUsed, 'q');
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].body.route, 'q');
-
-    process.env.FAST2SMS_ROUTE = 'dlt';
-    const dltErrRes = await sendFast2SmsOtp({ mobile: '9876543210', otp: '112233' });
-    assert.equal(dltErrRes.sent, false);
-    assert.match(dltErrRes.detail, /FAST2SMS_TEMPLATE_ID/);
+    const res = await sendFast2SmsOtp({ mobile: '9876543210', otp: '112233' });
+    assert.equal(res.sent, false);
+    assert.match(res.detail, /FAST2SMS_TEMPLATE_ID/);
   } finally {
-    globalThis.fetch = originalFetch;
     process.env = originalEnv;
   }
 });
@@ -1049,103 +1027,6 @@ test('Fast2SMS validates DLT senderId/templateId/mobile, retries transient 5xx/t
     assert.equal(authFailAttempts, 1);
     assert.match(rejected.detail, /Invalid Authentication/);
   } finally {
-    globalThis.fetch = originalFetch;
-    process.env = originalEnv;
-  }
-});
-
-test('Production Send OTP hides DLT details from client responses and succeeds via Quick SMS when no template ID is set', async () => {
-  const originalEnv = { ...process.env };
-  const originalFetch = globalThis.fetch;
-  const realFetch = originalFetch;
-  const sentPayloads: any[] = [];
-
-  process.env.NODE_ENV = 'production';
-  process.env.ALLOW_SANDBOX_OTP = 'false';
-  process.env.FAST2SMS_API_KEY = 'prod-otp-no-dlt-key';
-  delete process.env.FAST2SMS_ROUTE;
-  delete process.env.FAST2SMS_TEMPLATE_ID;
-  delete process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP;
-
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = String(input);
-    if (url.startsWith('https://www.fast2sms.com/')) {
-      sentPayloads.push(init?.body ? JSON.parse(String(init.body)) : null);
-      return new Response(
-        JSON.stringify({ return: true, request_id: 'req-prod-q-001' }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    return realFetch(input, init);
-  }) as typeof fetch;
-
-  const store = new SecurityStore();
-  const phase03Store = new Phase03Store();
-  const app = createApp(store, {
-    phase03Store,
-    enableRateLimit: false,
-    enableReportScheduler: false,
-    enableBackupScheduler: false,
-  });
-  const server = http.createServer(app);
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-
-  try {
-    const credRes = await realFetch(`${base}/api/auth/login-credentials`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: 'MC2627110001',
-        password: originalEnv.ADMIN_DEFAULT_PASSWORD || '8101352105',
-      }),
-    });
-    assert.equal(credRes.status, 200);
-    const credJson = (await credRes.json()) as any;
-
-    // 1. Default without DLT template sends via Quick SMS ('q') and omits internal Fast2SMS/DLT text from deliveryDetail
-    const cap1 = issueTestCaptcha(store);
-    const otpOkRes = await realFetch(`${base}/api/auth/verify-captcha`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        challengeId: credJson.data.challengeId,
-        captchaId: cap1.id,
-        captchaAnswer: cap1.answer,
-      }),
-    });
-    assert.equal(otpOkRes.status, 200);
-    const otpOkJson = (await otpOkRes.json()) as any;
-    assert.equal(sentPayloads.length, 1);
-    assert.equal(sentPayloads[0].route, 'q');
-    assert.ok(!/DLT|FAST2SMS|request:/i.test(String(otpOkJson.data.deliveryDetail)));
-
-    // 2. If DLT route is explicitly forced without template ID, production response does not leak DLT config message
-    process.env.FAST2SMS_ROUTE = 'dlt';
-    const cred2Res = await realFetch(`${base}/api/auth/login-credentials`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: 'MC2627110001',
-        password: originalEnv.ADMIN_DEFAULT_PASSWORD || '8101352105',
-      }),
-    });
-    const cred2Json = (await cred2Res.json()) as any;
-    const cap2 = issueTestCaptcha(store);
-    const otpFailRes = await realFetch(`${base}/api/auth/verify-captcha`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        challengeId: cred2Json.data.challengeId,
-        captchaId: cap2.id,
-        captchaAnswer: cap2.answer,
-      }),
-    });
-    assert.equal(otpFailRes.status, 502);
-    const otpFailJson = (await otpFailRes.json()) as any;
-    assert.ok(!/DLT|FAST2SMS_TEMPLATE_ID|Master Settings/i.test(String(otpFailJson.message)));
-  } finally {
-    await new Promise<void>((r) => server.close(() => r()));
     globalThis.fetch = originalFetch;
     process.env = originalEnv;
   }

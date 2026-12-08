@@ -60,11 +60,7 @@ import {
   markPasswordChangedInFirestore,
   useCloudSync,
 } from './services/cloudSync';
-import {
-  AUTH_SYNC_STORAGE_KEY,
-  emitCrossTabAuthEvent,
-  setApiSessionAuthenticated,
-} from './services/authTokenStorage';
+import { AUTH_SYNC_STORAGE_KEY, emitCrossTabAuthEvent } from './services/authTokenStorage';
 import {
   attemptServerSessionRefresh,
   markCrossTabSessionRefreshed,
@@ -90,6 +86,7 @@ import { erpApi } from './services/erpApi';
 import { startAutoUpdater } from './services/autoUpdater';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { BrandLogo } from './components/BrandLogo';
+import { BRAND } from './assets/brand';
 import { LanguageProvider } from './i18n/translations';
 import {
   Check,
@@ -160,6 +157,16 @@ import { ApplicationDetailModal } from './components/ApplicationDetailModal';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ToastContainer } from './components/ToastContainer';
 import { Button } from './components/Button';
+
+function isLoginPathname(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const pathname = (window.location.pathname || '').replace(/\/+$/, '').toLowerCase();
+    return pathname === '/login';
+  } catch {
+    return false;
+  }
+}
 
 function parseVerifyCustomerIdFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
@@ -336,12 +343,12 @@ export function MunComputerApp() {
     [dismissToast]
   );
 
-  // Sync Tailwind v4 class-based dark mode on <html>
+  // Sync Tailwind v4 class-based dark mode on <html> only for authenticated ERP workspace
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      document.documentElement.classList.toggle('dark', theme === 'dark');
+      document.documentElement.classList.toggle('dark', Boolean(currentUser) && theme === 'dark');
     }
-  }, [theme]);
+  }, [currentUser, theme]);
 
   // Automatic deployment update detector (polls /version.json & /api/version)
   useEffect(() => {
@@ -419,7 +426,6 @@ export function MunComputerApp() {
             setCustomerCacheSession({ authenticated: false });
             setRuntimeSyncSession({ authenticated: false });
             wipeSensitiveUiState();
-            setApiSessionAuthenticated(false);
             setCsrfToken(null);
             setAuthToken(null);
             setCurrentUser(null);
@@ -428,7 +434,6 @@ export function MunComputerApp() {
             setSessionRememberMe(false);
             return;
           }
-          setApiSessionAuthenticated(true);
           setCsrfToken(res.data.csrfToken ?? null);
           const initials = res.data.user.fullName
             .split(' ')
@@ -454,6 +459,9 @@ export function MunComputerApp() {
           if (!active) return;
           setCurrentUser(loadedUser);
           setAuthReadyForData(true);
+          if (typeof window !== 'undefined' && isLoginPathname()) {
+            window.history.replaceState({}, '', '/');
+          }
           if (res.data.session?.expiresAt) {
             setSessionExpiresAt(res.data.session.expiresAt);
             setSessionRememberMe(Boolean(res.data.session.rememberMe));
@@ -474,7 +482,6 @@ export function MunComputerApp() {
           setCustomerCacheSession({ authenticated: false });
           setRuntimeSyncSession({ authenticated: false });
           wipeSensitiveUiState();
-          setApiSessionAuthenticated(false);
           setCsrfToken(null);
           setAuthToken(null);
           setCurrentUser(null);
@@ -501,7 +508,6 @@ export function MunComputerApp() {
       wipeSensitiveUiState();
       authChannelRef.current?.postMessage({ type: 'LOGOUT' });
       emitCrossTabAuthEvent('LOGOUT');
-      setApiSessionAuthenticated(false);
       setCsrfToken(null);
       setAuthToken(null);
       setCurrentUser(null);
@@ -553,7 +559,6 @@ export function MunComputerApp() {
       clearCustomerLocalCache();
       void clearBrowserRuntimeSnapshot();
       wipeSensitiveUiState();
-      setApiSessionAuthenticated(false);
       setCsrfToken(null);
       setAuthToken(null);
       setCurrentUser(null);
@@ -1161,7 +1166,6 @@ export function MunComputerApp() {
         wipeSensitiveUiState();
         authChannelRef.current?.postMessage({ type: 'LOGOUT' });
         emitCrossTabAuthEvent('LOGOUT');
-        setApiSessionAuthenticated(false);
         setCsrfToken(null);
         setAuthToken(null);
         setCurrentUser(null);
@@ -1287,7 +1291,6 @@ export function MunComputerApp() {
       isFirstLogin: Boolean(user.isFirstLogin),
     };
     initCloudSyncMonitor(enrichedUser);
-    setApiSessionAuthenticated(true);
     setCustomerCacheSession({
       authenticated: true,
       userId: enrichedUser.userId,
@@ -1307,6 +1310,9 @@ export function MunComputerApp() {
     setSessionRememberMe(rememberMe);
     setActivePage(user.role === 'CUSTOMER' ? 'customer-portal' : 'dashboard');
     setAuthReadyForData(true);
+    if (typeof window !== 'undefined' && isLoginPathname()) {
+      window.history.replaceState({}, '', '/');
+    }
     void loadPhase03Workspace(user.role);
     authChannelRef.current?.postMessage({ type: 'LOGIN' });
     emitCrossTabAuthEvent('LOGIN');
@@ -2050,22 +2056,35 @@ export function MunComputerApp() {
 
   if (authChecking && !currentUser) {
     return (
-      <div className="min-h-screen bg-white dark:bg-neutral-950 flex flex-col">
-        <div className="h-14 border-b border-neutral-200 dark:border-neutral-800 px-6 flex items-center justify-between">
-          <div className="h-5 w-40 rounded bg-neutral-200 dark:bg-neutral-800 animate-pulse" />
-          <div className="h-7 w-24 rounded bg-neutral-200 dark:bg-neutral-800 animate-pulse" />
-        </div>
-        <div className="flex-1 flex items-center justify-center p-6">
-          <div className="w-full max-w-md space-y-4">
-            <div className="h-8 w-56 rounded bg-neutral-200 dark:bg-neutral-800 animate-pulse mx-auto" />
-            <div className="h-64 w-full rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900/60 p-6 space-y-4 animate-pulse">
-              <div className="h-4 w-1/3 rounded bg-neutral-200 dark:bg-neutral-800" />
-              <div className="h-10 w-full rounded bg-neutral-200 dark:bg-neutral-800" />
-              <div className="h-10 w-full rounded bg-neutral-200 dark:bg-neutral-800" />
-              <div className="h-10 w-full rounded bg-neutral-300 dark:bg-neutral-700" />
+      <div className="mun-login-portal">
+        <div className="mun-login-container">
+          <header className="mun-login-branding">
+            <div className="mun-login-logo-box">
+              <img
+                src={BRAND.logoPath}
+                alt="MUN COMPUTER Logo"
+                referrerPolicy="no-referrer"
+                className="mun-login-logo-img"
+              />
             </div>
-          </div>
+            <h1 className="mun-login-brand-title">{BRAND.name}</h1>
+            <p className="mun-login-brand-subtitle">SECURE LOGIN PORTAL</p>
+          </header>
+          <main className="mun-login-card">
+            <div className="mun-login-form animate-pulse" aria-label="Checking active session">
+              <div className="h-4 w-40 rounded bg-slate-200" />
+              <div className="h-10 w-full rounded-lg bg-slate-100 border border-slate-200" />
+              <div className="h-4 w-24 rounded bg-slate-200" />
+              <div className="h-10 w-full rounded-lg bg-slate-100 border border-slate-200" />
+              <div className="h-20 w-full rounded-xl bg-slate-50 border border-slate-200" />
+              <div className="h-11 w-full rounded-lg bg-neutral-900/90" />
+            </div>
+          </main>
         </div>
+        <footer className="mun-login-footer">
+          <p>© 2026 MUN COMPUTER. All Rights Reserved.</p>
+          <p className="mun-login-footer-version">v{BRAND.version}</p>
+        </footer>
       </div>
     );
   }
@@ -2095,7 +2114,6 @@ export function MunComputerApp() {
               void signOutFirebase().catch(() => {});
               authChannelRef.current?.postMessage({ type: 'LOGOUT' });
               emitCrossTabAuthEvent('LOGOUT');
-              setApiSessionAuthenticated(false);
               setCsrfToken(null);
               setAuthToken(null);
               setCurrentUser(null);
@@ -2271,12 +2289,12 @@ const ForcePasswordChangeGate: React.FC<ForcePasswordChangeGateProps> = ({
 
     setSubmitting(true);
     try {
-      const { changeUserPasswordInFirestore } = await import('./services/usersFirestore');
-      await changeUserPasswordInFirestore(user.userId, cleanCurrent, cleanNew, {
-        revokeCurrentSession: true,
-      });
+      const { changeUserPasswordInFirestore, revokeActiveFirestoreSession } = await import(
+        './services/usersFirestore'
+      );
+      await changeUserPasswordInFirestore(user.userId, cleanCurrent, cleanNew);
+      await revokeActiveFirestoreSession();
 
-      setApiSessionAuthenticated(false);
       setCsrfToken(null);
       setAuthToken(null);
       setCurrentPassword('');
@@ -2290,7 +2308,7 @@ const ForcePasswordChangeGate: React.FC<ForcePasswordChangeGateProps> = ({
       );
       redirectTimerRef.current = setTimeout(() => {
         triggerRelogin();
-      }, 350);
+      }, 1100);
     } catch (err) {
       const msg = extractFriendlyErrorMessage(err, 'Unable to update password.');
       setErrorMsg(msg);
