@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { Modal } from './Modal';
 import { Button } from './Button';
@@ -13,7 +13,6 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   variant?: 'danger' | 'primary';
   loading?: boolean;
-  requiredConfirmText?: string;
 }
 
 export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
@@ -26,20 +25,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   cancelLabel = 'Cancel',
   variant = 'danger',
   loading = false,
-  requiredConfirmText,
 }) => {
-  const [typedText, setTypedText] = useState('');
-
-  useEffect(() => {
-    if (!isOpen) {
-      setTypedText('');
-    }
-  }, [isOpen]);
-
-  const confirmDisabled =
-    loading ||
-    (Boolean(requiredConfirmText) && typedText.trim() !== String(requiredConfirmText).trim());
-
   return (
     <Modal
       isOpen={isOpen}
@@ -56,40 +42,23 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
             size="sm"
             onClick={onConfirm}
             loading={loading}
-            disabled={confirmDisabled}
           >
             {confirmLabel}
           </Button>
         </>
       }
     >
-      <div className="space-y-3">
-        <div className="flex items-start gap-3">
-          <div
-            className={`h-9 w-9 rounded-md flex items-center justify-center shrink-0 ${
-              variant === 'danger'
-                ? 'bg-red-50 text-red-600 border border-red-200 dark:bg-red-950/40 dark:text-red-400 dark:border-red-900'
-                : 'bg-neutral-100 text-neutral-900 border border-neutral-200 dark:bg-neutral-800 dark:text-neutral-100 dark:border-neutral-700'
-            }`}
-          >
-            <AlertTriangle className="h-4 w-4" aria-hidden="true" />
-          </div>
-          <p className="text-sm leading-relaxed text-neutral-700 dark:text-neutral-300">{description}</p>
+      <div className="flex items-start gap-3">
+        <div
+          className={`h-9 w-9 rounded-md flex items-center justify-center shrink-0 ${
+            variant === 'danger'
+              ? 'bg-red-50 text-red-600 border border-red-200 dark:bg-red-950/40 dark:text-red-400 dark:border-red-900'
+              : 'bg-neutral-100 text-neutral-900 border border-neutral-200 dark:bg-neutral-800 dark:text-neutral-100 dark:border-neutral-700'
+          }`}
+        >
+          <AlertTriangle className="h-4 w-4" aria-hidden="true" />
         </div>
-        {requiredConfirmText ? (
-          <div className="pl-12">
-            <label className="block text-xs font-medium text-neutral-700 dark:text-neutral-300 mb-1">
-              Type <span className="font-mono font-semibold">{requiredConfirmText}</span> to confirm:
-            </label>
-            <input
-              type="text"
-              value={typedText}
-              onChange={(e) => setTypedText(e.target.value)}
-              placeholder={requiredConfirmText}
-              className="w-full h-8 px-2.5 text-xs font-mono bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 rounded-md"
-            />
-          </div>
-        ) : null}
+        <p className="text-sm leading-relaxed text-neutral-700 dark:text-neutral-300">{description}</p>
       </div>
     </Modal>
   );

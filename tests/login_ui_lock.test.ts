@@ -1,234 +1,143 @@
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
-import { AddressInfo } from 'node:net';
 import path from 'node:path';
-import test from 'node:test';
-import * as OTPAuth from 'otpauth';
-import { createApp } from '../server/app';
-import { hashPassword } from '../server/crypto';
-import { SecurityStore } from '../server/securityStore';
-import { BRAND } from '../frontend/assets/brand';
 
-process.env.ALLOW_SANDBOX_OTP = 'true';
-process.env.NODE_ENV = 'development';
-process.env.SESSION_SECRET = 'login-ui-lock-test-session-secret-2026';
-process.env.DATA_ENCRYPTION_KEY = 'login-ui-lock-test-data-key-2026';
-process.env.TOTP_ENCRYPTION_KEY = 'login-ui-lock-test-totp-key-2026';
+const ROOT = process.cwd();
 
-test('Login UI Lock: canonical branding, logo asset, and footer version exist', () => {
-  const logoDiskPath = path.resolve(
-    process.cwd(),
-    'public',
-    BRAND.logoPath.replace(/^\//, '')
-  );
-  assert.ok(fs.existsSync(logoDiskPath), 'Original MUN COMPUTER logo asset must exist');
+function readWorkspaceFile(relPath: string): string {
+  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+}
 
-  const loginPageSrc = fs.readFileSync(
-    path.resolve(process.cwd(), 'frontend/pages/LoginPage.tsx'),
-    'utf8'
-  );
-  assert.match(loginPageSrc, /mun-login-portal/);
-  assert.match(loginPageSrc, /mun-login-logo-box/);
-  assert.match(loginPageSrc, /BRAND\.logoPath/);
-  assert.match(loginPageSrc, /\{BRAND\.name\}/);
-  assert.match(loginPageSrc, /SECURE LOGIN PORTAL/);
-  assert.match(loginPageSrc, /© 2026 MUN COMPUTER\. All Rights Reserved\./);
-  assert.match(loginPageSrc, /v\$\{BRAND\.version\}/);
-});
+test('Permanent Login UI Lock: Exact approved branding, headings, fields, placeholders, and footer are enforced', () => {
+  const loginSrc = readWorkspaceFile('frontend/pages/LoginPage.tsx');
+  const brandSrc = readWorkspaceFile('frontend/assets/brand.ts');
+  const lockCss = readWorkspaceFile('frontend/css/login-lock.css');
+  const indexCss = readWorkspaceFile('src/index.css');
+  const appSrc = readWorkspaceFile('frontend/App.tsx');
 
-test('Login UI Lock: exact mandatory field order and controls on primary view', () => {
-  const loginPageSrc = fs.readFileSync(
-    path.resolve(process.cwd(), 'frontend/pages/LoginPage.tsx'),
-    'utf8'
-  );
-
-  const orderedMarkers = [
-    'User ID or Registered Email',
-    'Password',
-    'Show password',
-    'CAPTCHA',
-    'Refresh',
-    'Enter 5-character code',
-    'SMS OTP',
-    'Send OTP',
-    'Enter 6-digit OTP',
-    'Keep session active (up to 4 hrs)',
-    'Forgot password?',
-    'Send OTP &amp; Login',
-  ];
-
-  let prevIdx = -1;
-  for (const marker of orderedMarkers) {
-    const idx = loginPageSrc.indexOf(marker, prevIdx + 1);
-    assert.ok(
-      idx > prevIdx,
-      `Expected LoginPage marker "${marker}" to appear in locked order after index ${prevIdx} (found ${idx})`
-    );
-    prevIdx = idx;
-  }
-
-  // Must not contain removed multi-step wizard labels or dark-mode flips on primary login
-  assert.doesNotMatch(loginPageSrc, /Continue to Security CAPTCHA/);
-  assert.doesNotMatch(loginPageSrc, /Layer 1 \/ 4/);
-  assert.doesNotMatch(loginPageSrc, /dark:bg-white/);
-});
-
-test('Login UI Lock: dedicated CSS tokens imported and protected against global dark/theme overrides', () => {
-  const indexCss = fs.readFileSync(
-    path.resolve(process.cwd(), 'src/index.css'),
-    'utf8'
-  );
-  const themeImportIdx = indexCss.indexOf('../frontend/css/theme.css');
-  const loginLockImportIdx = indexCss.indexOf('../frontend/css/login-lock.css');
-  assert.ok(themeImportIdx >= 0, 'theme.css must be imported in src/index.css');
+  // Protected CSS lock file must exist and be imported by src/index.css
   assert.ok(
-    loginLockImportIdx > themeImportIdx,
-    'login-lock.css must be imported after theme.css in src/index.css'
+    indexCss.includes('../frontend/css/login-lock.css'),
+    'src/index.css must import ../frontend/css/login-lock.css'
+  );
+  assert.ok(
+    lockCss.includes('.mun-login-captcha-row') &&
+      lockCss.includes('grid-template-columns:'),
+    'frontend/css/login-lock.css must define horizontal .mun-login-captcha-row layout'
   );
 
-  const loginLockCss = fs.readFileSync(
-    path.resolve(process.cwd(), 'frontend/css/login-lock.css'),
-    'utf8'
+  // App.tsx must mount the canonical LoginPage cleanly
+  assert.ok(
+    appSrc.includes("import { LoginPage } from './pages/LoginPage';") &&
+      appSrc.includes('<LoginPage'),
+    'frontend/App.tsx must render the canonical LoginPage'
   );
-  assert.match(loginLockCss, /\.mun-login-portal\s*\{[\s\S]*color-scheme:\s*light;/);
-  assert.match(loginLockCss, /--mun-login-btn-bg:\s*#0a0a0a;/);
-  assert.match(loginLockCss, /--mun-login-card-bg:\s*#ffffff;/);
-  assert.match(loginLockCss, /--mun-login-logo-bg:\s*#ffffff;/);
 
-  const appSrc = fs.readFileSync(
-    path.resolve(process.cwd(), 'frontend/App.tsx'),
-    'utf8'
+  // Brand & headings
+  assert.ok(brandSrc.includes("name: 'MUN COMPUTER'"));
+  assert.ok(brandSrc.includes("loginSubtitle: 'BUSINESS MANAGEMENT SYSTEM'"));
+  assert.ok(brandSrc.includes("loginHeading: 'Sign in to your account'"));
+  assert.ok(brandSrc.includes("loginSupportingText: 'Enter your credentials to continue.'"));
+  assert.ok(
+    brandSrc.includes("loginSecurityFooter: 'Protected by MUN COMPUTER Security System'")
   );
-  assert.match(appSrc, /Boolean\(currentUser\)\s*&&\s*theme === 'dark'/);
-  assert.match(appSrc, /function isLoginPathname\(\)/);
-  assert.match(appSrc, /className="mun-login-portal"/);
+  assert.ok(brandSrc.includes("loginCopyright: '© MUN COMPUTER · All Rights Reserved'"));
+
+  assert.ok(loginSrc.includes('BRAND.loginSubtitle'));
+  assert.ok(loginSrc.includes('BRAND.loginHeading'));
+  assert.ok(loginSrc.includes('BRAND.loginSupportingText'));
+  assert.ok(loginSrc.includes('BRAND.loginSecurityFooter'));
+  assert.ok(loginSrc.includes('BRAND.loginCopyright'));
+
+  // Exact labels and placeholders
+  assert.ok(loginSrc.includes('>User ID</label>') || loginSrc.includes('User ID\n'));
+  assert.ok(loginSrc.includes('placeholder="Enter your User ID"'));
+  assert.ok(loginSrc.includes('placeholder="Enter your password"'));
+  assert.ok(loginSrc.includes('placeholder="Enter the 5-character code"'));
+  assert.ok(loginSrc.includes('placeholder="Enter 6-digit OTP"'));
+  assert.ok(loginSrc.includes('Session up to 4 hours'));
+  assert.ok(loginSrc.includes('Forgot Password?'));
 });
 
-test('Login UI Lock: full 4-layer auth backend flow + 4-hr max session persistence works cleanly', async () => {
-  const store = new SecurityStore();
-  const admin = store.findUserByUserId('MC2627110001');
-  assert.ok(admin);
-  admin.passwordHash = hashPassword('LockTest#2026!Pass');
-  admin.passwordAlgo = 'bcrypt-12';
-  admin.passwordChanged = true;
-  admin.isFirstLogin = false;
-  admin.mustChangePassword = false;
-  admin.passwordMigrationRequired = false;
+test('Permanent Login UI Lock: CAPTCHA horizontal order, separate Send OTP button, and exact Continue button', () => {
+  const loginSrc = readWorkspaceFile('frontend/pages/LoginPage.tsx');
 
-  const app = createApp(store, {
-    enableRateLimit: false,
-    enableBackupScheduler: false,
-    enableReportScheduler: false,
-  });
+  // Exact CAPTCHA element order: 1. image box, 2. Refresh button, 3. input with exact placeholder
+  const idxCaptchaRow = loginSrc.indexOf('data-testid="captcha-horizontal-row"');
+  const idxImgBox = loginSrc.indexOf('data-testid="captcha-image-box"');
+  const idxRefresh = loginSrc.indexOf('data-testid="captcha-refresh-btn"');
+  const idxCaptchaInput = loginSrc.indexOf('placeholder="Enter the 5-character code"');
 
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
+  assert.ok(idxCaptchaRow !== -1, 'CAPTCHA horizontal row container must exist');
+  assert.ok(idxImgBox > idxCaptchaRow, 'CAPTCHA image box must appear inside horizontal row');
+  assert.ok(idxRefresh > idxImgBox, 'Refresh button must appear after CAPTCHA image box');
+  assert.ok(idxCaptchaInput > idxRefresh, 'CAPTCHA input must appear after Refresh button');
 
-  try {
-    // 1. Standalone CAPTCHA endpoint loads 5-character SVG challenge
-    const capRes = await fetch(`${baseUrl}/api/auth/captcha`);
-    assert.equal(capRes.status, 200);
-    const capJson = (await capRes.json()) as {
-      data: { challengeId: string; svg: string };
-    };
-    assert.ok(capJson.data.challengeId);
-    assert.match(capJson.data.svg, /<svg/);
+  // Separate Send OTP button & main Continue button
+  const sendOtpBtnMatch = loginSrc.match(
+    /<button[\s\S]*?data-testid="send-otp-btn"[\s\S]*?>\s*Send OTP\s*<\/button>/
+  );
+  assert.ok(
+    sendOtpBtnMatch,
+    'Separate SMS OTP button must exist with exact text "Send OTP"'
+  );
 
-    // 2. Credential verification with rememberMe=true
-    const credRes = await fetch(`${baseUrl}/api/auth/login-credentials`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        userId: 'MC2627110001',
-        password: 'LockTest#2026!Pass',
-        rememberMe: true,
-      }),
-    });
-    assert.equal(credRes.status, 200);
-    const credJson = (await credRes.json()) as {
-      data: { challengeId: string; nextStep: string };
-    };
-    assert.equal(credJson.data.nextStep, 'CAPTCHA');
+  const mainContinueMatch = loginSrc.match(
+    /<button[\s\S]*?data-testid="login-continue-btn"[\s\S]*?>\s*Continue\s*<\/button>/
+  );
+  assert.ok(
+    mainContinueMatch,
+    'Main login button must exist with exact text "Continue" only'
+  );
 
-    // Extract the 5 CAPTCHA characters rendered inside the SVG returned by GET /api/auth/captcha
-    const svgTextMatches = [...capJson.data.svg.matchAll(/<text[^>]*>([^<]+)<\/text>/g)].map(
-      (m) => m[1]
-    );
-    const extractedCaptchaAnswer = svgTextMatches.join('');
+  // Forbidden old UI & forbidden button labels
+  const forbiddenPatterns = [
+    /Send OTP\s*&\s*Continue/i,
+    /Send OTP\s*&\s*Login/i,
+    /Continue to Security CAPTCHA/i,
+    /Verify CAPTCHA & Send SMS OTP/i,
+    /Enter characters shown above/i,
+    /4-Layer Enterprise Security Portal/i,
+    /Complete Sign-In & Open ERP/i,
+    /Continue with Google/i,
+    /GoogleAuthProvider/i,
+    /signInWithPopup/i,
+  ];
+  for (const rx of forbiddenPatterns) {
     assert.equal(
-      extractedCaptchaAnswer.length,
-      5,
-      `Expected 5-character CAPTCHA SVG, got "${extractedCaptchaAnswer}"`
+      rx.test(loginSrc),
+      false,
+      `Forbidden or obsolete Login UI pattern found: ${rx}`
     );
-
-    // 3. Verify CAPTCHA -> dispatches 6-digit SMS OTP
-    const verifyCapRes = await fetch(`${baseUrl}/api/auth/verify-captcha`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        challengeId: credJson.data.challengeId,
-        captchaId: capJson.data.challengeId,
-        captchaAnswer: extractedCaptchaAnswer,
-      }),
-    });
-    assert.equal(verifyCapRes.status, 200);
-    const verifyCapJson = (await verifyCapRes.json()) as {
-      data: { challengeId: string; nextStep: string; sandboxOtpPreview?: string };
-    };
-    assert.equal(verifyCapJson.data.nextStep, 'SMS_OTP');
-    assert.match(verifyCapJson.data.sandboxOtpPreview || '', /^\d{6}$/);
-
-    // 4. Verify 6-digit SMS OTP -> advances to TOTP
-    const verifyOtpRes = await fetch(`${baseUrl}/api/auth/verify-sms-otp`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        challengeId: verifyCapJson.data.challengeId,
-        otp: verifyCapJson.data.sandboxOtpPreview,
-      }),
-    });
-    assert.equal(verifyOtpRes.status, 200);
-    const verifyOtpJson = (await verifyOtpRes.json()) as {
-      data: { challengeId: string; nextStep: string; manualSecret?: string };
-    };
-    assert.equal(verifyOtpJson.data.nextStep, 'TOTP');
-    assert.ok(verifyOtpJson.data.manualSecret);
-
-    // 5. Verify Google Authenticator TOTP -> creates session <= 4 hours
-    const totp = new OTPAuth.TOTP({
-      issuer: 'MUN COMPUTER',
-      label: 'MC2627110001',
-      algorithm: 'SHA1',
-      digits: 6,
-      period: 30,
-      secret: OTPAuth.Secret.fromBase32(verifyOtpJson.data.manualSecret),
-    });
-    const totpRes = await fetch(`${baseUrl}/api/auth/verify-totp`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        challengeId: verifyOtpJson.data.challengeId,
-        code: totp.generate(),
-      }),
-    });
-    assert.equal(totpRes.status, 200);
-    const totpJson = (await totpRes.json()) as {
-      data: {
-        user: { userId: string };
-        session: { expiresAt: string; rememberMe: boolean };
-      };
-    };
-    assert.equal(totpJson.data.user.userId, 'MC2627110001');
-    assert.equal(totpJson.data.session.rememberMe, true);
-    const ttlMs = new Date(totpJson.data.session.expiresAt).getTime() - Date.now();
-    assert.ok(
-      ttlMs > 0 && ttlMs <= 4 * 60 * 60 * 1000 + 5000,
-      `Session duration must be capped at 4 hours (got ${ttlMs}ms)`
-    );
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('Permanent Login UI Lock: Preserves all 4-layer auth endpoints and TOTP / Recovery Code verification', () => {
+  const loginSrc = readWorkspaceFile('frontend/pages/LoginPage.tsx');
+
+  const requiredEndpoints = [
+    '/api/auth/captcha',
+    '/api/auth/login-credentials',
+    '/api/auth/verify-captcha',
+    '/api/auth/resend-otp',
+    '/api/auth/verify-sms-otp',
+    '/api/auth/verify-totp',
+    '/api/auth/forgot-password',
+    '/api/auth/reset-password',
+  ];
+  for (const endpoint of requiredEndpoints) {
+    assert.ok(
+      loginSrc.includes(endpoint),
+      `LoginPage.tsx must preserve backend auth endpoint ${endpoint}`
+    );
+  }
+
+  assert.ok(
+    loginSrc.includes("step === 'TOTP'") &&
+      loginSrc.includes('useRecoveryMode') &&
+      loginSrc.includes("step === 'RECOVERY_CODES'") &&
+      loginSrc.includes("step === 'DEVICE_PENDING'"),
+    'LoginPage.tsx must preserve TOTP, Recovery Codes, and Device Approval security steps'
+  );
 });

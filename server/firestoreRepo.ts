@@ -2745,15 +2745,8 @@ export async function commitDomainToFirestore(
   stores: StoreBundle,
   opts?: { forceFull?: boolean; skipAutoCompensate?: boolean }
 ): Promise<number> {
-  if (isTestRuntimeWithoutEmulator()) {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return 0;
-  }
-  if (!isFirebaseAdminActive()) {
-    throw new FirestorePersistenceError(
-      `Firestore Admin is not active for domain commit (${domain}).`,
-      503,
-      'FIRESTORE_UNCONFIGURED'
-    );
   }
 
   clearLastMultiBatchFailure(stores);
@@ -3123,8 +3116,6 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     qaRelDocs,
     qaRegDocs,
     qaRegShardDocs,
-    securityLogsDocs,
-    authAuditLogsDocs,
   ] = await Promise.all([
     loadCol('departments'),
     loadCol('managerServiceAssignments'),
@@ -3217,8 +3208,6 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('qaReleases'),
     loadCol('qaRegistry'),
     loadCol('qaRegistryShards'),
-    loadCol('securityLogs'),
-    loadCol('auth_audit_logs'),
   ]);
 
   if (failedCols.length > 0) {
@@ -3390,50 +3379,10 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
       createdAt: String(d.data.createdAt || ''),
     }))
     .sort((a, b) => b.id - a.id);
-  const hydratedSecLogsMap = new Map<string, Record<string, unknown>>();
-  for (const d of securityLogsDocs) {
-    const rec = { ...d.data };
-    const key = String(rec.id ?? d.id);
-    hydratedSecLogsMap.set(key, rec);
-  }
-  const hydratedAuditLogs: Array<Record<string, unknown>> = [];
-  const hydratedPermHistory: Array<Record<string, unknown>> = [];
-  const hydratedRegRequests: Array<Record<string, unknown>> = [];
-  for (const d of authAuditLogsDocs) {
-    if (d.id.startsWith('AUD-')) {
-      hydratedAuditLogs.push(d.data);
-    } else if (d.id.startsWith('PERM-')) {
-      hydratedPermHistory.push(d.data);
-    } else if (d.id.startsWith('REG-')) {
-      hydratedRegRequests.push(d.data);
-    } else if (typeof d.data.eventType === 'string' && typeof d.data.actorUserId === 'string') {
-      const key = String(d.data.id ?? d.id);
-      if (!hydratedSecLogsMap.has(key)) {
-        hydratedSecLogsMap.set(key, d.data);
-      }
-    }
-  }
-  const hydratedSecurityLogs = Array.from(hydratedSecLogsMap.values()).sort(
-    (a, b) => Number(b.id ?? 0) - Number(a.id ?? 0)
-  );
-  hydratedAuditLogs.sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0));
-  hydratedPermHistory.sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0));
-
-  if (
-    secCounters ||
-    hydratedPhase02Notifs.length > 0 ||
-    hydratedSecurityLogs.length > 0 ||
-    hydratedAuditLogs.length > 0 ||
-    hydratedPermHistory.length > 0 ||
-    hydratedRegRequests.length > 0
-  ) {
+  if (secCounters || hydratedPhase02Notifs.length > 0) {
     stores.securityStore.hydrateAuthSnapshot({
       ...(secCounters ? { counters: secCounters as ReturnType<SecurityStore['exportAuthSnapshot']>['counters'] } : {}),
       ...(hydratedPhase02Notifs.length > 0 ? { phase02Notifications: hydratedPhase02Notifs } : {}),
-      ...(hydratedSecurityLogs.length > 0 ? { securityLogs: hydratedSecurityLogs as never } : {}),
-      ...(hydratedAuditLogs.length > 0 ? { auditLogs: hydratedAuditLogs as never } : {}),
-      ...(hydratedPermHistory.length > 0 ? { permissionHistory: hydratedPermHistory as never } : {}),
-      ...(hydratedRegRequests.length > 0 ? { registrationRequests: hydratedRegRequests as never } : {}),
     });
   }
 

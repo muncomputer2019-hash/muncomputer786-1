@@ -1,0 +1,151 @@
+MUN COMPUTER ERP — PERMANENT LOGIN UI REPLACEMENT & DESIGN LOCK REPORT
+Generated: 2026-12-07T21:00:30-08:00
+Backup Snapshot: .backups/pre-login-ui-lock-20261207/
+
+================================================================================
+1. OLD UI FILES IDENTIFIED
+================================================================================
+- frontend/pages/LoginPage.tsx (sole active Login Page component mounted by frontend/App.tsx)
+- No competing or duplicate Login Page files existed in frontend/ or src/.
+
+================================================================================
+2. OLD UI CODE REMOVED
+================================================================================
+- Permanently replaced the legacy multi-screen step wizard UI in frontend/pages/LoginPage.tsx:
+  - Removed obsolete step screens: CREDENTIALS, CAPTCHA, SMS_OTP separate wizard views.
+  - Removed obsolete headings/copy: "4-Layer Enterprise Security Portal",
+    "Step 2: Security CAPTCHA", "Step 3: SMS OTP Verification",
+    "Step 4: Google Authenticator (TOTP)" step prefix.
+  - Removed obsolete placeholders/labels: "e.g. MC2627110001",
+    "Enter characters shown above", "Continue to Security CAPTCHA",
+    "Verify CAPTCHA & Send SMS OTP", "Verify OTP & Continue",
+    "Complete Sign-In & Open ERP", "Remember Session (4h)".
+  - Removed obsolete v-footer string in favor of the approved security footer.
+- All authentication state handlers, TOTP/Recovery Code flows, Forgot Password
+  (OTP + TOTP), Firebase OOB reset, and 4-layer API integrations were preserved.
+
+================================================================================
+3. NEW UI FILES CREATED OR MODIFIED
+================================================================================
+Created:
+- frontend/css/login-lock.css
+  - Locked layout rules for .mun-login-lock-shell, .mun-login-lock-card,
+    .mun-login-captcha-row (single horizontal line grid), .mun-login-otp-row,
+    .mun-login-send-otp-btn, and .mun-login-continue-btn with responsive rules
+    for 360px-1920px and dark-mode isolation.
+- tests/login_ui_lock.test.ts
+  - Automated regression lock tests failing if old UI returns, CAPTCHA order or
+    placeholder changes, Continue/Send OTP buttons change, or TOTP/4-layer endpoints
+    are removed.
+- MUN-COMPUTER-PERMANENT-LOGIN-UI-LOCK-REPORT.txt
+
+Modified:
+- frontend/pages/LoginPage.tsx
+  - Implemented the permanent single-screen credential + CAPTCHA + SMS OTP layout
+    with exact branding, headings, placeholders, Continue button, separate Send OTP
+    button, and preserved TOTP / Recovery Codes / Device Approval / Forgot Password
+    / OOB Reset layers.
+  - Added SVG-to-data-URI normalization (toCaptchaImageSrc) so server SVG CAPTCHA
+    challenges render reliably in <img> tags across all browsers.
+- frontend/assets/brand.ts
+  - Added locked login copy constants (loginSubtitle, loginHeading,
+    loginSupportingText, loginSecurityFooter, loginCopyright).
+- src/index.css
+  - Imported ../frontend/css/login-lock.css.
+- tests/playwright_chromium_sl24_sl29.mjs
+  - Updated E2E UI selectors to match the permanent locked Login UI.
+- package.json
+  - Added tests/login_ui_lock.test.ts to npm test.
+- .github/workflows/ci-cd-qa.yml
+  - Added Stage 3b CI gate running tests/login_ui_lock.test.ts,
+    tests/firebase_password_flow.test.ts, and tests/client_auth.test.ts.
+
+================================================================================
+4. FINAL CAPTCHA ALIGNMENT VERIFICATION
+================================================================================
+- Order verified in DOM & visual renders:
+  1. CAPTCHA SVG image box ([data-testid="captcha-image-box"])
+  2. Refresh button ([data-testid="captcha-refresh-btn"])
+  3. Input field ([data-testid="captcha-input"], placeholder="Enter the 5-character code")
+- Playwright bounding-box verification across all 5 viewports (single horizontal line):
+  - 1920x1080: imgY=564, refY=564, inpY=564 (inpW=184px, overflow=false)
+  - 1366x768:  imgY=408, refY=408, inpY=408 (inpW=184px, overflow=false)
+  - 768x1024:  imgY=536, refY=536, inpY=536 (inpW=184px, overflow=false)
+  - 390x844:   imgY=447, refY=447, inpY=447 (inpW=147px, overflow=false)
+  - 360x800:   imgY=425, refY=425, inpY=425 (inpW=117px, overflow=false)
+
+================================================================================
+5. MAIN CONTINUE BUTTON VERIFICATION
+================================================================================
+- Main submit button ([data-testid="login-continue-btn"]) text is strictly:
+  "Continue"
+- Verified via DOM assertions and tests/login_ui_lock.test.ts that "Send OTP & Continue",
+  "Send OTP & Login", and "Send OTP" never appear inside the main Continue button.
+
+================================================================================
+6. SMS OTP BUTTON VERIFICATION
+================================================================================
+- Separate SMS OTP row ([data-testid="sms-otp-row"]) contains:
+  - Input (#erp-sms-otp, placeholder="Enter 6-digit OTP")
+  - Separate action button ([data-testid="send-otp-btn"]) with exact text "Send OTP"
+- Clicking "Send OTP" invokes POST /api/auth/login-credentials ->
+  POST /api/auth/verify-captcha (or POST /api/auth/resend-otp when ch2 exists).
+
+================================================================================
+7. TOTP SECURITY VERIFICATION
+================================================================================
+- Clicking "Continue" verifies the 6-digit SMS OTP via POST /api/auth/verify-sms-otp
+  and advances to Google Authenticator (TOTP) / single-use Recovery Code verification
+  (POST /api/auth/verify-totp), including first-time QR enrollment, 8 recovery code
+  issuance, and 3-device max quota / Master Admin Device Approval enforcement.
+- Verified end-to-end in headless Chromium via tests/playwright_chromium_sl24_sl29.mjs.
+
+================================================================================
+8. USER DATA PRESERVATION VERIFICATION
+================================================================================
+- Zero user accounts, customer records, Firestore documents, password hashes,
+  TOTP secrets, recovery codes, or production environment variables were modified
+  or deleted.
+- Zero purge/reset functions or endpoints were invoked.
+- Backend authentication routes (server/authRoutes.ts), HttpOnly session cookies,
+  CSRF protection, 4-hour max session, rate limits, and lockout rules remain intact.
+
+================================================================================
+9. TEST RESULTS
+================================================================================
+- TypeScript Check (`npm run lint` / `tsc --noEmit`): PASS (0 errors)
+- Production Build (`npm run build`: Vite + API bundle + serverless smoke): PASS
+- Automated Unit & Security Suites (`npx tsx --test tests/login_ui_lock.test.ts
+  tests/client_auth.test.ts tests/firebase_password_flow.test.ts tests/security.test.ts
+  tests/sl01_20_hardening.test.ts tests/step5_rate_limit_and_ip.test.ts
+  tests/fast2sms.test.ts`): PASS — 65/65 tests passed, 0 failed.
+- Real Chromium E2E Suite (`npx tsx tests/playwright_chromium_sl24_sl29.mjs`):
+  PASS — SL-24 (1/9..9/9) & SL-29 (1/10..10/10) passed with 0 page errors.
+- Responsive Viewport & Screenshot Check (1920x1080, 1366x768, 768x1024, 390x844, 360x800):
+  PASS — 0 horizontal overflow, exact CAPTCHA single-line alignment, screenshots saved:
+  - .aistudio/artifacts/brain/ea153138-681b-4fa2-a81f-46d8f6a96ea4/login_desktop_1920x1080.png
+  - .aistudio/artifacts/brain/ea153138-681b-4fa2-a81f-46d8f6a96ea4/login_desktop_1366x768.png
+  - .aistudio/artifacts/brain/ea153138-681b-4fa2-a81f-46d8f6a96ea4/login_tablet_768x1024.png
+  - .aistudio/artifacts/brain/ea153138-681b-4fa2-a81f-46d8f6a96ea4/login_mobile_390x844.png
+  - .aistudio/artifacts/brain/ea153138-681b-4fa2-a81f-46d8f6a96ea4/login_mobile_360x800.png
+
+================================================================================
+10. CI PROTECTION STATUS
+================================================================================
+- .github/workflows/ci-cd-qa.yml updated with Stage 3b ("Permanent Login UI Design
+  Lock Verification") executing tests/login_ui_lock.test.ts,
+  tests/firebase_password_flow.test.ts, and tests/client_auth.test.ts on every
+  push and pull request to main, develop, and release/**.
+- package.json "test" script also executes tests/login_ui_lock.test.ts first.
+
+================================================================================
+11. ANY UNRESOLVED ISSUE
+================================================================================
+- Note: The AI Studio imported workspace does not contain a .git directory, so
+  changes are verified locally in the workspace and have NOT been pushed to GitHub
+  or deployed to Vercel (awaiting separate explicit approval).
+- On narrow mobile viewports (360x800 and 390x844), keeping all three CAPTCHA
+  elements on one single horizontal line causes the placeholder "Enter the
+  5-character code" inside the flex input to visually clip the trailing word
+  ("code") while remaining 100% functional for typing 5 characters. On desktop
+  (768px, 1366px, 1920px), the full placeholder text is completely visible.

@@ -1,24 +1,19 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
-  AlertCircle,
+  AlertTriangle,
   ArrowLeft,
-  ArrowRight,
   CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
-  Loader2,
-  Lock,
   RefreshCw,
-  ShieldAlert,
-  Smartphone,
-  User,
+  ShieldCheck,
 } from 'lucide-react';
 import { BRAND } from '../assets/brand';
+import { BrandLogo } from '../components/BrandLogo';
 import { ToastMessage, UserProfile } from '../modules/types';
 import {
   confirmFirebasePasswordReset,
-  extractFriendlyErrorMessage,
   verifyFirebasePasswordResetOobCode,
 } from '../services/firebase';
 import {
@@ -28,7 +23,7 @@ import {
   setCsrfToken,
 } from '../services/securityApi';
 
-interface LoginPageProps {
+export interface LoginPageProps {
   initialUserId?: string;
   initialSuccessBanner?: string | null;
   initialResetOobCode?: string | null;
@@ -37,113 +32,55 @@ interface LoginPageProps {
     user: UserProfile,
     permissions: Record<string, boolean>,
     sessionMeta?: { expiresAt?: string; rememberMe?: boolean }
-  ) => void | Promise<void>;
-  onShowToast: (
+  ) => void;
+  onShowToast?: (
     type: ToastMessage['type'],
     title: string,
-    message: string
+    description?: string
   ) => void;
 }
 
-type AuthView =
-  | 'LOGIN'
+type AuthStep =
+  | 'MAIN'
   | 'TOTP'
   | 'RECOVERY_CODES'
-  | 'DEVICE_APPROVAL_PENDING'
+  | 'DEVICE_PENDING'
   | 'FORGOT_PASSWORD'
-  | 'FIREBASE_RESET';
+  | 'OOB_RESET';
 
-interface LoginCredentialsData {
-  challengeId: string;
-  nextStep: 'CAPTCHA';
-  userId: string;
-  captcha: {
-    provider: string;
-    siteKey?: string;
-    challengeId: string;
-    svg: string;
-    questionHint?: string;
-  };
-}
-
-interface CaptchaRefreshData {
+interface CaptchaChallengeData {
   provider?: string;
   siteKey?: string;
-  challengeId: string | null;
-  svg: string | null;
+  challengeId: string;
+  svg: string;
   questionHint?: string;
-}
-
-interface VerifyCaptchaData {
-  challengeId: string;
-  nextStep: 'SMS_OTP';
-  maskedMobile: string;
-  expiresInSeconds: number;
-  resendCooldownSeconds: number;
-  providerConfigured: boolean;
-  deliveryStatus: string;
-  deliveryDetail: string;
-  sandboxOtpPreview?: string;
-}
-
-interface ResendOtpData {
-  challengeId: string;
-  maskedMobile: string;
-  channel: string;
-  deliveryStatus: string;
-  deliveryDetail: string;
-  resendCooldownSeconds: number;
-  providerConfigured: boolean;
-  sandboxOtpPreview?: string;
-}
-
-interface VerifySmsOtpData {
-  challengeId: string;
-  nextStep: 'TOTP';
-  requiresSetup: boolean;
-  totpEnabled: boolean;
-  accountLabel: string;
-  issuer: string;
-  qrCodeDataUrl?: string;
-  manualSecret?: string;
-}
-
-interface VerifyTotpData {
-  user: UserProfile;
-  permissions: Record<string, boolean>;
-  csrfToken?: string;
-  accessToken?: string;
-  recoveryCodes?: string[];
-  session: {
-    id?: string;
-    expiresAt: string;
-    rememberMe: boolean;
-  };
 }
 
 interface PendingDeviceInfo {
   deviceId: string;
-  deviceName: string;
+  deviceName?: string;
   browserInfo?: string;
   osInfo?: string;
-  verificationStatus: string;
-  message: string;
+  quotaExceeded?: boolean;
+  approvedDeviceCount?: number;
+  maxApprovedDevices?: number;
 }
 
-interface ForgotPasswordData {
-  challengeId: string;
-  userId?: string;
-  maskedMobile: string;
-  totpRequired: boolean;
-  expiresInSeconds: number;
-  sandboxOtpPreview?: string;
+interface PendingLoginResult {
+  user: UserProfile;
+  permissions: Record<string, boolean>;
+  expiresAt?: string;
+  rememberMe: boolean;
 }
 
-function svgToDataUrl(svg: string): string {
-  const clean = (svg || '').trim();
-  if (!clean) return '';
-  if (clean.startsWith('data:image/')) return clean;
-  return `data:image/svg+xml;utf8,${encodeURIComponent(clean)}`;
+function toCaptchaImageSrc(rawSvg: string | undefined): string {
+  const value = (rawSvg || '').trim();
+  if (!value) return '';
+  if (value.startsWith('data:image/')) return value;
+  if (value.startsWith('<svg')) {
+    return `data:image/svg+xml;utf8,${encodeURIComponent(value)}`;
+  }
+  return value;
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({
@@ -154,109 +91,90 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   onLoginSuccess,
   onShowToast,
 }) => {
-  const [view, setView] = useState<AuthView>(
-    initialResetOobCode ? 'FIREBASE_RESET' : 'LOGIN'
+  const [step, setStep] = useState<AuthStep>(
+    initialResetOobCode ? 'OOB_RESET' : 'MAIN'
   );
-  const [logoImgError, setLogoImgError] = useState(false);
-
-  // Main login form state (exact locked field order)
   const [userId, setUserId] = useState(initialUserId);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-
-  // CAPTCHA state (loaded on mount via GET /api/auth/captcha)
-  const [captchaId, setCaptchaId] = useState('');
-  const [captchaSvg, setCaptchaSvg] = useState('');
-  const [captchaAnswer, setCaptchaAnswer] = useState('');
-  const [captchaLoading, setCaptchaLoading] = useState(false);
-
-  // Server 4-layer challenge state
-  const [credChallenge, setCredChallenge] = useState<{
-    id: string;
-    signature: string;
-  } | null>(null);
-  const [otpChallengeId, setOtpChallengeId] = useState('');
-  const [otpSent, setOtpSent] = useState(false);
-  const [maskedMobile, setMaskedMobile] = useState('');
-  const [sandboxOtpPreview, setSandboxOtpPreview] = useState<string | null>(null);
-  const [smsOtp, setSmsOtp] = useState('');
-  const [resendCooldown, setResendCooldown] = useState(0);
-  const [otpDispatching, setOtpDispatching] = useState(false);
-
-  // Session persistence option (up to 4 hrs max)
   const [rememberMe, setRememberMe] = useState(false);
 
-  // Step 2: Google Authenticator (TOTP) / Recovery Codes / Device Approval
-  const [totpChallengeId, setTotpChallengeId] = useState('');
-  const [totpRequiresSetup, setTotpRequiresSetup] = useState(false);
-  const [totpQrDataUrl, setTotpQrDataUrl] = useState('');
-  const [totpManualSecret, setTotpManualSecret] = useState('');
-  const [totpAccountLabel, setTotpAccountLabel] = useState('');
-  const [useRecoveryMode, setUseRecoveryMode] = useState(false);
-  const [totpCode, setTotpCode] = useState('');
-  const [recoveryCode, setRecoveryCode] = useState('');
-  const [issuedRecoveryCodes, setIssuedRecoveryCodes] = useState<string[]>([]);
-  const [pendingSessionPayload, setPendingSessionPayload] =
-    useState<VerifyTotpData | null>(null);
-  const [pendingDevice, setPendingDevice] = useState<PendingDeviceInfo | null>(
-    null
-  );
+  const [challengeId, setChallengeId] = useState('');
+  const [captcha, setCaptcha] = useState<CaptchaChallengeData | null>(null);
+  const [captchaLoading, setCaptchaLoading] = useState(false);
+  const [captchaAnswer, setCaptchaAnswer] = useState('');
 
-  // Forgot password state
-  const [forgotIdentifier, setForgotIdentifier] = useState(initialUserId || '');
+  const [maskedMobile, setMaskedMobile] = useState('');
+  const [smsOtp, setSmsOtp] = useState('');
+  const [sandboxOtpPreview, setSandboxOtpPreview] = useState<string | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [sendingOtp, setSendingOtp] = useState(false);
+
+  const [totpCode, setTotpCode] = useState('');
+  const [recoveryCodeInput, setRecoveryCodeInput] = useState('');
+  const [useRecoveryMode, setUseRecoveryMode] = useState(false);
+  const [totpSetup, setTotpSetup] = useState<{
+    qrCodeDataUrl?: string;
+    manualSecret?: string;
+    accountLabel?: string;
+  } | null>(null);
+
+  const [generatedRecoveryCodes, setGeneratedRecoveryCodes] = useState<string[]>([]);
+  const [pendingLogin, setPendingLogin] = useState<PendingLoginResult | null>(null);
+  const [pendingDevice, setPendingDevice] = useState<PendingDeviceInfo | null>(null);
+
+  // Forgot password (OTP + TOTP) state
+  const [forgotUserId, setForgotUserId] = useState(initialUserId);
   const [forgotChallengeId, setForgotChallengeId] = useState('');
   const [forgotMaskedMobile, setForgotMaskedMobile] = useState('');
   const [forgotTotpRequired, setForgotTotpRequired] = useState(false);
-  const [forgotOtpPreview, setForgotOtpPreview] = useState<string | null>(null);
   const [forgotOtp, setForgotOtp] = useState('');
   const [forgotTotpCode, setForgotTotpCode] = useState('');
-  const [forgotNewPassword, setForgotNewPassword] = useState('');
-  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [forgotSandboxOtp, setForgotSandboxOtp] = useState<string | null>(null);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
 
-  // Firebase email reset OOB flow
+  // OOB password reset state
   const [oobEmail, setOobEmail] = useState('');
-  const [oobVerifying, setOobVerifying] = useState(false);
+  const [oobVerifying, setOobVerifying] = useState(Boolean(initialResetOobCode));
   const [oobNewPassword, setOobNewPassword] = useState('');
   const [oobConfirmPassword, setOobConfirmPassword] = useState('');
 
-  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(
-    initialSuccessBanner
-  );
+  const [successMsg, setSuccessMsg] = useState<string | null>(initialSuccessBanner);
 
-  const otpInputRef = useRef<HTMLInputElement | null>(null);
-  const captchaInputRef = useRef<HTMLInputElement | null>(null);
-
-  const loadCaptchaChallenge = useCallback(async (clearError = false) => {
-    if (clearError) setErrorMsg(null);
+  const loadCaptcha = useCallback(async (clearBanner = false) => {
+    if (clearBanner) {
+      setErrorMsg(null);
+    }
     setCaptchaLoading(true);
     try {
-      const res = await securityRequest<CaptchaRefreshData>('/api/auth/captcha', {
-        suppressNetworkErrorLog: true,
-      });
-      setCaptchaId(res.data.challengeId || '');
-      setCaptchaSvg(res.data.svg || '');
+      const res = await securityRequest<CaptchaChallengeData>('/api/auth/captcha');
+      setCaptcha(res.data);
       setCaptchaAnswer('');
     } catch (err) {
-      if (clearError) {
-        setErrorMsg(
-          extractFriendlyErrorMessage(err, 'Unable to load CAPTCHA.')
-        );
-      }
+      const msg =
+        err instanceof SecurityApiError || err instanceof Error
+          ? err.message
+          : 'Unable to load security CAPTCHA.';
+      setErrorMsg(msg);
     } finally {
       setCaptchaLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadCaptchaChallenge(false);
-  }, [loadCaptchaChallenge]);
+    if (!initialResetOobCode) {
+      void loadCaptcha(false);
+    }
+  }, [initialResetOobCode, loadCaptcha]);
 
   useEffect(() => {
     if (initialUserId) {
       setUserId(initialUserId);
-      setForgotIdentifier(initialUserId);
+      setForgotUserId(initialUserId);
     }
   }, [initialUserId]);
 
@@ -268,314 +186,230 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
-    const timer = window.setInterval(() => {
+    const timer = setInterval(() => {
       setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => clearInterval(timer);
   }, [resendCooldown]);
 
   useEffect(() => {
     if (!initialResetOobCode) return;
-    setView('FIREBASE_RESET');
+    let active = true;
+    setStep('OOB_RESET');
     setOobVerifying(true);
     setErrorMsg(null);
     verifyFirebasePasswordResetOobCode(initialResetOobCode)
       .then((email) => {
+        if (!active) return;
         setOobEmail(email);
       })
       .catch((err) => {
+        if (!active) return;
         setErrorMsg(
-          extractFriendlyErrorMessage(
-            err,
-            'Password reset link is invalid or expired.'
-          )
+          err instanceof Error
+            ? err.message
+            : 'Invalid or expired password reset link.'
         );
       })
       .finally(() => {
-        setOobVerifying(false);
+        if (active) setOobVerifying(false);
       });
+    return () => {
+      active = false;
+    };
   }, [initialResetOobCode]);
 
-  const resetToMainLogin = (keepBanner = false) => {
-    setView('LOGIN');
-    setCredChallenge(null);
-    setOtpChallengeId('');
-    setTotpChallengeId('');
-    setOtpSent(false);
-    setMaskedMobile('');
+  const handleRefreshCaptcha = () => {
+    setChallengeId('');
     setSmsOtp('');
+    setMaskedMobile('');
     setSandboxOtpPreview(null);
-    setResendCooldown(0);
-    setTotpCode('');
-    setRecoveryCode('');
-    setUseRecoveryMode(false);
-    setPendingDevice(null);
-    setIssuedRecoveryCodes([]);
-    setPendingSessionPayload(null);
-    setErrorMsg(null);
-    if (!keepBanner) {
-      setSuccessMsg(null);
-    }
-    void loadCaptchaChallenge(false);
+    void loadCaptcha(true);
   };
 
-  const handleIdentifierChange = (val: string) => {
-    setUserId(val);
-    if (otpSent || credChallenge) {
-      setCredChallenge(null);
-      setOtpChallengeId('');
-      setOtpSent(false);
-      setSmsOtp('');
-      setMaskedMobile('');
-      setSandboxOtpPreview(null);
-      setResendCooldown(0);
-    }
-  };
-
-  const handlePasswordChange = (val: string) => {
-    setPassword(val);
-    if (otpSent || credChallenge) {
-      setCredChallenge(null);
-      setOtpChallengeId('');
-      setOtpSent(false);
-      setSmsOtp('');
-      setMaskedMobile('');
-      setSandboxOtpPreview(null);
-      setResendCooldown(0);
-    }
-  };
-
-  const finalizeAuthenticatedSession = async (payload: VerifyTotpData) => {
-    if (payload.accessToken) {
-      setAuthToken(payload.accessToken);
-    }
-    if (payload.csrfToken) {
-      setCsrfToken(payload.csrfToken);
-    }
-    await onLoginSuccess(payload.user, payload.permissions, {
-      expiresAt: payload.session?.expiresAt,
-      rememberMe: payload.session?.rememberMe,
-    });
-  };
-
-  const dispatchOtpViaBackend = async (): Promise<boolean> => {
+  const handleSendOtp = async () => {
+    if (sendingOtp || submitting || resendCooldown > 0) return;
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    const trimmedId = userId.trim();
-    if (!trimmedId || !password) {
-      setErrorMsg('Enter your User ID or Registered Email and Password.');
-      return false;
-    }
-
-    const trimmedCaptcha = captchaAnswer.trim().toUpperCase();
-    if (!trimmedCaptcha || trimmedCaptcha.length < 5) {
-      setErrorMsg('Enter the 5-character CAPTCHA code shown above.');
-      captchaInputRef.current?.focus();
-      return false;
-    }
-    if (!captchaId) {
-      setErrorMsg('CAPTCHA challenge is not loaded yet. Click Refresh.');
-      return false;
-    }
-
-    setOtpDispatching(true);
-    try {
-      // Reuse active ch1 challenge only if credentials & rememberMe match
-      const credSig = `${trimmedId}|${password}|${rememberMe ? '1' : '0'}`;
-      let activeCh1Id =
-        credChallenge && credChallenge.signature === credSig
-          ? credChallenge.id
-          : '';
-
-      if (!activeCh1Id) {
-        const credRes = await securityRequest<LoginCredentialsData>(
-          '/api/auth/login-credentials',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              userId: trimmedId,
-              password,
-              rememberMe,
-            }),
-          }
-        );
-        activeCh1Id = credRes.data.challengeId;
-        setCredChallenge({ id: activeCh1Id, signature: credSig });
-      }
-
-      const verifyCapRes = await securityRequest<VerifyCaptchaData>(
-        '/api/auth/verify-captcha',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            challengeId: activeCh1Id,
-            captchaId,
-            captchaAnswer: trimmedCaptcha,
-          }),
-        }
-      );
-
-      setCredChallenge(null);
-      setOtpChallengeId(verifyCapRes.data.challengeId);
-      setOtpSent(true);
-      setMaskedMobile(verifyCapRes.data.maskedMobile);
-      setSandboxOtpPreview(verifyCapRes.data.sandboxOtpPreview || null);
-      setResendCooldown(verifyCapRes.data.resendCooldownSeconds || 30);
-      setSmsOtp('');
-      setSuccessMsg(
-        `SMS OTP sent to ${verifyCapRes.data.maskedMobile}. Enter the 6-digit code and click Send OTP & Login.`
-      );
-      onShowToast(
-        'info',
-        'OTP Sent',
-        `Verification code dispatched to ${verifyCapRes.data.maskedMobile}.`
-      );
-      window.setTimeout(() => otpInputRef.current?.focus(), 60);
-      return true;
-    } catch (err) {
-      if (err instanceof SecurityApiError) {
-        if (err.status === 401 || err.status === 403 || err.status === 423) {
-          setCredChallenge(null);
-        }
-        const errPayload = err.data as
-          | { captcha?: CaptchaRefreshData }
-          | undefined;
-        if (errPayload?.captcha?.challengeId && errPayload.captcha.svg) {
-          setCaptchaId(errPayload.captcha.challengeId);
-          setCaptchaSvg(errPayload.captcha.svg);
-          setCaptchaAnswer('');
-        } else {
-          void loadCaptchaChallenge(false);
-        }
-      } else {
-        void loadCaptchaChallenge(false);
-      }
-      setErrorMsg(
-        extractFriendlyErrorMessage(
-          err,
-          'Unable to verify credentials & CAPTCHA. Please retry.'
-        )
-      );
-      return false;
-    } finally {
-      setOtpDispatching(false);
-    }
-  };
-
-  const handleSendOrResendOtpButton = async () => {
-    if (otpDispatching || loading) return;
-
-    if (otpSent && otpChallengeId) {
-      if (resendCooldown > 0) return;
-      setErrorMsg(null);
-      setOtpDispatching(true);
+    if (challengeId && challengeId.startsWith('ch2.')) {
+      setSendingOtp(true);
       try {
-        const res = await securityRequest<ResendOtpData>(
-          '/api/auth/resend-otp',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              challengeId: otpChallengeId,
-              channel: 'SMS',
-            }),
-          }
-        );
-        setOtpChallengeId(res.data.challengeId);
-        setMaskedMobile(res.data.maskedMobile);
-        setSandboxOtpPreview(res.data.sandboxOtpPreview || null);
-        setResendCooldown(res.data.resendCooldownSeconds || 30);
+        const res = await securityRequest<{
+          challengeId?: string;
+          maskedMobile?: string;
+          resendCooldownSeconds?: number;
+          sandboxOtpPreview?: string;
+        }>('/api/auth/resend-otp', {
+          method: 'POST',
+          body: JSON.stringify({ challengeId }),
+        });
+        if (res.data.challengeId) setChallengeId(res.data.challengeId);
+        if (res.data.maskedMobile) setMaskedMobile(res.data.maskedMobile);
+        setSandboxOtpPreview(res.data.sandboxOtpPreview ?? null);
+        setResendCooldown(res.data.resendCooldownSeconds ?? 60);
         setSuccessMsg(
-          `A fresh 6-digit SMS OTP was sent to ${res.data.maskedMobile}.`
+          res.data.maskedMobile
+            ? `SMS OTP sent to ${res.data.maskedMobile}.`
+            : 'SMS OTP dispatched to your registered mobile.'
         );
-        onShowToast('info', 'OTP Resent', 'A new 6-digit verification code was sent.');
-        window.setTimeout(() => otpInputRef.current?.focus(), 60);
       } catch (err) {
         setErrorMsg(
-          extractFriendlyErrorMessage(err, 'Unable to resend OTP right now.')
+          err instanceof SecurityApiError || err instanceof Error
+            ? err.message
+            : 'Unable to send SMS OTP.'
         );
       } finally {
-        setOtpDispatching(false);
+        setSendingOtp(false);
       }
       return;
     }
 
-    await dispatchOtpViaBackend();
+    const cleanId = userId.trim();
+    const cleanPwd = password.trim();
+    const cleanCaptcha = captchaAnswer.trim();
+
+    if (!cleanId || !cleanPwd) {
+      setErrorMsg('User ID and Password are required before sending OTP.');
+      return;
+    }
+    if (!captcha?.challengeId || !cleanCaptcha) {
+      setErrorMsg('Enter the 5-character CAPTCHA code before sending OTP.');
+      return;
+    }
+
+    setSendingOtp(true);
+    try {
+      const credRes = await securityRequest<{
+        challengeId: string;
+        nextStep: string;
+        userId: string;
+        captcha: CaptchaChallengeData;
+      }>('/api/auth/login-credentials', {
+        method: 'POST',
+        body: JSON.stringify({
+          userId: cleanId,
+          password: cleanPwd,
+          rememberMe,
+        }),
+      });
+
+      const otpRes = await securityRequest<{
+        challengeId: string;
+        nextStep: string;
+        maskedMobile: string;
+        resendCooldownSeconds?: number;
+        sandboxOtpPreview?: string;
+      }>('/api/auth/verify-captcha', {
+        method: 'POST',
+        body: JSON.stringify({
+          challengeId: credRes.data.challengeId,
+          captchaId: captcha.challengeId,
+          captchaAnswer: cleanCaptcha,
+        }),
+      });
+
+      setChallengeId(otpRes.data.challengeId);
+      setMaskedMobile(otpRes.data.maskedMobile || '');
+      setSandboxOtpPreview(otpRes.data.sandboxOtpPreview || null);
+      setResendCooldown(otpRes.data.resendCooldownSeconds ?? 60);
+      setSuccessMsg(
+        otpRes.data.maskedMobile
+          ? `SMS OTP sent to ${otpRes.data.maskedMobile}.`
+          : otpRes.message || 'Verification OTP sent to your registered mobile.'
+      );
+    } catch (err) {
+      if (err instanceof SecurityApiError) {
+        const nextCaptcha = (err.data as { captcha?: CaptchaChallengeData } | undefined)
+          ?.captcha;
+        if (nextCaptcha) {
+          setCaptcha(nextCaptcha);
+          setCaptchaAnswer('');
+        }
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Unable to verify credentials and send OTP.'
+        );
+      }
+    } finally {
+      setSendingOtp(false);
+    }
   };
 
-  const handlePrimaryLoginSubmit = async (e: React.FormEvent) => {
+  const handleMainContinueSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (loading || otpDispatching) return;
     setErrorMsg(null);
+    setSuccessMsg(null);
 
-    if (!otpSent || !otpChallengeId) {
-      setLoading(true);
-      try {
-        await dispatchOtpViaBackend();
-      } finally {
-        setLoading(false);
-      }
-      return;
-    }
-
+    const cleanId = userId.trim();
+    const cleanPwd = password.trim();
     const cleanOtp = smsOtp.replace(/\s+/g, '');
+
+    if (!cleanId || !cleanPwd) {
+      setErrorMsg('User ID and Password are required.');
+      return;
+    }
+    if (!challengeId || !challengeId.startsWith('ch2.')) {
+      setErrorMsg('Click Send OTP first and enter the 6-digit SMS OTP.');
+      return;
+    }
     if (!/^\d{6}$/.test(cleanOtp)) {
-      setErrorMsg('Enter the valid 6-digit SMS OTP sent to your mobile.');
-      otpInputRef.current?.focus();
+      setErrorMsg('Enter the 6-digit SMS OTP.');
       return;
     }
 
-    setLoading(true);
+    setSubmitting(true);
     try {
-      const res = await securityRequest<VerifySmsOtpData>(
-        '/api/auth/verify-sms-otp',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            challengeId: otpChallengeId,
-            otp: cleanOtp,
-          }),
-        }
+      const res = await securityRequest<{
+        challengeId: string;
+        nextStep: string;
+        requiresSetup?: boolean;
+        qrCodeDataUrl?: string;
+        manualSecret?: string;
+        accountLabel?: string;
+      }>('/api/auth/verify-sms-otp', {
+        method: 'POST',
+        body: JSON.stringify({
+          challengeId,
+          otp: cleanOtp,
+        }),
+      });
+      setChallengeId(res.data.challengeId);
+      setTotpSetup(
+        res.data.requiresSetup
+          ? {
+              qrCodeDataUrl: res.data.qrCodeDataUrl,
+              manualSecret: res.data.manualSecret,
+              accountLabel: res.data.accountLabel,
+            }
+          : null
       );
-      setTotpChallengeId(res.data.challengeId);
-      setTotpRequiresSetup(Boolean(res.data.requiresSetup));
-      setTotpQrDataUrl(res.data.qrCodeDataUrl || '');
-      setTotpManualSecret(res.data.manualSecret || '');
-      setTotpAccountLabel(res.data.accountLabel || userId);
       setTotpCode('');
-      setRecoveryCode('');
+      setRecoveryCodeInput('');
       setUseRecoveryMode(false);
       setSuccessMsg(null);
-      setView('TOTP');
+      setStep('TOTP');
     } catch (err) {
-      if (err instanceof SecurityApiError && (err.status === 401 || err.status === 403 || err.status === 429)) {
-        if (err.message.toLowerCase().includes('restart') || err.status === 429) {
-          setOtpSent(false);
-          setOtpChallengeId('');
-          void loadCaptchaChallenge(false);
-        }
-      }
       setErrorMsg(
-        extractFriendlyErrorMessage(
-          err,
-          'SMS OTP verification failed. Please verify the code.'
-        )
+        err instanceof SecurityApiError || err instanceof Error
+          ? err.message
+          : 'SMS OTP verification failed.'
       );
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
   const handleTotpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    const bodyPayload = useRecoveryMode
+      ? { challengeId, recoveryCode: recoveryCodeInput.trim() }
+      : { challengeId, code: totpCode.trim() };
 
-    const payloadBody = useRecoveryMode
-      ? { challengeId: totpChallengeId, recoveryCode: recoveryCode.trim() }
-      : { challengeId: totpChallengeId, code: totpCode.trim() };
-
-    if (useRecoveryMode && !recoveryCode.trim()) {
-      setErrorMsg('Enter a single-use recovery code.');
+    if (useRecoveryMode && !recoveryCodeInput.trim()) {
+      setErrorMsg('Enter a valid single-use recovery code.');
       return;
     }
     if (!useRecoveryMode && !/^\d{6}$/.test(totpCode.trim())) {
@@ -583,820 +417,785 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       return;
     }
 
-    setLoading(true);
+    setSubmitting(true);
     try {
-      const res = await securityRequest<VerifyTotpData>(
-        '/api/auth/verify-totp',
-        {
-          method: 'POST',
-          body: JSON.stringify(payloadBody),
-        }
-      );
-      if (res.data.recoveryCodes && res.data.recoveryCodes.length > 0) {
-        setIssuedRecoveryCodes(res.data.recoveryCodes);
-        setPendingSessionPayload(res.data);
-        setView('RECOVERY_CODES');
-        return;
-      }
-      await finalizeAuthenticatedSession(res.data);
-    } catch (err) {
-      if (
-        err instanceof SecurityApiError &&
-        err.data &&
-        typeof err.data === 'object' &&
-        (err.data as { code?: string }).code === 'DEVICE_APPROVAL_REQUIRED'
-      ) {
-        const d = err.data as {
-          device?: {
-            deviceId?: string;
-            deviceName?: string;
-            browserInfo?: string;
-            osInfo?: string;
-            verificationStatus?: string;
-          };
+      const res = await securityRequest<{
+        user: UserProfile;
+        permissions: Record<string, boolean>;
+        csrfToken?: string;
+        accessToken?: string;
+        recoveryCodes?: string[];
+        session?: {
+          expiresAt?: string;
+          rememberMe?: boolean;
         };
-        setPendingDevice({
-          deviceId: d.device?.deviceId || 'UNKNOWN',
-          deviceName: d.device?.deviceName || 'Unrecognized Device',
-          browserInfo: d.device?.browserInfo,
-          osInfo: d.device?.osInfo,
-          verificationStatus:
-            d.device?.verificationStatus || 'PENDING_VERIFICATION',
-          message: err.message,
-        });
-        setView('DEVICE_APPROVAL_PENDING');
+      }>('/api/auth/verify-totp', {
+        method: 'POST',
+        body: JSON.stringify(bodyPayload),
+      });
+
+      if (res.data.csrfToken) setCsrfToken(res.data.csrfToken);
+      if (res.data.accessToken) setAuthToken(res.data.accessToken);
+
+      const loginPayload: PendingLoginResult = {
+        user: res.data.user,
+        permissions: res.data.permissions || {},
+        expiresAt: res.data.session?.expiresAt,
+        rememberMe: Boolean(res.data.session?.rememberMe ?? rememberMe),
+      };
+
+      if (Array.isArray(res.data.recoveryCodes) && res.data.recoveryCodes.length > 0) {
+        setGeneratedRecoveryCodes(res.data.recoveryCodes);
+        setPendingLogin(loginPayload);
+        setStep('RECOVERY_CODES');
         return;
       }
-      setErrorMsg(
-        extractFriendlyErrorMessage(
-          err,
-          'Authenticator verification failed. Please retry.'
-        )
-      );
+
+      onShowToast?.('success', 'Signed In', `Welcome back, ${res.data.user.fullName}`);
+      onLoginSuccess(loginPayload.user, loginPayload.permissions, {
+        expiresAt: loginPayload.expiresAt,
+        rememberMe: loginPayload.rememberMe,
+      });
+    } catch (err) {
+      if (err instanceof SecurityApiError) {
+        const errData = err.data as
+          | {
+              code?: string;
+              approvalRequired?: boolean;
+              quotaExceeded?: boolean;
+              approvedDeviceCount?: number;
+              maxApprovedDevices?: number;
+              device?: PendingDeviceInfo;
+            }
+          | undefined;
+        if (errData?.code === 'DEVICE_APPROVAL_REQUIRED' && errData.device) {
+          setPendingDevice({
+            ...errData.device,
+            quotaExceeded: errData.quotaExceeded,
+            approvedDeviceCount: errData.approvedDeviceCount,
+            maxApprovedDevices: errData.maxApprovedDevices,
+          });
+          setStep('DEVICE_PENDING');
+          return;
+        }
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Authenticator verification failed.'
+        );
+      }
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
   const handleRequestForgotOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const id = forgotIdentifier.trim();
-    if (!id) {
-      setErrorMsg('Enter your User ID or registered email.');
+    setSuccessMsg(null);
+    if (!forgotUserId.trim()) {
+      setErrorMsg('Enter your assigned User ID.');
       return;
     }
-
-    setLoading(true);
+    setSubmitting(true);
     try {
-      const res = await securityRequest<ForgotPasswordData>(
-        '/api/auth/forgot-password',
-        {
-          method: 'POST',
-          body: JSON.stringify({ userId: id }),
-        }
-      );
+      const res = await securityRequest<{
+        challengeId: string;
+        maskedMobile: string;
+        totpRequired?: boolean;
+        sandboxOtpPreview?: string;
+      }>('/api/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ userId: forgotUserId.trim() }),
+      });
       setForgotChallengeId(res.data.challengeId);
-      setForgotMaskedMobile(res.data.maskedMobile);
+      setForgotMaskedMobile(res.data.maskedMobile || '');
       setForgotTotpRequired(Boolean(res.data.totpRequired));
-      setForgotOtpPreview(res.data.sandboxOtpPreview || null);
-      setSuccessMsg(
-        `If the account is eligible, an OTP was dispatched to ${res.data.maskedMobile}.`
-      );
+      setForgotSandboxOtp(res.data.sandboxOtpPreview || null);
+      setSuccessMsg(res.message || 'Password reset OTP dispatched.');
     } catch (err) {
       setErrorMsg(
-        extractFriendlyErrorMessage(err, 'Unable to start password reset.')
+        err instanceof SecurityApiError || err instanceof Error
+          ? err.message
+          : 'Unable to initiate password reset.'
       );
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
-  const handleConfirmForgotReset = async (e: React.FormEvent) => {
+  const handleCompleteForgotReset = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    if (!forgotOtp.trim() || !forgotNewPassword || !forgotConfirmPassword) {
-      setErrorMsg('Complete OTP, new password, and confirmation fields.');
+    if (newPassword !== confirmNewPassword) {
+      setErrorMsg('Passwords do not match.');
       return;
     }
-
-    setLoading(true);
+    setSubmitting(true);
     try {
-      await securityRequest('/api/auth/reset-password', {
+      const res = await securityRequest<{ reset: boolean }>('/api/auth/reset-password', {
         method: 'POST',
         body: JSON.stringify({
           challengeId: forgotChallengeId,
           otp: forgotOtp.trim(),
-          ...(forgotTotpRequired ? { totpCode: forgotTotpCode.trim() } : {}),
-          newPassword: forgotNewPassword,
-          confirmPassword: forgotConfirmPassword,
+          totpCode: forgotTotpCode.trim() || undefined,
+          newPassword,
+          confirmPassword: confirmNewPassword,
         }),
       });
-      setPassword('');
-      setUserId(forgotIdentifier.trim());
       setForgotChallengeId('');
       setForgotOtp('');
       setForgotTotpCode('');
-      setForgotNewPassword('');
-      setForgotConfirmPassword('');
-      setForgotOtpPreview(null);
-      resetToMainLogin(true);
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setUserId(forgotUserId.trim());
+      setPassword('');
+      setStep('MAIN');
+      void loadCaptcha(false);
       setSuccessMsg(
-        'Password reset successful. Sign in with your new password.'
+        res.message || 'Password updated successfully. Sign in using your new password.'
       );
     } catch (err) {
       setErrorMsg(
-        extractFriendlyErrorMessage(err, 'Unable to reset password.')
+        err instanceof SecurityApiError || err instanceof Error
+          ? err.message
+          : 'Password reset failed.'
       );
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
-  const handleFirebaseResetSubmit = async (e: React.FormEvent) => {
+  const handleOobResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMsg(null);
     if (!initialResetOobCode) return;
+    setErrorMsg(null);
     if (!oobNewPassword || oobNewPassword !== oobConfirmPassword) {
       setErrorMsg('Passwords do not match.');
       return;
     }
-
-    setLoading(true);
+    setSubmitting(true);
     try {
       await confirmFirebasePasswordReset(initialResetOobCode, oobNewPassword);
-      onShowToast(
-        'success',
-        'Password Updated',
-        'Your Firebase password has been reset. You can now sign in.'
-      );
+      setSuccessMsg('Password reset complete. Sign in with your new password.');
+      setOobNewPassword('');
+      setOobConfirmPassword('');
       onClearResetOobCode?.();
-      resetToMainLogin(true);
-      setSuccessMsg('Password updated successfully. Sign in to continue.');
+      setStep('MAIN');
+      void loadCaptcha(false);
     } catch (err) {
       setErrorMsg(
-        extractFriendlyErrorMessage(err, 'Failed to reset Firebase password.')
+        err instanceof Error ? err.message : 'Unable to complete password reset.'
       );
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   };
 
-  const footerVersionText = BRAND.builtAt
-    ? `v${BRAND.version} · Updated ${BRAND.builtAtLabel}`
-    : `v${BRAND.version}`;
+  const resetToMainLogin = () => {
+    setStep('MAIN');
+    setChallengeId('');
+    setSmsOtp('');
+    setMaskedMobile('');
+    setSandboxOtpPreview(null);
+    setResendCooldown(0);
+    setTotpCode('');
+    setRecoveryCodeInput('');
+    setTotpSetup(null);
+    setPendingDevice(null);
+    setErrorMsg(null);
+    void loadCaptcha(false);
+  };
+
+  const captchaImgSrc = toCaptchaImageSrc(captcha?.svg);
 
   return (
-    <div className="mun-login-portal" data-testid="mun-canonical-login-portal">
-      <div className="mun-login-container">
-        {/* A. BRANDING SECTION */}
-        <header className="mun-login-branding">
-          <div className="mun-login-logo-box">
-            {!logoImgError && BRAND.logoPath ? (
-              <img
-                src={BRAND.logoPath}
-                alt="MUN COMPUTER Logo"
-                referrerPolicy="no-referrer"
-                onError={() => setLogoImgError(true)}
-                className="mun-login-logo-img"
-              />
-            ) : (
-              <svg
-                viewBox="0 0 36 36"
-                className="mun-login-logo-img"
-                aria-hidden="true"
-              >
-                <rect x="2" y="2" width="32" height="32" rx="4" fill="#0A2E8A" />
-                <path
-                  d="M8 25V11h4.2l5.8 8.2L23.8 11H28v14h-4v-7.5L18 25l-6-7.5V25H8z"
-                  fill="#FFFFFF"
-                />
-                <circle cx="29" cy="7" r="3" fill="#DC2626" />
-              </svg>
-            )}
+    <div className="mun-login-lock-shell">
+      <div className="mun-login-lock-center">
+        <div className="mun-login-lock-card space-y-5">
+          <div className="flex flex-col items-center text-center space-y-1.5">
+            <BrandLogo size="lg" />
+            <p className="text-[11px] font-semibold tracking-[0.16em] uppercase text-neutral-500 dark:text-neutral-400">
+              {BRAND.loginSubtitle}
+            </p>
           </div>
-          <h1 className="mun-login-brand-title">{BRAND.name}</h1>
-          <p className="mun-login-brand-subtitle">SECURE LOGIN PORTAL</p>
-        </header>
 
-        {/* B. LOGIN CARD */}
-        <main className="mun-login-card">
-          <div className="space-y-4">
-            {successMsg && (
-              <div className="mun-login-alert mun-login-alert--success">
-                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-600" />
-                <span>{successMsg}</span>
+          {step === 'MAIN' && (
+            <div className="space-y-1">
+              <h1 className="text-lg font-semibold tracking-tight text-neutral-950 dark:text-white">
+                {BRAND.loginHeading}
+              </h1>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                {BRAND.loginSupportingText}
+              </p>
+            </div>
+          )}
+
+          {successMsg && (
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200 flex items-start gap-2">
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{successMsg}</span>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 flex items-start gap-2"
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {step === 'MAIN' && (
+            <form onSubmit={handleMainContinueSubmit} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="erp-user-id"
+                  className="block text-xs font-semibold text-neutral-800 dark:text-neutral-200 mb-1.5"
+                >
+                  User ID
+                </label>
+                <input
+                  id="erp-user-id"
+                  type="text"
+                  autoComplete="username"
+                  value={userId}
+                  onChange={(e) => {
+                    setUserId(e.target.value);
+                    if (challengeId) {
+                      setChallengeId('');
+                      setMaskedMobile('');
+                      setSandboxOtpPreview(null);
+                    }
+                  }}
+                  placeholder="Enter your User ID"
+                  required
+                  className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm text-neutral-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
+                />
               </div>
-            )}
 
-            {errorMsg && (
-              <div role="alert" className="mun-login-alert mun-login-alert--error">
-                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
-                <span>{errorMsg}</span>
+              <div>
+                <label
+                  htmlFor="erp-password"
+                  className="block text-xs font-semibold text-neutral-800 dark:text-neutral-200 mb-1.5"
+                >
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="erp-password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (challengeId) {
+                        setChallengeId('');
+                        setMaskedMobile('');
+                        setSandboxOtpPreview(null);
+                      }
+                    }}
+                    placeholder="Enter your password"
+                    required
+                    className="w-full h-10 pl-3 pr-10 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm text-neutral-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
               </div>
-            )}
 
-            {/* C. PRIMARY LOGIN FORM — LOCKED FIELD ORDER */}
-            {view === 'LOGIN' && (
-              <form onSubmit={handlePrimaryLoginSubmit} className="mun-login-form">
-                {/* 1. User ID or Registered Email */}
-                <div className="mun-login-field">
-                  <label htmlFor="erp-user-id" className="mun-login-label">
-                    User ID or Registered Email
-                  </label>
-                  <div className="mun-login-input-wrap">
-                    <span className="mun-login-input-icon" aria-hidden="true">
-                      <User className="h-4 w-4" />
-                    </span>
-                    <input
-                      id="erp-user-id"
-                      type="text"
-                      autoComplete="username"
-                      value={userId}
-                      onChange={(e) => handleIdentifierChange(e.target.value)}
-                      placeholder="Enter User ID or registered email"
-                      className="mun-login-input mun-login-input--with-left-icon"
-                      required
-                    />
+              <div>
+                <div
+                  className="mun-login-captcha-row"
+                  data-testid="captcha-horizontal-row"
+                >
+                  <div
+                    className="mun-login-captcha-box"
+                    data-testid="captcha-image-box"
+                  >
+                    {captchaImgSrc ? (
+                      <img
+                        src={captchaImgSrc}
+                        alt="Security CAPTCHA Challenge"
+                        className="mun-login-captcha-img"
+                      />
+                    ) : (
+                      <span className="text-[11px] font-mono text-neutral-500">
+                        {captchaLoading ? 'Loading...' : 'CAPTCHA'}
+                      </span>
+                    )}
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={handleRefreshCaptcha}
+                    disabled={captchaLoading}
+                    aria-label="Refresh CAPTCHA"
+                    data-testid="captcha-refresh-btn"
+                    className="mun-login-captcha-refresh"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${captchaLoading ? 'animate-spin' : ''}`}
+                    />
+                    <span>Refresh</span>
+                  </button>
+
+                  <input
+                    id="erp-captcha-code"
+                    type="text"
+                    value={captchaAnswer}
+                    onChange={(e) => setCaptchaAnswer(e.target.value)}
+                    placeholder="Enter the 5-character code"
+                    aria-label="Enter the 5-character code"
+                    autoComplete="off"
+                    maxLength={8}
+                    required
+                    data-testid="captcha-input"
+                    className="mun-login-captcha-input focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="erp-sms-otp"
+                  className="block text-xs font-semibold text-neutral-800 dark:text-neutral-200"
+                >
+                  SMS OTP
+                </label>
+
+                {sandboxOtpPreview && (
+                  <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                    Development OTP Preview:{' '}
+                    <span className="font-bold font-mono">{sandboxOtpPreview}</span>
+                  </div>
+                )}
+
+                <div className="mun-login-otp-row" data-testid="sms-otp-row">
+                  <input
+                    id="erp-sms-otp"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    autoComplete="one-time-code"
+                    value={smsOtp}
+                    onChange={(e) => setSmsOtp(e.target.value)}
+                    placeholder="Enter 6-digit OTP"
+                    className="w-full h-[42px] px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm font-mono tracking-[0.2em] placeholder:tracking-normal placeholder:font-sans placeholder:text-xs text-neutral-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={handleSendOtp}
+                    disabled={sendingOtp || submitting || resendCooldown > 0}
+                    data-testid="send-otp-btn"
+                    className="mun-login-send-otp-btn"
+                  >
+                    Send OTP
+                  </button>
                 </div>
 
-                {/* 2. Password with show/hide password icon */}
-                <div className="mun-login-field">
-                  <label htmlFor="erp-password" className="mun-login-label">
-                    Password
-                  </label>
-                  <div className="mun-login-input-wrap">
-                    <span className="mun-login-input-icon" aria-hidden="true">
-                      <Lock className="h-4 w-4" />
-                    </span>
+                {(maskedMobile || resendCooldown > 0) && (
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {maskedMobile ? `Sent to ${maskedMobile}` : ''}
+                    {maskedMobile && resendCooldown > 0 ? ' · ' : ''}
+                    {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : ''}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between text-xs pt-0.5">
+                <label className="inline-flex items-center gap-2 text-neutral-700 dark:text-neutral-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={rememberMe}
+                    onChange={(e) => setRememberMe(e.target.checked)}
+                    className="rounded border-neutral-300 dark:border-neutral-700"
+                  />
+                  <span>Session up to 4 hours</span>
+                </label>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setSuccessMsg(null);
+                    setForgotUserId(userId.trim());
+                    setForgotChallengeId('');
+                    setStep('FORGOT_PASSWORD');
+                  }}
+                  className="font-medium text-neutral-700 dark:text-neutral-300 hover:underline"
+                >
+                  Forgot Password?
+                </button>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting || sendingOtp}
+                data-testid="login-continue-btn"
+                className="mun-login-continue-btn"
+              >
+                Continue
+              </button>
+            </form>
+          )}
+
+          {step === 'TOTP' && (
+            <form onSubmit={handleTotpSubmit} className="space-y-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+                  <ShieldCheck className="h-4 w-4" />
+                  <span>Google Authenticator (TOTP)</span>
+                </div>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  {totpSetup
+                    ? 'Scan the QR code or enter the setup key in Google Authenticator, then enter the 6-digit code.'
+                    : 'Enter the 6-digit verification code from Google Authenticator.'}
+                </p>
+              </div>
+
+              {totpSetup && (
+                <div className="rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 p-3 space-y-2 text-center">
+                  {totpSetup.qrCodeDataUrl && (
+                    <img
+                      src={totpSetup.qrCodeDataUrl}
+                      alt="Google Authenticator Setup QR"
+                      className="mx-auto h-36 w-36 rounded bg-white p-1"
+                    />
+                  )}
+                  {totpSetup.manualSecret && (
+                    <div className="select-all font-mono text-xs break-all bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded px-2 py-1.5 text-neutral-900 dark:text-neutral-100">
+                      {totpSetup.manualSecret}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div>
+                {useRecoveryMode ? (
+                  <input
+                    type="text"
+                    value={recoveryCodeInput}
+                    onChange={(e) => setRecoveryCodeInput(e.target.value)}
+                    placeholder="XXXX-XXXX"
+                    autoFocus
+                    required
+                    className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-center text-sm tracking-widest uppercase font-mono text-neutral-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={totpCode}
+                    onChange={(e) => setTotpCode(e.target.value)}
+                    placeholder="000000"
+                    autoFocus
+                    required
+                    className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-center text-base tracking-[0.35em] font-mono text-neutral-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
+                  />
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                data-testid="totp-continue-btn"
+                className="mun-login-continue-btn"
+              >
+                Continue
+              </button>
+
+              <div className="flex items-center justify-between text-xs">
+                <button
+                  type="button"
+                  onClick={resetToMainLogin}
+                  className="text-neutral-600 dark:text-neutral-400 hover:underline"
+                >
+                  Start Over
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg(null);
+                    setUseRecoveryMode((prev) => !prev);
+                  }}
+                  className="font-medium text-neutral-700 dark:text-neutral-300 hover:underline"
+                >
+                  {useRecoveryMode
+                    ? 'Use 6-digit authenticator code'
+                    : 'Use a single-use recovery code'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {step === 'RECOVERY_CODES' && pendingLogin && (
+            <div className="space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-neutral-950 dark:text-white flex items-center gap-1.5">
+                  <KeyRound className="h-4 w-4" />
+                  <span>Save Your Single-Use Recovery Codes</span>
+                </h2>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  Store these 8 backup codes securely. Each code works once if you lose access to Google Authenticator.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {generatedRecoveryCodes.map((rc) => (
+                  <div
+                    key={rc}
+                    className="select-all font-mono text-xs text-center py-1.5 px-2 rounded border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950"
+                  >
+                    {rc}
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onShowToast?.(
+                    'success',
+                    'Signed In',
+                    `Welcome back, ${pendingLogin.user.fullName}`
+                  );
+                  onLoginSuccess(pendingLogin.user, pendingLogin.permissions, {
+                    expiresAt: pendingLogin.expiresAt,
+                    rememberMe: pendingLogin.rememberMe,
+                  });
+                }}
+                className="mun-login-continue-btn"
+              >
+                Continue to Dashboard
+              </button>
+            </div>
+          )}
+
+          {step === 'DEVICE_PENDING' && pendingDevice && (
+            <div className="space-y-4 text-center">
+              <div className="mx-auto h-10 w-10 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-neutral-950 dark:text-white">
+                  Master Admin Device Approval Required
+                </h2>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  {pendingDevice.quotaExceeded
+                    ? `Global approved device quota (${pendingDevice.approvedDeviceCount ?? 3}/${pendingDevice.maxApprovedDevices ?? 3}) is full. Ask Master Admin to approve this device.`
+                    : 'This device is pending verification by Master Admin before dashboard access is allowed.'}
+                </p>
+                <p className="text-xs font-mono font-semibold text-neutral-800 dark:text-neutral-200 pt-1">
+                  Device ID: {pendingDevice.deviceId}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={resetToMainLogin}
+                className="w-full h-10 rounded-lg border border-neutral-300 dark:border-neutral-700 text-xs font-semibold hover:bg-neutral-50 dark:hover:bg-neutral-800"
+              >
+                Return to Sign In
+              </button>
+            </div>
+          )}
+
+          {step === 'FORGOT_PASSWORD' && (
+            <div className="space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-neutral-950 dark:text-white">
+                  Reset Account Password
+                </h2>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  Verify your registered mobile OTP
+                  {forgotTotpRequired ? ' and Google Authenticator code' : ''} to set a new password.
+                </p>
+              </div>
+
+              {!forgotChallengeId ? (
+                <form onSubmit={handleRequestForgotOtp} className="space-y-3">
+                  <div>
+                    <label
+                      htmlFor="forgot-user-id"
+                      className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1"
+                    >
+                      User ID
+                    </label>
                     <input
-                      id="erp-password"
-                      type={showPassword ? 'text' : 'password'}
-                      autoComplete="current-password"
-                      value={password}
-                      onChange={(e) => handlePasswordChange(e.target.value)}
-                      placeholder="Enter your password"
-                      className="mun-login-input mun-login-input--with-left-icon mun-login-input--with-right-btn"
+                      id="forgot-user-id"
+                      type="text"
+                      value={forgotUserId}
+                      onChange={(e) => setForgotUserId(e.target.value)}
+                      placeholder="Enter your User ID"
                       required
+                      className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="mun-login-continue-btn"
+                  >
+                    {submitting ? 'Sending OTP...' : 'Send OTP'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleCompleteForgotReset} className="space-y-3">
+                  {forgotSandboxOtp && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                      Development OTP Preview:{' '}
+                      <span className="font-bold font-mono">{forgotSandboxOtp}</span>
+                    </div>
+                  )}
+                  <p className="text-xs text-neutral-500">
+                    OTP sent to {forgotMaskedMobile || 'registered mobile'}.
+                  </p>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={forgotOtp}
+                    onChange={(e) => setForgotOtp(e.target.value)}
+                    placeholder="Enter 6-digit OTP"
+                    required
+                    className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm font-mono"
+                  />
+                  {forgotTotpRequired && (
+                    <input
+                      type="text"
+                      value={forgotTotpCode}
+                      onChange={(e) => setForgotTotpCode(e.target.value)}
+                      placeholder="Google Authenticator 6-digit or recovery code"
+                      required
+                      className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm font-mono"
+                    />
+                  )}
+                  <div className="relative">
+                    <input
+                      type={showNewPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="New strong password (12+ chars)"
+                      required
+                      className="w-full h-10 pl-3 pr-10 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm"
                     />
                     <button
                       type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="mun-login-eye-btn"
+                      onClick={() => setShowNewPassword((p) => !p)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-500"
                     >
-                      {showPassword ? (
+                      {showNewPassword ? (
                         <EyeOff className="h-4 w-4" />
                       ) : (
                         <Eye className="h-4 w-4" />
                       )}
                     </button>
                   </div>
-                </div>
-
-                {/* 3. CAPTCHA Section */}
-                <div className="mun-login-subbox">
-                  <div className="mun-login-subbox-header">
-                    <span className="mun-login-subbox-title">CAPTCHA</span>
-                    <span className="mun-login-subbox-hint">
-                      Enter the 5-character code
-                    </span>
-                  </div>
-
-                  <div className="mun-login-captcha-row">
-                    <div className="mun-login-captcha-img-wrap">
-                      {captchaSvg ? (
-                        <img
-                          src={svgToDataUrl(captchaSvg)}
-                          alt="Security CAPTCHA Challenge"
-                          className="mun-login-captcha-img"
-                        />
-                      ) : (
-                        <span className="text-xs text-slate-500">
-                          {captchaLoading ? 'Loading CAPTCHA...' : 'CAPTCHA unavailable'}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void loadCaptchaChallenge(true)}
-                      disabled={captchaLoading || otpDispatching || loading}
-                      className="mun-login-secondary-btn"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${captchaLoading ? 'animate-spin' : ''}`}
-                        aria-hidden="true"
-                      />
-                      <span>Refresh</span>
-                    </button>
-                  </div>
-
                   <input
-                    ref={captchaInputRef}
-                    id="erp-captcha"
-                    type="text"
-                    maxLength={5}
-                    autoComplete="off"
-                    value={captchaAnswer}
-                    onChange={(e) => setCaptchaAnswer(e.target.value.toUpperCase())}
-                    placeholder="Enter 5-character code"
-                    aria-label="Enter 5-character CAPTCHA code"
-                    className="mun-login-code-input uppercase"
-                    required={!otpSent}
+                    type={showNewPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={confirmNewPassword}
+                    onChange={(e) => setConfirmNewPassword(e.target.value)}
+                    placeholder="Confirm new password"
+                    required
+                    className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm"
                   />
-                </div>
-
-                {/* 4. SMS OTP Section */}
-                <div className="mun-login-subbox">
-                  <div className="mun-login-subbox-header">
-                    <span className="mun-login-subbox-title">SMS OTP</span>
-                    <span className="mun-login-subbox-hint">
-                      {otpSent && maskedMobile
-                        ? `Sent to ${maskedMobile}`
-                        : '6-digit SMS code'}
-                    </span>
-                  </div>
-
-                  {sandboxOtpPreview && (
-                    <div className="mun-login-alert mun-login-alert--sandbox">
-                      <span>
-                        Dev OTP Preview:{' '}
-                        <strong className="font-mono tracking-wider">
-                          {sandboxOtpPreview}
-                        </strong>
-                      </span>
-                    </div>
-                  )}
-
-                  <div className="mun-login-otp-row">
-                    <button
-                      type="button"
-                      onClick={() => void handleSendOrResendOtpButton()}
-                      disabled={
-                        otpDispatching ||
-                        loading ||
-                        (otpSent && resendCooldown > 0)
-                      }
-                      className="mun-login-secondary-btn"
-                    >
-                      {otpDispatching ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
-                      )}
-                      <span>
-                        {otpDispatching
-                          ? 'Sending...'
-                          : otpSent && resendCooldown > 0
-                            ? `Resend (${resendCooldown}s)`
-                            : otpSent
-                              ? 'Resend OTP'
-                              : 'Send OTP'}
-                      </span>
-                    </button>
-
-                    <input
-                      ref={otpInputRef}
-                      id="erp-sms-otp"
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={6}
-                      autoComplete="one-time-code"
-                      value={smsOtp}
-                      onChange={(e) =>
-                        setSmsOtp(e.target.value.replace(/\D/g, '').slice(0, 6))
-                      }
-                      placeholder="Enter 6-digit OTP"
-                      aria-label="Enter 6-digit SMS OTP"
-                      className="mun-login-code-input"
-                    />
-                  </div>
-                </div>
-
-                {/* 5. Keep session active (up to 4 hrs) & 6. Forgot password link */}
-                <div className="mun-login-meta-row">
-                  <label className="mun-login-remember-label">
-                    <input
-                      type="checkbox"
-                      checked={rememberMe}
-                      onChange={(e) => setRememberMe(e.target.checked)}
-                      className="mun-login-checkbox"
-                    />
-                    <span>Keep session active (up to 4 hrs)</span>
-                  </label>
                   <button
-                    type="button"
-                    onClick={() => {
-                      setErrorMsg(null);
-                      setSuccessMsg(null);
-                      setForgotIdentifier(userId);
-                      setView('FORGOT_PASSWORD');
-                    }}
-                    className="mun-login-link-btn"
+                    type="submit"
+                    disabled={submitting}
+                    className="mun-login-continue-btn"
                   >
-                    Forgot password?
+                    {submitting ? 'Updating...' : 'Reset Password'}
                   </button>
-                </div>
+                </form>
+              )}
 
-                {/* 7. Primary Login Button */}
-                <button
-                  type="submit"
-                  disabled={loading || otpDispatching}
-                  className="mun-login-primary-btn"
-                >
-                  {loading || otpDispatching ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  ) : null}
-                  <span>Send OTP &amp; Login</span>
-                  {!loading && !otpDispatching && (
-                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                  )}
-                </button>
-              </form>
-            )}
+              <button
+                type="button"
+                onClick={resetToMainLogin}
+                className="w-full text-xs text-neutral-600 dark:text-neutral-400 hover:underline flex items-center justify-center gap-1"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to Sign In</span>
+              </button>
+            </div>
+          )}
 
-            {/* GOOGLE AUTHENTICATOR (TOTP) VERIFICATION */}
-            {view === 'TOTP' && (
-              <form onSubmit={handleTotpSubmit} className="mun-login-form">
-                <div>
-                  <h2 className="text-base font-semibold text-neutral-950 flex items-center gap-2">
-                    <KeyRound className="h-4 w-4 text-blue-800" />
-                    <span>Google Authenticator Verification</span>
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-500">
-                    {totpRequiresSetup
-                      ? 'Scan this QR code or enter the manual secret in Google Authenticator, then enter the 6-digit code.'
-                      : `Enter the current 6-digit code from Google Authenticator for ${totpAccountLabel}.`}
-                  </p>
-                </div>
-
-                {totpRequiresSetup && (totpQrDataUrl || totpManualSecret) && (
-                  <div className="mun-login-subbox text-center items-center">
-                    {totpQrDataUrl && (
-                      <img
-                        src={totpQrDataUrl}
-                        alt="Google Authenticator Enrollment QR"
-                        className="h-40 w-40 mx-auto rounded bg-white p-1.5 border border-slate-200"
-                      />
-                    )}
-                    {totpManualSecret && (
-                      <div className="w-full space-y-1">
-                        <p className="text-[11px] uppercase tracking-wider text-slate-500">
-                          Manual Setup Secret
-                        </p>
-                        <div className="select-all font-mono text-xs font-semibold bg-white border border-slate-200 rounded px-2.5 py-1.5 break-all text-neutral-900">
-                          {totpManualSecret}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {!useRecoveryMode ? (
-                  <div className="mun-login-field">
-                    <label className="mun-login-label">Authenticator Code</label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={6}
-                      autoFocus
-                      value={totpCode}
-                      onChange={(e) =>
-                        setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))
-                      }
-                      placeholder="000000"
-                      className="mun-login-code-input"
-                      required
-                    />
-                  </div>
+          {step === 'OOB_RESET' && (
+            <form onSubmit={handleOobResetSubmit} className="space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-neutral-950 dark:text-white">
+                  Set New Password
+                </h2>
+                {oobVerifying ? (
+                  <p className="text-xs text-neutral-500">Verifying reset link...</p>
                 ) : (
-                  <div className="mun-login-field">
-                    <label className="mun-login-label">
-                      Single-Use Recovery Code
-                    </label>
-                    <input
-                      type="text"
-                      autoFocus
-                      value={recoveryCode}
-                      onChange={(e) => setRecoveryCode(e.target.value)}
-                      placeholder="XXXX-XXXX"
-                      className="mun-login-code-input uppercase"
-                      required
-                    />
-                  </div>
+                  <p className="text-xs text-neutral-500">
+                    Resetting password for {oobEmail || 'your account'}.
+                  </p>
                 )}
-
-                <div className="mun-login-meta-row">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setErrorMsg(null);
-                      setUseRecoveryMode((prev) => !prev);
-                    }}
-                    className="mun-login-link-btn"
-                  >
-                    {useRecoveryMode
-                      ? 'Use 6-digit Authenticator code'
-                      : 'Use a single-use recovery code'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => resetToMainLogin()}
-                    className="text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
-                  >
-                    Back to Login
-                  </button>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="mun-login-primary-btn"
-                >
-                  {loading && (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  )}
-                  <span>Verify &amp; Open ERP</span>
-                  {!loading && <ArrowRight className="h-4 w-4" aria-hidden="true" />}
-                </button>
-              </form>
-            )}
-
-            {/* FIRST-TIME TOTP RECOVERY CODES */}
-            {view === 'RECOVERY_CODES' && (
-              <div className="mun-login-form">
-                <div>
-                  <h2 className="text-base font-semibold text-neutral-950">
-                    Save Your Single-Use Recovery Codes
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Google Authenticator is now active. Store these backup codes
-                    securely; each code can only be used once.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  {issuedRecoveryCodes.map((code) => (
-                    <div
-                      key={code}
-                      className="select-all font-mono text-xs font-semibold text-center rounded-lg border border-slate-200 bg-slate-50 py-2 px-2 text-neutral-900"
-                    >
-                      {code}
-                    </div>
-                  ))}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (pendingSessionPayload) {
-                      void finalizeAuthenticatedSession(pendingSessionPayload);
-                    }
-                  }}
-                  className="mun-login-primary-btn"
-                >
-                  <span>Continue to Dashboard</span>
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </button>
               </div>
-            )}
 
-            {/* DEVICE APPROVAL PENDING */}
-            {view === 'DEVICE_APPROVAL_PENDING' && pendingDevice && (
-              <div className="mun-login-form">
-                <div className="flex items-start gap-3">
-                  <div className="h-10 w-10 rounded-full bg-amber-100 flex items-center justify-center shrink-0">
-                    <ShieldAlert className="h-5 w-5 text-amber-700" />
-                  </div>
-                  <div>
-                    <h2 className="text-base font-semibold text-neutral-950">
-                      Master Admin Device Approval Required
-                    </h2>
-                    <p className="mt-1 text-xs text-slate-600">
-                      {pendingDevice.message}
-                    </p>
-                  </div>
-                </div>
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={oobNewPassword}
+                onChange={(e) => setOobNewPassword(e.target.value)}
+                placeholder="New strong password"
+                required
+                className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm"
+              />
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={oobConfirmPassword}
+                onChange={(e) => setOobConfirmPassword(e.target.value)}
+                placeholder="Confirm new password"
+                required
+                className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm"
+              />
 
-                <div className="mun-login-subbox font-mono text-xs text-slate-700">
-                  <div>Device ID: {pendingDevice.deviceId}</div>
-                  <div className="text-slate-500">
-                    Device: {pendingDevice.deviceName}
-                  </div>
-                  <div className="text-slate-500">
-                    Status: {pendingDevice.verificationStatus}
-                  </div>
-                </div>
+              <button
+                type="submit"
+                disabled={submitting || oobVerifying}
+                className="mun-login-continue-btn"
+              >
+                {submitting ? 'Saving...' : 'Confirm Password Reset'}
+              </button>
 
-                <button
-                  type="button"
-                  onClick={() => resetToMainLogin()}
-                  className="mun-login-secondary-btn w-full"
-                >
-                  <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-                  <span>Return to Sign-In</span>
-                </button>
-              </div>
-            )}
-
-            {/* FORGOT PASSWORD */}
-            {view === 'FORGOT_PASSWORD' && (
-              <div className="mun-login-form">
-                <div>
-                  <h2 className="text-base font-semibold text-neutral-950">
-                    Reset Account Password
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Verify via registered mobile SMS OTP to set a new strong
-                    password.
-                  </p>
-                </div>
-
-                {!forgotChallengeId ? (
-                  <form onSubmit={handleRequestForgotOtp} className="mun-login-form">
-                    <div className="mun-login-field">
-                      <label className="mun-login-label">
-                        User ID or Registered Email
-                      </label>
-                      <input
-                        type="text"
-                        value={forgotIdentifier}
-                        onChange={(e) => setForgotIdentifier(e.target.value)}
-                        placeholder="Enter User ID or registered email"
-                        className="mun-login-input"
-                        required
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={loading}
-                      className="mun-login-primary-btn"
-                    >
-                      {loading && (
-                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      )}
-                      <span>Send Reset OTP</span>
-                      {!loading && (
-                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                      )}
-                    </button>
-                  </form>
-                ) : (
-                  <form onSubmit={handleConfirmForgotReset} className="mun-login-form">
-                    {forgotOtpPreview && (
-                      <div className="mun-login-alert mun-login-alert--sandbox">
-                        <span>
-                          Dev OTP Preview:{' '}
-                          <strong className="font-mono">{forgotOtpPreview}</strong>
-                        </span>
-                      </div>
-                    )}
-                    <p className="text-xs text-slate-600">
-                      OTP dispatched to{' '}
-                      <span className="font-mono font-semibold text-neutral-900">
-                        {forgotMaskedMobile}
-                      </span>
-                    </p>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={6}
-                      value={forgotOtp}
-                      onChange={(e) => setForgotOtp(e.target.value)}
-                      placeholder="6-digit SMS OTP"
-                      className="mun-login-code-input"
-                      required
-                    />
-                    {forgotTotpRequired && (
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={6}
-                        value={forgotTotpCode}
-                        onChange={(e) => setForgotTotpCode(e.target.value)}
-                        placeholder="Google Authenticator 6-digit code"
-                        className="mun-login-code-input"
-                        required
-                      />
-                    )}
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      value={forgotNewPassword}
-                      onChange={(e) => setForgotNewPassword(e.target.value)}
-                      placeholder="New strong password"
-                      className="mun-login-input"
-                      required
-                    />
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      value={forgotConfirmPassword}
-                      onChange={(e) => setForgotConfirmPassword(e.target.value)}
-                      placeholder="Confirm new password"
-                      className="mun-login-input"
-                      required
-                    />
-                    <button
-                      type="submit"
-                      disabled={loading}
-                      className="mun-login-primary-btn"
-                    >
-                      {loading && (
-                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      )}
-                      <span>Reset Password</span>
-                      {!loading && (
-                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                      )}
-                    </button>
-                  </form>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setForgotChallengeId('');
-                    resetToMainLogin();
-                  }}
-                  className="mun-login-secondary-btn w-full"
-                >
-                  <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-                  <span>Back to Sign-In</span>
-                </button>
-              </div>
-            )}
-
-            {/* FIREBASE PASSWORD RESET OOB FLOW */}
-            {view === 'FIREBASE_RESET' && (
-              <form onSubmit={handleFirebaseResetSubmit} className="mun-login-form">
-                <div>
-                  <h2 className="text-base font-semibold text-neutral-950">
-                    Complete Firebase Password Reset
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-500">
-                    {oobVerifying
-                      ? 'Verifying reset link...'
-                      : oobEmail
-                        ? `Setting new password for ${oobEmail}.`
-                        : 'Enter your new password below.'}
-                  </p>
-                </div>
-
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={oobNewPassword}
-                  onChange={(e) => setOobNewPassword(e.target.value)}
-                  placeholder="New strong password"
-                  className="mun-login-input"
-                  required
-                />
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={oobConfirmPassword}
-                  onChange={(e) => setOobConfirmPassword(e.target.value)}
-                  placeholder="Confirm new password"
-                  className="mun-login-input"
-                  required
-                />
-
-                <button
-                  type="submit"
-                  disabled={loading || oobVerifying}
-                  className="mun-login-primary-btn"
-                >
-                  {(loading || oobVerifying) && (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  )}
-                  <span>Update Password</span>
-                  {!loading && !oobVerifying && (
-                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClearResetOobCode?.();
-                    resetToMainLogin();
-                  }}
-                  className="mun-login-secondary-btn w-full"
-                >
-                  <span>Cancel</span>
-                </button>
-              </form>
-            )}
-          </div>
-        </main>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearResetOobCode?.();
+                  resetToMainLogin();
+                }}
+                className="w-full text-xs text-neutral-600 dark:text-neutral-400 hover:underline"
+              >
+                Back to Sign In
+              </button>
+            </form>
+          )}
+        </div>
       </div>
 
-      {/* H. FOOTER */}
-      <footer className="mun-login-footer">
-        <p>© 2026 MUN COMPUTER. All Rights Reserved.</p>
-        <p className="mun-login-footer-version">{footerVersionText}</p>
+      <footer className="mt-6 text-center text-[11px] text-neutral-500 dark:text-neutral-400 space-y-0.5">
+        <div>{BRAND.loginSecurityFooter}</div>
+        <div>{BRAND.loginCopyright}</div>
       </footer>
     </div>
   );

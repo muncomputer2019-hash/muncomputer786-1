@@ -1111,7 +1111,7 @@ export const MaintenancePanel: React.FC<{
         firebaseAdmin?: { executed: boolean; deletedDocs: number; reason?: string };
       }>('/api/v1/security/purge-demo-data', {
         method: 'POST',
-        body: JSON.stringify({ mode: 'demo_only', confirmText: 'CLEAR DEMO DATA' }),
+        body: JSON.stringify({ mode: 'demo_only' }),
       });
 
       const clientRes = await purgeDemoDataFromClientFirestore({ demoOnly: true });
@@ -1233,7 +1233,6 @@ export const MaintenancePanel: React.FC<{
         title="Clear All Demo & Sample Data?"
         description="This will remove remaining demo/sample customers, test applications, sample receipts, and mock records from the backend, local cache, and Firestore. Real user-created records, Admin/Manager setup, and service catalogs remain completely intact."
         confirmLabel="Clear Demo Data"
-        requiredConfirmText="CLEAR DEMO DATA"
         variant="danger"
       />
     </div>

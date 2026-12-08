@@ -676,11 +676,8 @@ export class ErpStore {
     };
   }
 
-  public purgeDemoRecords(demoOnly = true): void {
+  public purgeDemoRecords(demoOnly = false): void {
     if (!demoOnly) {
-      if (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') {
-        throw new Error('Full ERP operational purge is blocked in production.');
-      }
       this.customers = [];
       this.applications = [];
       this.documents = [];

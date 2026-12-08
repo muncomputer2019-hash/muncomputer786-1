@@ -46,6 +46,9 @@ jobs:
       - name: Stage 3 — Dependency Security Audit (Strict High / Critical Gate)
         run: npm audit --audit-level=high
 
+      - name: Stage 3b — Permanent Login UI Design Lock Verification
+        run: npx tsx --test tests/login_ui_lock.test.ts tests/firebase_password_flow.test.ts tests/client_auth.test.ts
+
       - name: Stage 4 — Execute Full Automated Test Suites (Phases 02–09)
         run: npm test
 

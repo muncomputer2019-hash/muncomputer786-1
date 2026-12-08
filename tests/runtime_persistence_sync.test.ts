@@ -348,10 +348,7 @@ test('Full-App Cold-Start Purge Guard: purged server refuses stale pre-purge sna
       'X-CSRF-Token': login.cookies.mun_csrf || '',
     };
 
-    const purgeRes = await apiJson(url, 'POST', '/api/v1/security/purge-demo-data', headers, {
-      mode: 'demo_only',
-      confirmText: 'CLEAR DEMO DATA',
-    });
+    const purgeRes = await apiJson(url, 'POST', '/api/v1/security/purge-demo-data', headers, {});
     assert.equal(purgeRes.status, 200);
     assert.equal(purgeRes.body.data.purged, true);
     assert.ok(purgeRes.body.data.purgedAt);

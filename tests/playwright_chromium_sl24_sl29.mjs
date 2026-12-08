@@ -149,24 +149,23 @@ async function loginThroughUi(page, baseUrl, userId, password, expectPendingDevi
   await page.locator('#erp-user-id').waitFor({ state: 'visible', timeout: 15000 });
   await page.fill('#erp-user-id', userId);
   await page.fill('#erp-password', password);
-  await page.getByRole('button', { name: /Continue to Security CAPTCHA/i }).click();
 
   const captchaImg = page.locator('img[alt="Security CAPTCHA Challenge"]');
   await captchaImg.waitFor({ state: 'visible', timeout: 15000 });
   const captchaSrc = await captchaImg.getAttribute('src');
   const captchaCode = parseCaptchaSvgDataUrl(captchaSrc || '');
-  await page.getByPlaceholder('Enter characters shown above').fill(captchaCode);
-  await page.getByRole('button', { name: /Verify CAPTCHA & Send SMS OTP/i }).click();
+  await page.getByPlaceholder('Enter the 5-character code').fill(captchaCode);
+  await page.getByTestId('send-otp-btn').click();
 
   const otpBanner = page.locator('text=Development OTP Preview:');
   await otpBanner.waitFor({ state: 'visible', timeout: 15000 });
   const otpText = await page.locator('div:has-text("Development OTP Preview:") span.font-bold').last().textContent();
   const otp = (otpText || '').trim();
   assert.match(otp, /^\d{6}$/, `Invalid sandbox OTP text: "${otp}"`);
-  await page.getByPlaceholder('000000').fill(otp);
-  await page.getByRole('button', { name: /Verify OTP & Continue/i }).click();
+  await page.getByPlaceholder('Enter 6-digit OTP').fill(otp);
+  await page.getByTestId('login-continue-btn').click();
 
-  await page.getByText('Step 4: Google Authenticator (TOTP)').waitFor({ state: 'visible', timeout: 15000 });
+  await page.getByText('Google Authenticator (TOTP)').waitFor({ state: 'visible', timeout: 15000 });
   const secretLoc = page.locator('div.select-all.font-mono').first();
   if (await secretLoc.isVisible().catch(() => false)) {
     const manualSecret = ((await secretLoc.textContent()) || '').trim();
@@ -197,7 +196,7 @@ async function loginThroughUi(page, baseUrl, userId, password, expectPendingDevi
     lastTotpStepByUser.set(userId, currentStep);
     await page.getByPlaceholder('000000').fill(totpCode);
   }
-  await page.getByRole('button', { name: /Complete Sign-In & Open ERP/i }).click();
+  await page.getByTestId('totp-continue-btn').click();
 
   if (expectPendingDevice) {
     await page.getByText('Master Admin Device Approval Required').waitFor({ state: 'visible', timeout: 15000 });
@@ -431,7 +430,7 @@ async function main() {
 
     // Manager logs in on now-trusted device and verifies Manager UI hides Approve/Reject & backend enforces 403
     expectedTransientErrorWindow = true;
-    await mgrPage.getByRole('button', { name: 'Return to Sign-In' }).click();
+    await mgrPage.getByRole('button', { name: /Return to Sign[- ]In/i }).click();
     await loginThroughUi(mgrPage, baseUrl, 'MC2627110002', 'ManagerE2E#2026!Pass', false);
     await navigateSidebar(mgrPage, /Devices & OTP Logs/i);
     await mgrPage.getByText('Device Monitoring & Global 3-Device Policy').waitFor({ state: 'visible', timeout: 10000 });
