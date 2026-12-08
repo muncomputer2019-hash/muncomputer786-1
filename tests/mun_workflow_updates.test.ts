@@ -758,7 +758,7 @@ test('Customer photo persists across unrelated edits, reflects live on verify en
       {
         photoDownloadURL: photoUrl,
         photoUrl,
-        photoStoragePath: `customer_photos/${targetCustomer.customerId}/verified.jpg`,
+        photoStoragePath: `customers/${targetCustomer.customerId}/verified.jpg`,
         photoNicVerified: true,
         photoNicVerifiedAt: new Date().toISOString(),
         photoNicVerifiedBy: 'MC2627110001',

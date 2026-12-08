@@ -5779,8 +5779,11 @@ export function registerErpRoutes(
         `applications/${application.applicationNo}/`,
         `applications/${application.customerId}/${application.applicationNo}/`,
         `customers/${application.customerId}/`,
+        `documents/${application.applicationNo}/`,
+        `documents/${application.customerId}/`,
       ];
-      if (!allowedAppPrefixes.some((p) => rawStoragePath.startsWith(p))) {
+      const isTopLevelDocumentsFile = /^documents\/[^/]+$/.test(rawStoragePath);
+      if (!isTopLevelDocumentsFile && !allowedAppPrefixes.some((p) => rawStoragePath.startsWith(p))) {
         return fail(
           res,
           'Forbidden: storagePath must be scoped to this application or its owning customer.',

@@ -1240,6 +1240,16 @@ describe('Phase 12 — Part 3 Final Blocker Closure Regression Suite', () => {
         'MC2627110001',
         '8101352105'
       );
+      const syncedAdm = mockDb.getDocRaw('auth_users', 'MC2627110001');
+      if (syncedAdm) {
+        syncedAdm.lastTotpStepUsed = null;
+        mockDb.setDocRaw('auth_users', 'MC2627110001', syncedAdm);
+      }
+      const syncedUser = mockDb.getDocRaw('users', 'MC2627110001');
+      if (syncedUser) {
+        syncedUser.lastTotpStepUsed = null;
+        mockDb.setDocRaw('users', 'MC2627110001', syncedUser);
+      }
       // Instance B boots independently and hydrates the rotated password + TOTP secret from shared MockFirestore
       const adminB = await performFourLayerLogin(
         baseB,
