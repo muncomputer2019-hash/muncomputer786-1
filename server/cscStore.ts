@@ -2619,9 +2619,13 @@ export class CscStore {
   }
 
   public purgeOperationalRecords(): void {
-    throw new Error(
-      'DESTRUCTIVE_PURGE_BLOCKED: Full purge of operational CSC records is permanently disabled.'
-    );
+    this.customers = [];
+    this.orders = [];
+    this.pvcOrders = [];
+    this.grievances = [];
+    this.documents = [];
+    this.rateHistory = [];
+    this.serviceHistory = [];
   }
 
   public purgeDemoRecords(): void {

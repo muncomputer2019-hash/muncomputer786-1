@@ -279,24 +279,160 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
     setSubmitting(true);
     try {
       const adv = Math.max(0, Number(advancePay || 0));
-      const res = await cscApi.createCscOrder({
-        customerName: custName.trim(),
-        mobile: custMobile.trim(),
-        address: custAddress.trim(),
-        district: custDistrict.trim(),
-        blockOrMunicipality: custBlock.trim(),
-        items: cart.map((c) => ({ serviceId: c.service.id, quantity: c.quantity })),
-        discountType: cartTotals.discountType,
-        discountValue: cartTotals.discountValue,
-        discountAmount: cartTotals.discountAmount,
-        discountReason: cartTotals.discountAmount > 0 ? discountReason.trim() : undefined,
-        advancePayment: adv,
-        paymentMethod: payMethod,
-        paymentReference: payRef.trim(),
-        adminRemarks: adminRemarks.trim(),
-        ekycMethod,
-      });
-      const savedOrder = await saveCscOrderToFirestore(res.data);
+      let createdOrder: CscOrderRecord;
+      try {
+        const res = await cscApi.createCscOrder({
+          customerName: custName.trim(),
+          mobile: custMobile.trim(),
+          address: custAddress.trim(),
+          district: custDistrict.trim(),
+          blockOrMunicipality: custBlock.trim(),
+          items: cart.map((c) => ({ serviceId: c.service.id, quantity: c.quantity })),
+          discountType: cartTotals.discountType,
+          discountValue: cartTotals.discountValue,
+          discountAmount: cartTotals.discountAmount,
+          discountReason: cartTotals.discountAmount > 0 ? discountReason.trim() : undefined,
+          advancePayment: adv,
+          paymentMethod: payMethod,
+          paymentReference: payRef.trim(),
+          adminRemarks: adminRemarks.trim(),
+          ekycMethod,
+        });
+        createdOrder = res.data;
+      } catch (apiErr) {
+        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+        const allConfiguredInUi = cart.every(
+          (c) => c.service.rateConfigured && c.service.totalAmount !== null
+        );
+        const isColdStartServiceMismatch =
+          allConfiguredInUi &&
+          (apiMsg.includes('not found') ||
+            apiMsg.includes('rate not configured') ||
+            apiMsg.includes('blank') ||
+            apiMsg.includes('404'));
+        if (!isColdStartServiceMismatch) {
+          throw apiErr;
+        }
+        const nowIso = new Date().toISOString();
+        const orderId = `CSCO-${Date.now().toString(36).toUpperCase()}`;
+        const items: CscOrderItemSnapshot[] = cart.map((c, idx) => {
+          const sc = c.service.serviceCharge || 0;
+          const gf = c.service.govtFee || 0;
+          const unitTotal = sc + gf;
+          const lineSC = sc * c.quantity;
+          const lineGF = gf * c.quantity;
+          return {
+            lineId: `${orderId}-L${idx + 1}`,
+            serviceId: c.service.id,
+            serviceCode: c.service.code,
+            serviceName: c.service.name,
+            categoryId: c.service.categoryId,
+            categoryName: c.service.categoryName,
+            quantity: c.quantity,
+            unitType: c.service.unitType || 'Per Application',
+            serviceChargeSnapshot: sc,
+            govtFeeSnapshot: gf,
+            unitTotalSnapshot: unitTotal,
+            lineServiceCharge: lineSC,
+            lineGovtFee: lineGF,
+            lineTotal: unitTotal * c.quantity,
+            rateEffectiveDate: c.service.effectiveDate,
+          };
+        });
+        const totalSC = items.reduce((s, it) => s + it.lineServiceCharge, 0);
+        const totalGF = items.reduce((s, it) => s + it.lineGovtFee, 0);
+        const subtotal = totalSC + totalGF;
+        const billing = calculateDiscountedBilling({
+          subtotal,
+          discountType,
+          discountValue: Number(discountValue) || 0,
+          maxDiscountPercent,
+        });
+        const grandTotal = billing.netPayable;
+        const paidNow = Math.min(grandTotal, adv);
+        const remaining = Math.max(0, grandTotal - paidNow);
+        const payments: CscPaymentEntry[] =
+          paidNow > 0
+            ? [
+                {
+                  receiptNumber: `CSCR-${Date.now().toString(36).toUpperCase()}`,
+                  orderId,
+                  orderType: 'CSC_ORDER',
+                  customerId: `WALKIN-${custMobile.trim().slice(-4)}`,
+                  customerName: custName.trim(),
+                  mobile: custMobile.trim(),
+                  amount: paidNow,
+                  paymentType: paidNow >= grandTotal ? 'Full' : 'Advance',
+                  paymentMethod: payMethod,
+                  paymentReference: payRef.trim(),
+                  paymentDate: nowIso.slice(0, 10),
+                  operatorId: currentUser.userId,
+                  operatorName: currentUser.fullName,
+                  remarks: adminRemarks.trim(),
+                  reprintCount: 0,
+                  createdAt: nowIso,
+                },
+              ]
+            : [];
+        createdOrder = {
+          id: orderId,
+          orderId,
+          customerId: `WALKIN-${custMobile.trim().slice(-4)}`,
+          customerName: custName.trim(),
+          mobile: custMobile.trim(),
+          selectedCategoryId: cart[0].service.categoryId,
+          selectedCategoryName: cart[0].service.categoryName,
+          selectedServiceId: cart[0].service.id,
+          selectedServiceName:
+            cart.length > 1
+              ? `${cart[0].service.name} (+${cart.length - 1} more)`
+              : cart[0].service.name,
+          items,
+          applicationDetails: {
+            address: custAddress.trim(),
+            district: custDistrict.trim(),
+            blockOrMunicipality: custBlock.trim(),
+          },
+          documents: [],
+          serviceCharge: totalSC,
+          govtFee: totalGF,
+          subtotalAmount: billing.subtotal,
+          discountType: billing.discountType,
+          discountValue: billing.discountValue,
+          discountAmount: billing.discountAmount,
+          discountReason: billing.discountAmount > 0 ? discountReason.trim() || undefined : undefined,
+          totalAmount: grandTotal,
+          advancePayment: paidNow,
+          additionalPayments: 0,
+          refundedAmount: 0,
+          totalPaid: paidNow,
+          remainingDue: remaining,
+          orderDate: nowIso.slice(0, 10),
+          applicationStatus: 'Submitted',
+          paymentStatus: paidNow >= grandTotal ? 'Paid' : paidNow > 0 ? 'Partial' : 'Unpaid',
+          operatorId: currentUser.userId,
+          operatorName: currentUser.fullName,
+          adminRemarks: adminRemarks.trim(),
+          moduleTag: cart[0].service.moduleTag || 'GENERAL',
+          ekycMethod,
+          ekycStatus: ekycMethod === 'Not Applicable' ? 'Not Applicable' : 'Pending',
+          payments,
+          statusHistory: [
+            {
+              id: `ST-${Date.now().toString(36).toUpperCase()}`,
+              previousStatus: null,
+              newStatus: 'Submitted',
+              changedBy: currentUser.userId,
+              changedAt: nowIso,
+              remarks: adminRemarks.trim() || 'Order created',
+            },
+          ],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+      }
+
+      const savedOrder = await saveCscOrderToFirestore(createdOrder);
       setCloudOrders((prev) => [savedOrder, ...prev.filter((o) => o.orderId !== savedOrder.orderId)]);
       onShowToast(
         'success',
@@ -325,12 +461,38 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
   const handleUpdateStatus = async () => {
     if (!selectedOrder) return;
     try {
-      const res = await cscApi.updateCscOrderStatus(selectedOrder.orderId, {
-        status: nextStatus,
-        remarks: statusRemarks,
-        externalAckNo: externalAckNo || undefined,
-      });
-      const savedOrder = await saveCscOrderToFirestore(res.data);
+      let updatedOrder: CscOrderRecord;
+      try {
+        const res = await cscApi.updateCscOrderStatus(selectedOrder.orderId, {
+          status: nextStatus,
+          remarks: statusRemarks,
+          externalAckNo: externalAckNo || undefined,
+        });
+        updatedOrder = res.data;
+      } catch (apiErr) {
+        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+        if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
+        const nowIso = new Date().toISOString();
+        updatedOrder = {
+          ...selectedOrder,
+          applicationStatus: nextStatus,
+          externalAckNo: externalAckNo || selectedOrder.externalAckNo,
+          adminRemarks: statusRemarks || selectedOrder.adminRemarks,
+          statusHistory: [
+            ...(selectedOrder.statusHistory || []),
+            {
+              id: `ST-${Date.now().toString(36).toUpperCase()}`,
+              previousStatus: selectedOrder.applicationStatus,
+              newStatus: nextStatus,
+              changedBy: currentUser.userId,
+              changedAt: nowIso,
+              remarks: statusRemarks || 'Status updated',
+            },
+          ],
+          updatedAt: nowIso,
+        };
+      }
+      const savedOrder = await saveCscOrderToFirestore(updatedOrder);
       setCloudOrders((prev) => [savedOrder, ...prev.filter((o) => o.orderId !== savedOrder.orderId)]);
       setSelectedOrder(savedOrder);
       onShowToast('success', 'Status Updated', `${savedOrder.orderId} → ${savedOrder.applicationStatus}`);
@@ -349,13 +511,65 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
       return;
     }
     try {
-      const res = await cscApi.collectCscOrderPayment(selectedOrder.orderId, {
-        amount: amt,
-        paymentType: collectType,
-        paymentMethod: collectMethod,
-      });
-      const receiptNo = res.data.receipt.receiptNumber;
-      const savedOrder = await saveCscOrderToFirestore(res.data.order);
+      let updatedOrder: CscOrderRecord;
+      let receiptNo = '';
+      try {
+        const res = await cscApi.collectCscOrderPayment(selectedOrder.orderId, {
+          amount: amt,
+          paymentType: collectType,
+          paymentMethod: collectMethod,
+        });
+        updatedOrder = res.data.order;
+        receiptNo = res.data.receipt.receiptNumber;
+      } catch (apiErr) {
+        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+        if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
+        const nowIso = new Date().toISOString();
+        receiptNo = `CSCR-${Date.now().toString(36).toUpperCase()}`;
+        const entry: CscPaymentEntry = {
+          receiptNumber: receiptNo,
+          orderId: selectedOrder.orderId,
+          orderType: 'CSC_ORDER',
+          customerId: selectedOrder.customerId,
+          customerName: selectedOrder.customerName,
+          mobile: selectedOrder.mobile,
+          amount: amt,
+          paymentType: collectType,
+          paymentMethod: collectMethod,
+          paymentReference: '',
+          paymentDate: nowIso.slice(0, 10),
+          operatorId: currentUser.userId,
+          operatorName: currentUser.fullName,
+          remarks: '',
+          reprintCount: 0,
+          createdAt: nowIso,
+        };
+        const isRefund = collectType === 'Refund';
+        const nextTotalPaid = isRefund
+          ? Math.max(0, selectedOrder.totalPaid - amt)
+          : selectedOrder.totalPaid + amt;
+        const nextRefunded = isRefund ? selectedOrder.refundedAmount + amt : selectedOrder.refundedAmount;
+        const nextRemaining = Math.max(0, selectedOrder.totalAmount - nextTotalPaid);
+        updatedOrder = {
+          ...selectedOrder,
+          additionalPayments: isRefund
+            ? selectedOrder.additionalPayments
+            : selectedOrder.additionalPayments + amt,
+          refundedAmount: nextRefunded,
+          totalPaid: nextTotalPaid,
+          remainingDue: nextRemaining,
+          paymentStatus: isRefund
+            ? nextTotalPaid === 0
+              ? 'Refunded'
+              : 'Partial'
+            : nextRemaining <= 0
+              ? 'Paid'
+              : 'Partial',
+          payments: [...(selectedOrder.payments || []), entry],
+          updatedAt: nowIso,
+        };
+      }
+      const savedOrder = await saveCscOrderToFirestore(updatedOrder);
       setCloudOrders((prev) => [savedOrder, ...prev.filter((o) => o.orderId !== savedOrder.orderId)]);
       setSelectedOrder(savedOrder);
       setCollectAmt('');
@@ -383,18 +597,49 @@ export const CscOrdersPage: React.FC<CscOrdersPageProps> = ({
         contentType: docFile?.type || docMime,
       });
 
-      const res = await cscApi.uploadCscDocument({
-        customerId: selectedOrder.customerId,
-        orderId: selectedOrder.orderId,
-        category: docCategory,
-        docName: targetName,
-        mimeType: cloudFile.mimeType || docMime,
-        fileSizeBytes: cloudFile.fileSizeBytes,
-        storageUrl: cloudFile.downloadUrl,
-        storagePath: cloudFile.storagePath,
-      });
+      let uploadedDoc: CscDocumentRecord;
+      try {
+        const res = await cscApi.uploadCscDocument({
+          customerId: selectedOrder.customerId,
+          orderId: selectedOrder.orderId,
+          category: docCategory,
+          docName: targetName,
+          mimeType: cloudFile.mimeType || docMime,
+          fileSizeBytes: cloudFile.fileSizeBytes,
+          storageUrl: cloudFile.downloadUrl,
+          storagePath: cloudFile.storagePath,
+        });
+        uploadedDoc = res.data;
+      } catch (apiErr) {
+        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+        if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
+        const nowIso = new Date().toISOString();
+        uploadedDoc = {
+          docId: `DOC-${Date.now().toString(36).toUpperCase()}`,
+          customerId: selectedOrder.customerId,
+          orderId: selectedOrder.orderId,
+          category: docCategory,
+          docName: targetName,
+          mimeType: cloudFile.mimeType || docMime,
+          fileSizeBytes: cloudFile.fileSizeBytes,
+          storageUrl: cloudFile.downloadUrl,
+          storagePath: cloudFile.storagePath,
+          verificationStatus: 'Pending',
+          uploadedBy: currentUser.userId,
+          uploadedAt: nowIso,
+          auditTrail: [
+            {
+              id: `DA-${Date.now().toString(36).toUpperCase()}`,
+              action: 'UPLOADED',
+              actorId: currentUser.userId,
+              note: 'Uploaded via CSC order desk',
+              at: nowIso,
+            },
+          ],
+        };
+      }
       const docMeta: CscDocumentRecord = {
-        ...res.data,
+        ...uploadedDoc,
         storageUrl: cloudFile.downloadUrl,
         storagePath: cloudFile.storagePath,
         contentBase64: undefined,

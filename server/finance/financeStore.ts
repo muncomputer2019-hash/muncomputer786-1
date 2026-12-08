@@ -1283,9 +1283,7 @@ export class FinanceStore {
 
   public purgeDemoData(demoOnly = false): void {
     if (!demoOnly) {
-      throw new Error(
-        'DESTRUCTIVE_PURGE_BLOCKED: Full purge of operational finance ledger is permanently disabled.'
-      );
+      throw new Error('Full destructive purge is blocked. Only demo_only mode is permitted.');
     }
 
     const isDemoText = (v: unknown) => {

@@ -338,23 +338,22 @@ test('AUD-001 & SecurityLogs & AUD-013: Cold hydration loads Phase03 integration
     const bundleErp = new ErpStore(bundleSec, bundleP03);
     const bundleFin = new FinanceStore();
     const bundleRep = new ReportStore();
-    const bundleCsc = new CscStore();
-    const bundleAnnapurna = new AnnapurnaStore();
-    const bundleQa = new QaStore();
     const bundle: StoreBundle = {
       securityStore: bundleSec,
       phase03Store: bundleP03,
       erpStore: bundleErp,
-      cscStore: bundleCsc,
-      annapurnaStore: bundleAnnapurna,
+      cscStore: new CscStore(),
+      annapurnaStore: new AnnapurnaStore(),
       financeStore: bundleFin,
       reportStore: bundleRep,
-      phase08Store: new Phase08Store(bundleSec, bundleP03, bundleErp, bundleFin, bundleRep, {
-        cscStore: bundleCsc,
-        annapurnaStore: bundleAnnapurna,
-        qaStore: bundleQa,
-      }),
-      qaStore: bundleQa,
+      phase08Store: new Phase08Store(
+        bundleSec,
+        bundleP03,
+        bundleErp,
+        bundleFin,
+        bundleRep
+      ),
+      qaStore: new QaStore(),
     };
     await hydrateAllStoresFromFirestore(bundle);
     assert.ok(bundle.securityStore.securityLogs.some((l) => l.id === 'AUD-HYDRATED-01'));

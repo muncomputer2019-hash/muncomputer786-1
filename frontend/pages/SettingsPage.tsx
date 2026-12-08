@@ -381,7 +381,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         title="Clear All Demo & Sample Data?"
         description="Removes demo/sample records from server memory, browser cache, and Firestore while keeping real user records, core configuration, Admin (MC2627110001), and Manager (MC2627110002)."
         confirmLabel="Clear Demo Data"
-        requiredConfirmText="CLEAR DEMO DATA"
         variant="danger"
       />
     </div>

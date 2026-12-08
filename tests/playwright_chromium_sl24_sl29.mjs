@@ -154,8 +154,8 @@ async function loginThroughUi(page, baseUrl, userId, password, expectPendingDevi
   await captchaImg.waitFor({ state: 'visible', timeout: 15000 });
   const captchaSrc = await captchaImg.getAttribute('src');
   const captchaCode = parseCaptchaSvgDataUrl(captchaSrc || '');
-  await page.getByPlaceholder('Enter the 5-character code').fill(captchaCode);
-  await page.getByRole('button', { name: 'Send OTP', exact: true }).click();
+  await page.getByPlaceholder('Enter 5-character code').fill(captchaCode);
+  await page.getByRole('button', { name: /^Send OTP$/i }).click();
 
   const otpBanner = page.locator('text=Development OTP Preview:');
   await otpBanner.waitFor({ state: 'visible', timeout: 15000 });
@@ -163,9 +163,9 @@ async function loginThroughUi(page, baseUrl, userId, password, expectPendingDevi
   const otp = (otpText || '').trim();
   assert.match(otp, /^\d{6}$/, `Invalid sandbox OTP text: "${otp}"`);
   await page.getByPlaceholder('Enter 6-digit OTP').fill(otp);
-  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await page.getByRole('button', { name: /Send OTP & Login/i }).click();
 
-  await page.getByText('Google Authenticator (TOTP)').waitFor({ state: 'visible', timeout: 15000 });
+  await page.getByText('Step 4: Google Authenticator (TOTP)').waitFor({ state: 'visible', timeout: 15000 });
   const secretLoc = page.locator('div.select-all.font-mono').first();
   if (await secretLoc.isVisible().catch(() => false)) {
     const manualSecret = ((await secretLoc.textContent()) || '').trim();
@@ -430,7 +430,7 @@ async function main() {
 
     // Manager logs in on now-trusted device and verifies Manager UI hides Approve/Reject & backend enforces 403
     expectedTransientErrorWindow = true;
-    await mgrPage.getByRole('button', { name: /Return to Sign[- ]In/i }).click();
+    await mgrPage.getByRole('button', { name: 'Return to Sign-In' }).click();
     await loginThroughUi(mgrPage, baseUrl, 'MC2627110002', 'ManagerE2E#2026!Pass', false);
     await navigateSidebar(mgrPage, /Devices & OTP Logs/i);
     await mgrPage.getByText('Device Monitoring & Global 3-Device Policy').waitFor({ state: 'visible', timeout: 10000 });

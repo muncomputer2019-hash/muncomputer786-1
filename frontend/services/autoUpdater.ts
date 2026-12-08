@@ -148,6 +148,13 @@ export async function checkForAppUpdate(force = false): Promise<AutoUpdateDetect
     return null;
   }
 
+  // Never downgrade or revert a newer local/current build if edge cache serves an older manifest
+  const currentBuiltMs = BRAND.builtAt ? Date.parse(BRAND.builtAt) : NaN;
+  const remoteBuiltMs = remote.builtAt ? Date.parse(remote.builtAt) : NaN;
+  if (Number.isFinite(currentBuiltMs) && Number.isFinite(remoteBuiltMs) && remoteBuiltMs <= currentBuiltMs) {
+    return null;
+  }
+
   return {
     currentVersion: BRAND.version,
     currentBuildId,
@@ -157,11 +164,20 @@ export async function checkForAppUpdate(force = false): Promise<AutoUpdateDetect
   };
 }
 
+function isLoginChallengeInProgress(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Boolean(document.querySelector('[data-mun-login-active-challenge="true"]'));
+}
+
 function scheduleAutoReload(targetBuildId: string): void {
   if (pendingReloadTimer || !canAttemptReloadForBuild(targetBuildId)) return;
 
   const runReload = () => {
     pendingReloadTimer = null;
+    if (isLoginChallengeInProgress()) {
+      pendingReloadTimer = setTimeout(runReload, 15_000);
+      return;
+    }
     if (isUserTypingInField()) {
       const onBlur = () => {
         window.removeEventListener('blur', onBlur, true);
@@ -184,6 +200,12 @@ export function startAutoUpdater(
   onUpdateDetected?: (info: AutoUpdateDetectedInfo) => void
 ): () => void {
   if (typeof window === 'undefined') return () => {};
+
+  // Never silently reload uncommitted local edits during Vite development runtime
+  const isDevRuntime = Boolean((import.meta as { env?: { DEV?: boolean } })?.env?.DEV);
+  if (isDevRuntime) {
+    return () => {};
+  }
 
   let active = true;
 

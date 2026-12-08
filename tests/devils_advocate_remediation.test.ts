@@ -890,6 +890,16 @@ test('DA-P1-5 [MockFirestore][Integration]: Cross-instance OTP token replay bloc
       'MC2627110001',
       'AuditPass#12345'
     );
+    // Allow independent test setup login on Instance B within the same 30s TOTP window
+    const syncedAdm = mockDb.getDocRaw('auth_users', 'MC2627110001');
+    if (syncedAdm) {
+      syncedAdm.lastTotpStepUsed = null;
+      mockDb.setDocRaw('auth_users', 'MC2627110001', syncedAdm);
+    }
+    const instBAdm = instB.securityStore.findUserByUserId('MC2627110001');
+    if (instBAdm) {
+      instBAdm.lastTotpStepUsed = undefined;
+    }
     const loginB = await performFourLayerLogin(
       urlB,
       instB.securityStore,

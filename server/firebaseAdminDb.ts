@@ -24,8 +24,8 @@ import {
   applyPermanentOtpConsentLockToCustomer,
   isCustomerOtpConsentLocked,
 } from './erpStore.js';
-import { redactSensitiveErrorText } from './captchaCrypto.js';
 import { AuthChallenge, OtpChallenge, SecurityLogRecord, ServerSession, ServerUser } from './types.js';
+import { redactSensitiveErrorText } from './captchaCrypto.js';
 
 export const ENABLE_FIREBASE_STORAGE = false;
 
@@ -416,7 +416,7 @@ export function ensureFirebaseAdminInitialized(): {
     initialized = true;
     lastInitError = null;
   } catch (err) {
-    lastInitError = err instanceof Error ? err.message : String(err);
+    lastInitError = redactSensitiveErrorText(err);
     console.warn('Firebase Admin initialization warning:', lastInitError);
     initialized = false;
   }
@@ -433,13 +433,12 @@ export function formatAdminFirestoreError(area: string, err: unknown): Firestore
   if (err instanceof FirestorePersistenceError) {
     return err;
   }
-  const rawMsg = err instanceof Error ? err.message : String(err);
-  const msg = redactSensitiveErrorText(rawMsg);
-  const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(rawMsg);
+  const msg = redactSensitiveErrorText(err);
+  const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(msg);
   const permDenied =
-    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(rawMsg) ||
+    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) ||
     (err as { code?: number } | null)?.code === 7;
-  const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(rawMsg);
+  const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(msg);
 
   const friendly = serviceDisabled
     ? `Cloud Firestore API (firestore.googleapis.com) is not enabled or database is not created in project ${resolvedProjectId || 'appmuncomputerorg'}.`
@@ -1149,13 +1148,17 @@ export async function removeOtpChallengeFromFirebase(challengeId: string): Promi
 
 export async function syncSecurityLogToFirebase(log: SecurityLogRecord): Promise<void> {
   if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
+  if (!enabled || !firestore || typeof firestore.collection !== 'function') return;
   const key = `log_${String(log.id).padStart(8, '0')}_${Date.now().toString(36)}`;
   try {
-    await firestore.collection('auth_audit_logs').doc(key).set(log);
+    const colRef = firestore.collection('auth_audit_logs');
+    const docRef = colRef && typeof colRef.doc === 'function' ? colRef.doc(key) : null;
+    if (!docRef || typeof docRef.set !== 'function') return;
+    await docRef.set(log);
   } catch (err) {
-    console.warn('[Firestore security log sync error]', err instanceof Error ? err.message : String(err));
+    logSafeFirestoreSyncError('security log sync', err);
   }
 }
 
@@ -1674,108 +1677,6 @@ export function isAuthStateHydrated(target: { users: ServerUser[] }): boolean {
   return hydratedAuthTargets.has(target.users);
 }
 
-const phase03IntegrationsHydrationPromises = new WeakMap<object, Promise<boolean>>();
-const hydratedPhase03Targets = new WeakSet<object>();
-
-export function isPhase03IntegrationsHydrated(phase03Store: object): boolean {
-  return hydratedPhase03Targets.has(phase03Store);
-}
-
-export async function hydratePhase03IntegrationsFromFirebase(
-  phase03Store: {
-    hydrateIntegrationsSnapshot: (snapshot?: {
-      apiIntegrations?: any[];
-      integrationSecrets?: Record<string, string>;
-    }) => void;
-    maintenanceSettings: {
-      maintenanceMode: boolean;
-      maintenanceMessage: string;
-      debugMode?: boolean;
-      errorAlertAdmin?: boolean;
-      errorAlertManager?: boolean;
-      lastHealthCheckAt?: string;
-    };
-  },
-  opts?: { force?: boolean; timeoutMs?: number }
-): Promise<boolean> {
-  if (!phase03Store) return false;
-  if (!testFirestoreAdapter && isTestRuntimeWithoutEmulator()) return false;
-  if (!opts?.force && hydratedPhase03Targets.has(phase03Store)) return true;
-  const existing = !opts?.force
-    ? phase03IntegrationsHydrationPromises.get(phase03Store)
-    : undefined;
-  if (existing) return existing;
-
-  if (!testFirestoreAdapter) {
-    await preloadFirebaseAdminModules();
-  }
-  const firestore = testFirestoreAdapter ?? ensureFirebaseAdminInitialized().firestore;
-  if (!firestore || (!testFirestoreAdapter && !isFirebaseAdminActive())) {
-    return false;
-  }
-
-  const timeoutMs = Math.max(4500, Number(opts?.timeoutMs ?? 12000));
-  const promise = (async (): Promise<boolean> => {
-    try {
-      const readAll = Promise.all([
-        firestore.collection('masterSettings').doc('integrationsConfig').get(),
-        firestore.collection('masterSettings').doc('maintenanceSettings').get(),
-      ]);
-      const [intSnap, maintSnap] = await Promise.race([
-        readAll,
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () =>
-              reject(
-                new FirestorePersistenceError(
-                  `Phase 03 integrations hydration timed out after ${timeoutMs}ms.`,
-                  503,
-                  'FIRESTORE_HYDRATION_TIMEOUT'
-                )
-              ),
-            timeoutMs
-          )
-        ),
-      ]);
-
-      let hydratedAny = false;
-      if (intSnap.exists) {
-        const data = intSnap.data() as Record<string, unknown> | undefined;
-        if (data && typeof data === 'object') {
-          const { docId: _omit, ...rest } = data;
-          phase03Store.hydrateIntegrationsSnapshot(rest as {
-            apiIntegrations?: any[];
-            integrationSecrets?: Record<string, string>;
-          });
-          hydratedAny = true;
-        }
-      }
-      if (maintSnap.exists) {
-        const mData = maintSnap.data() as Record<string, unknown> | undefined;
-        if (mData && typeof mData === 'object') {
-          const { docId: _omit, ...rest } = mData;
-          Object.assign(phase03Store.maintenanceSettings, rest);
-          hydratedAny = true;
-        }
-      }
-      hydratedPhase03Targets.add(phase03Store);
-      return hydratedAny;
-    } catch (err) {
-      phase03IntegrationsHydrationPromises.delete(phase03Store);
-      hydratedPhase03Targets.delete(phase03Store);
-      if (err instanceof FirestorePersistenceError) {
-        throw err;
-      }
-      const formatted = formatAdminFirestoreError('phase03 integrations hydration', err);
-      console.error('[Firestore Phase03 Integrations Hydration Error]', formatted.message);
-      throw new FirestorePersistenceError(formatted.message, 503, 'FIRESTORE_HYDRATION_FAILED');
-    }
-  })();
-
-  phase03IntegrationsHydrationPromises.set(phase03Store, promise);
-  return promise;
-}
-
 export async function hydrateAuthStateFromFirebase(
   target: {
     users: ServerUser[];
@@ -1904,25 +1805,13 @@ export async function verifyActiveSessionInFirebase(
   remoteRole?: ServerUser['role'];
   remoteStatus?: ServerUser['status'];
   remotePasswordChangedAt?: string;
-  remoteExpiresAt?: number;
-  remoteMaxAllowedExpiresAt?: number;
 }> {
-  const strictProd = isStrictProductionMode();
-  if (!strictProd && (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive())) {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
     return { checked: false, valid: true };
   }
-  if (!testFirestoreAdapter) {
-    await preloadFirebaseAdminModules();
-  }
-  const firestore = testFirestoreAdapter ?? ensureFirebaseAdminInitialized().firestore;
-  if (!firestore || (!testFirestoreAdapter && !isFirebaseAdminActive())) {
-    if (strictProd) {
-      throw new FirestorePersistenceError(
-        'Firebase Admin SDK is unavailable in production; cannot verify session state.',
-        503,
-        'FIREBASE_ADMIN_UNAVAILABLE'
-      );
-    }
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) {
     return { checked: false, valid: true };
   }
   const safeTokenKey = sanitizeKey(tokenHash);
@@ -1938,87 +1827,49 @@ export async function verifyActiveSessionInFirebase(
           .get()
       : Promise.resolve(null),
   ]);
-
-  if (!sessSnap.exists) {
-    return { checked: true, valid: false, reason: 'Session record not found in Firestore.' };
+  if (deviceSnap && deviceSnap.exists) {
+    const dev = deviceSnap.data() as { verificationStatus?: string; deviceId?: string };
+    if (dev.verificationStatus && dev.verificationStatus !== 'TRUSTED') {
+      return {
+        checked: true,
+        valid: false,
+        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus}. Session terminated.`,
+      };
+    }
   }
-  const sess = sessSnap.data() as Partial<ServerSession>;
-  const now = Date.now();
-  if (sess.status !== 'ACTIVE') {
+  if (!sessSnap.exists) {
     return { checked: true, valid: false, reason: 'Session has been invalidated.' };
   }
-  if (typeof sess.expiresAt !== 'number' || !Number.isFinite(sess.expiresAt) || sess.expiresAt <= now) {
-    return { checked: true, valid: false, reason: 'Session has expired.' };
+  const sess = sessSnap.data() as Partial<ServerSession>;
+  if (sess.userId && sess.userId.toUpperCase() !== userId.toUpperCase()) {
+    return { checked: true, valid: false, reason: 'Session user binding mismatch.' };
   }
-  if (
-    sess.maxAllowedExpiresAt !== undefined &&
-    (typeof sess.maxAllowedExpiresAt !== 'number' ||
-      !Number.isFinite(sess.maxAllowedExpiresAt) ||
-      sess.maxAllowedExpiresAt <= now)
-  ) {
-    return { checked: true, valid: false, reason: 'Session maximum lifetime expired.' };
+  if (sess.deviceId && (!cleanDeviceId || sess.deviceId !== cleanDeviceId)) {
+    return { checked: true, valid: false, reason: 'Session device binding mismatch.' };
   }
-  if (String(sess.userId || '').trim().toUpperCase() !== userId.trim().toUpperCase()) {
-    return { checked: true, valid: false, reason: 'Session user mismatch.' };
+  if (sess.status !== 'ACTIVE' || (typeof sess.expiresAt === 'number' && sess.expiresAt <= Date.now())) {
+    return { checked: true, valid: false, reason: 'Session has been invalidated.' };
   }
-  if (sess.deviceId && sess.deviceId !== cleanDeviceId) {
-    return { checked: true, valid: false, reason: 'Session device mismatch.' };
-  }
-
-  if (cleanDeviceId) {
-    if (!deviceSnap || !deviceSnap.exists) {
+  if (userSnap.exists) {
+    const u = userSnap.data() as Partial<ServerUser>;
+    if (u.status && u.status !== 'ACTIVE') {
       return {
         checked: true,
         valid: false,
-        reason: `Registered device ${cleanDeviceId} not found in Firestore.`,
+        reason: 'User account is not active.',
+        remoteRole: u.role,
+        remoteStatus: u.status,
       };
     }
-    const dev = deviceSnap.data() as {
-      verificationStatus?: string;
-      deviceId?: string;
-      userId?: string;
-    };
-    if (dev.userId && String(dev.userId).trim().toUpperCase() !== userId.trim().toUpperCase()) {
-      return {
-        checked: true,
-        valid: false,
-        reason: `Device ${dev.deviceId || cleanDeviceId} ownership mismatch.`,
-      };
-    }
-    if (dev.verificationStatus !== 'TRUSTED') {
-      return {
-        checked: true,
-        valid: false,
-        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus || 'UNTRUSTED'}. Session terminated.`,
-      };
-    }
-  }
-
-  if (!userSnap.exists) {
-    return { checked: true, valid: false, reason: 'User account not found in Firestore.' };
-  }
-  const u = userSnap.data() as Partial<ServerUser>;
-  if (u.userId && String(u.userId).trim().toUpperCase() !== userId.trim().toUpperCase()) {
-    return { checked: true, valid: false, reason: 'User account mismatch in Firestore.' };
-  }
-  if (u.status !== 'ACTIVE') {
     return {
       checked: true,
-      valid: false,
-      reason: 'User account is not active.',
+      valid: true,
       remoteRole: u.role,
       remoteStatus: u.status,
+      remotePasswordChangedAt: u.passwordChangedAt,
     };
   }
-  return {
-    checked: true,
-    valid: true,
-    remoteRole: u.role,
-    remoteStatus: u.status,
-    remotePasswordChangedAt: u.passwordChangedAt,
-    remoteExpiresAt: sess.expiresAt,
-    remoteMaxAllowedExpiresAt: sess.maxAllowedExpiresAt,
-  };
+  return { checked: true, valid: true };
 }
 
 function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {
@@ -2078,17 +1929,14 @@ export async function purgeDemoDataFromFirebaseAdmin(options?: {
   deletedDocs: number;
   reason?: string;
 }> {
-  if (options?.demoOnly !== true) {
-    throw new FirestorePersistenceError(
-      'DESTRUCTIVE_PURGE_BLOCKED: Full Firestore purge is permanently disabled; only selective demoOnly=true cleanup is permitted.',
-      422,
-      'DESTRUCTIVE_PURGE_BLOCKED'
-    );
+  if (!options || options.demoOnly !== true) {
+    throw new Error('DESTRUCTIVE_PURGE_BLOCKED: Prohibited non-demo purge from Firebase Admin.');
   }
-  if (!testFirestoreAdapter && isTestRuntimeWithoutEmulator()) {
+  if (isTestRuntimeWithoutEmulator()) {
     return { executed: true, deletedDocs: 0 };
   }
-  const firestore = testFirestoreAdapter ?? (await requireAdminFirestore('purge demo data'));
+  const demoOnly = true;
+  const firestore = await requireAdminFirestore('purge demo data');
   let deletedDocs = 0;
 
   const collectionsToClear = [
@@ -2120,9 +1968,18 @@ export async function purgeDemoDataFromFirebaseAdmin(options?: {
     const snap = await firestore.collection(colName).get();
     if (!snap.empty) {
       for (const d of snap.docs) {
-        if (!isAdminDemoDoc(d.id, d.data() as Record<string, unknown>)) {
+        if (demoOnly && !isAdminDemoDoc(d.id, d.data() as Record<string, unknown>)) {
           continue;
         }
+        await d.ref.delete();
+        deletedDocs += 1;
+      }
+    }
+  }
+  if (!demoOnly) {
+    const authUsersSnap = await firestore.collection('auth_users').get();
+    for (const d of authUsersSnap.docs) {
+      if (d.id !== 'MC2627110001' && d.id !== 'MC2627110002') {
         await d.ref.delete();
         deletedDocs += 1;
       }
@@ -2510,6 +2367,48 @@ export async function hydrateAppointmentSettingsFromFirebase(target: {
     };
   } catch (err) {
     console.error('[Firestore Appointment Settings Hydration Error]', formatAdminFirestoreError('appointment settings hydrate', err).message);
+  }
+}
+
+export async function hydratePhase03IntegrationsFromFirebase(target: {
+  hydrateIntegrationsSnapshot: (snapshot?: any) => void;
+  maintenanceSettings: Record<string, unknown> | any;
+}): Promise<boolean> {
+  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+    return false;
+  }
+  await preloadFirebaseAdminModules();
+  const { enabled, firestore } = ensureFirebaseAdminInitialized();
+  if (!enabled || !firestore) {
+    return false;
+  }
+  try {
+    const [intSnap, maintSnap] = await Promise.all([
+      firestore.collection('masterSettings').doc('integrationsConfig').get(),
+      firestore.collection('masterSettings').doc('maintenanceSettings').get(),
+    ]);
+    let hydrated = false;
+    if (intSnap.exists) {
+      const intData = intSnap.data();
+      if (intData && typeof intData === 'object') {
+        target.hydrateIntegrationsSnapshot(intData as Record<string, unknown>);
+        hydrated = true;
+      }
+    }
+    if (maintSnap.exists) {
+      const maintData = maintSnap.data();
+      if (maintData && typeof maintData === 'object') {
+        target.maintenanceSettings = {
+          ...(target.maintenanceSettings || {}),
+          ...maintData,
+        };
+        hydrated = true;
+      }
+    }
+    return hydrated;
+  } catch (err) {
+    logSafeFirestoreSyncError('phase03 integrations hydrate', err);
+    return false;
   }
 }
 

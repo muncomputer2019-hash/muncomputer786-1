@@ -34207,7 +34207,7 @@ function getServerSecret() {
 }
 function redactSensitiveErrorText(raw) {
   const str = raw instanceof Error ? raw.message : String(raw ?? "");
-  return str.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]").replace(/("?(?:private_key|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[REDACTED]");
+  return str.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, "[REDACTED_PRIVATE_KEY]").replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]").replace(/("?(?:private_key|FIREBASE_PRIVATE_KEY|FIREBASE_SERVICE_ACCOUNT_JSON|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|CRON_SECRET|BACKUP_SERVICE_AUTH_TOKEN|CLOUD_BACKUP_TOKEN|authorization)"?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"',;}]+)/gi, "$1[REDACTED]");
 }
 function getPreviousServerSecrets() {
   const raw = (process.env.SESSION_SECRET_PREVIOUS || "").trim();
@@ -37798,23 +37798,7 @@ var ErpStore = class {
   }
   purgeDemoRecords(demoOnly = false) {
     if (!demoOnly) {
-      this.customers = [];
-      this.applications = [];
-      this.documents = [];
-      this.reassignmentRequests = [];
-      this.followUps = [];
-      this.notes = [];
-      this.deliveries = [];
-      this.cancellationRequests = [];
-      this.payments = [];
-      this.refunds = [];
-      this.expenses = [];
-      this.incomeVouchers = [];
-      this.feedbacks = [];
-      this.notifications = [];
-      this.activities = [];
-      this.exportLogs = [];
-      return;
+      throw new Error("Full destructive purge is blocked. Only demo_only mode is permitted.");
     }
     const isDemoStr = (val) => {
       const s2 = String(val ?? "").trim().toLowerCase();
@@ -39044,7 +39028,7 @@ function ensureFirebaseAdminInitialized() {
     initialized = true;
     lastInitError = null;
   } catch (err) {
-    lastInitError = err instanceof Error ? err.message : String(err);
+    lastInitError = redactSensitiveErrorText(err);
     console.warn("Firebase Admin initialization warning:", lastInitError);
     initialized = false;
   }
@@ -39059,7 +39043,7 @@ function formatAdminFirestoreError(area, err) {
   if (err instanceof FirestorePersistenceError) {
     return err;
   }
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = redactSensitiveErrorText(err);
   const serviceDisabled = /SERVICE_DISABLED|has not been used in project|firestore\.googleapis\.com/i.test(msg);
   const permDenied = /PERMISSION_DENIED|Missing or insufficient permissions/i.test(msg) || err?.code === 7;
   const revConflict = /REVISION_CONFLICT|409|Aborted|ALREADY_EXISTS/i.test(msg);
@@ -39076,11 +39060,7 @@ function logSafeFirestoreSyncError(context, err) {
   if (code === "FIRESTORE_UNCONFIGURED" && !isFirebaseAdminActive()) {
     return;
   }
-  const rawMsg = err instanceof Error ? err.message : String(err);
-  const safeMsg = rawMsg.replace(
-    /(Bearer\s+|private_key["']?\s*[:=]\s*["']?|-----BEGIN [A-Z ]+-----)[^\s"']+/gi,
-    "$1[REDACTED]"
-  );
+  const safeMsg = redactSensitiveErrorText(err);
   console.warn(`[Firestore Sync Error][${context}]`, safeMsg);
 }
 var FIRESTORE_REQUIRED_WRITE_TIMEOUT_MS = 8e3;
@@ -39619,13 +39599,17 @@ async function consumeOtpChallengeInFirebase(challengeId, errorStatusCode = 400)
 }
 async function syncSecurityLogToFirebase(log) {
   if (isTestRuntimeWithoutEmulator()) return;
+  await preloadFirebaseAdminModules();
   const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) return;
+  if (!enabled || !firestore || typeof firestore.collection !== "function") return;
   const key = `log_${String(log.id).padStart(8, "0")}_${Date.now().toString(36)}`;
   try {
-    await firestore.collection("auth_audit_logs").doc(key).set(log);
+    const colRef = firestore.collection("auth_audit_logs");
+    const docRef = colRef && typeof colRef.doc === "function" ? colRef.doc(key) : null;
+    if (!docRef || typeof docRef.set !== "function") return;
+    await docRef.set(log);
   } catch (err) {
-    console.warn("[Firestore security log sync error]", err instanceof Error ? err.message : String(err));
+    logSafeFirestoreSyncError("security log sync", err);
   }
 }
 var quotaTxChain = Promise.resolve();
@@ -40085,7 +40069,7 @@ async function verifyActiveSessionInFirebase(tokenHash, userId, deviceId) {
   const [sessSnap, userSnap, deviceSnap] = await Promise.all([
     firestore.collection("auth_sessions").doc(safeTokenKey).get(),
     firestore.collection("auth_users").doc(safeUserKey).get(),
-    cleanDeviceId ? firestore.collection("registeredDevices").doc(sanitizeKey(`${userId}_${cleanDeviceId}`)).get().catch(() => null) : Promise.resolve(null)
+    cleanDeviceId ? firestore.collection("registeredDevices").doc(sanitizeKey(`${userId}_${cleanDeviceId}`)).get() : Promise.resolve(null)
   ]);
   if (deviceSnap && deviceSnap.exists) {
     const dev = deviceSnap.data();
@@ -40097,11 +40081,18 @@ async function verifyActiveSessionInFirebase(tokenHash, userId, deviceId) {
       };
     }
   }
-  if (sessSnap.exists) {
-    const sess = sessSnap.data();
-    if (sess.status !== "ACTIVE" || typeof sess.expiresAt === "number" && sess.expiresAt <= Date.now()) {
-      return { checked: true, valid: false, reason: "Session has been invalidated." };
-    }
+  if (!sessSnap.exists) {
+    return { checked: true, valid: false, reason: "Session has been invalidated." };
+  }
+  const sess = sessSnap.data();
+  if (sess.userId && sess.userId.toUpperCase() !== userId.toUpperCase()) {
+    return { checked: true, valid: false, reason: "Session user binding mismatch." };
+  }
+  if (sess.deviceId && (!cleanDeviceId || sess.deviceId !== cleanDeviceId)) {
+    return { checked: true, valid: false, reason: "Session device binding mismatch." };
+  }
+  if (sess.status !== "ACTIVE" || typeof sess.expiresAt === "number" && sess.expiresAt <= Date.now()) {
+    return { checked: true, valid: false, reason: "Session has been invalidated." };
   }
   if (userSnap.exists) {
     const u = userSnap.data();
@@ -40155,10 +40146,13 @@ function isAdminDemoDoc(docId, data) {
   return /\b(demo|sample|dummy|fixture|test_seed|qa sandbox)\b/i.test(joined);
 }
 async function purgeDemoDataFromFirebaseAdmin(options) {
+  if (!options || options.demoOnly !== true) {
+    throw new Error("DESTRUCTIVE_PURGE_BLOCKED: Prohibited non-demo purge from Firebase Admin.");
+  }
   if (isTestRuntimeWithoutEmulator()) {
     return { executed: true, deletedDocs: 0 };
   }
-  const demoOnly = options?.demoOnly === true;
+  const demoOnly = true;
   const firestore = await requireAdminFirestore("purge demo data");
   let deletedDocs = 0;
   const collectionsToClear = [
@@ -46701,7 +46695,9 @@ async function hydrateAllStoresFromFirestore(stores) {
     qaUatDocs,
     qaRelDocs,
     qaRegDocs,
-    qaRegShardDocs
+    qaRegShardDocs,
+    securityLogsDocs,
+    authAuditLogsDocs
   ] = await Promise.all([
     loadCol("departments"),
     loadCol("managerServiceAssignments"),
@@ -46793,7 +46789,9 @@ async function hydrateAllStoresFromFirestore(stores) {
     loadCol("qaUatSessions"),
     loadCol("qaReleases"),
     loadCol("qaRegistry"),
-    loadCol("qaRegistryShards")
+    loadCol("qaRegistryShards"),
+    loadCol("securityLogs"),
+    loadCol("auth_audit_logs")
   ]);
   if (failedCols.length > 0) {
     throw new FirestorePersistenceError(
@@ -46945,10 +46943,46 @@ async function hydrateAllStoresFromFirestore(stores) {
     ...d.data.readAt !== void 0 ? { readAt: d.data.readAt } : {},
     createdAt: String(d.data.createdAt || "")
   })).sort((a, b) => b.id - a.id);
-  if (secCounters || hydratedPhase02Notifs.length > 0) {
+  const secLogMap = /* @__PURE__ */ new Map();
+  for (const existingLog of stores.securityStore.securityLogs) {
+    secLogMap.set(String(existingLog.id), existingLog);
+  }
+  const hydratedAuditLogs = [];
+  const hydratedPermHistory = [];
+  const hydratedRegRequests = [];
+  for (const d of securityLogsDocs) {
+    const raw = d.data;
+    const logId = raw.id ?? d.id;
+    if (logId && typeof raw.eventType === "string") {
+      secLogMap.set(String(logId), { ...raw, id: logId });
+    }
+  }
+  for (const d of authAuditLogsDocs) {
+    const raw = d.data;
+    if (d.id.startsWith("AUD-") && typeof raw.actionType === "string") {
+      hydratedAuditLogs.push(raw);
+    } else if (d.id.startsWith("PERM-") && typeof raw.targetUserId === "string") {
+      hydratedPermHistory.push(raw);
+    } else if (d.id.startsWith("REG-") && typeof raw.requestId === "string") {
+      hydratedRegRequests.push(raw);
+    } else if (typeof raw.eventType === "string" && typeof raw.actorUserId === "string") {
+      const logId = raw.id ?? d.id;
+      if (logId) {
+        secLogMap.set(String(logId), { ...raw, id: logId });
+      }
+    }
+  }
+  const mergedSecurityLogs = Array.from(secLogMap.values()).sort(
+    (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
+  );
+  if (secCounters || hydratedPhase02Notifs.length > 0 || mergedSecurityLogs.length > 0 || hydratedAuditLogs.length > 0 || hydratedPermHistory.length > 0 || hydratedRegRequests.length > 0) {
     stores.securityStore.hydrateAuthSnapshot({
       ...secCounters ? { counters: secCounters } : {},
-      ...hydratedPhase02Notifs.length > 0 ? { phase02Notifications: hydratedPhase02Notifs } : {}
+      ...hydratedPhase02Notifs.length > 0 ? { phase02Notifications: hydratedPhase02Notifs } : {},
+      ...mergedSecurityLogs.length > 0 ? { securityLogs: mergedSecurityLogs } : {},
+      ...hydratedAuditLogs.length > 0 ? { auditLogs: hydratedAuditLogs } : {},
+      ...hydratedPermHistory.length > 0 ? { permissionHistory: hydratedPermHistory } : {},
+      ...hydratedRegRequests.length > 0 ? { registrationRequests: hydratedRegRequests } : {}
     });
   }
   const docSeq = seqMap.get("docSequence");
@@ -47846,7 +47880,7 @@ function maskMobileNumber(mobile) {
 }
 function formatSafeAuthErrorDetail(err) {
   if (!(err instanceof Error)) return "Unexpected runtime error";
-  const msg = err.message.replace(/[\r\n]+/g, " ").trim();
+  const msg = redactSensitiveErrorText(err).replace(/[\r\n]+/g, " ").trim();
   const code = "code" in err && typeof err.code === "string" ? err.code : "";
   const raw = code ? `${code}: ${msg}` : msg || err.name;
   return raw.replace(/\/[^\s]+/g, "[path]").slice(0, 140) || "Unexpected runtime error";
@@ -48059,7 +48093,6 @@ function registerAuthRoutes(deps) {
         questionHint: svgChallenge.questionHint
       });
     } catch (err) {
-      console.error("[API Error] GET /api/auth/captcha 500:", err);
       return respondWithAuthServerError(_req, res, "captcha", "Failed to generate CAPTCHA challenge", err);
     }
   });
@@ -48227,7 +48260,7 @@ function registerAuthRoutes(deps) {
           user.passwordAlgo = "bcrypt-12";
           user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
         } catch (rehashErr) {
-          console.error("[Auth Step 1 Rehash Warning]", rehashErr);
+          console.error("[Auth Step 1 Rehash Warning]", redactSensitiveErrorText(rehashErr));
         }
       }
       const now = Date.now();
@@ -48300,7 +48333,7 @@ function registerAuthRoutes(deps) {
         "Step 1 verified. Complete Step 2 CAPTCHA verification."
       );
     } catch (err) {
-      console.error("[Auth Step 1 Error]", err);
+      console.error("[Auth Step 1 Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError2(
           res,
@@ -49619,7 +49652,7 @@ function registerAuthRoutes(deps) {
         "Mobile verification OTP dispatched."
       );
     } catch (err) {
-      console.error("[Auth Mobile OTP Send Error]", err);
+      console.error("[Auth Mobile OTP Send Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError2(res, "Internal server error while sending mobile OTP.", 500);
       }
@@ -50128,7 +50161,7 @@ function registerAuthRoutes(deps) {
         accountLabel: actor.email || actor.userId
       });
     } catch (err) {
-      console.error("[Auth TOTP Setup Error]", err);
+      console.error("[Auth TOTP Setup Error]", redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError2(res, "Internal server error while generating authenticator setup.", 500);
       }
@@ -50696,7 +50729,6 @@ function registerAuthRoutes(deps) {
         }
       });
     } catch (err) {
-      console.error("[API Error] GET /api/auth/session-status 500:", err);
       return respondWithAuthServerError(req, res, "session-status", "Failed to retrieve session status", err);
     }
   });
@@ -71766,29 +71798,7 @@ var FinanceStore = class {
   }
   purgeDemoData(demoOnly = false) {
     if (!demoOnly) {
-      this.vouchers = [];
-      this.pnbCspLedger = [];
-      this.cashTransfers = [];
-      this.bankStatements = [];
-      this.cheques = [];
-      this.customerCredits = [];
-      this.supplierBills = [];
-      this.payrollRuns = [];
-      this.attendanceRecords = [];
-      this.taxEntries = [];
-      this.fixedAssets = [];
-      this.loans = [];
-      this.investments = [];
-      this.partners = [];
-      this.franchises = [];
-      this.subscriptions = [];
-      this.fraudAlerts = [];
-      this.tasks = [];
-      this.documentVault = [];
-      this.importBatches = [];
-      this.auditObservations = [];
-      this.recomputeCounterBalances();
-      return;
+      throw new Error("Full destructive purge is blocked. Only demo_only mode is permitted.");
     }
     const isDemoText = (v) => {
       const s2 = String(v ?? "").trim().toLowerCase();
@@ -79655,6 +79665,15 @@ function registerPhase08Routes(app, securityStore, p8, backupScheduler, requireA
   });
   router.post("/restore/execute", requireAuth, requireMasterAdmin, async (req, res) => {
     const actor = req.authUser;
+    const sess = req.authSession;
+    if (!sess || !sess.reauthenticatedUntil || sess.reauthenticatedUntil <= Date.now()) {
+      return apiFail2(
+        res,
+        "Recent password/MFA re-authentication is required before executing a restore.",
+        403,
+        { code: ["STEP_UP_REAUTH_REQUIRED"] }
+      );
+    }
     const { backupCode, previewId, scope, confirmationText } = req.body ?? {};
     if (!backupCode || !previewId) {
       return apiFail2(res, "backupCode and previewId are required.", 422);
@@ -88448,6 +88467,39 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
       "Cold runtime state restored cleanly."
     );
   });
+  app.post("/api/system/cron/run-schedulers", async (req, res) => {
+    const expectedSecret = String(process.env.CRON_SECRET || "").trim();
+    if (!expectedSecret) {
+      return apiError(res, "CRON_SECRET is not configured on the server.", 503);
+    }
+    const headerCronSecret = typeof req.headers["x-cron-secret"] === "string" ? req.headers["x-cron-secret"].trim() : "";
+    const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+    const bearerSecret = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+    const provided = headerCronSecret || bearerSecret;
+    if (!provided) {
+      return apiError(res, "Missing CRON_SECRET credential.", 401);
+    }
+    const expectedHash = import_node_crypto16.default.createHash("sha256").update(expectedSecret, "utf8").digest();
+    const providedHash = import_node_crypto16.default.createHash("sha256").update(provided, "utf8").digest();
+    if (!import_node_crypto16.default.timingSafeEqual(expectedHash, providedHash)) {
+      return apiError(res, "Forbidden: Invalid CRON_SECRET.", 403);
+    }
+    try {
+      await reportScheduler.tick();
+      await backupScheduler.tick();
+      return apiSuccess(
+        res,
+        {
+          ok: true,
+          executedAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        "Scheduled report and backup tasks completed."
+      );
+    } catch (err) {
+      const safeMsg = err instanceof Error ? redactSensitiveErrorText(err.message) : "Scheduler execution failed.";
+      return apiError(res, safeMsg, 500);
+    }
+  });
   registerAuthRoutes({
     app,
     store,
@@ -88973,7 +89025,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
               firebasePasswordVerified = true;
             }
           } catch (fbTokenErr) {
-            console.warn("[change-password] Non-fatal Firebase ID token verification error:", fbTokenErr);
+            console.warn("[change-password] Non-fatal Firebase ID token verification error:", redactSensitiveErrorText(fbTokenErr));
           }
         }
         if (!cleanCurrent || !verifyPassword(cleanCurrent, target.passwordHash) && !firebasePasswordVerified) {
@@ -89170,7 +89222,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           revokeCurrentSession ? "Password successfully changed. Please log in again with your new password." : "Password changed successfully."
         );
       } catch (err) {
-        console.error("[Users Change Password Error]", err);
+        console.error("[Users Change Password Error]", redactSensitiveErrorText(err));
         if (!res.headersSent) {
           return apiError(res, "Server error while changing password. Please retry.", 500);
         }
@@ -89340,7 +89392,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
           `Password updated for ${target.userId}. ${revokedSessions} active session(s) revoked.`
         );
       } catch (err) {
-        console.error("[Admin Set Password Error]", err);
+        console.error("[Admin Set Password Error]", redactSensitiveErrorText(err));
         if (!res.headersSent) {
           return apiError(res, "Server error while setting user password. Please retry.", 500);
         }
@@ -90575,14 +90627,27 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
     if (!store.isMasterAdminUser(actor)) {
       return apiError(res, "Only Master Admin can trigger environment data purge.", 403);
     }
-    const demoOnly = req.body?.mode === "demo_only";
-    erpStore.purgeDemoRecords(demoOnly);
-    if (demoOnly) {
-      cscStore.purgeDemoRecords();
-    } else {
-      cscStore.purgeOperationalRecords();
-      annapurnaStore.purgeOperationalRecords();
+    const mode = typeof req.body?.mode === "string" ? req.body.mode.trim() : "";
+    const confirmationText = typeof req.body?.confirmationText === "string" ? req.body.confirmationText.trim() : "";
+    if (mode !== "demo_only" || confirmationText !== "CLEAR DEMO DATA") {
+      return apiError(
+        res,
+        'Purge blocked: mode must be "demo_only" and confirmationText must equal "CLEAR DEMO DATA".',
+        422
+      );
     }
+    const sess = req.authSession;
+    if (!sess || !sess.reauthenticatedUntil || sess.reauthenticatedUntil <= Date.now()) {
+      return apiError(
+        res,
+        "Recent password/MFA re-authentication is required before purging demo data.",
+        403,
+        { code: ["STEP_UP_REAUTH_REQUIRED"] }
+      );
+    }
+    const demoOnly = true;
+    erpStore.purgeDemoRecords(demoOnly);
+    cscStore.purgeDemoRecords();
     financeStore.purgeDemoData(demoOnly);
     runtimePurgedAt = (/* @__PURE__ */ new Date()).toISOString();
     persistRuntimeState();

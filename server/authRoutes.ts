@@ -176,7 +176,7 @@ function maskMobileNumber(mobile?: string | null): string {
 
 function formatSafeAuthErrorDetail(err: unknown): string {
   if (!(err instanceof Error)) return 'Unexpected runtime error';
-  const msg = err.message.replace(/[\r\n]+/g, ' ').trim();
+  const msg = redactSensitiveErrorText(err).replace(/[\r\n]+/g, ' ').trim();
   const code =
     'code' in err && typeof (err as { code?: unknown }).code === 'string'
       ? (err as { code: string }).code
@@ -443,7 +443,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         questionHint: svgChallenge.questionHint,
       });
     } catch (err) {
-      console.error('[API Error] GET /api/auth/captcha 500:', err);
       return respondWithAuthServerError(_req, res, 'captcha', 'Failed to generate CAPTCHA challenge', err);
     }
   });
@@ -645,7 +644,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
           user.passwordAlgo = 'bcrypt-12';
           user.updatedAt = new Date().toISOString();
         } catch (rehashErr) {
-          console.error('[Auth Step 1 Rehash Warning]', rehashErr);
+          console.error('[Auth Step 1 Rehash Warning]', redactSensitiveErrorText(rehashErr));
         }
       }
 
@@ -720,7 +719,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         'Step 1 verified. Complete Step 2 CAPTCHA verification.'
       );
     } catch (err) {
-      console.error('[Auth Step 1 Error]', err);
+      console.error('[Auth Step 1 Error]', redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError(
           res,
@@ -2199,7 +2198,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         'Mobile verification OTP dispatched.'
       );
     } catch (err) {
-      console.error('[Auth Mobile OTP Send Error]', err);
+      console.error('[Auth Mobile OTP Send Error]', redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError(res, 'Internal server error while sending mobile OTP.', 500);
       }
@@ -2771,7 +2770,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         accountLabel: actor.email || actor.userId,
       });
     } catch (err) {
-      console.error('[Auth TOTP Setup Error]', err);
+      console.error('[Auth TOTP Setup Error]', redactSensitiveErrorText(err));
       if (!res.headersSent) {
         return apiError(res, 'Internal server error while generating authenticator setup.', 500);
       }
@@ -3239,7 +3238,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
       const status = err instanceof FirestorePersistenceError ? err.statusCode : 503;
       return apiError(
         res,
-        err instanceof Error ? redactSensitiveErrorText(err.message) : 'Unable to persist session logout to Cloud Firestore.',
+        err instanceof Error ? err.message : 'Unable to persist session logout to Cloud Firestore.',
         status
       );
     }
@@ -3411,7 +3410,6 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         },
       });
     } catch (err) {
-      console.error('[API Error] GET /api/auth/session-status 500:', err);
       return respondWithAuthServerError(req, res, 'session-status', 'Failed to retrieve session status', err);
     }
   });
@@ -3524,7 +3522,7 @@ export function registerAuthRoutes(deps: AuthRoutesDeps): void {
         return apiError(
           res,
           err instanceof Error
-            ? redactSensitiveErrorText(err.message)
+            ? err.message
             : 'Unable to persist refreshed session expiry to Cloud Firestore.',
           status
         );

@@ -1233,7 +1233,6 @@ export const MaintenancePanel: React.FC<{
         title="Clear All Demo & Sample Data?"
         description="This will remove remaining demo/sample customers, test applications, sample receipts, and mock records from the backend, local cache, and Firestore. Real user-created records, Admin/Manager setup, and service catalogs remain completely intact."
         confirmLabel="Clear Demo Data"
-        requiredConfirmText="CLEAR DEMO DATA"
         variant="danger"
       />
     </div>

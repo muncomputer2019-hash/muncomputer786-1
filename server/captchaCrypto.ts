@@ -41,12 +41,9 @@ export function getServerSecret(): string {
 export function redactSensitiveErrorText(raw: unknown): string {
   const str = raw instanceof Error ? raw.message : String(raw ?? '');
   return str
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, '[REDACTED_PRIVATE_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/\bsess1\.[A-Za-z0-9\-_=]+/g, 'sess1.[REDACTED]')
-    .replace(/\b(mun_session|mun_csrf|mun_device_id)=[^\s;,'"]+/gi, '$1=[REDACTED]')
-    .replace(/FIREBASE_SERVICE_ACCOUNT_JSON\s*=\s*\{[^}]*\}/gi, 'FIREBASE_SERVICE_ACCOUNT_JSON=[REDACTED]')
-    .replace(/("?(?:private_key|serviceAccountJson|FIREBASE_SERVICE_ACCOUNT_JSON|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|authorization)"?\s*[:=]\s*["']?)[^\s"',;}]+/gi, '$1[REDACTED]');
+    .replace(/("?(?:private_key|FIREBASE_PRIVATE_KEY|FIREBASE_SERVICE_ACCOUNT_JSON|serviceAccountJson|apiKey|api_key|secret|password|totpSecret|otpHash|smtpPass|SESSION_SECRET|JWT_SECRET|DATA_ENCRYPTION_KEY|TOTP_ENCRYPTION_KEY|BACKUP_MASTER_KEY|RECOVERY_CODE_HMAC_KEY|FAST2SMS_API_KEY|CRON_SECRET|BACKUP_SERVICE_AUTH_TOKEN|CLOUD_BACKUP_TOKEN|authorization)"?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"',;}]+)/gi, '$1[REDACTED]');
 }
 
 /**

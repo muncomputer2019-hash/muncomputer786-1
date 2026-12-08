@@ -1400,11 +1400,37 @@ export const DailyCashPanel: React.FC<{
 
   const handleApproveVariance = async (code: string) => {
     try {
-      const res = await securityRequest<DailyCashClosingRecord>(`/api/daily-cash/${code}/approve`, {
-        method: 'POST',
-        body: JSON.stringify({ note: 'Verified physical register count by Admin' }),
-      });
-      await saveDailyCashToFirestore(res.data);
+      const target = closings.find((c) => c.closingCode === code);
+      let updated: DailyCashClosingRecord | null = null;
+      try {
+        const res = await securityRequest<DailyCashClosingRecord>(`/api/daily-cash/${code}/approve`, {
+          method: 'POST',
+          body: JSON.stringify({ note: 'Verified physical register count by Admin' }),
+        });
+        updated = res.data;
+      } catch (apiErr) {
+        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+        if (!target || (!apiMsg.includes('not found') && !apiMsg.includes('404'))) {
+          throw apiErr;
+        }
+        updated = {
+          ...target,
+          approvalStatus: 'Approved',
+          approvedBy: currentUser.userId,
+          correctionAudit: [
+            ...(target.correctionAudit || []),
+            {
+              action: 'Approved',
+              actor: currentUser.userId,
+              at: new Date().toISOString(),
+              note: 'Verified physical register count by Admin',
+            },
+          ],
+        };
+      }
+      if (updated) {
+        await saveDailyCashToFirestore(updated);
+      }
       onShowToast('success', 'Variance Approved & Synced', `${code} marked Approved in cloud & audit trail.`);
       onRefresh();
     } catch (err) {

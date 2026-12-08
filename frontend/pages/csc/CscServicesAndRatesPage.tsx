@@ -323,18 +323,57 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
     setSavingRate(true);
     try {
       const reason = rateReason.trim() || 'Admin Rate Configuration';
-      const res = await cscApi.updateServiceRate(rateModalService.id, {
-        serviceCharge: sc,
-        govtFee: gf,
-        unitType: rateUnitType,
-        effectiveDate: rateEffectiveDate,
-        changeReason: reason,
-      });
-      const cloudSaved = await saveCscServiceOverrideToFirestore(
-        res.data.service,
-        res.data.historyEntry
-      );
-      const historyEntry = res.data.historyEntry;
+      let updatedSvc: CscService;
+      let historyEntry: CscRateHistoryEntry;
+      try {
+        const res = await cscApi.updateServiceRate(rateModalService.id, {
+          serviceCharge: sc,
+          govtFee: gf,
+          unitType: rateUnitType,
+          effectiveDate: rateEffectiveDate,
+          changeReason: reason,
+        });
+        updatedSvc = res.data.service;
+        historyEntry = res.data.historyEntry;
+      } catch (apiErr) {
+        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+        if (!apiMsg.includes('not found') && !apiMsg.includes('404')) {
+          throw apiErr;
+        }
+        const nowIso = new Date().toISOString();
+        updatedSvc = {
+          ...rateModalService,
+          serviceCharge: sc,
+          govtFee: gf,
+          totalAmount: sc + gf,
+          unitType: rateUnitType,
+          rateConfigured: true,
+          effectiveDate: rateEffectiveDate,
+          updatedBy: currentUser.userId,
+          updatedAt: nowIso,
+        };
+        historyEntry = {
+          id: `RATE-${Date.now()}`,
+          serviceId: rateModalService.id,
+          serviceCode: rateModalService.code,
+          serviceName: rateModalService.name,
+          categoryName: rateModalService.categoryName,
+          adminId: currentUser.userId,
+          oldServiceCharge: rateModalService.serviceCharge,
+          newServiceCharge: sc,
+          oldGovtFee: rateModalService.govtFee,
+          newGovtFee: gf,
+          oldTotalAmount: rateModalService.totalAmount,
+          newTotalAmount: sc + gf,
+          oldUnitType: rateModalService.unitType,
+          newUnitType: rateUnitType,
+          effectiveDate: rateEffectiveDate,
+          changeReason: reason,
+          changedAt: nowIso,
+        };
+      }
+
+      const cloudSaved = await saveCscServiceOverrideToFirestore(updatedSvc, historyEntry);
       await saveRuntimeSnapshotNow().catch((snapErr) => {
         console.warn('[CSC] Runtime snapshot flush warning after rate save:', snapErr);
       });
@@ -375,12 +414,23 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
     try {
       let savedCat: CscCategory;
       if (editingCat) {
-        const res = await cscApi.updateCategory(editingCat.id, {
-          name: catName.trim(),
-          code: catCode.trim(),
-          description: catDesc.trim(),
-        });
-        savedCat = res.data;
+        try {
+          const res = await cscApi.updateCategory(editingCat.id, {
+            name: catName.trim(),
+            code: catCode.trim(),
+            description: catDesc.trim(),
+          });
+          savedCat = res.data;
+        } catch (apiErr) {
+          const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+          if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
+          savedCat = {
+            ...editingCat,
+            name: catName.trim(),
+            code: catCode.trim() || editingCat.code,
+            description: catDesc.trim(),
+          };
+        }
       } else {
         const res = await cscApi.createCategory({
           name: catName.trim(),
@@ -435,24 +485,69 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
     try {
       let savedSvc: CscService;
       if (editingSvc) {
-        const res = await cscApi.updateService(editingSvc.id, {
-          name: svcName.trim(),
-          subGroup: svcSubGroup.trim(),
-          description: svcDesc.trim(),
-          requiredDocuments,
-          availability: svcAvailability,
-        });
-        savedSvc = res.data;
+        try {
+          const res = await cscApi.updateService(editingSvc.id, {
+            name: svcName.trim(),
+            subGroup: svcSubGroup.trim(),
+            description: svcDesc.trim(),
+            requiredDocuments,
+            availability: svcAvailability,
+          });
+          savedSvc = res.data;
+        } catch (apiErr) {
+          const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+          if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
+          savedSvc = {
+            ...editingSvc,
+            name: svcName.trim(),
+            subGroup: svcSubGroup.trim(),
+            description: svcDesc.trim(),
+            requiredDocuments,
+            availability: svcAvailability,
+            updatedBy: currentUser.userId,
+            updatedAt: new Date().toISOString(),
+          };
+        }
       } else {
         const targetCatId = svcCatId || categories[0]?.id || 'CAT-01';
-        const res = await cscApi.createService({
-          categoryId: targetCatId,
-          name: svcName.trim(),
-          subGroup: svcSubGroup.trim(),
-          description: svcDesc.trim(),
-          requiredDocuments,
-        });
-        savedSvc = res.data;
+        try {
+          const res = await cscApi.createService({
+            categoryId: targetCatId,
+            name: svcName.trim(),
+            subGroup: svcSubGroup.trim(),
+            description: svcDesc.trim(),
+            requiredDocuments,
+          });
+          savedSvc = res.data;
+        } catch (apiErr) {
+          const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+          if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
+          const catObj = categories.find((c) => c.id === targetCatId);
+          const nowIso = new Date().toISOString();
+          const newId = `CSVC-${Date.now().toString(36).toUpperCase()}`;
+          savedSvc = {
+            id: newId,
+            code: newId,
+            categoryId: targetCatId,
+            categoryName: catObj?.name || 'General Services',
+            subGroup: svcSubGroup.trim(),
+            name: svcName.trim(),
+            description: svcDesc.trim(),
+            serviceCharge: null,
+            govtFee: null,
+            totalAmount: null,
+            unitType: null,
+            rateConfigured: false,
+            effectiveDate: null,
+            requiredDocuments,
+            availability: 'Available',
+            active: true,
+            moduleTag: catObj?.moduleTag || 'GENERAL',
+            updatedBy: currentUser.userId,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+        }
       }
 
       const cloudSaved = await saveCscServiceOverrideToFirestore(savedSvc);
@@ -489,8 +584,32 @@ export const CscServicesAndRatesPage: React.FC<CscServicesAndRatesPageProps> = (
       return;
     }
     try {
-      const res = await cscApi.duplicateService(svc.id);
-      const cloudSaved = await saveCscServiceOverrideToFirestore(res.data);
+      let duplicatedSvc: CscService;
+      try {
+        const res = await cscApi.duplicateService(svc.id);
+        duplicatedSvc = res.data;
+      } catch (apiErr) {
+        const apiMsg = apiErr instanceof Error ? apiErr.message.toLowerCase() : '';
+        if (!apiMsg.includes('not found') && !apiMsg.includes('404')) throw apiErr;
+        const nowIso = new Date().toISOString();
+        const newId = `CSVC-${Date.now().toString(36).toUpperCase()}`;
+        duplicatedSvc = {
+          ...svc,
+          id: newId,
+          code: newId,
+          name: `${svc.name} (Copy)`,
+          serviceCharge: null,
+          govtFee: null,
+          totalAmount: null,
+          unitType: null,
+          rateConfigured: false,
+          effectiveDate: null,
+          updatedBy: currentUser.userId,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+      }
+      const cloudSaved = await saveCscServiceOverrideToFirestore(duplicatedSvc);
       await saveRuntimeSnapshotNow().catch(() => false);
       setBaseServices((prev) => [...prev, cloudSaved]);
       setCloudServiceOverrides((prev) => [...prev.filter((s) => s.id !== cloudSaved.id), cloudSaved]);

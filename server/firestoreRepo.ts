@@ -25,6 +25,12 @@ import type { FinanceStore } from './finance/financeStore.js';
 import type { ReportStore } from './reports/reportStore.js';
 import type { Phase08Store } from './phase08/phase08Store.js';
 import type { QaStore } from './phase09/qaStore.js';
+import type {
+  AuditLogRecord,
+  PermissionHistoryRecord,
+  RegistrationRequest,
+  SecurityLogRecord,
+} from './types.js';
 import type { ErpCustomer } from './erpTypes.js';
 import { encryptSensitiveField, decryptSensitiveField } from './crypto.js';
 import {
@@ -3096,8 +3102,6 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     repRunsDocs,
     repAuditDocs,
     auditLogsDocs,
-    securityLogsDocs,
-    authAuditLogsDocs,
     regDevicesDocs,
     deletedRecordsDocs,
     secAlertsDocs,
@@ -3118,6 +3122,8 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     qaRelDocs,
     qaRegDocs,
     qaRegShardDocs,
+    securityLogsDocs,
+    authAuditLogsDocs,
   ] = await Promise.all([
     loadCol('departments'),
     loadCol('managerServiceAssignments'),
@@ -3190,8 +3196,6 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('reportScheduleRuns'),
     loadCol('reportAuditLogs'),
     loadCol('auditLogs'),
-    loadCol('securityLogs'),
-    loadCol('auth_audit_logs'),
     loadCol('registeredDevices'),
     loadCol('deletedRecords'),
     loadCol('securityAlerts'),
@@ -3212,6 +3216,8 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     loadCol('qaReleases'),
     loadCol('qaRegistry'),
     loadCol('qaRegistryShards'),
+    loadCol('securityLogs'),
+    loadCol('auth_audit_logs'),
   ]);
 
   if (failedCols.length > 0) {
@@ -3363,38 +3369,6 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
     );
   }
   await hydrateAuthStateFromFirebase(stores.securityStore);
-  const authSecLogDocs = authAuditLogsDocs.filter(
-    (d) => typeof d.data?.eventType === 'string' && typeof d.data?.summary === 'string'
-  );
-  const combinedSecLogs = [
-    ...securityLogsDocs.map((d) => ({ ...d.data, id: d.data?.id ?? d.id })),
-    ...authSecLogDocs.map((d) => ({ ...d.data, id: d.data?.id ?? d.id })),
-    ...stores.securityStore.securityLogs,
-  ];
-  if (combinedSecLogs.length > 0) {
-    const seenSecLogKeys = new Set<string>();
-    const dedupedSecLogs: typeof stores.securityStore.securityLogs = [];
-    for (const rawLog of combinedSecLogs) {
-      const rec = rawLog as Record<string, unknown>;
-      const idKey =
-        rec.id !== undefined && rec.id !== null && String(rec.id).trim() !== ''
-          ? String(rec.id).trim()
-          : `${String(rec.eventType || '')}:${String(rec.createdAt || '')}:${String(rec.actorUserId || '')}`;
-      if (seenSecLogKeys.has(idKey)) continue;
-      seenSecLogKeys.add(idKey);
-      dedupedSecLogs.push(rec as unknown as (typeof stores.securityStore.securityLogs)[number]);
-    }
-    dedupedSecLogs.sort((a, b) => {
-      const ta = Date.parse(String(a.createdAt || '')) || 0;
-      const tb = Date.parse(String(b.createdAt || '')) || 0;
-      return tb - ta;
-    });
-    stores.securityStore.securityLogs.splice(
-      0,
-      stores.securityStore.securityLogs.length,
-      ...dedupedSecLogs
-    );
-  }
   const userSeq = seqMap.get('userSequence');
   if (userSeq) {
     stores.securityStore.sequenceService.hydrateState(userSeq as never);
@@ -3415,10 +3389,55 @@ export async function hydrateAllStoresFromFirestore(stores: StoreBundle): Promis
       createdAt: String(d.data.createdAt || ''),
     }))
     .sort((a, b) => b.id - a.id);
-  if (secCounters || hydratedPhase02Notifs.length > 0) {
+  const secLogMap = new Map<string, SecurityLogRecord>();
+  for (const existingLog of stores.securityStore.securityLogs) {
+    secLogMap.set(String(existingLog.id), existingLog);
+  }
+  const hydratedAuditLogs: AuditLogRecord[] = [];
+  const hydratedPermHistory: PermissionHistoryRecord[] = [];
+  const hydratedRegRequests: RegistrationRequest[] = [];
+
+  for (const d of securityLogsDocs) {
+    const raw = d.data as Record<string, unknown>;
+    const logId = (raw.id ?? d.id) as SecurityLogRecord['id'];
+    if (logId && typeof raw.eventType === 'string') {
+      secLogMap.set(String(logId), { ...(raw as unknown as SecurityLogRecord), id: logId });
+    }
+  }
+  for (const d of authAuditLogsDocs) {
+    const raw = d.data as Record<string, unknown>;
+    if (d.id.startsWith('AUD-') && typeof raw.actionType === 'string') {
+      hydratedAuditLogs.push(raw as unknown as AuditLogRecord);
+    } else if (d.id.startsWith('PERM-') && typeof raw.targetUserId === 'string') {
+      hydratedPermHistory.push(raw as unknown as PermissionHistoryRecord);
+    } else if (d.id.startsWith('REG-') && typeof raw.requestId === 'string') {
+      hydratedRegRequests.push(raw as unknown as RegistrationRequest);
+    } else if (typeof raw.eventType === 'string' && typeof raw.actorUserId === 'string') {
+      const logId = (raw.id ?? d.id) as SecurityLogRecord['id'];
+      if (logId) {
+        secLogMap.set(String(logId), { ...(raw as unknown as SecurityLogRecord), id: logId });
+      }
+    }
+  }
+  const mergedSecurityLogs = Array.from(secLogMap.values()).sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  );
+
+  if (
+    secCounters ||
+    hydratedPhase02Notifs.length > 0 ||
+    mergedSecurityLogs.length > 0 ||
+    hydratedAuditLogs.length > 0 ||
+    hydratedPermHistory.length > 0 ||
+    hydratedRegRequests.length > 0
+  ) {
     stores.securityStore.hydrateAuthSnapshot({
       ...(secCounters ? { counters: secCounters as ReturnType<SecurityStore['exportAuthSnapshot']>['counters'] } : {}),
       ...(hydratedPhase02Notifs.length > 0 ? { phase02Notifications: hydratedPhase02Notifs } : {}),
+      ...(mergedSecurityLogs.length > 0 ? { securityLogs: mergedSecurityLogs } : {}),
+      ...(hydratedAuditLogs.length > 0 ? { auditLogs: hydratedAuditLogs } : {}),
+      ...(hydratedPermHistory.length > 0 ? { permissionHistory: hydratedPermHistory } : {}),
+      ...(hydratedRegRequests.length > 0 ? { registrationRequests: hydratedRegRequests } : {}),
     });
   }
 

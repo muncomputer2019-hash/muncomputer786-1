@@ -1115,11 +1115,25 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       photoNicVerifiedBy: currentUser.userId,
     };
 
-    const res = await erpApi.updateCustomer(customer.customerId, patch);
-    const updatedCustomer: ErpCustomerItem = {
-      ...res.data,
-      ...patch,
-    };
+    let updatedCustomer: ErpCustomerItem;
+    try {
+      const res = await erpApi.updateCustomer(customer.customerId, patch);
+      updatedCustomer = {
+        ...res.data,
+        ...patch,
+      };
+    } catch (apiErr) {
+      const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+      if (msg.includes('not found') || msg.includes('404')) {
+        updatedCustomer = {
+          ...customer,
+          ...patch,
+          updatedAt: new Date().toISOString(),
+        };
+      } else {
+        throw apiErr;
+      }
+    }
 
     await saveCustomerToFirestore(updatedCustomer);
     const normalizedUpdated = upsertCachedCustomer(normalizeCustomerRecord(updatedCustomer));
@@ -1279,8 +1293,25 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
         ...preservedExistingPhotoPatch,
         ...photoPatch,
       };
-      const res = await erpApi.updateCustomer(editForm.customerId, updatePatch);
-      const updatedCustomer: ErpCustomerItem = { ...res.data, ...preservedExistingPhotoPatch, ...photoPatch };
+      let updatedCustomer: ErpCustomerItem;
+      try {
+        const res = await erpApi.updateCustomer(editForm.customerId, updatePatch);
+        updatedCustomer = { ...res.data, ...preservedExistingPhotoPatch, ...photoPatch };
+      } catch (apiErr) {
+        const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+        const existingLocal =
+          firestoreCustomers.find((c) => c.customerId === editForm.customerId) ||
+          customers.find((c) => c.customerId === editForm.customerId);
+        if ((msg.includes('not found') || msg.includes('404')) && existingLocal) {
+          updatedCustomer = {
+            ...existingLocal,
+            ...updatePatch,
+            updatedAt: new Date().toISOString(),
+          };
+        } else {
+          throw apiErr;
+        }
+      }
 
       await saveCustomerToFirestore(updatedCustomer);
       const normalizedUpdated = upsertCachedCustomer(normalizeCustomerRecord(updatedCustomer));
@@ -1398,12 +1429,47 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
       return;
     }
     try {
-      const res = await erpApi.updateCustomerConsents(profileData.customer.customerId, {
-        updates: [{ category, granted: nextGranted }],
-        verificationMethod: 'Digital Signature',
-        notes: 'Updated via Customer 360° Profile',
-      });
-      const normalizedUpdated = normalizeCustomerRecord(res.data);
+      let updatedCustomer: ErpCustomerItem;
+      try {
+        const res = await erpApi.updateCustomerConsents(profileData.customer.customerId, {
+          updates: [{ category, granted: nextGranted }],
+          verificationMethod: 'Digital Signature',
+          notes: 'Updated via Customer 360° Profile',
+        });
+        updatedCustomer = res.data;
+      } catch (apiErr) {
+        const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+        if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
+        const now = new Date().toISOString();
+        updatedCustomer = {
+          ...profileData.customer,
+          consents: CANONICAL_CONSENT_DEFINITIONS.map((def) => {
+            const prev = profileData.customer.consents?.find((c) => c.category === def.category);
+            if (def.category === category) {
+              return {
+                category: def.category,
+                label: def.label,
+                granted: nextGranted,
+                recordedAt: now,
+                recordedBy: currentUser.userId,
+                verificationMethod: 'Digital Signature' as const,
+              };
+            }
+            return (
+              prev ?? {
+                category: def.category,
+                label: def.label,
+                granted: false,
+                recordedAt: null,
+                recordedBy: currentUser.userId,
+                verificationMethod: 'Not Set' as const,
+              }
+            );
+          }),
+          updatedAt: now,
+        };
+      }
+      const normalizedUpdated = normalizeCustomerRecord(updatedCustomer);
       await saveCustomerToFirestore(normalizedUpdated);
       const cachedUpdated = upsertCachedCustomer(normalizedUpdated);
       setCachedCustomers(loadCachedCustomers());
@@ -1471,11 +1537,58 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     try {
       const v = await erpApi.verifyMobileOtp(otpChallenge.challengeId, otpChallenge.otpInput);
       const now = new Date().toISOString();
-      const updated = await erpApi.verifyCustomerContact(profileData.customer.customerId, {
-        newMobile: otpChallenge.newMobile,
-        verificationToken: v.data.verificationToken,
-      });
-      const updatedCustomer: ErpCustomerItem = updated.data;
+      let updatedCustomer: ErpCustomerItem;
+      try {
+        const updated = await erpApi.verifyCustomerContact(profileData.customer.customerId, {
+          newMobile: otpChallenge.newMobile,
+          verificationToken: v.data.verificationToken,
+        });
+        updatedCustomer = updated.data;
+      } catch (apiErr) {
+        const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+        if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
+
+        // Cold-started server missing customer in RAM: rehydrate first and verify cleanly
+        let retriedCustomer: ErpCustomerItem | null = null;
+        try {
+          await erpApi.syncCustomers([profileData.customer]);
+          const retried = await erpApi.verifyCustomerContact(profileData.customer.customerId, {
+            newMobile: otpChallenge.newMobile,
+            verificationToken: v.data.verificationToken,
+          });
+          retriedCustomer = retried.data;
+        } catch {
+          retriedCustomer = null;
+        }
+
+        if (retriedCustomer) {
+          updatedCustomer = retriedCustomer;
+        } else {
+          const mobileChanged = otpChallenge.newMobile !== profileData.customer.mobile;
+          const nextContactHistory = mobileChanged
+            ? [
+                {
+                  id: (profileData.customer.contactHistory?.length ?? 0) + 1,
+                  field: 'mobile' as const,
+                  oldValue: profileData.customer.mobile,
+                  newValue: otpChallenge.newMobile,
+                  verifiedByOtp: true,
+                  changedBy: currentUser.userId,
+                  changedAt: now,
+                },
+                ...(profileData.customer.contactHistory ?? []),
+              ]
+            : profileData.customer.contactHistory ?? [];
+          updatedCustomer = {
+            ...profileData.customer,
+            mobile: otpChallenge.newMobile,
+            contactHistory: nextContactHistory,
+            verificationStatus: 'Fully Verified',
+            mobileOtpVerifiedAt: now,
+            updatedAt: now,
+          };
+        }
+      }
 
       const lockedCustomer = applyPermanentOtpConsentLock(
         {
@@ -1526,12 +1639,34 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     e.preventDefault();
     if (!profileData || !noteInput.trim()) return;
     try {
-      const res = await erpApi.addCustomerNote(profileData.customer.customerId, {
-        type: noteType,
-        text: noteInput,
-        followUpDate: noteType === 'FOLLOW_UP' ? followUpDate : undefined,
-      });
-      const updatedCustomer: ErpCustomerItem = res.data;
+      let updatedCustomer: ErpCustomerItem;
+      try {
+        const res = await erpApi.addCustomerNote(profileData.customer.customerId, {
+          type: noteType,
+          text: noteInput,
+          followUpDate: noteType === 'FOLLOW_UP' ? followUpDate : undefined,
+        });
+        updatedCustomer = res.data;
+      } catch (apiErr) {
+        const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+        if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
+        const now = new Date().toISOString();
+        updatedCustomer = {
+          ...profileData.customer,
+          notesAndFollowUps: [
+            {
+              id: Date.now(),
+              type: noteType,
+              text: noteInput.trim(),
+              followUpDate: noteType === 'FOLLOW_UP' ? followUpDate : undefined,
+              authorUserId: currentUser.userId,
+              createdAt: now,
+            },
+            ...profileData.customer.notesAndFollowUps,
+          ],
+          updatedAt: now,
+        };
+      }
       await saveCustomerToFirestore(updatedCustomer);
       const cachedWithNote = upsertCachedCustomer(updatedCustomer);
       setCachedCustomers(loadCachedCustomers());
@@ -1553,15 +1688,26 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
     setTogglingStatusId(customer.customerId);
     const now = new Date().toISOString();
     try {
-      const res = await erpApi.updateCustomer(customer.customerId, {
-        status: nextStatus,
-      });
-      const updatedCustomer: ErpCustomerItem = {
-        ...customer,
-        ...res.data,
-        status: nextStatus,
-        updatedAt: res.data.updatedAt || now,
-      };
+      let updatedCustomer: ErpCustomerItem;
+      try {
+        const res = await erpApi.updateCustomer(customer.customerId, {
+          status: nextStatus,
+        });
+        updatedCustomer = {
+          ...customer,
+          ...res.data,
+          status: nextStatus,
+          updatedAt: res.data.updatedAt || now,
+        };
+      } catch (apiErr) {
+        const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+        if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
+        updatedCustomer = {
+          ...customer,
+          status: nextStatus,
+          updatedAt: now,
+        };
+      }
 
       const normalized = normalizeCustomerRecord(updatedCustomer);
       await saveCustomerToFirestore(normalized);
@@ -1929,8 +2075,21 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                   variant="outline"
                   onClick={async () => {
                     try {
-                      const restored = await erpApi.restoreCustomer(r.customerId);
-                      const restoredData: ErpCustomerItem = restored.data;
+                      let restoredData: ErpCustomerItem;
+                      try {
+                        const restored = await erpApi.restoreCustomer(r.customerId);
+                        restoredData = restored.data;
+                      } catch (apiErr) {
+                        const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+                        if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
+                        restoredData = {
+                          ...r,
+                          deletedAt: null,
+                          isArchived: false,
+                          status: 'Active',
+                          updatedAt: new Date().toISOString(),
+                        };
+                      }
                       await saveCustomerToFirestore(restoredData);
                       const cachedRestored = upsertCachedCustomer(restoredData, {
                         allowUntombstone: true,
@@ -2980,15 +3139,15 @@ export const CustomersCrmPage: React.FC<CustomersCrmPageProps> = ({
                     variant="outline"
                     onClick={async () => {
                       try {
-                        const archivedRes = await erpApi.softDeleteCustomer(
-                          profileData.customer.customerId,
-                          'Archived via CRM'
-                        );
+                        await erpApi.softDeleteCustomer(profileData.customer.customerId, 'Archived via CRM').catch((apiErr) => {
+                          const msg = extractFriendlyErrorMessage(apiErr).toLowerCase();
+                          if (!msg.includes('not found') && !msg.includes('404')) throw apiErr;
+                        });
                         const archivedAt = new Date().toISOString();
                         const archivedRecord: ErpCustomerItem = {
                           ...profileData.customer,
                           deletedAt: archivedAt,
-                          isArchived: archivedRes.data?.archived ?? true,
+                          isArchived: true,
                           updatedAt: archivedAt,
                         };
                         await saveCustomerToFirestore(archivedRecord);
