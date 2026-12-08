@@ -11,6 +11,7 @@ function errStatus(err: unknown, fallback: number): number {
 
 interface AuthedRequest extends Request {
   authUser?: ServerUser;
+  authSession?: import('../types.js').ServerSession;
 }
 
 function ok(res: Response, data: unknown, message = 'OK', status = 200) {
@@ -353,6 +354,15 @@ export function registerFirebaseBackupRoutes(
     app.post(`${base}/restore/execute`, requireAuth, async (req: AuthedRequest, res) => {
       const actor = requireBackupAdmin(req, res, securityStore, true);
       if (!actor) return;
+      const session = req.authSession;
+      if (!session?.reauthenticatedUntil || session.reauthenticatedUntil <= Date.now()) {
+        return res.status(403).json({
+          success: false,
+          message: 'Fresh step-up password re-authentication is required before executing a restore.',
+          data: { code: 'STEP_UP_REAUTH_REQUIRED' },
+          meta: { timestamp: new Date().toISOString() },
+        });
+      }
       const b = req.body ?? {};
       try {
         await orchestrator.store.ensureHydrated();

@@ -1283,29 +1283,9 @@ export class FinanceStore {
 
   public purgeDemoData(demoOnly = false): void {
     if (!demoOnly) {
-      this.vouchers = [];
-      this.pnbCspLedger = [];
-      this.cashTransfers = [];
-      this.bankStatements = [];
-      this.cheques = [];
-      this.customerCredits = [];
-      this.supplierBills = [];
-      this.payrollRuns = [];
-      this.attendanceRecords = [];
-      this.taxEntries = [];
-      this.fixedAssets = [];
-      this.loans = [];
-      this.investments = [];
-      this.partners = [];
-      this.franchises = [];
-      this.subscriptions = [];
-      this.fraudAlerts = [];
-      this.tasks = [];
-      this.documentVault = [];
-      this.importBatches = [];
-      this.auditObservations = [];
-      this.recomputeCounterBalances();
-      return;
+      throw new Error(
+        'DESTRUCTIVE_PURGE_BLOCKED: Full purge of operational finance ledger is permanently disabled.'
+      );
     }
 
     const isDemoText = (v: unknown) => {

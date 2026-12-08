@@ -678,23 +678,9 @@ export class ErpStore {
 
   public purgeDemoRecords(demoOnly = false): void {
     if (!demoOnly) {
-      this.customers = [];
-      this.applications = [];
-      this.documents = [];
-      this.reassignmentRequests = [];
-      this.followUps = [];
-      this.notes = [];
-      this.deliveries = [];
-      this.cancellationRequests = [];
-      this.payments = [];
-      this.refunds = [];
-      this.expenses = [];
-      this.incomeVouchers = [];
-      this.feedbacks = [];
-      this.notifications = [];
-      this.activities = [];
-      this.exportLogs = [];
-      return;
+      throw new Error(
+        'DESTRUCTIVE_PURGE_BLOCKED: Full purge of operational ERP records is permanently disabled.'
+      );
     }
 
     const isDemoStr = (val: unknown) => {

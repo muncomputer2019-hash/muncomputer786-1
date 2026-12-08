@@ -127,7 +127,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         firebaseAdmin?: { executed: boolean; deletedDocs: number };
       }>('/api/v1/security/purge-demo-data', {
         method: 'POST',
-        body: JSON.stringify({ mode: 'demo_only' }),
+        body: JSON.stringify({ mode: 'demo_only', confirmationText: 'CLEAR DEMO DATA' }),
       });
       const clientRes = await purgeDemoDataFromClientFirestore({ demoOnly: true });
       const cachedRemoved = removeDemoCustomersFromCache();
@@ -381,6 +381,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         title="Clear All Demo & Sample Data?"
         description="Removes demo/sample records from server memory, browser cache, and Firestore while keeping real user records, core configuration, Admin (MC2627110001), and Manager (MC2627110002)."
         confirmLabel="Clear Demo Data"
+        requiredConfirmText="CLEAR DEMO DATA"
         variant="danger"
       />
     </div>

@@ -112,7 +112,8 @@ export class AnnapurnaStore {
   }
 
   public purgeOperationalRecords(): void {
-    this.cases = [];
-    this.caseCounter = 0;
+    throw new Error(
+      'DESTRUCTIVE_PURGE_BLOCKED: Full purge of Annapurna operational records is permanently disabled.'
+    );
   }
 }

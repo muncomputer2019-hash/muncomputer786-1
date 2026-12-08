@@ -2619,13 +2619,9 @@ export class CscStore {
   }
 
   public purgeOperationalRecords(): void {
-    this.customers = [];
-    this.orders = [];
-    this.pvcOrders = [];
-    this.grievances = [];
-    this.documents = [];
-    this.rateHistory = [];
-    this.serviceHistory = [];
+    throw new Error(
+      'DESTRUCTIVE_PURGE_BLOCKED: Full purge of operational CSC records is permanently disabled.'
+    );
   }
 
   public purgeDemoRecords(): void {

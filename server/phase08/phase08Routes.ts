@@ -2030,6 +2030,15 @@ export function registerPhase08Routes(
 
   router.post('/restore/execute', requireAuth, requireMasterAdmin, async (req: AuthedRequest, res) => {
     const actor = req.authUser!;
+    const session = req.authSession;
+    if (!session?.reauthenticatedUntil || session.reauthenticatedUntil <= Date.now()) {
+      return apiFail(
+        res,
+        'Fresh step-up password re-authentication is required before executing a system restore.',
+        403,
+        { code: ['STEP_UP_REAUTH_REQUIRED'] }
+      );
+    }
     const { backupCode, previewId, scope, confirmationText } = req.body ?? {};
     if (!backupCode || !previewId) {
       return apiFail(res, 'backupCode and previewId are required.', 422);

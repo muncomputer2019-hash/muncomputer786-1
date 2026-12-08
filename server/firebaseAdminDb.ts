@@ -1904,13 +1904,25 @@ export async function verifyActiveSessionInFirebase(
   remoteRole?: ServerUser['role'];
   remoteStatus?: ServerUser['status'];
   remotePasswordChangedAt?: string;
+  remoteExpiresAt?: number;
+  remoteMaxAllowedExpiresAt?: number;
 }> {
-  if (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive()) {
+  const strictProd = isStrictProductionMode();
+  if (!strictProd && (isTestRuntimeWithoutEmulator() || !isFirebaseAdminActive())) {
     return { checked: false, valid: true };
   }
-  await preloadFirebaseAdminModules();
-  const { enabled, firestore } = ensureFirebaseAdminInitialized();
-  if (!enabled || !firestore) {
+  if (!testFirestoreAdapter) {
+    await preloadFirebaseAdminModules();
+  }
+  const firestore = testFirestoreAdapter ?? ensureFirebaseAdminInitialized().firestore;
+  if (!firestore || (!testFirestoreAdapter && !isFirebaseAdminActive())) {
+    if (strictProd) {
+      throw new FirestorePersistenceError(
+        'Firebase Admin SDK is unavailable in production; cannot verify session state.',
+        503,
+        'FIREBASE_ADMIN_UNAVAILABLE'
+      );
+    }
     return { checked: false, valid: true };
   }
   const safeTokenKey = sanitizeKey(tokenHash);
@@ -1924,45 +1936,89 @@ export async function verifyActiveSessionInFirebase(
           .collection('registeredDevices')
           .doc(sanitizeKey(`${userId}_${cleanDeviceId}`))
           .get()
-          .catch(() => null)
       : Promise.resolve(null),
   ]);
-  if (deviceSnap && deviceSnap.exists) {
-    const dev = deviceSnap.data() as { verificationStatus?: string; deviceId?: string };
-    if (dev.verificationStatus && dev.verificationStatus !== 'TRUSTED') {
+
+  if (!sessSnap.exists) {
+    return { checked: true, valid: false, reason: 'Session record not found in Firestore.' };
+  }
+  const sess = sessSnap.data() as Partial<ServerSession>;
+  const now = Date.now();
+  if (sess.status !== 'ACTIVE') {
+    return { checked: true, valid: false, reason: 'Session has been invalidated.' };
+  }
+  if (typeof sess.expiresAt !== 'number' || !Number.isFinite(sess.expiresAt) || sess.expiresAt <= now) {
+    return { checked: true, valid: false, reason: 'Session has expired.' };
+  }
+  if (
+    sess.maxAllowedExpiresAt !== undefined &&
+    (typeof sess.maxAllowedExpiresAt !== 'number' ||
+      !Number.isFinite(sess.maxAllowedExpiresAt) ||
+      sess.maxAllowedExpiresAt <= now)
+  ) {
+    return { checked: true, valid: false, reason: 'Session maximum lifetime expired.' };
+  }
+  if (String(sess.userId || '').trim().toUpperCase() !== userId.trim().toUpperCase()) {
+    return { checked: true, valid: false, reason: 'Session user mismatch.' };
+  }
+  if (sess.deviceId && sess.deviceId !== cleanDeviceId) {
+    return { checked: true, valid: false, reason: 'Session device mismatch.' };
+  }
+
+  if (cleanDeviceId) {
+    if (!deviceSnap || !deviceSnap.exists) {
       return {
         checked: true,
         valid: false,
-        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus}. Session terminated.`,
+        reason: `Registered device ${cleanDeviceId} not found in Firestore.`,
       };
     }
-  }
-  if (sessSnap.exists) {
-    const sess = sessSnap.data() as Partial<ServerSession>;
-    if (sess.status !== 'ACTIVE' || (typeof sess.expiresAt === 'number' && sess.expiresAt <= Date.now())) {
-      return { checked: true, valid: false, reason: 'Session has been invalidated.' };
-    }
-  }
-  if (userSnap.exists) {
-    const u = userSnap.data() as Partial<ServerUser>;
-    if (u.status && u.status !== 'ACTIVE') {
+    const dev = deviceSnap.data() as {
+      verificationStatus?: string;
+      deviceId?: string;
+      userId?: string;
+    };
+    if (dev.userId && String(dev.userId).trim().toUpperCase() !== userId.trim().toUpperCase()) {
       return {
         checked: true,
         valid: false,
-        reason: 'User account is not active.',
-        remoteRole: u.role,
-        remoteStatus: u.status,
+        reason: `Device ${dev.deviceId || cleanDeviceId} ownership mismatch.`,
       };
     }
+    if (dev.verificationStatus !== 'TRUSTED') {
+      return {
+        checked: true,
+        valid: false,
+        reason: `Device ${dev.deviceId || cleanDeviceId} is marked ${dev.verificationStatus || 'UNTRUSTED'}. Session terminated.`,
+      };
+    }
+  }
+
+  if (!userSnap.exists) {
+    return { checked: true, valid: false, reason: 'User account not found in Firestore.' };
+  }
+  const u = userSnap.data() as Partial<ServerUser>;
+  if (u.userId && String(u.userId).trim().toUpperCase() !== userId.trim().toUpperCase()) {
+    return { checked: true, valid: false, reason: 'User account mismatch in Firestore.' };
+  }
+  if (u.status !== 'ACTIVE') {
     return {
       checked: true,
-      valid: true,
+      valid: false,
+      reason: 'User account is not active.',
       remoteRole: u.role,
       remoteStatus: u.status,
-      remotePasswordChangedAt: u.passwordChangedAt,
     };
   }
-  return { checked: true, valid: true };
+  return {
+    checked: true,
+    valid: true,
+    remoteRole: u.role,
+    remoteStatus: u.status,
+    remotePasswordChangedAt: u.passwordChangedAt,
+    remoteExpiresAt: sess.expiresAt,
+    remoteMaxAllowedExpiresAt: sess.maxAllowedExpiresAt,
+  };
 }
 
 function isAdminDemoDoc(docId: string, data: Record<string, unknown>): boolean {
@@ -2022,11 +2078,17 @@ export async function purgeDemoDataFromFirebaseAdmin(options?: {
   deletedDocs: number;
   reason?: string;
 }> {
-  if (isTestRuntimeWithoutEmulator()) {
+  if (options?.demoOnly !== true) {
+    throw new FirestorePersistenceError(
+      'DESTRUCTIVE_PURGE_BLOCKED: Full Firestore purge is permanently disabled; only selective demoOnly=true cleanup is permitted.',
+      422,
+      'DESTRUCTIVE_PURGE_BLOCKED'
+    );
+  }
+  if (!testFirestoreAdapter && isTestRuntimeWithoutEmulator()) {
     return { executed: true, deletedDocs: 0 };
   }
-  const demoOnly = options?.demoOnly === true;
-  const firestore = await requireAdminFirestore('purge demo data');
+  const firestore = testFirestoreAdapter ?? (await requireAdminFirestore('purge demo data'));
   let deletedDocs = 0;
 
   const collectionsToClear = [
@@ -2058,18 +2120,9 @@ export async function purgeDemoDataFromFirebaseAdmin(options?: {
     const snap = await firestore.collection(colName).get();
     if (!snap.empty) {
       for (const d of snap.docs) {
-        if (demoOnly && !isAdminDemoDoc(d.id, d.data() as Record<string, unknown>)) {
+        if (!isAdminDemoDoc(d.id, d.data() as Record<string, unknown>)) {
           continue;
         }
-        await d.ref.delete();
-        deletedDocs += 1;
-      }
-    }
-  }
-  if (!demoOnly) {
-    const authUsersSnap = await firestore.collection('auth_users').get();
-    for (const d of authUsersSnap.docs) {
-      if (d.id !== 'MC2627110001' && d.id !== 'MC2627110002') {
         await d.ref.delete();
         deletedDocs += 1;
       }
