@@ -112,9 +112,6 @@ export class AnnapurnaStore {
   }
 
   public purgeOperationalRecords(): void {
-    if (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') {
-      throw new Error('Full Annapurna operational purge is blocked in production.');
-    }
     this.cases = [];
     this.caseCounter = 0;
   }

@@ -155,7 +155,7 @@ async function loginThroughUi(page, baseUrl, userId, password, expectPendingDevi
   const captchaSrc = await captchaImg.getAttribute('src');
   const captchaCode = parseCaptchaSvgDataUrl(captchaSrc || '');
   await page.getByPlaceholder('Enter the 5-character code').fill(captchaCode);
-  await page.getByTestId('send-otp-btn').click();
+  await page.getByRole('button', { name: 'Send OTP', exact: true }).click();
 
   const otpBanner = page.locator('text=Development OTP Preview:');
   await otpBanner.waitFor({ state: 'visible', timeout: 15000 });
@@ -163,7 +163,7 @@ async function loginThroughUi(page, baseUrl, userId, password, expectPendingDevi
   const otp = (otpText || '').trim();
   assert.match(otp, /^\d{6}$/, `Invalid sandbox OTP text: "${otp}"`);
   await page.getByPlaceholder('Enter 6-digit OTP').fill(otp);
-  await page.getByTestId('login-continue-btn').click();
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
 
   await page.getByText('Google Authenticator (TOTP)').waitFor({ state: 'visible', timeout: 15000 });
   const secretLoc = page.locator('div.select-all.font-mono').first();
@@ -196,7 +196,7 @@ async function loginThroughUi(page, baseUrl, userId, password, expectPendingDevi
     lastTotpStepByUser.set(userId, currentStep);
     await page.getByPlaceholder('000000').fill(totpCode);
   }
-  await page.getByTestId('totp-continue-btn').click();
+  await page.getByRole('button', { name: /Complete Sign-In & Open ERP/i }).click();
 
   if (expectPendingDevice) {
     await page.getByText('Master Admin Device Approval Required').waitFor({ state: 'visible', timeout: 15000 });

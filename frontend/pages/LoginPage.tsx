@@ -41,7 +41,7 @@ export interface LoginPageProps {
 }
 
 type AuthStep =
-  | 'MAIN'
+  | 'CREDENTIALS'
   | 'TOTP'
   | 'RECOVERY_CODES'
   | 'DEVICE_PENDING'
@@ -73,16 +73,6 @@ interface PendingLoginResult {
   rememberMe: boolean;
 }
 
-function toCaptchaImageSrc(rawSvg: string | undefined): string {
-  const value = (rawSvg || '').trim();
-  if (!value) return '';
-  if (value.startsWith('data:image/')) return value;
-  if (value.startsWith('<svg')) {
-    return `data:image/svg+xml;utf8,${encodeURIComponent(value)}`;
-  }
-  return value;
-}
-
 export const LoginPage: React.FC<LoginPageProps> = ({
   initialUserId = '',
   initialSuccessBanner = null,
@@ -92,7 +82,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   onShowToast,
 }) => {
   const [step, setStep] = useState<AuthStep>(
-    initialResetOobCode ? 'OOB_RESET' : 'MAIN'
+    initialResetOobCode ? 'OOB_RESET' : 'CREDENTIALS'
   );
   const [userId, setUserId] = useState(initialUserId);
   const [password, setPassword] = useState('');
@@ -104,6 +94,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [captchaLoading, setCaptchaLoading] = useState(false);
   const [captchaAnswer, setCaptchaAnswer] = useState('');
 
+  const [otpSent, setOtpSent] = useState(false);
+  const [sentCredentialsKey, setSentCredentialsKey] = useState('');
   const [maskedMobile, setMaskedMobile] = useState('');
   const [smsOtp, setSmsOtp] = useState('');
   const [sandboxOtpPreview, setSandboxOtpPreview] = useState<string | null>(null);
@@ -145,8 +137,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(initialSuccessBanner);
 
-  const loadCaptcha = useCallback(async (clearBanner = false) => {
-    if (clearBanner) {
+  const refreshCaptcha = useCallback(async (clearMessages = false) => {
+    if (clearMessages) {
       setErrorMsg(null);
     }
     setCaptchaLoading(true);
@@ -167,9 +159,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
   useEffect(() => {
     if (!initialResetOobCode) {
-      void loadCaptcha(false);
+      void refreshCaptcha(false);
     }
-  }, [initialResetOobCode, loadCaptcha]);
+  }, [initialResetOobCode, refreshCaptcha]);
 
   useEffect(() => {
     if (initialUserId) {
@@ -219,20 +211,27 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     };
   }, [initialResetOobCode]);
 
-  const handleRefreshCaptcha = () => {
-    setChallengeId('');
-    setSmsOtp('');
-    setMaskedMobile('');
-    setSandboxOtpPreview(null);
-    void loadCaptcha(true);
-  };
-
   const handleSendOtp = async () => {
-    if (sendingOtp || submitting || resendCooldown > 0) return;
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    if (challengeId && challengeId.startsWith('ch2.')) {
+    const cleanId = userId.trim();
+    const cleanPwd = password.trim();
+    const cleanCaptcha = captchaAnswer.trim();
+
+    if (!cleanId || !cleanPwd) {
+      setErrorMsg('User ID and Password are required.');
+      return;
+    }
+
+    const currentCredsKey = `${cleanId}|${cleanPwd}`;
+
+    // If an SMS OTP challenge is already active for these exact credentials and cooldown elapsed, resend OTP
+    if (otpSent && challengeId && sentCredentialsKey === currentCredsKey) {
+      if (resendCooldown > 0) {
+        setErrorMsg(`Please wait ${resendCooldown}s before requesting a new OTP.`);
+        return;
+      }
       setSendingOtp(true);
       try {
         const res = await securityRequest<{
@@ -248,16 +247,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         if (res.data.maskedMobile) setMaskedMobile(res.data.maskedMobile);
         setSandboxOtpPreview(res.data.sandboxOtpPreview ?? null);
         setResendCooldown(res.data.resendCooldownSeconds ?? 60);
-        setSuccessMsg(
-          res.data.maskedMobile
-            ? `SMS OTP sent to ${res.data.maskedMobile}.`
-            : 'SMS OTP dispatched to your registered mobile.'
-        );
+        setSuccessMsg('A new SMS OTP has been dispatched.');
       } catch (err) {
         setErrorMsg(
           err instanceof SecurityApiError || err instanceof Error
             ? err.message
-            : 'Unable to send SMS OTP.'
+            : 'Unable to resend OTP.'
         );
       } finally {
         setSendingOtp(false);
@@ -265,14 +260,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       return;
     }
 
-    const cleanId = userId.trim();
-    const cleanPwd = password.trim();
-    const cleanCaptcha = captchaAnswer.trim();
-
-    if (!cleanId || !cleanPwd) {
-      setErrorMsg('User ID and Password are required before sending OTP.');
-      return;
-    }
     if (!captcha?.challengeId || !cleanCaptcha) {
       setErrorMsg('Enter the 5-character CAPTCHA code before sending OTP.');
       return;
@@ -280,7 +267,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
     setSendingOtp(true);
     try {
-      const credRes = await securityRequest<{
+      const step1Res = await securityRequest<{
         challengeId: string;
         nextStep: string;
         userId: string;
@@ -294,7 +281,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         }),
       });
 
-      const otpRes = await securityRequest<{
+      const step2Res = await securityRequest<{
         challengeId: string;
         nextStep: string;
         maskedMobile: string;
@@ -303,33 +290,37 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       }>('/api/auth/verify-captcha', {
         method: 'POST',
         body: JSON.stringify({
-          challengeId: credRes.data.challengeId,
+          challengeId: step1Res.data.challengeId,
           captchaId: captcha.challengeId,
           captchaAnswer: cleanCaptcha,
         }),
       });
 
-      setChallengeId(otpRes.data.challengeId);
-      setMaskedMobile(otpRes.data.maskedMobile || '');
-      setSandboxOtpPreview(otpRes.data.sandboxOtpPreview || null);
-      setResendCooldown(otpRes.data.resendCooldownSeconds ?? 60);
+      setChallengeId(step2Res.data.challengeId);
+      setOtpSent(true);
+      setSentCredentialsKey(currentCredsKey);
+      setMaskedMobile(step2Res.data.maskedMobile || '');
+      setSandboxOtpPreview(step2Res.data.sandboxOtpPreview || null);
+      setResendCooldown(step2Res.data.resendCooldownSeconds ?? 60);
+      setSmsOtp('');
       setSuccessMsg(
-        otpRes.data.maskedMobile
-          ? `SMS OTP sent to ${otpRes.data.maskedMobile}.`
-          : otpRes.message || 'Verification OTP sent to your registered mobile.'
+        step2Res.message || 'Verification OTP sent to your registered mobile.'
       );
     } catch (err) {
       if (err instanceof SecurityApiError) {
-        const nextCaptcha = (err.data as { captcha?: CaptchaChallengeData } | undefined)
-          ?.captcha;
+        const nextCaptcha = (
+          err.data as { captcha?: CaptchaChallengeData } | undefined
+        )?.captcha;
         if (nextCaptcha) {
           setCaptcha(nextCaptcha);
           setCaptchaAnswer('');
+        } else {
+          void refreshCaptcha(false);
         }
         setErrorMsg(err.message);
       } else {
         setErrorMsg(
-          err instanceof Error ? err.message : 'Unable to verify credentials and send OTP.'
+          err instanceof Error ? err.message : 'Unable to send SMS OTP.'
         );
       }
     } finally {
@@ -337,23 +328,24 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
   };
 
-  const handleMainContinueSubmit = async (e: React.FormEvent) => {
+  const handleContinueSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
 
     const cleanId = userId.trim();
     const cleanPwd = password.trim();
-    const cleanOtp = smsOtp.replace(/\s+/g, '');
-
     if (!cleanId || !cleanPwd) {
       setErrorMsg('User ID and Password are required.');
       return;
     }
-    if (!challengeId || !challengeId.startsWith('ch2.')) {
-      setErrorMsg('Click Send OTP first and enter the 6-digit SMS OTP.');
+
+    if (!otpSent || !challengeId) {
+      setErrorMsg('Click Send OTP first, then enter the 6-digit OTP.');
       return;
     }
+
+    const cleanOtp = smsOtp.replace(/\s+/g, '');
     if (!/^\d{6}$/.test(cleanOtp)) {
       setErrorMsg('Enter the 6-digit SMS OTP.');
       return;
@@ -458,16 +450,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       });
     } catch (err) {
       if (err instanceof SecurityApiError) {
-        const errData = err.data as
-          | {
-              code?: string;
-              approvalRequired?: boolean;
-              quotaExceeded?: boolean;
-              approvedDeviceCount?: number;
-              maxApprovedDevices?: number;
-              device?: PendingDeviceInfo;
-            }
-          | undefined;
+        const errData = err.data as {
+          code?: string;
+          approvalRequired?: boolean;
+          quotaExceeded?: boolean;
+          approvedDeviceCount?: number;
+          maxApprovedDevices?: number;
+          device?: PendingDeviceInfo;
+        } | undefined;
         if (errData?.code === 'DEVICE_APPROVAL_REQUIRED' && errData.device) {
           setPendingDevice({
             ...errData.device,
@@ -550,8 +540,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setConfirmNewPassword('');
       setUserId(forgotUserId.trim());
       setPassword('');
-      setStep('MAIN');
-      void loadCaptcha(false);
+      setOtpSent(false);
+      setSentCredentialsKey('');
+      setSmsOtp('');
+      setStep('CREDENTIALS');
+      void refreshCaptcha(false);
       setSuccessMsg(
         res.message || 'Password updated successfully. Sign in using your new password.'
       );
@@ -581,8 +574,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setOobNewPassword('');
       setOobConfirmPassword('');
       onClearResetOobCode?.();
-      setStep('MAIN');
-      void loadCaptcha(false);
+      setStep('CREDENTIALS');
+      void refreshCaptcha(false);
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to complete password reset.'
@@ -592,11 +585,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
   };
 
-  const resetToMainLogin = () => {
-    setStep('MAIN');
+  const resetToCredentials = () => {
+    setStep('CREDENTIALS');
     setChallengeId('');
-    setSmsOtp('');
+    setOtpSent(false);
+    setSentCredentialsKey('');
     setMaskedMobile('');
+    setCaptchaAnswer('');
+    setSmsOtp('');
     setSandboxOtpPreview(null);
     setResendCooldown(0);
     setTotpCode('');
@@ -604,31 +600,30 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     setTotpSetup(null);
     setPendingDevice(null);
     setErrorMsg(null);
-    void loadCaptcha(false);
+    void refreshCaptcha(false);
   };
 
-  const captchaImgSrc = toCaptchaImageSrc(captcha?.svg);
-
   return (
-    <div className="mun-login-lock-shell">
-      <div className="mun-login-lock-center">
-        <div className="mun-login-lock-card space-y-5">
-          <div className="flex flex-col items-center text-center space-y-1.5">
-            <BrandLogo size="lg" />
-            <p className="text-[11px] font-semibold tracking-[0.16em] uppercase text-neutral-500 dark:text-neutral-400">
-              {BRAND.loginSubtitle}
-            </p>
-          </div>
-
-          {step === 'MAIN' && (
-            <div className="space-y-1">
-              <h1 className="text-lg font-semibold tracking-tight text-neutral-950 dark:text-white">
-                {BRAND.loginHeading}
-              </h1>
-              <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                {BRAND.loginSupportingText}
+    <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950 text-neutral-950 dark:text-neutral-100 flex flex-col justify-between px-4 py-6 sm:px-6">
+      <div className="flex-1 flex flex-col items-center justify-center">
+        <div className="w-full max-w-[520px] rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-sm p-6 sm:p-7 space-y-5">
+          {/* Brand Header */}
+          <div className="flex flex-col items-center text-center space-y-2">
+            <BrandLogo size="lg" showWordmark={false} />
+            <div className="space-y-0.5">
+              <div className="text-lg font-bold tracking-tight text-neutral-950 dark:text-white">
+                MUN COMPUTER
+              </div>
+              <p className="text-[11px] font-semibold tracking-[0.18em] uppercase text-neutral-500 dark:text-neutral-400">
+                BUSINESS MANAGEMENT SYSTEM
               </p>
             </div>
+          </div>
+
+          {step === 'CREDENTIALS' && (
+            <h1 className="text-center text-xs font-bold tracking-[0.18em] uppercase text-blue-900 dark:text-blue-400">
+              SECURE LOGIN
+            </h1>
           )}
 
           {successMsg && (
@@ -648,12 +643,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
             </div>
           )}
 
-          {step === 'MAIN' && (
-            <form onSubmit={handleMainContinueSubmit} className="space-y-4">
+          {step === 'CREDENTIALS' && (
+            <form onSubmit={handleContinueSubmit} className="space-y-4">
               <div>
                 <label
                   htmlFor="erp-user-id"
-                  className="block text-xs font-semibold text-neutral-800 dark:text-neutral-200 mb-1.5"
+                  className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5"
                 >
                   User ID
                 </label>
@@ -663,11 +658,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                   autoComplete="username"
                   value={userId}
                   onChange={(e) => {
-                    setUserId(e.target.value);
-                    if (challengeId) {
+                    const nextVal = e.target.value;
+                    setUserId(nextVal);
+                    if (otpSent && nextVal.trim() !== userId.trim()) {
+                      setOtpSent(false);
                       setChallengeId('');
-                      setMaskedMobile('');
-                      setSandboxOtpPreview(null);
+                      setSentCredentialsKey('');
                     }
                   }}
                   placeholder="Enter your User ID"
@@ -679,7 +675,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               <div>
                 <label
                   htmlFor="erp-password"
-                  className="block text-xs font-semibold text-neutral-800 dark:text-neutral-200 mb-1.5"
+                  className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5"
                 >
                   Password
                 </label>
@@ -690,11 +686,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     autoComplete="current-password"
                     value={password}
                     onChange={(e) => {
-                      setPassword(e.target.value);
-                      if (challengeId) {
+                      const nextVal = e.target.value;
+                      setPassword(nextVal);
+                      if (otpSent && nextVal.trim() !== password.trim()) {
+                        setOtpSent(false);
                         setChallengeId('');
-                        setMaskedMobile('');
-                        setSandboxOtpPreview(null);
+                        setSentCredentialsKey('');
                       }
                     }}
                     placeholder="Enter your password"
@@ -707,44 +704,46 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     aria-label={showPassword ? 'Hide password' : 'Show password'}
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200"
                   >
-                    {showPassword ? (
-                      <EyeOff className="h-4 w-4" />
-                    ) : (
-                      <Eye className="h-4 w-4" />
-                    )}
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
                 </div>
               </div>
 
+              {/* Single-line Horizontal CAPTCHA on desktop */}
               <div>
-                <div
-                  className="mun-login-captcha-row"
-                  data-testid="captcha-horizontal-row"
+                <label
+                  htmlFor="erp-captcha-answer"
+                  className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5"
                 >
-                  <div
-                    className="mun-login-captcha-box"
-                    data-testid="captcha-image-box"
-                  >
-                    {captchaImgSrc ? (
+                  Security CAPTCHA
+                </label>
+                <div
+                  data-testid="captcha-row"
+                  className="flex flex-wrap sm:flex-nowrap items-center gap-2"
+                >
+                  <div className="h-10 w-[136px] shrink-0 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 flex items-center justify-center overflow-hidden">
+                    {captcha?.svg ? (
                       <img
-                        src={captchaImgSrc}
+                        src={
+                          captcha.svg.trim().startsWith('data:')
+                            ? captcha.svg
+                            : `data:image/svg+xml;utf8,${encodeURIComponent(captcha.svg)}`
+                        }
                         alt="Security CAPTCHA Challenge"
-                        className="mun-login-captcha-img"
+                        className="h-9 w-auto select-none"
                       />
                     ) : (
-                      <span className="text-[11px] font-mono text-neutral-500">
-                        {captchaLoading ? 'Loading...' : 'CAPTCHA'}
+                      <span className="text-[11px] text-neutral-400">
+                        {captchaLoading ? 'Loading...' : 'Unavailable'}
                       </span>
                     )}
                   </div>
 
                   <button
                     type="button"
-                    onClick={handleRefreshCaptcha}
+                    onClick={() => void refreshCaptcha(true)}
                     disabled={captchaLoading}
-                    aria-label="Refresh CAPTCHA"
-                    data-testid="captcha-refresh-btn"
-                    className="mun-login-captcha-refresh"
+                    className="h-10 px-2.5 shrink-0 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white hover:bg-neutral-50 dark:bg-neutral-950 dark:hover:bg-neutral-800 text-xs font-medium text-neutral-700 dark:text-neutral-200 inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-60"
                   >
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${captchaLoading ? 'animate-spin' : ''}`}
@@ -753,70 +752,65 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                   </button>
 
                   <input
-                    id="erp-captcha-code"
+                    id="erp-captcha-answer"
                     type="text"
                     value={captchaAnswer}
                     onChange={(e) => setCaptchaAnswer(e.target.value)}
                     placeholder="Enter the 5-character code"
-                    aria-label="Enter the 5-character code"
-                    autoComplete="off"
-                    maxLength={8}
-                    required
-                    data-testid="captcha-input"
-                    className="mun-login-captcha-input focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
+                    maxLength={5}
+                    className="w-full sm:w-auto sm:flex-1 min-w-0 h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm tracking-wider uppercase font-mono placeholder:normal-case placeholder:font-sans placeholder:tracking-normal text-neutral-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
                   />
                 </div>
               </div>
 
-              <div className="space-y-1.5">
+              {/* SMS OTP: Send OTP button FIRST, then Enter 6-digit OTP fill box */}
+              <div>
                 <label
                   htmlFor="erp-sms-otp"
-                  className="block text-xs font-semibold text-neutral-800 dark:text-neutral-200"
+                  className="block text-xs font-semibold text-neutral-700 dark:text-neutral-300 mb-1.5"
                 >
                   SMS OTP
                 </label>
-
-                {sandboxOtpPreview && (
-                  <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
-                    Development OTP Preview:{' '}
-                    <span className="font-bold font-mono">{sandboxOtpPreview}</span>
-                  </div>
-                )}
-
-                <div className="mun-login-otp-row" data-testid="sms-otp-row">
+                <div data-testid="sms-otp-row" className="flex items-center gap-2">
+                  <button
+                    id="erp-send-otp-btn"
+                    type="button"
+                    onClick={() => void handleSendOtp()}
+                    disabled={sendingOtp || submitting || (otpSent && resendCooldown > 0)}
+                    className="h-10 px-3.5 shrink-0 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-xs font-semibold text-neutral-900 dark:text-white transition-colors whitespace-nowrap disabled:opacity-60"
+                  >
+                    Send OTP
+                  </button>
                   <input
                     id="erp-sms-otp"
                     type="text"
                     inputMode="numeric"
                     maxLength={6}
-                    autoComplete="one-time-code"
                     value={smsOtp}
-                    onChange={(e) => setSmsOtp(e.target.value)}
+                    onChange={(e) =>
+                      setSmsOtp(e.target.value.replace(/\D+/g, '').slice(0, 6))
+                    }
                     placeholder="Enter 6-digit OTP"
-                    className="w-full h-[42px] px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm font-mono tracking-[0.2em] placeholder:tracking-normal placeholder:font-sans placeholder:text-xs text-neutral-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
+                    className="flex-1 min-w-0 h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm tracking-[0.2em] font-mono placeholder:font-sans placeholder:tracking-normal text-neutral-950 dark:text-white focus:outline-none focus:ring-2 focus:ring-neutral-900 dark:focus:ring-neutral-200"
                   />
-
-                  <button
-                    type="button"
-                    onClick={handleSendOtp}
-                    disabled={sendingOtp || submitting || resendCooldown > 0}
-                    data-testid="send-otp-btn"
-                    className="mun-login-send-otp-btn"
-                  >
-                    Send OTP
-                  </button>
                 </div>
 
                 {(maskedMobile || resendCooldown > 0) && (
-                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                    {maskedMobile ? `Sent to ${maskedMobile}` : ''}
-                    {maskedMobile && resendCooldown > 0 ? ' · ' : ''}
-                    {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : ''}
+                  <p className="mt-1.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {maskedMobile ? `Sent to ${maskedMobile}` : 'OTP sent'}
+                    {resendCooldown > 0 ? ` · Resend in ${resendCooldown}s` : ''}
                   </p>
+                )}
+
+                {sandboxOtpPreview && (
+                  <div className="mt-2 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                    Development OTP Preview:{' '}
+                    <span className="font-bold font-mono">{sandboxOtpPreview}</span>
+                  </div>
                 )}
               </div>
 
-              <div className="flex items-center justify-between text-xs pt-0.5">
+              <div className="flex items-center justify-between text-xs">
                 <label className="inline-flex items-center gap-2 text-neutral-700 dark:text-neutral-300 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -845,8 +839,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               <button
                 type="submit"
                 disabled={submitting || sendingOtp}
-                data-testid="login-continue-btn"
-                className="mun-login-continue-btn"
+                className="w-full h-10 rounded-lg bg-neutral-950 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200 text-white text-sm font-semibold transition-colors disabled:opacity-60 flex items-center justify-center"
               >
                 Continue
               </button>
@@ -913,16 +906,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               <button
                 type="submit"
                 disabled={submitting}
-                data-testid="totp-continue-btn"
-                className="mun-login-continue-btn"
+                className="w-full h-10 rounded-lg bg-neutral-950 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200 text-white text-sm font-semibold transition-colors disabled:opacity-60"
               >
-                Continue
+                {submitting ? 'Signing In...' : 'Complete Sign-In & Open ERP'}
               </button>
 
               <div className="flex items-center justify-between text-xs">
                 <button
                   type="button"
-                  onClick={resetToMainLogin}
+                  onClick={resetToCredentials}
                   className="text-neutral-600 dark:text-neutral-400 hover:underline"
                 >
                   Start Over
@@ -979,7 +971,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     rememberMe: pendingLogin.rememberMe,
                   });
                 }}
-                className="mun-login-continue-btn"
+                className="w-full h-10 rounded-lg bg-neutral-950 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200 text-white text-sm font-semibold transition-colors"
               >
                 Continue to Dashboard
               </button>
@@ -1006,7 +998,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               </div>
               <button
                 type="button"
-                onClick={resetToMainLogin}
+                onClick={resetToCredentials}
                 className="w-full h-10 rounded-lg border border-neutral-300 dark:border-neutral-700 text-xs font-semibold hover:bg-neutral-50 dark:hover:bg-neutral-800"
               >
                 Return to Sign In
@@ -1021,8 +1013,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                   Reset Account Password
                 </h2>
                 <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                  Verify your registered mobile OTP
-                  {forgotTotpRequired ? ' and Google Authenticator code' : ''} to set a new password.
+                  Verify your registered mobile OTP{forgotTotpRequired ? ' and Google Authenticator code' : ''} to set a new password.
                 </p>
               </div>
 
@@ -1040,7 +1031,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                       type="text"
                       value={forgotUserId}
                       onChange={(e) => setForgotUserId(e.target.value)}
-                      placeholder="Enter your User ID"
+                      placeholder="e.g. MC2627110001"
                       required
                       className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm"
                     />
@@ -1048,9 +1039,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="mun-login-continue-btn"
+                    className="w-full h-10 rounded-lg bg-neutral-950 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 text-white text-sm font-semibold disabled:opacity-60"
                   >
-                    {submitting ? 'Sending OTP...' : 'Send OTP'}
+                    {submitting ? 'Sending OTP...' : 'Send Reset OTP'}
                   </button>
                 </form>
               ) : (
@@ -1070,7 +1061,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     maxLength={6}
                     value={forgotOtp}
                     onChange={(e) => setForgotOtp(e.target.value)}
-                    placeholder="Enter 6-digit OTP"
+                    placeholder="6-digit SMS OTP"
                     required
                     className="w-full h-10 px-3 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-sm font-mono"
                   />
@@ -1099,11 +1090,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                       onClick={() => setShowNewPassword((p) => !p)}
                       className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-500"
                     >
-                      {showNewPassword ? (
-                        <EyeOff className="h-4 w-4" />
-                      ) : (
-                        <Eye className="h-4 w-4" />
-                      )}
+                      {showNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
                   </div>
                   <input
@@ -1118,7 +1105,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="mun-login-continue-btn"
+                    className="w-full h-10 rounded-lg bg-neutral-950 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 text-white text-sm font-semibold disabled:opacity-60"
                   >
                     {submitting ? 'Updating...' : 'Reset Password'}
                   </button>
@@ -1127,7 +1114,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
               <button
                 type="button"
-                onClick={resetToMainLogin}
+                onClick={resetToCredentials}
                 className="w-full text-xs text-neutral-600 dark:text-neutral-400 hover:underline flex items-center justify-center gap-1"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
@@ -1173,7 +1160,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
               <button
                 type="submit"
                 disabled={submitting || oobVerifying}
-                className="mun-login-continue-btn"
+                className="w-full h-10 rounded-lg bg-neutral-950 hover:bg-neutral-800 dark:bg-white dark:text-neutral-950 text-white text-sm font-semibold disabled:opacity-60"
               >
                 {submitting ? 'Saving...' : 'Confirm Password Reset'}
               </button>
@@ -1182,7 +1169,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 type="button"
                 onClick={() => {
                   onClearResetOobCode?.();
-                  resetToMainLogin();
+                  resetToCredentials();
                 }}
                 className="w-full text-xs text-neutral-600 dark:text-neutral-400 hover:underline"
               >
@@ -1194,8 +1181,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       </div>
 
       <footer className="mt-6 text-center text-[11px] text-neutral-500 dark:text-neutral-400 space-y-0.5">
-        <div>{BRAND.loginSecurityFooter}</div>
-        <div>{BRAND.loginCopyright}</div>
+        <div>
+          Protected by 4-Layer Enterprise Security · Credentials · CAPTCHA · SMS OTP · Google Authenticator
+        </div>
+        <div>
+          {BRAND.copyright} {BRAND.websiteUrl} ·{' '}
+          <span className="font-mono">v{BRAND.version}</span>
+        </div>
       </footer>
     </div>
   );
