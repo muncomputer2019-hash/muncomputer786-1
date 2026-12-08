@@ -114,3 +114,30 @@ test('Zero references to removed /api/auth/login-step1-send-otp remain in server
     );
   }
 });
+
+test('Permanent LoginPage design is locked and old login design backups are removed', () => {
+  const root = process.cwd();
+  const loginSrc = fs.readFileSync(path.join(root, 'frontend/pages/LoginPage.tsx'), 'utf8');
+
+  assert.ok(loginSrc.includes('SECURE LOGIN PORTAL'));
+  assert.ok(loginSrc.includes('Send OTP & Login'));
+  assert.ok(loginSrc.includes('6-Digit SMS OTP'));
+  assert.ok(loginSrc.includes('Keep session active (up to 4 hrs)'));
+  assert.ok(loginSrc.includes('All Rights Reserved.'));
+
+  assert.equal(loginSrc.includes('4-Layer Enterprise Security Gateway'), false);
+  assert.equal(loginSrc.includes('Continue to Security CAPTCHA'), false);
+
+  const backupsDir = path.join(root, '.backups');
+  if (fs.existsSync(backupsDir)) {
+    for (const entry of fs.readdirSync(backupsDir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        assert.equal(
+          fs.existsSync(path.join(backupsDir, entry.name, 'frontend/pages/LoginPage.tsx')),
+          false,
+          `Old LoginPage backup in .backups/${entry.name} must remain deleted`
+        );
+      }
+    }
+  }
+});

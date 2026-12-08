@@ -23398,7 +23398,7 @@ var require_encoding = __commonJS({
       };
     }
     function getEncodingPriority(encoding, accepted, index) {
-      var priority = { o: -1, q: 0, s: 0 };
+      var priority = { encoding, o: -1, q: 0, s: 0 };
       for (var i = 0; i < accepted.length; i++) {
         var spec = specify(encoding, accepted[i], index);
         if (spec && (priority.s - spec.s || priority.q - spec.q || priority.o - spec.o) < 0) {
@@ -23415,26 +23415,41 @@ var require_encoding = __commonJS({
         return null;
       }
       return {
+        encoding,
         i: index,
         o: spec.i,
         q: spec.q,
         s: s2
       };
     }
-    function preferredEncodings(accept, provided) {
+    function preferredEncodings(accept, provided, preferred) {
       var accepts = parseAcceptEncoding(accept || "");
+      var comparator = preferred ? function comparator2(a, b) {
+        if (a.q !== b.q) {
+          return b.q - a.q;
+        }
+        var aPreferred = preferred.indexOf(a.encoding);
+        var bPreferred = preferred.indexOf(b.encoding);
+        if (aPreferred === -1 && bPreferred === -1) {
+          return b.s - a.s || a.o - b.o || a.i - b.i;
+        }
+        if (aPreferred !== -1 && bPreferred !== -1) {
+          return aPreferred - bPreferred;
+        }
+        return aPreferred === -1 ? 1 : -1;
+      } : compareSpecs;
       if (!provided) {
-        return accepts.filter(isQuality).sort(compareSpecs).map(getFullEncoding);
+        return accepts.filter(isQuality).sort(comparator).map(getFullEncoding);
       }
       var priorities = provided.map(function getPriority(type, index) {
         return getEncodingPriority(type, accepts, index);
       });
-      return priorities.filter(isQuality).sort(compareSpecs).map(function getEncoding(priority) {
+      return priorities.filter(isQuality).sort(comparator).map(function getEncoding(priority) {
         return provided[priorities.indexOf(priority)];
       });
     }
     function compareSpecs(a, b) {
-      return b.q - a.q || b.s - a.s || a.o - b.o || a.i - b.i || 0;
+      return b.q - a.q || b.s - a.s || a.o - b.o || a.i - b.i;
     }
     function getFullEncoding(spec) {
       return spec.encoding;
@@ -23548,7 +23563,7 @@ var require_mediaType = __commonJS({
     module2.exports.preferredMediaTypes = preferredMediaTypes;
     var simpleMediaTypeRegExp = /^\s*([^\s\/;]+)\/([^;\s]+)\s*(?:;(.*))?$/;
     function parseAccept(accept) {
-      var accepts = splitMediaTypes(accept);
+      var accepts = splitQuoted(accept, ",");
       for (var i = 0, j = 0; i < accepts.length; i++) {
         var mediaType = parseMediaType(accepts[i].trim(), i);
         if (mediaType) {
@@ -23571,7 +23586,7 @@ var require_mediaType = __commonJS({
           var pair = kvps[j];
           var key = pair[0].toLowerCase();
           var val = pair[1];
-          var value = val && val[0] === '"' && val[val.length - 1] === '"' ? val.substr(1, val.length - 2) : val;
+          var value = val && val[0] === '"' && val[val.length - 1] === '"' ? val.slice(1, -1) : val;
           if (key === "q") {
             q = parseFloat(value);
             break;
@@ -23651,15 +23666,6 @@ var require_mediaType = __commonJS({
     function isQuality(spec) {
       return spec.q > 0;
     }
-    function quoteCount(string) {
-      var count = 0;
-      var index = 0;
-      while ((index = string.indexOf('"', index)) !== -1) {
-        count++;
-        index++;
-      }
-      return count;
-    }
     function splitKeyValuePair(str) {
       var index = str.indexOf("=");
       var key;
@@ -23667,33 +23673,36 @@ var require_mediaType = __commonJS({
       if (index === -1) {
         key = str;
       } else {
-        key = str.substr(0, index);
-        val = str.substr(index + 1);
+        key = str.slice(0, index);
+        val = str.slice(index + 1);
       }
       return [key, val];
     }
-    function splitMediaTypes(accept) {
-      var accepts = accept.split(",");
-      for (var i = 1, j = 0; i < accepts.length; i++) {
-        if (quoteCount(accepts[j]) % 2 == 0) {
-          accepts[++j] = accepts[i];
+    function splitQuoted(str, delimiter) {
+      var quote = str.indexOf('"');
+      if (quote === -1) {
+        return str.split(delimiter);
+      }
+      var parts = [];
+      var start = 0;
+      var end = str.indexOf(delimiter);
+      while (end !== -1) {
+        if (quote !== -1 && quote < end) {
+          var close = str.indexOf('"', quote + 1);
+          if (close === -1) break;
+          quote = str.indexOf('"', close + 1);
+          if (end < close) end = str.indexOf(delimiter, close + 1);
         } else {
-          accepts[j] += "," + accepts[i];
+          parts.push(str.slice(start, end));
+          start = end + 1;
+          end = str.indexOf(delimiter, start);
         }
       }
-      accepts.length = j + 1;
-      return accepts;
+      parts.push(str.slice(start));
+      return parts;
     }
     function splitParameters(str) {
-      var parameters = str.split(";");
-      for (var i = 1, j = 0; i < parameters.length; i++) {
-        if (quoteCount(parameters[j]) % 2 == 0) {
-          parameters[++j] = parameters[i];
-        } else {
-          parameters[j] += ";" + parameters[i];
-        }
-      }
-      parameters.length = j + 1;
+      var parameters = splitQuoted(str, ";");
       for (var i = 0; i < parameters.length; i++) {
         parameters[i] = parameters[i].trim();
       }
@@ -23725,12 +23734,12 @@ var require_negotiator = __commonJS({
     Negotiator.prototype.charsets = function charsets(available) {
       return preferredCharsets(this.request.headers["accept-charset"], available);
     };
-    Negotiator.prototype.encoding = function encoding(available) {
-      var set = this.encodings(available);
+    Negotiator.prototype.encoding = function encoding(available, preferred) {
+      var set = this.encodings(available, preferred);
       return set && set[0];
     };
-    Negotiator.prototype.encodings = function encodings(available) {
-      return preferredEncodings(this.request.headers["accept-encoding"], available);
+    Negotiator.prototype.encodings = function encodings(available, preferred) {
+      return preferredEncodings(this.request.headers["accept-encoding"], available, preferred);
     };
     Negotiator.prototype.language = function language(available) {
       var set = this.languages(available);
@@ -32451,6 +32460,7 @@ var import_express3 = __toESM(require_express2(), 1);
 
 // server/crypto.ts
 var import_node_crypto2 = __toESM(require("node:crypto"), 1);
+var import_node_util = require("node:util");
 
 // node_modules/bcryptjs/index.js
 var import_crypto = __toESM(require("crypto"), 1);
@@ -34258,9 +34268,10 @@ function generateCaptchaChallenge() {
 }
 
 // server/crypto.ts
+var scryptAsync = (0, import_node_util.promisify)(import_node_crypto2.default.scrypt);
 var BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);
-  return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 12;
+  return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 10;
 })();
 function parseSecretList(raw) {
   const trimmed = (raw || "").trim();
@@ -34361,6 +34372,10 @@ function hashPassword(password) {
   const salt = bcryptjs_default.genSaltSync(BCRYPT_COST);
   return bcryptjs_default.hashSync(password, salt);
 }
+async function hashPasswordAsync(password) {
+  const salt = await bcryptjs_default.genSalt(BCRYPT_COST);
+  return bcryptjs_default.hash(password, salt);
+}
 function verifyPassword(password, storedHash) {
   if (typeof password !== "string" || typeof storedHash !== "string") return false;
   if (!password || !storedHash) return false;
@@ -34384,6 +34399,32 @@ function verifyPassword(password, storedHash) {
     return import_node_crypto2.default.timingSafeEqual(derived, expectedBuf);
   } catch (err) {
     console.error("[verifyPassword scrypt error]", err);
+    return false;
+  }
+}
+async function verifyPasswordAsync(password, storedHash) {
+  if (typeof password !== "string" || typeof storedHash !== "string") return false;
+  if (!password || !storedHash) return false;
+  if (storedHash.startsWith("$2a$") || storedHash.startsWith("$2b$") || storedHash.startsWith("$2y$")) {
+    try {
+      return await bcryptjs_default.compare(password, storedHash);
+    } catch (err) {
+      console.error("[verifyPasswordAsync bcrypt error]", err);
+      return false;
+    }
+  }
+  try {
+    const parts = storedHash.split("$");
+    if (parts.length !== 4 || parts[0] !== "scrypt") return false;
+    const salt = parts[2];
+    const expectedHex = parts[3];
+    if (!salt || !expectedHex || !/^[0-9a-fA-F]+$/.test(expectedHex)) return false;
+    const derived = await scryptAsync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+    const expectedBuf = Buffer.from(expectedHex, "hex");
+    if (derived.length !== expectedBuf.length) return false;
+    return import_node_crypto2.default.timingSafeEqual(derived, expectedBuf);
+  } catch (err) {
+    console.error("[verifyPasswordAsync scrypt error]", err);
     return false;
   }
 }
@@ -41009,8 +41050,8 @@ var UserIdSequenceService = class {
 
 // server/securityStore.ts
 var SEEDED_HASHES = {
-  admin: "$2b$12$CcP75sjyv2CyuzahN2rCauaa.grqgI7aDtgQxW20/rDfmsz3YXYhK",
-  manager: "$2b$12$tmoZDVr/jYAEHkz6zs18LufdvWBGk2hnnTs5YDBYu35cT6Pkj0jea"
+  admin: "$2b$12$2C9hr8IoNWCd9Wz6Q4bCjuZIo.ZdK2kLJTR6vJv.A97OKSmFxlZzS",
+  manager: "$2b$12$vbMzIFmcbZQv4vd4WIXrfevD8gh5uXu39cIuy9CrWETO1z9v5ByXe"
 };
 function isSeededDefaultPasswordHash(hash2) {
   return hash2 === SEEDED_HASHES.admin || hash2 === SEEDED_HASHES.manager;
@@ -41564,8 +41605,6 @@ var SecurityStore = class {
         ...managerAadhaar,
         passwordHash: SEEDED_HASHES.manager,
         passwordAlgo: "bcrypt-12",
-        mustChangePassword: true,
-        passwordMigrationRequired: true,
         branch: "Main Service Center",
         status: "ACTIVE",
         mobileVerified: true,
@@ -41684,8 +41723,6 @@ var SecurityStore = class {
       ...managerAadhaar,
       passwordHash: SEEDED_HASHES.manager,
       passwordAlgo: "bcrypt-12",
-      mustChangePassword: true,
-      passwordMigrationRequired: true,
       branch: "Main Service Center",
       status: "ACTIVE",
       mobileVerified: true,
@@ -43622,43 +43659,6 @@ async function verifyServerCaptcha(params) {
   return { valid: true };
 }
 
-// server/smsDefaults.ts
-var FAST2SMS_TEMPLATE_PURPOSES = [
-  { key: "SERVICE_REQUEST", label: "Service Request Registration" },
-  { key: "LOGIN_OTP", label: "Login OTP Verification" },
-  { key: "ACCOUNT_REGISTRATION", label: "Account Registration / User ID" },
-  { key: "PASSWORD_CHANGED", label: "Password Change Notification" },
-  { key: "TASK_COMPLETED", label: "Task Completion Notice" },
-  { key: "PAYMENT_RECEIVED", label: "Payment Received Confirmation" },
-  { key: "PORTAL_LOGIN_OTP", label: "Portal Login OTP" }
-];
-var FAST2SMS_TEMPLATE_ENV_KEYS = {
-  LOGIN_OTP: ["FAST2SMS_TPL_LOGIN_OTP", "FAST2SMS_TEMPLATE_ID_LOGIN_OTP"],
-  PORTAL_LOGIN_OTP: [
-    "FAST2SMS_TPL_PORTAL_LOGIN_OTP",
-    "FAST2SMS_TEMPLATE_ID_PORTAL_LOGIN_OTP",
-    "FAST2SMS_TPL_LOGIN_OTP",
-    "FAST2SMS_TEMPLATE_ID_LOGIN_OTP"
-  ],
-  PAYMENT_RECEIVED: ["FAST2SMS_TPL_PAYMENT_REC", "FAST2SMS_TEMPLATE_ID_PAYMENT_RECEIVED"],
-  TASK_COMPLETED: ["FAST2SMS_TPL_TASK_DONE", "FAST2SMS_TEMPLATE_ID_TASK_COMPLETED"],
-  SERVICE_REQUEST: ["FAST2SMS_TPL_SERVICE_REG", "FAST2SMS_TEMPLATE_ID_SERVICE_REQUEST"],
-  ACCOUNT_REGISTRATION: ["FAST2SMS_TPL_ACCOUNT_REG", "FAST2SMS_TEMPLATE_ID_ACCOUNT_REGISTRATION"],
-  PASSWORD_CHANGED: ["FAST2SMS_TPL_PASSWORD_CHANGED", "FAST2SMS_TEMPLATE_ID_PASSWORD_CHANGED"]
-};
-function readFast2SmsTemplateEnv(purpose) {
-  for (const envKey of FAST2SMS_TEMPLATE_ENV_KEYS[purpose]) {
-    const val = (process.env[envKey] || "").trim();
-    if (val) {
-      return val;
-    }
-  }
-  return "";
-}
-function resolveLoginOtpEnvTemplateId() {
-  return (process.env.FAST2SMS_TPL_LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID || "").trim();
-}
-
 // server/fast2smsService.ts
 function normalizeIndianMobile(rawMobile) {
   const digits = rawMobile.replace(/\D/g, "");
@@ -43697,20 +43697,14 @@ function normalizeFast2SmsEndpoint(raw) {
   }
   return "https://www.fast2sms.com/dev/bulkV2";
 }
-function isOtpTemplatePurpose(purpose) {
-  return !purpose || purpose === "LOGIN_OTP" || purpose === "PORTAL_LOGIN_OTP";
-}
 function resolveFast2SmsTemplateId(purpose, runtime) {
   if (purpose) {
-    const purposeSpecific = (runtime?.dltTemplates?.[purpose] || readFast2SmsTemplateEnv(purpose) || (purpose === "PORTAL_LOGIN_OTP" ? runtime?.dltTemplates?.LOGIN_OTP || readFast2SmsTemplateEnv("LOGIN_OTP") : "")).trim();
+    const purposeSpecific = (runtime?.dltTemplates?.[purpose] || process.env[`FAST2SMS_TEMPLATE_ID_${purpose}`] || (purpose === "PORTAL_LOGIN_OTP" ? runtime?.dltTemplates?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "" : "")).trim();
     if (purposeSpecific) {
       return purposeSpecific;
     }
-    if (!isOtpTemplatePurpose(purpose)) {
-      return "";
-    }
   }
-  return (runtime?.dltTemplateId || resolveLoginOtpEnvTemplateId()).trim();
+  return (runtime?.dltTemplateId || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "").trim();
 }
 function resolveFast2SmsConfig(runtime, purpose) {
   const apiKey = cleanFast2SmsApiKey(
@@ -43719,7 +43713,7 @@ function resolveFast2SmsConfig(runtime, purpose) {
   const templateId = resolveFast2SmsTemplateId(purpose, runtime);
   const senderId = (runtime?.senderId || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP").trim();
   const explicitRoute = normalizeRoute(runtime?.route) || normalizeRoute(process.env.FAST2SMS_ROUTE);
-  const route = explicitRoute ?? "dlt";
+  const route = explicitRoute ?? (templateId ? "dlt" : "q");
   const endpoint = normalizeFast2SmsEndpoint(runtime?.endpoint);
   return {
     apiKey,
@@ -43983,9 +43977,8 @@ async function sendFast2SmsOtp(params) {
         detail: "Fast2SMS DLT Sender ID (FAST2SMS_SENDER_ID) must be 3\u201311 alphanumeric characters."
       };
     }
-    const otpEnvHint = params.purpose === "PORTAL_LOGIN_OTP" ? "FAST2SMS_TPL_PORTAL_LOGIN_OTP / FAST2SMS_TPL_LOGIN_OTP (or FAST2SMS_TEMPLATE_ID)" : "FAST2SMS_TPL_LOGIN_OTP (or FAST2SMS_TEMPLATE_ID)";
-    if (!templateId) {
-      const missingTplMsg = `Fast2SMS DLT route (${senderId}) requires ${otpEnvHint} with your Fast2SMS DLT approved Template Message ID. Configure it in server environment variables or Master Settings \u2192 API Integrations (Quick SMS (q) is only for non-DLT accounts).`;
+    if (!templateId || !isValidDltTemplateId(templateId)) {
+      const missingTplMsg = `Fast2SMS DLT route (${senderId}) requires FAST2SMS_TEMPLATE_ID (your Fast2SMS DLT approved Template Message ID). Enter it in Master Settings \u2192 API Integrations, or switch Fast2SMS Route to Quick SMS (q) if you do not have DLT approved yet.`;
       if (isProviderErrorSandboxFallbackAllowed()) {
         return {
           sent: true,
@@ -44002,26 +43995,6 @@ async function sendFast2SmsOtp(params) {
         sandboxMode: false,
         routeUsed: route,
         detail: missingTplMsg
-      };
-    }
-    if (!isValidDltTemplateId(templateId)) {
-      const invalidTplMsg = `Fast2SMS DLT template ID for ${params.purpose || "LOGIN_OTP"} (${otpEnvHint}) is invalid. It must be 3\u201340 alphanumeric, underscore, or hyphen characters.`;
-      if (isProviderErrorSandboxFallbackAllowed()) {
-        return {
-          sent: true,
-          providerConfigured: true,
-          sandboxMode: true,
-          sandboxOtpPreview: params.otp,
-          routeUsed: route,
-          detail: `${invalidTplMsg} Sandbox OTP preview active (ALLOW_SANDBOX_OTP=true).`
-        };
-      }
-      return {
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        routeUsed: route,
-        detail: invalidTplMsg
       };
     }
   }
@@ -44130,46 +44103,16 @@ async function sendFast2SmsTemplateMessage(params) {
     };
   }
   const normalizedVars = (params.variables ?? []).map((v) => String(v ?? "").trim().replace(/\|/g, "/").replace(/\{[^{}]*\}/g, "")).filter((v) => v.length > 0).join("|");
-  const expectedEnvVars = FAST2SMS_TEMPLATE_ENV_KEYS[params.purpose].join(" / ");
-  if (route === "dlt" || route === "dlt_manual") {
-    if (!isValidDltSenderId(senderId)) {
-      return {
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        routeUsed: route,
-        detail: "Fast2SMS DLT Sender ID (FAST2SMS_SENDER_ID) must be 3\u201311 alphanumeric characters."
-      };
-    }
-    if (!templateId) {
-      return {
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        routeUsed: route,
-        detail: `Fast2SMS DLT template ID is missing for ${params.purpose}. Configure ${expectedEnvVars} on the server or in Master Settings \u2192 API Integrations.`
-      };
-    }
-    if (!isValidDltTemplateId(templateId)) {
-      return {
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        routeUsed: route,
-        detail: `Fast2SMS DLT template ID for ${params.purpose} (${expectedEnvVars}) is invalid. It must be 3\u201340 alphanumeric, underscore, or hyphen characters.`
-      };
-    }
-  }
-  if (route === "otp" && !templateId) {
+  if ((route === "dlt" || route === "dlt_manual") && !templateId) {
     return {
       sent: false,
       providerConfigured: true,
       sandboxMode: false,
-      routeUsed: "dlt",
-      detail: `Fast2SMS DLT template ID is missing for ${params.purpose}. Configure ${expectedEnvVars} to send DLT notifications.`
+      routeUsed: route,
+      detail: `Fast2SMS DLT template ID is missing for ${params.purpose}.`
     };
   }
-  const activeRoute = route === "otp" ? "dlt" : route;
+  const activeRoute = route === "otp" ? templateId ? "dlt" : "q" : route;
   const payload = activeRoute === "dlt" ? {
     route: "dlt",
     sender_id: senderId || "MUNCMP",
@@ -48178,7 +48121,7 @@ function registerAuthRoutes(deps) {
       }
       store.pruneExpiredSecurityState();
       if (!user) {
-        verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
+        await verifyPasswordAsync(cleanPassword, DUMMY_BCRYPT_HASH);
         store.addSecurityLog({
           actorUserId: rawIdentifier,
           eventType: "LOGIN_FAILED",
@@ -48193,7 +48136,7 @@ function registerAuthRoutes(deps) {
         persistSecurityState?.();
       }
       if (user.lockedUntil && user.lockedUntil > Date.now()) {
-        verifyPassword(cleanPassword, user.passwordHash || DUMMY_BCRYPT_HASH);
+        await verifyPasswordAsync(cleanPassword, user.passwordHash || DUMMY_BCRYPT_HASH);
         const remainingMin = Math.ceil((user.lockedUntil - Date.now()) / 6e4);
         store.addSecurityLog({
           actorUserId: user.userId,
@@ -48217,7 +48160,7 @@ function registerAuthRoutes(deps) {
         );
       }
       if (user.status !== "ACTIVE") {
-        const nonActivePwdMatches = typeof user.passwordHash === "string" && user.passwordHash.trim().length > 0 ? verifyPassword(cleanPassword, user.passwordHash) : (verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH), false);
+        const nonActivePwdMatches = typeof user.passwordHash === "string" && user.passwordHash.trim().length > 0 ? await verifyPasswordAsync(cleanPassword, user.passwordHash) : (await verifyPasswordAsync(cleanPassword, DUMMY_BCRYPT_HASH), false);
         store.addSecurityLog({
           actorUserId: user.userId,
           eventType: "LOGIN_FAILED",
@@ -48236,7 +48179,7 @@ function registerAuthRoutes(deps) {
         );
       }
       if (typeof user.passwordHash !== "string" || user.passwordHash.trim().length === 0) {
-        verifyPassword(cleanPassword, DUMMY_BCRYPT_HASH);
+        await verifyPasswordAsync(cleanPassword, DUMMY_BCRYPT_HASH);
         console.error("[Auth Step 1 Error] Missing or invalid passwordHash on user record:", user.userId);
         return apiError2(
           res,
@@ -48244,7 +48187,7 @@ function registerAuthRoutes(deps) {
           500
         );
       }
-      const localPasswordMatches = verifyPassword(cleanPassword, user.passwordHash);
+      const localPasswordMatches = await verifyPasswordAsync(cleanPassword, user.passwordHash);
       const prevUserBeforeStep1 = structuredClone(user);
       if (!localPasswordMatches) {
         const currentFailed = typeof user.failedLoginAttempts === "number" && Number.isFinite(user.failedLoginAttempts) ? user.failedLoginAttempts : 0;
@@ -48500,7 +48443,7 @@ function registerAuthRoutes(deps) {
         const freshCaptcha = issueSvgCaptcha(store);
         return res.status(502).json({
           success: false,
-          message: smsResult.detail || "Failed to send Fast2SMS OTP.",
+          message: isProductionRuntime() ? "Unable to send OTP right now. Please try again shortly." : smsResult.detail || "Failed to send Fast2SMS OTP.",
           data: {
             captcha: {
               provider: getCaptchaConfig().provider,
@@ -48597,7 +48540,7 @@ function registerAuthRoutes(deps) {
           resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1e3),
           providerConfigured: smsResult.providerConfigured,
           deliveryStatus: nextChallenge.otpDeliveryStatus,
-          deliveryDetail: smsResult.detail,
+          deliveryDetail: isProductionRuntime() ? "OTP dispatched to your registered mobile number." : smsResult.detail,
           ...smsResult.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}
         },
         "Step 2 CAPTCHA verified. Enter the Fast2SMS OTP sent to your registered mobile."
@@ -48650,7 +48593,11 @@ function registerAuthRoutes(deps) {
           runtimeConfig: phase03Store.getSmsGatewayConfig()
         });
         if (!smsResult2.sent) {
-          return apiError2(res, smsResult2.detail || "Fast2SMS failed to resend OTP.", 502);
+          return apiError2(
+            res,
+            isProductionRuntime() ? "Unable to send OTP right now. Please try again shortly." : smsResult2.detail || "Fast2SMS failed to resend OTP.",
+            502
+          );
         }
         const prevChallengeSnap = structuredClone(authChallenge);
         const prevRevokedHash = sha256(`ch2-used:${authChallenge.id}`);
@@ -48727,7 +48674,7 @@ function registerAuthRoutes(deps) {
             resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1e3),
             providerConfigured: smsResult2.providerConfigured,
             deliveryStatus: updatedChallenge.otpDeliveryStatus,
-            deliveryDetail: smsResult2.detail,
+            deliveryDetail: isProductionRuntime() ? "OTP dispatched to your registered mobile number." : smsResult2.detail,
             ...smsResult2.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsResult2.sandboxOtpPreview } : {}
           },
           "New SMS OTP dispatched."
@@ -48802,7 +48749,11 @@ function registerAuthRoutes(deps) {
         runtimeConfig: phase03Store.getSmsGatewayConfig()
       });
       if (!smsResult.sent) {
-        return apiError2(res, smsResult.detail || "Fast2SMS failed to resend OTP.", 502);
+        return apiError2(
+          res,
+          isProductionRuntime() ? "Unable to send OTP right now. Please try again shortly." : smsResult.detail || "Fast2SMS failed to resend OTP.",
+          502
+        );
       }
       recentSends.push(Date.now());
       phase08Store.otpResendWindows.set(windowKey, recentSends);
@@ -48894,7 +48845,7 @@ function registerAuthRoutes(deps) {
           maskedMobile: maskMobileNumber(existing.target),
           channel: existing.channel || "SMS",
           deliveryStatus: smsResult.sandboxMode ? "SANDBOX" : "DELIVERED",
-          deliveryDetail: smsResult.detail,
+          deliveryDetail: isProductionRuntime() ? "OTP dispatched to your registered mobile number." : smsResult.detail,
           resendCooldownSeconds: Math.floor(store.otpResendCooldownMs / 1e3),
           providerConfigured: smsResult.providerConfigured,
           ...smsResult.sandboxMode && isSandboxOtpAllowed() ? { sandboxOtpPreview: smsResult.sandboxOtpPreview } : {}
@@ -49663,10 +49614,9 @@ function registerAuthRoutes(deps) {
         runtimeConfig: phase03Store.getSmsGatewayConfig()
       });
       if (!smsRes.sent) {
-        const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL_ENV);
         return apiError2(
           res,
-          isProd ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Failed to dispatch Fast2SMS OTP.",
+          isProductionRuntime() ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Failed to dispatch Fast2SMS OTP.",
           502
         );
       }
@@ -49732,7 +49682,7 @@ function registerAuthRoutes(deps) {
       }
       const cleanMobile = user ? String(user.mobile || "").trim() : "";
       if (!user || !cleanMobile || user.status !== "ACTIVE") {
-        verifyPassword(cleanIdentifier, DUMMY_BCRYPT_HASH);
+        await verifyPasswordAsync(cleanIdentifier, DUMMY_BCRYPT_HASH);
         const now2 = Date.now();
         const decoySealed = Buffer.from(
           encryptSensitiveField(
@@ -49772,10 +49722,9 @@ function registerAuthRoutes(deps) {
         runtimeConfig: phase03Store.getSmsGatewayConfig()
       });
       if (!smsRes.sent) {
-        const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL_ENV);
         return apiError2(
           res,
-          isProd ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Fast2SMS failed to send reset OTP.",
+          isProductionRuntime() ? "Unable to dispatch verification OTP at this time. Please retry shortly." : smsRes.detail || "Fast2SMS failed to send reset OTP.",
           502
         );
       }
@@ -50033,7 +49982,7 @@ function registerAuthRoutes(deps) {
           { newPassword: ["Choose a unique permanent password instead of the predictable temporary format."] }
         );
       }
-      if (verifyPassword(cleanNewPassword, user.passwordHash)) {
+      if (await verifyPasswordAsync(cleanNewPassword, user.passwordHash)) {
         return apiError2(
           res,
           "New password must be different from your current password.",
@@ -50045,7 +49994,12 @@ function registerAuthRoutes(deps) {
       if (user.passwordHash && !prevHistory.includes(user.passwordHash)) {
         phase08Store.pushPasswordHistory(user.userId, user.passwordHash);
       }
-      if (phase08Store.checkPasswordAgainstHistory(user.userId, cleanNewPassword)) {
+      const skipHistoryHashes = new Set(user.passwordHash ? [user.passwordHash] : []);
+      if (await phase08Store.checkPasswordAgainstHistoryAsync(
+        user.userId,
+        cleanNewPassword,
+        skipHistoryHashes
+      )) {
         phase08Store.passwordHistory.set(user.userId, prevHistory);
         return apiError2(
           res,
@@ -50067,7 +50021,7 @@ function registerAuthRoutes(deps) {
         Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
       );
       const prevCooldown = store.otpStep1Cooldowns.get(user.userId);
-      const nextHash = hashPassword(cleanNewPassword);
+      const nextHash = await hashPasswordAsync(cleanNewPassword);
       user.passwordHash = nextHash;
       user.passwordAlgo = "bcrypt-12";
       user.mustChangePassword = false;
@@ -51040,6 +50994,19 @@ function registerAuthRoutes(deps) {
 
 // server/phase03Store.ts
 var import_node_crypto8 = __toESM(require("node:crypto"), 1);
+
+// server/smsDefaults.ts
+var FAST2SMS_TEMPLATE_PURPOSES = [
+  { key: "SERVICE_REQUEST", label: "Service Request Registration" },
+  { key: "LOGIN_OTP", label: "Login OTP Verification" },
+  { key: "ACCOUNT_REGISTRATION", label: "Account Registration / User ID" },
+  { key: "PASSWORD_CHANGED", label: "Password Change Notification" },
+  { key: "TASK_COMPLETED", label: "Task Completion Notice" },
+  { key: "PAYMENT_RECEIVED", label: "Payment Received Confirmation" },
+  { key: "PORTAL_LOGIN_OTP", label: "Portal Login OTP" }
+];
+
+// server/phase03Store.ts
 var DocumentSequenceGenerator = class {
   constructor() {
     this.counters = /* @__PURE__ */ new Map();
@@ -51506,12 +51473,12 @@ var Phase03Store = class {
         senderOrFrom: process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP",
         smsRoute: ["dlt", "dlt_manual", "otp", "q"].includes(
           (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase()
-        ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : "dlt",
-        dltTemplateId: resolveLoginOtpEnvTemplateId(),
+        ) ? (process.env.FAST2SMS_ROUTE || "").trim().toLowerCase() : void 0,
+        dltTemplateId: (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "").trim(),
         dltTemplates: Object.fromEntries(
           FAST2SMS_TEMPLATE_PURPOSES.map(({ key }) => [
             key,
-            readFast2SmsTemplateEnv(key)
+            (process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || "").trim()
           ]).filter(([, val]) => Boolean(val))
         ),
         isConfigured: Boolean(
@@ -51706,7 +51673,13 @@ var Phase03Store = class {
             saved.dltTemplates
           );
           if (!target.dltTemplateId) {
-            target.dltTemplateId = (resolveLoginOtpEnvTemplateId() || target.dltTemplates?.LOGIN_OTP || "").trim();
+            target.dltTemplateId = (process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || target.dltTemplates?.LOGIN_OTP || "").trim();
+          }
+          const hasAnyOtpTemplate = Boolean(
+            target.dltTemplateId || target.dltTemplates?.LOGIN_OTP || target.dltTemplates?.PORTAL_LOGIN_OTP
+          );
+          if ((target.smsRoute === "dlt" || target.smsRoute === "dlt_manual") && !process.env.FAST2SMS_ROUTE && !hasAnyOtpTemplate) {
+            target.smsRoute = void 0;
           }
         }
         const hasDecryptedSecret = Boolean(this.getIntegrationCredential(target.channel));
@@ -51729,7 +51702,7 @@ var Phase03Store = class {
   buildMergedDltTemplates(overrides) {
     const merged = {};
     for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
-      const val = (overrides?.[key] || readFast2SmsTemplateEnv(key) || (key === "PORTAL_LOGIN_OTP" ? overrides?.LOGIN_OTP || readFast2SmsTemplateEnv("LOGIN_OTP") : "")).trim();
+      const val = (overrides?.[key] || process.env[`FAST2SMS_TEMPLATE_ID_${key}`] || (key === "PORTAL_LOGIN_OTP" ? overrides?.LOGIN_OTP || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || "" : "")).trim();
       if (val) {
         merged[key] = val;
       }
@@ -51743,11 +51716,15 @@ var Phase03Store = class {
     const resolvedApiKey = savedSecret || cleanFast2SmsApiKey(
       process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY || ""
     );
+    const effectiveTemplateId = (sms?.dltTemplateId?.trim() || process.env.FAST2SMS_TEMPLATE_ID || process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP || dltTemplates.LOGIN_OTP || "").trim();
+    const hasAnyOtpTemplate = Boolean(effectiveTemplateId || dltTemplates.PORTAL_LOGIN_OTP);
+    const rawRoute = (sms?.smsRoute || process.env.FAST2SMS_ROUTE || "").trim().toLowerCase();
+    const effectiveRoute = ["dlt", "dlt_manual", "otp", "q"].includes(rawRoute) ? (rawRoute === "dlt" || rawRoute === "dlt_manual") && !process.env.FAST2SMS_ROUTE && !hasAnyOtpTemplate ? "q" : rawRoute : hasAnyOtpTemplate ? "dlt" : "q";
     return {
       apiKey: resolvedApiKey || void 0,
       senderId: (sms?.senderOrFrom?.trim() || process.env.FAST2SMS_SENDER_ID || process.env.SMS_SENDER_ID || "MUNCMP").trim(),
-      route: (sms?.smsRoute || process.env.FAST2SMS_ROUTE || "dlt").trim().toLowerCase(),
-      dltTemplateId: (sms?.dltTemplateId?.trim() || resolveLoginOtpEnvTemplateId() || dltTemplates.LOGIN_OTP || "").trim(),
+      route: effectiveRoute,
+      dltTemplateId: effectiveTemplateId,
       dltTemplates,
       endpoint: (sms?.endpointOrHost || "https://www.fast2sms.com/dev/bulkV2").trim()
     };
@@ -52905,30 +52882,14 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         }
       }
       if (typeof dltTemplateId === "string") {
-        const cleanTpl = sanitizeText(dltTemplateId);
-        if (cleanTpl && !isValidDltTemplateId(cleanTpl)) {
-          return apiFail(
-            res,
-            "Invalid Fast2SMS DLT Template ID (FAST2SMS_TPL_LOGIN_OTP / FAST2SMS_TEMPLATE_ID). It must be 3\u201340 alphanumeric, underscore, or hyphen characters.",
-            400
-          );
-        }
-        item.dltTemplateId = cleanTpl;
+        item.dltTemplateId = sanitizeText(dltTemplateId);
       }
       if (dltTemplates && typeof dltTemplates === "object") {
         const cleanedMap = {};
         for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
           const rawVal = dltTemplates[key];
           if (typeof rawVal === "string" && rawVal.trim()) {
-            const cleanVal = sanitizeText(rawVal);
-            if (!isValidDltTemplateId(cleanVal)) {
-              return apiFail(
-                res,
-                `Invalid Fast2SMS DLT Template ID for ${key}. It must be 3\u201340 alphanumeric, underscore, or hyphen characters.`,
-                400
-              );
-            }
-            cleanedMap[key] = cleanVal;
+            cleanedMap[key] = sanitizeText(rawVal);
           }
         }
         item.dltTemplates = p3.buildMergedDltTemplates(cleanedMap);
@@ -53004,16 +52965,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
           persistSecurityState?.();
           return apiFail(
             res,
-            `${walletCheck.detail} However, DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TPL_LOGIN_OTP or FAST2SMS_TEMPLATE_ID).`,
-            400
-          );
-        }
-        if ((effectiveRoute === "dlt" || effectiveRoute === "dlt_manual") && effectiveTemplateId && !isValidDltTemplateId(effectiveTemplateId)) {
-          item.lastTestStatus = "Failed";
-          persistSecurityState?.();
-          return apiFail(
-            res,
-            "Invalid Fast2SMS DLT Template Message ID format (must be 3\u201340 alphanumeric, underscore, or hyphen characters).",
+            `${walletCheck.detail} However, DLT route (${effectiveSenderId}) requires your Fast2SMS DLT Template Message ID \u2014 or switch Fast2SMS Route to Quick SMS (q).`,
             400
           );
         }
@@ -53094,16 +53046,7 @@ function registerPhase03Routes(app, securityStore, p3, requireAuth, persistSecur
         persistSecurityState?.();
         return apiFail(
           res,
-          `Fast2SMS DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TPL_LOGIN_OTP or FAST2SMS_TEMPLATE_ID). Enter it in DLT Template ID before testing.`,
-          400
-        );
-      }
-      if ((effectiveRoute === "dlt" || effectiveRoute === "dlt_manual") && effectiveTemplateId && !isValidDltTemplateId(effectiveTemplateId)) {
-        item.lastTestStatus = "Failed";
-        persistSecurityState?.();
-        return apiFail(
-          res,
-          "Invalid Fast2SMS DLT Template Message ID format (must be 3\u201340 alphanumeric, underscore, or hyphen characters).",
+          `Fast2SMS DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TEMPLATE_ID). Enter it in DLT Template ID before testing.`,
           400
         );
       }
@@ -68602,11 +68545,12 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
         503
       );
     }
-    const route = String(smsCfg.route || "dlt").trim().toLowerCase();
-    if ((route === "dlt" || route === "dlt_manual") && !resolveFast2SmsTemplateId("PORTAL_LOGIN_OTP", smsCfg)) {
+    const hasPortalTpl = Boolean(resolveFast2SmsTemplateId("PORTAL_LOGIN_OTP", smsCfg));
+    const route = String(smsCfg.route || (hasPortalTpl ? "dlt" : "q")).trim().toLowerCase();
+    if ((route === "dlt" || route === "dlt_manual") && !hasPortalTpl) {
       return fail3(
         res,
-        "SMS OTP DLT template is not configured on the server. Public OTP delivery cannot proceed.",
+        isProductionRuntime() ? "Unable to send verification OTP right now. Please try again shortly." : "SMS OTP DLT template is not configured on the server. Public OTP delivery cannot proceed.",
         503
       );
     }
@@ -68636,7 +68580,7 @@ function registerAppointmentRoutes(app, securityStore, p3, erp, requireAuth, onP
     if (!smsResult.sent || smsResult.sandboxMode) {
       return fail3(
         res,
-        smsResult.detail || "Unable to deliver SMS OTP via Fast2SMS gateway.",
+        isProductionRuntime() ? "Unable to send verification OTP right now. Please try again shortly." : smsResult.detail || "Unable to deliver SMS OTP via Fast2SMS gateway.",
         smsResult.providerConfigured ? 502 : 503
       );
     }
@@ -76076,6 +76020,13 @@ var Phase08Store = class _Phase08Store {
   checkPasswordAgainstHistory(userId, newPassword) {
     const recent = this.passwordHistory.get(userId) ?? [];
     return recent.slice(0, this.settings.passwordHistoryCount).some((h) => verifyPassword(newPassword, h));
+  }
+  async checkPasswordAgainstHistoryAsync(userId, newPassword, skipHashes) {
+    const recent = this.passwordHistory.get(userId) ?? [];
+    const candidates = recent.slice(0, this.settings.passwordHistoryCount).filter((h) => Boolean(h) && !skipHashes?.has(h));
+    if (candidates.length === 0) return false;
+    const matches = await Promise.all(candidates.map((h) => verifyPasswordAsync(newPassword, h)));
+    return matches.some(Boolean);
   }
   pushPasswordHistory(userId, newHash) {
     const list = this.passwordHistory.get(userId) ?? [];
@@ -89086,7 +89037,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
             console.warn("[change-password] Non-fatal Firebase ID token verification error:", fbTokenErr);
           }
         }
-        if (!cleanCurrent || !verifyPassword(cleanCurrent, target.passwordHash) && !firebasePasswordVerified) {
+        const currentPasswordMatches = Boolean(cleanCurrent) && (firebasePasswordVerified || await verifyPasswordAsync(cleanCurrent, target.passwordHash));
+        if (!currentPasswordMatches) {
           return apiError(res, "Current password is incorrect.", 401, {
             currentPassword: ["Current password did not match active credentials."]
           });
@@ -89112,7 +89064,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
             confirmPassword: ["New password and confirmation do not match."]
           });
         }
-        if (cleanNew === cleanCurrent || !firebasePasswordVerified && verifyPassword(cleanNew, target.passwordHash)) {
+        if (cleanNew === cleanCurrent || firebasePasswordVerified && await verifyPasswordAsync(cleanNew, target.passwordHash)) {
           return apiError(
             res,
             "New password must be different from your current or default password.",
@@ -89126,7 +89078,8 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
           phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
         }
-        if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+        const skipHistoryHashes = new Set(target.passwordHash ? [target.passwordHash] : []);
+        if (await phase08Store.checkPasswordAgainstHistoryAsync(target.userId, cleanNew, skipHistoryHashes)) {
           return apiError(
             res,
             `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -89140,7 +89093,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         const prevSessionsSnapshot = new Map(
           Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
         );
-        const nextHash = hashPassword(cleanNew);
+        const nextHash = await hashPasswordAsync(cleanNew);
         target.passwordHash = nextHash;
         target.passwordAlgo = "bcrypt-12";
         target.mustChangePassword = false;
@@ -89337,7 +89290,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
               422
             );
           }
-          if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+          if (await phase08Store.checkPasswordAgainstHistoryAsync(target.userId, cleanNew)) {
             return apiError(
               res,
               `Password policy prohibits reusing any of the last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -89352,7 +89305,7 @@ data: ${JSON.stringify({ userId: actor.userId, role: actor.role, timestamp: (/* 
         const prevSessionsSnapshot = new Map(
           Array.from(store.sessions.entries()).map(([k, s2]) => [k, structuredClone(s2)])
         );
-        const nextHash = hashPassword(effectiveNewPassword);
+        const nextHash = await hashPasswordAsync(effectiveNewPassword);
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         target.passwordHash = nextHash;
         target.passwordAlgo = "bcrypt-12";

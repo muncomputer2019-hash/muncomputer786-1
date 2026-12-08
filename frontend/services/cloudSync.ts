@@ -619,7 +619,7 @@ export function initCloudSyncMonitor(appUser?: UserProfile | null): () => void {
         userUid: null,
         userEmail: null,
         authMode: resolveAuthMode(snapshot.configured, snapshot.online, null),
-        status: snapshot.online ? 'connecting' : 'offline',
+        status: resolveAutoStatus(snapshot.online, snapshot.activeWrites, Boolean(currentAppUser), null),
         errorMessage: resolveDisconnectedMessage(Boolean(currentAppUser), null),
       });
       return;

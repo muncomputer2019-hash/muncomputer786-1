@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { BRAND } from '../assets/brand';
 
 interface BrandLogoProps {
-  size?: 'sm' | 'md' | 'lg' | 'xl';
+  size?: 'sm' | 'md' | 'lg';
   showWordmark?: boolean;
   logoSrc?: string | null;
   className?: string;
@@ -21,21 +21,13 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
     setImgError(false);
   }, [effectiveSrc]);
 
-  const isHeroXl = size === 'xl';
-
   const imgDimensions =
-    size === 'sm'
-      ? 'h-8 w-8 rounded-md'
-      : size === 'lg'
-        ? 'h-14 w-16 rounded-md'
-        : isHeroXl
-          ? 'h-28 w-64 sm:h-32 sm:w-72 rounded-2xl border-neutral-200/90 dark:border-neutral-700/80 ring-1 ring-blue-950/5 shadow-[0_14px_34px_-10px_rgba(10,46,138,0.2),0_4px_12px_-4px_rgba(0,0,0,0.06)]'
-          : 'h-9 w-9 rounded-md';
+    size === 'sm' ? 'h-8 w-8' : size === 'lg' ? 'h-14 w-16' : 'h-9 w-9';
 
   return (
     <div className={`inline-flex items-center gap-2.5 shrink-0 ${className}`}>
       <div
-        className={`${imgDimensions} border border-neutral-200 dark:border-neutral-700 bg-white overflow-hidden flex items-center justify-center shrink-0`}
+        className={`${imgDimensions} rounded-md border border-neutral-200 dark:border-neutral-700 bg-white overflow-hidden flex items-center justify-center shrink-0`}
       >
         {!imgError && effectiveSrc ? (
           <img
@@ -43,7 +35,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
             alt="MUN COMPUTER Logo"
             referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
-            className={`h-full w-full object-contain ${isHeroXl ? 'px-3.5 py-2.5' : 'p-0.5'}`}
+            className="h-full w-full object-contain p-0.5"
           />
         ) : (
           <svg

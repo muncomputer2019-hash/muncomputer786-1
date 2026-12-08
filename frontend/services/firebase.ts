@@ -1096,16 +1096,29 @@ export function extractFriendlyErrorMessage(
     // Plain string error message
   }
 
+  const isApiError =
+    err instanceof Error &&
+    (err.name === 'SecurityApiError' || 'endpoint' in (err as unknown as Record<string, unknown>));
+  if (isApiError) {
+    if (fieldDetails.length > 0) {
+      const joined = fieldDetails.join(' ');
+      if (!msg.includes(joined)) {
+        return `${msg.replace(/\.$/, '')}: ${joined}`;
+      }
+    }
+    return msg;
+  }
+
   const code = directCode || extractFirebaseErrorCode(msg);
   const lower = msg.toLowerCase();
   if (code === 'permission-denied' || lower.includes('missing or insufficient permissions')) {
     return `[permission-denied] Firestore security rules rejected this client operation${pathSuffix}.`;
   }
   if (code === 'unauthenticated') {
-    if (/^\[unauthenticated\]/i.test(msg.trim())) {
-      return msg;
+    if (lower.includes('authentication session is required')) {
+      return 'Your login session is inactive or expired. Please refresh or sign in again.';
     }
-    return `Authentication session expired or inactive${pathSuffix}. Please sign in again to continue.`;
+    return `Authentication session required${pathSuffix}. Please sign in again to continue.`;
   }
   if (code === 'unavailable') {
     return `[unavailable] Cloud Firestore service is unreachable or offline${pathSuffix}. Check internet connection and retry.`;

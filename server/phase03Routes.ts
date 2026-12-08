@@ -7,7 +7,6 @@ import { DocumentType, LanguageCode } from './phase03Types.js';
 import { decryptSensitiveField, generateNumericOtp, sanitizeText, sha256 } from './crypto.js';
 import {
   cleanFast2SmsApiKey,
-  isValidDltTemplateId,
   sendFast2SmsOtp,
   verifyFast2SmsApiKey,
 } from './fast2smsService.js';
@@ -1212,30 +1211,14 @@ export function registerPhase03Routes(
         }
       }
       if (typeof dltTemplateId === 'string') {
-        const cleanTpl = sanitizeText(dltTemplateId);
-        if (cleanTpl && !isValidDltTemplateId(cleanTpl)) {
-          return apiFail(
-            res,
-            'Invalid Fast2SMS DLT Template ID (FAST2SMS_TPL_LOGIN_OTP / FAST2SMS_TEMPLATE_ID). It must be 3–40 alphanumeric, underscore, or hyphen characters.',
-            400
-          );
-        }
-        item.dltTemplateId = cleanTpl;
+        item.dltTemplateId = sanitizeText(dltTemplateId);
       }
       if (dltTemplates && typeof dltTemplates === 'object') {
         const cleanedMap: Partial<Record<Fast2SmsTemplatePurpose, string>> = {};
         for (const { key } of FAST2SMS_TEMPLATE_PURPOSES) {
           const rawVal = (dltTemplates as Record<string, unknown>)[key];
           if (typeof rawVal === 'string' && rawVal.trim()) {
-            const cleanVal = sanitizeText(rawVal);
-            if (!isValidDltTemplateId(cleanVal)) {
-              return apiFail(
-                res,
-                `Invalid Fast2SMS DLT Template ID for ${key}. It must be 3–40 alphanumeric, underscore, or hyphen characters.`,
-                400
-              );
-            }
-            cleanedMap[key] = cleanVal;
+            cleanedMap[key] = sanitizeText(rawVal);
           }
         }
         item.dltTemplates = p3.buildMergedDltTemplates(cleanedMap);
@@ -1350,21 +1333,7 @@ export function registerPhase03Routes(
           persistSecurityState?.();
           return apiFail(
             res,
-            `${walletCheck.detail} However, DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TPL_LOGIN_OTP or FAST2SMS_TEMPLATE_ID).`,
-            400
-          );
-        }
-
-        if (
-          (effectiveRoute === 'dlt' || effectiveRoute === 'dlt_manual') &&
-          effectiveTemplateId &&
-          !isValidDltTemplateId(effectiveTemplateId)
-        ) {
-          item.lastTestStatus = 'Failed';
-          persistSecurityState?.();
-          return apiFail(
-            res,
-            'Invalid Fast2SMS DLT Template Message ID format (must be 3–40 alphanumeric, underscore, or hyphen characters).',
+            `${walletCheck.detail} However, DLT route (${effectiveSenderId}) requires your Fast2SMS DLT Template Message ID — or switch Fast2SMS Route to Quick SMS (q).`,
             400
           );
         }
@@ -1453,20 +1422,7 @@ export function registerPhase03Routes(
         persistSecurityState?.();
         return apiFail(
           res,
-          `Fast2SMS DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TPL_LOGIN_OTP or FAST2SMS_TEMPLATE_ID). Enter it in DLT Template ID before testing.`,
-          400
-        );
-      }
-      if (
-        (effectiveRoute === 'dlt' || effectiveRoute === 'dlt_manual') &&
-        effectiveTemplateId &&
-        !isValidDltTemplateId(effectiveTemplateId)
-      ) {
-        item.lastTestStatus = 'Failed';
-        persistSecurityState?.();
-        return apiFail(
-          res,
-          'Invalid Fast2SMS DLT Template Message ID format (must be 3–40 alphanumeric, underscore, or hyphen characters).',
+          `Fast2SMS DLT route (${effectiveSenderId}) requires a DLT Template Message ID (FAST2SMS_TEMPLATE_ID). Enter it in DLT Template ID before testing.`,
           400
         );
       }

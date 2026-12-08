@@ -1,19 +1,19 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import express, { NextFunction, Request, Response } from 'express';
 import {
   decryptSensitiveField,
   encryptSensitiveField,
   generateToken,
   hashPassword,
+  hashPasswordAsync,
   maskAadhaar,
   parseCookies,
   redactSensitiveErrorText,
   sanitizeText,
   sha256,
-  verifyPassword,
+  verifyPasswordAsync,
 } from './crypto.js';
 import { getClientIp } from './clientIp.js';
 import {
@@ -216,119 +216,6 @@ export function createApp(
   // Explicitly disable Express trust proxy so Express never implicitly trusts arbitrary X-Forwarded-For values;
   // trusted client IP extraction is centralized in server/clientIp.ts.
   app.set('trust proxy', false);
-
-  // Never serve uploaded non-media or secret-bearing files from public/ or dist/
-  app.use((req, res, next) => {
-    const cleanPath = (req.path || '').split('?')[0];
-    const isAiStudioNonMedia =
-      cleanPath.startsWith('/assets/aistudio/') &&
-      !/\.(png|jpe?g|webp|svg|gif|ico|avif)$/i.test(cleanPath);
-    const hasSensitivePattern =
-      /(?:^|\/)(?:Paste_|FIREBASE_)|(?:API_KEY|apy_key|AIzaSy)|\/\.env|\.(?:pem|key|bak)$/i.test(cleanPath);
-    if (isAiStudioNonMedia || hasSensitivePattern) {
-      return res.status(404).end('Not found');
-    }
-    return next();
-  });
-
-  // Lightweight built-in gzip compression for compressible responses > 1KB (excludes SSE streams)
-  app.use((req, res, next) => {
-    const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
-    const cleanPath = (req.path || '').split('?')[0];
-    if (
-      req.method === 'HEAD' ||
-      !acceptEnc.includes('gzip') ||
-      cleanPath === '/api/events/stream' ||
-      cleanPath.startsWith('/api/events/')
-    ) {
-      return next();
-    }
-
-    const origWrite = res.write.bind(res);
-    const origEnd = res.end.bind(res);
-    let decided = false;
-    let gzipStream: zlib.Gzip | null = null;
-
-    const shouldCompress = (firstChunkSize: number): boolean => {
-      if (decided) return Boolean(gzipStream);
-      decided = true;
-      if (res.headersSent) return false;
-      if (res.statusCode === 204 || res.statusCode === 304) return false;
-      if (res.getHeader('Content-Encoding')) return false;
-      const contentType = String(res.getHeader('Content-Type') || '').toLowerCase();
-      if (!contentType || contentType.includes('text/event-stream')) return false;
-      const compressible =
-        contentType.includes('application/json') ||
-        contentType.includes('javascript') ||
-        contentType.includes('ecmascript') ||
-        contentType.startsWith('text/') ||
-        contentType.includes('svg') ||
-        contentType.includes('xml') ||
-        contentType.includes('manifest+json');
-      if (!compressible) return false;
-      const contentLengthHeader = res.getHeader('Content-Length');
-      const declaredLen = contentLengthHeader !== undefined ? Number(contentLengthHeader) : NaN;
-      const knownLen = Number.isFinite(declaredLen) ? declaredLen : firstChunkSize;
-      if (knownLen > 0 && knownLen < 1024) return false;
-
-      res.removeHeader('Content-Length');
-      res.setHeader('Content-Encoding', 'gzip');
-      const prevVary = String(res.getHeader('Vary') || '');
-      if (!prevVary.toLowerCase().includes('accept-encoding')) {
-        res.setHeader('Vary', prevVary ? `${prevVary}, Accept-Encoding` : 'Accept-Encoding');
-      }
-
-      gzipStream = zlib.createGzip({ level: 6 });
-      gzipStream.on('data', (compressedChunk: Buffer) => {
-        origWrite(compressedChunk);
-      });
-      gzipStream.on('end', () => {
-        origEnd();
-      });
-      return true;
-    };
-
-    res.write = ((chunk: unknown, encoding?: BufferEncoding, cb?: (error: Error | null | undefined) => void) => {
-      const size =
-        typeof chunk === 'string'
-          ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : 'utf8')
-          : Buffer.isBuffer(chunk)
-            ? chunk.length
-            : 0;
-      if (shouldCompress(size) && gzipStream) {
-        return gzipStream.write(chunk as never, encoding as never, cb as never);
-      }
-      return origWrite(chunk as never, encoding as never, cb as never);
-    }) as Response['write'];
-
-    res.end = ((chunk?: unknown, encoding?: unknown, cb?: () => void) => {
-      if (typeof chunk === 'function') {
-        cb = chunk as () => void;
-        chunk = undefined;
-      } else if (typeof encoding === 'function') {
-        cb = encoding as () => void;
-        encoding = undefined;
-      }
-      const size =
-        typeof chunk === 'string'
-          ? Buffer.byteLength(chunk, typeof encoding === 'string' ? (encoding as BufferEncoding) : 'utf8')
-          : Buffer.isBuffer(chunk)
-            ? chunk.length
-            : 0;
-      if (shouldCompress(size) && gzipStream) {
-        if (cb) gzipStream.once('end', cb);
-        if (chunk !== undefined && chunk !== null) {
-          gzipStream.end(chunk as never, encoding as never);
-        } else {
-          gzipStream.end();
-        }
-        return res;
-      }
-      return origEnd(chunk as never, encoding as never, cb);
-    }) as Response['end'];
-
-    return next();
-  });
   const persistedSecurity = hydrateSecurityStoreFromDisk(store);
   const phase03Store = options.phase03Store ?? new Phase03Store();
   if (!options.phase03Store) {
@@ -1396,22 +1283,7 @@ export function createApp(
     ]);
   };
 
-  let cachedManifest: {
-    value: {
-      version: string;
-      baseVersion: string;
-      buildId: string;
-      builtAt: string;
-      commitSha: string | null;
-    };
-    expiresAt: number;
-  } | null = null;
-
   const readLiveBuildManifest = () => {
-    const now = Date.now();
-    if (cachedManifest && cachedManifest.expiresAt > now) {
-      return cachedManifest.value;
-    }
     const manifestPath = path.resolve(process.cwd(), 'dist', 'version.json');
     try {
       if (fs.existsSync(manifestPath)) {
@@ -1423,15 +1295,13 @@ export function createApp(
           commitSha?: string | null;
         };
         if (parsed.version && parsed.buildId) {
-          const val = {
+          return {
             version: parsed.version,
             baseVersion: parsed.baseVersion || parsed.version,
             buildId: parsed.buildId,
             builtAt: parsed.builtAt || new Date().toISOString(),
             commitSha: parsed.commitSha ?? null,
           };
-          cachedManifest = { value: val, expiresAt: now + 30_000 };
-          return val;
         }
       }
     } catch {
@@ -1452,22 +1322,14 @@ export function createApp(
       process.env.VERCEL_GIT_COMMIT_SHA?.trim().slice(0, 7) ||
       process.env.GITHUB_SHA?.trim().slice(0, 7) ||
       '';
-    const val = {
+    return {
       version: sha ? `${baseVersion}+${sha}` : baseVersion,
       baseVersion,
       buildId: sha || 'dev',
       builtAt: new Date().toISOString(),
       commitSha: sha || null,
     };
-    cachedManifest = { value: val, expiresAt: now + 30_000 };
-    return val;
   };
-
-  let cachedHealthProbe: {
-    value: Awaited<ReturnType<typeof checkFirebaseConnectionHealth>>;
-    expiresAt: number;
-  } | null = null;
-  let cachedAppletCfg: { projectId: string; dbId: string } | null = null;
 
   // ==========================================================================
   // HEALTH & ARCHITECTURE STATUS
@@ -1477,38 +1339,25 @@ export function createApp(
     apiSuccess(res, readLiveBuildManifest());
   });
 
-  app.get('/api/health', async (req, res) => {
+  app.get('/api/health', async (_req, res) => {
     const smsCfg = phase03Store.getSmsGatewayConfig();
     const buildInfo = readLiveBuildManifest();
-    const forceFresh = req.query.fresh === '1';
-    const now = Date.now();
-    const fbHealth =
-      !forceFresh && cachedHealthProbe && cachedHealthProbe.expiresAt > now
-        ? cachedHealthProbe.value
-        : await (async () => {
-            const fresh = await checkFirebaseConnectionHealth();
-            cachedHealthProbe = { value: fresh, expiresAt: Date.now() + 10_000 };
-            return fresh;
-          })();
-    if (!cachedAppletCfg) {
-      let projectId = '';
-      let dbId = '(default)';
-      try {
-        const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-        if (fs.existsSync(cfgPath)) {
-          const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
-            projectId?: string;
-            firestoreDatabaseId?: string;
-          };
-          projectId = String(parsed.projectId || '').trim();
-          dbId = String(parsed.firestoreDatabaseId || '(default)').trim() || '(default)';
-        }
-      } catch {
-        // Ignore optional config file read errors
+    const fbHealth = await checkFirebaseConnectionHealth();
+    let appletProjectId = '';
+    let appletDbId = '(default)';
+    try {
+      const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+          projectId?: string;
+          firestoreDatabaseId?: string;
+        };
+        appletProjectId = String(parsed.projectId || '').trim();
+        appletDbId = String(parsed.firestoreDatabaseId || '(default)').trim() || '(default)';
       }
-      cachedAppletCfg = { projectId, dbId };
+    } catch {
+      // Ignore optional config file read errors
     }
-    const { projectId: appletProjectId, dbId: appletDbId } = cachedAppletCfg;
     const firebaseFrontendBackendAligned = Boolean(
       appletProjectId
         ? fbHealth.projectId === appletProjectId && fbHealth.firestoreDatabaseId === appletDbId
@@ -2338,7 +2187,10 @@ export function createApp(
       }
     }
 
-    if (!cleanCurrent || (!verifyPassword(cleanCurrent, target.passwordHash) && !firebasePasswordVerified)) {
+    const currentPasswordMatches =
+      Boolean(cleanCurrent) &&
+      (firebasePasswordVerified || (await verifyPasswordAsync(cleanCurrent, target.passwordHash)));
+    if (!currentPasswordMatches) {
       return apiError(res, 'Current password is incorrect.', 401, {
         currentPassword: ['Current password did not match active credentials.'],
       });
@@ -2364,7 +2216,10 @@ export function createApp(
         confirmPassword: ['New password and confirmation do not match.'],
       });
     }
-    if (cleanNew === cleanCurrent || (!firebasePasswordVerified && verifyPassword(cleanNew, target.passwordHash))) {
+    if (
+      cleanNew === cleanCurrent ||
+      (firebasePasswordVerified && (await verifyPasswordAsync(cleanNew, target.passwordHash)))
+    ) {
       return apiError(
         res,
         'New password must be different from your current or default password.',
@@ -2378,7 +2233,8 @@ export function createApp(
     if (target.passwordHash && !existingHistory.includes(target.passwordHash)) {
       phase08Store.pushPasswordHistory(target.userId, target.passwordHash);
     }
-    if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+    const skipHistoryHashes = new Set<string>(target.passwordHash ? [target.passwordHash] : []);
+    if (await phase08Store.checkPasswordAgainstHistoryAsync(target.userId, cleanNew, skipHistoryHashes)) {
       return apiError(
         res,
         `Password policy prohibits reusing any of your last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -2394,7 +2250,7 @@ export function createApp(
       Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
     );
 
-    const nextHash = hashPassword(cleanNew);
+    const nextHash = await hashPasswordAsync(cleanNew);
     target.passwordHash = nextHash;
     target.passwordAlgo = 'bcrypt-12';
     target.mustChangePassword = false;
@@ -2618,7 +2474,7 @@ export function createApp(
             422
           );
         }
-        if (phase08Store.checkPasswordAgainstHistory(target.userId, cleanNew)) {
+        if (await phase08Store.checkPasswordAgainstHistoryAsync(target.userId, cleanNew)) {
           return apiError(
             res,
             `Password policy prohibits reusing any of the last ${phase08Store.settings.passwordHistoryCount} password(s).`,
@@ -2635,7 +2491,7 @@ export function createApp(
         Array.from(store.sessions.entries()).map(([k, s]) => [k, structuredClone(s)])
       );
 
-      const nextHash = hashPassword(effectiveNewPassword);
+      const nextHash = await hashPasswordAsync(effectiveNewPassword);
       const nowIso = new Date().toISOString();
       target.passwordHash = nextHash;
       target.passwordAlgo = 'bcrypt-12';

@@ -19,7 +19,7 @@ import {
   cacheClientUserDirectoryEntry,
   isEmailIdentifier,
 } from './clientAuth';
-import { setAuthToken, setBackendSessionActive, setCsrfToken } from './authTokenStorage';
+import { setAuthToken, setCsrfToken } from './authTokenStorage';
 import {
   ensureFirestoreUserProfile,
   recordCloudSyncError,
@@ -468,7 +468,8 @@ export async function updateUserProfileInFirestore(
 export async function changeUserPasswordInFirestore(
   userId: string,
   currentPassword: string,
-  newPassword: string
+  newPassword: string,
+  options?: { revokeCurrentSession?: boolean }
 ): Promise<UserProfile> {
   assertAuthenticatedApiSession('change account password');
   const cleanId = normalizeUserId(userId);
@@ -478,25 +479,33 @@ export async function changeUserPasswordInFirestore(
     throw new Error('New password must be different from your current password.');
   }
 
+  const revokeCurrentSession = Boolean(options?.revokeCurrentSession);
   const res = await securityRequest<{
     user: UserProfile;
     accessToken?: string;
     csrfToken?: string;
+    requiresRelogin?: boolean;
   }>(`/api/users/${encodeURIComponent(cleanId)}/change-password`, {
     method: 'POST',
     body: JSON.stringify({
       currentPassword,
       newPassword,
       confirmPassword: newPassword,
+      revokeCurrentSession,
       firebaseAuthSyncStatus: 'EMAIL_PASSWORD_DISABLED',
     }),
   });
 
-  if (res.data?.accessToken) {
-    setAuthToken(res.data.accessToken);
-  }
-  if (res.data?.csrfToken) {
-    setCsrfToken(res.data.csrfToken);
+  if (revokeCurrentSession) {
+    setAuthToken(null);
+    setCsrfToken(null);
+  } else {
+    if (res.data?.accessToken) {
+      setAuthToken(res.data.accessToken);
+    }
+    if (res.data?.csrfToken) {
+      setCsrfToken(res.data.csrfToken);
+    }
   }
 
   emitApiSyncTopic(API_SYNC_TOPICS.users);
@@ -582,7 +591,6 @@ export async function revokeActiveFirestoreSession(): Promise<void> {
   }).catch(() => {});
   setAuthToken(null);
   setCsrfToken(null);
-  setBackendSessionActive(false);
   clearActiveCloudUserContext();
   await signOutFirebase().catch(() => {});
 }

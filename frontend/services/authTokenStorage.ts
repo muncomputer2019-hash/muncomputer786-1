@@ -2,7 +2,7 @@ export const AUTH_SYNC_STORAGE_KEY = 'mun_auth_sync_event';
 
 let inMemoryCsrfToken: string | null = null;
 let inMemoryAuthToken: string | null = null;
-let backendSessionActive = false;
+let apiSessionAuthenticated = false;
 
 // Clean up any legacy bearer token stored in sessionStorage from older builds
 if (typeof window !== 'undefined') {
@@ -13,8 +13,19 @@ if (typeof window !== 'undefined') {
   }
 }
 
+export function setApiSessionAuthenticated(active: boolean): void {
+  apiSessionAuthenticated = active;
+}
+
+export function isApiSessionAuthenticated(): boolean {
+  return apiSessionAuthenticated;
+}
+
 export function setCsrfToken(token: string | null) {
   inMemoryCsrfToken = token;
+  if (token) {
+    apiSessionAuthenticated = true;
+  }
 }
 
 export function getCsrfToken(): string | null {
@@ -23,18 +34,13 @@ export function getCsrfToken(): string | null {
 
 export function setAuthToken(token: string | null) {
   inMemoryAuthToken = token;
+  if (token) {
+    apiSessionAuthenticated = true;
+  }
 }
 
 export function getAuthToken(): string | null {
   return inMemoryAuthToken;
-}
-
-export function setBackendSessionActive(active: boolean) {
-  backendSessionActive = active;
-}
-
-export function isBackendSessionActive(): boolean {
-  return backendSessionActive;
 }
 
 export function readCsrfFromCookie(): string | null {

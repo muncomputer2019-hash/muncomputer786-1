@@ -121,88 +121,30 @@ export default defineConfig(() => {
         buildStart(): void {
           const publicDir = path.resolve(__dirname, 'public');
           if (!fs.existsSync(publicDir)) return;
-          const flagged: string[] = [];
+          const forbidden: string[] = [];
           const walk = (dir: string) => {
             for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
               const full = path.join(dir, entry.name);
               if (entry.isDirectory()) {
                 walk(full);
-              } else {
-                const rel = path.relative(publicDir, full).replace(/\\/g, '/');
-                const isAiStudioNonMedia =
-                  rel.startsWith('assets/aistudio/') &&
-                  !/\.(png|jpe?g|webp|svg|gif|ico|avif)$/i.test(entry.name);
-                if (
-                  isAiStudioNonMedia ||
-                  /^Paste_/i.test(entry.name) ||
-                  /^FIREBASE_/i.test(entry.name) ||
-                  /API_KEY|apy_key|AIzaSy|\.env|\.pem$|\.key$|\.bak$/i.test(entry.name)
-                ) {
-                  flagged.push(path.relative(__dirname, full));
-                }
+              } else if (
+                /^Paste_/i.test(entry.name) ||
+                /^FIREBASE_/i.test(entry.name) ||
+                /API_KEY|apy_key|AIzaSy|\.env|\.pem$|\.key$/i.test(entry.name)
+              ) {
+                forbidden.push(path.relative(__dirname, full));
               }
             }
           };
           walk(publicDir);
-          if (flagged.length > 0) {
-            console.warn(
-              `[guard-public-secret-assets] Excluded sensitive/non-media public files from HTTP serving and dist output: ${flagged.join(', ')}`
+          if (forbidden.length > 0) {
+            throw new Error(
+              `Build aborted: potentially sensitive files found in public/: ${forbidden.join(', ')}`
             );
           }
         },
-        closeBundle(error?: Error): void {
-          if (error) return;
-          const distDir = path.resolve(__dirname, 'dist');
-          if (!fs.existsSync(distDir)) return;
-          const walkDist = (dir: string) => {
-            for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
-              const full = path.join(dir, entry.name);
-              if (entry.isDirectory()) {
-                walkDist(full);
-              } else {
-                const rel = path.relative(distDir, full).replace(/\\/g, '/');
-                const isAiStudioNonMedia =
-                  rel.startsWith('assets/aistudio/') &&
-                  !/\.(png|jpe?g|webp|svg|gif|ico|avif)$/i.test(entry.name);
-                if (
-                  isAiStudioNonMedia ||
-                  /^Paste_/i.test(entry.name) ||
-                  /^FIREBASE_/i.test(entry.name) ||
-                  /API_KEY|apy_key|AIzaSy|\.env|\.pem$|\.key$|\.bak$/i.test(entry.name)
-                ) {
-                  try {
-                    fs.unlinkSync(full);
-                  } catch {
-                    // Ignore cleanup error
-                  }
-                }
-              }
-            }
-          };
-          walkDist(distDir);
-        },
       },
     ],
-    build: {
-      chunkSizeWarningLimit: 900,
-      rollupOptions: {
-        output: {
-          manualChunks(id) {
-            if (!id.includes('node_modules')) return undefined;
-            if (id.includes('firebase')) return 'vendor-firebase';
-            if (id.includes('jspdf') || id.includes('html2canvas') || id.includes('exceljs')) {
-              return 'vendor-export';
-            }
-            if (id.includes('lucide-react') || id.includes('motion')) return 'vendor-ui';
-            if (id.includes('qrcode') || id.includes('otpauth')) return 'vendor-auth';
-            if (id.includes('react-dom') || id.includes(`${path.sep}react${path.sep}`) || id.includes('/react/')) {
-              return 'vendor-react';
-            }
-            return undefined;
-          },
-        },
-      },
-    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

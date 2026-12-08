@@ -730,7 +730,10 @@ export const IntegrationsPanel: React.FC<{
     try {
       const cleanedEndpoint = (endpoints[item.channel] ?? item.endpointOrHost ?? '').trim();
       const cleanedSender = (senders[item.channel] ?? item.senderOrFrom ?? '').trim();
-      const activeRoute = smsRoutes[item.channel] ?? item.smsRoute ?? 'dlt';
+      const activeRoute =
+        smsRoutes[item.channel] ??
+        item.smsRoute ??
+        ((item.dltTemplateId || item.dltTemplates?.LOGIN_OTP) ? 'dlt' : 'q');
       const cleanedTemplateId = (
         dltTemplateIds[item.channel] ?? item.dltTemplateId ?? ''
       ).trim();
@@ -800,7 +803,10 @@ export const IntegrationsPanel: React.FC<{
           ? {
               endpointOrHost: (endpoints[item.channel] ?? item.endpointOrHost ?? '').trim(),
               senderOrFrom: (senders[item.channel] ?? item.senderOrFrom ?? '').trim(),
-              smsRoute: smsRoutes[item.channel] ?? item.smsRoute ?? 'dlt',
+              smsRoute:
+                smsRoutes[item.channel] ??
+                item.smsRoute ??
+                ((item.dltTemplateId || item.dltTemplates?.LOGIN_OTP) ? 'dlt' : 'q'),
               dltTemplateId: (
                 dltTemplateIds[item.channel] ?? item.dltTemplateId ?? ''
               ).trim(),
@@ -853,7 +859,10 @@ export const IntegrationsPanel: React.FC<{
   return (
     <div className="space-y-4">
       {integrations.map((item) => {
-        const activeSmsRoute = smsRoutes[item.channel] ?? item.smsRoute ?? 'dlt';
+        const activeSmsRoute =
+          smsRoutes[item.channel] ??
+          item.smsRoute ??
+          ((item.dltTemplateId || item.dltTemplates?.LOGIN_OTP) ? 'dlt' : 'q');
         const activeDltTemplateId =
           dltTemplateIds[item.channel] ?? item.dltTemplateId ?? '';
         const feedback = testFeedback[item.channel];
@@ -951,7 +960,7 @@ export const IntegrationsPanel: React.FC<{
                       DLT Template Message ID{' '}
                       {activeSmsRoute === 'q' || activeSmsRoute === 'otp'
                         ? '(Not required for this route)'
-                        : '(FAST2SMS_TPL_LOGIN_OTP / FAST2SMS_TEMPLATE_ID)'}
+                        : '(FAST2SMS_TEMPLATE_ID)'}
                     </label>
                     <input
                       value={activeDltTemplateId}

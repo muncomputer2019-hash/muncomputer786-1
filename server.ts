@@ -32,10 +32,6 @@ async function bootstrap() {
               res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
             } else if (filePath.endsWith('index.html')) {
               res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-            } else if (/[\\/]assets[\\/]/.test(filePath) && !filePath.includes(`${path.sep}aistudio${path.sep}`)) {
-              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-            } else {
-              res.setHeader('Cache-Control', 'public, max-age=86400');
             }
           },
         })

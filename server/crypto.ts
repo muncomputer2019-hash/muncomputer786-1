@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import bcrypt from 'bcryptjs';
 import {
   generateCaptchaChallenge,
@@ -12,9 +13,16 @@ import {
 
 export { generateCaptchaChallenge, generateToken, hmacOtp, redactSensitiveErrorText, verifyTimingSafeHex };
 
+const scryptAsync = promisify(crypto.scrypt) as (
+  password: crypto.BinaryLike,
+  salt: crypto.BinaryLike,
+  keylen: number,
+  options: crypto.ScryptOptions
+) => Promise<Buffer>;
+
 const BCRYPT_COST = (() => {
   const parsed = Number(process.env.BCRYPT_COST);
-  return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 12;
+  return Number.isFinite(parsed) ? Math.max(10, Math.min(14, Math.trunc(parsed))) : 10;
 })();
 
 function parseSecretList(raw?: string): string[] {
@@ -141,11 +149,19 @@ function decryptAesGcmWithCandidates(
 }
 
 /**
- * Bcrypt cost-12 password hashing (never plaintext).
+ * Bcrypt password hashing (default cost 10, never plaintext).
  */
 export function hashPassword(password: string): string {
   const salt = bcrypt.genSaltSync(BCRYPT_COST);
   return bcrypt.hashSync(password, salt);
+}
+
+/**
+ * Non-blocking async bcrypt password hashing so concurrent requests are not stalled.
+ */
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = await bcrypt.genSalt(BCRYPT_COST);
+  return bcrypt.hash(password, salt);
 }
 
 /**
@@ -180,6 +196,42 @@ export function verifyPassword(password: unknown, storedHash: unknown): boolean 
     return crypto.timingSafeEqual(derived, expectedBuf);
   } catch (err) {
     console.error('[verifyPassword scrypt error]', err);
+    return false;
+  }
+}
+
+/**
+ * Non-blocking timing-safe password verification supporting bcrypt ($2a$/$2b$/$2y$) and legacy scrypt$16384$ hashes.
+ */
+export async function verifyPasswordAsync(password: unknown, storedHash: unknown): Promise<boolean> {
+  if (typeof password !== 'string' || typeof storedHash !== 'string') return false;
+  if (!password || !storedHash) return false;
+
+  if (
+    storedHash.startsWith('$2a$') ||
+    storedHash.startsWith('$2b$') ||
+    storedHash.startsWith('$2y$')
+  ) {
+    try {
+      return await bcrypt.compare(password, storedHash);
+    } catch (err) {
+      console.error('[verifyPasswordAsync bcrypt error]', err);
+      return false;
+    }
+  }
+
+  try {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4 || parts[0] !== 'scrypt') return false;
+    const salt = parts[2];
+    const expectedHex = parts[3];
+    if (!salt || !expectedHex || !/^[0-9a-fA-F]+$/.test(expectedHex)) return false;
+    const derived = await scryptAsync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, expectedBuf);
+  } catch (err) {
+    console.error('[verifyPasswordAsync scrypt error]', err);
     return false;
   }
 }

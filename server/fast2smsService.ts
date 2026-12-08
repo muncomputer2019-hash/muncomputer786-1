@@ -1,8 +1,6 @@
 import {
-  FAST2SMS_TEMPLATE_ENV_KEYS,
   Fast2SmsTemplatePurpose,
-  readFast2SmsTemplateEnv,
-  resolveLoginOtpEnvTemplateId,
+  getDefaultFast2SmsGatewayConfig,
 } from './smsDefaults.js';
 
 export type { Fast2SmsTemplatePurpose } from './smsDefaults.js';
@@ -76,10 +74,6 @@ function normalizeFast2SmsEndpoint(raw?: string): string {
   return 'https://www.fast2sms.com/dev/bulkV2';
 }
 
-function isOtpTemplatePurpose(purpose?: Fast2SmsTemplatePurpose): boolean {
-  return !purpose || purpose === 'LOGIN_OTP' || purpose === 'PORTAL_LOGIN_OTP';
-}
-
 export function resolveFast2SmsTemplateId(
   purpose?: Fast2SmsTemplatePurpose,
   runtime?: Fast2SmsRuntimeConfig
@@ -87,20 +81,24 @@ export function resolveFast2SmsTemplateId(
   if (purpose) {
     const purposeSpecific = (
       runtime?.dltTemplates?.[purpose] ||
-      readFast2SmsTemplateEnv(purpose) ||
+      process.env[`FAST2SMS_TEMPLATE_ID_${purpose}`] ||
       (purpose === 'PORTAL_LOGIN_OTP'
-        ? runtime?.dltTemplates?.LOGIN_OTP || readFast2SmsTemplateEnv('LOGIN_OTP')
+        ? runtime?.dltTemplates?.LOGIN_OTP ||
+          process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
+          ''
         : '')
     ).trim();
     if (purposeSpecific) {
       return purposeSpecific;
     }
-    if (!isOtpTemplatePurpose(purpose)) {
-      return '';
-    }
   }
 
-  return (runtime?.dltTemplateId || resolveLoginOtpEnvTemplateId()).trim();
+  return (
+    runtime?.dltTemplateId ||
+    process.env.FAST2SMS_TEMPLATE_ID ||
+    process.env.FAST2SMS_TEMPLATE_ID_LOGIN_OTP ||
+    ''
+  ).trim();
 }
 
 function resolveFast2SmsConfig(
@@ -123,12 +121,12 @@ function resolveFast2SmsConfig(
     'MUNCMP'
   ).trim();
 
-  // Default to 'dlt' (DLT SMS API) so Fast2SMS does not reject with
-  // "Before using OTP Message API, complete website verification."
+  // Use 'dlt' automatically when a DLT templateId is configured; otherwise default to Quick SMS ('q')
+  // so fresh deployments with FAST2SMS_API_KEY can send OTP immediately without DLT setup failures.
   const explicitRoute =
     normalizeRoute(runtime?.route) ||
     normalizeRoute(process.env.FAST2SMS_ROUTE);
-  const route: Fast2SmsRoute = explicitRoute ?? 'dlt';
+  const route: Fast2SmsRoute = explicitRoute ?? (templateId ? 'dlt' : 'q');
 
   const endpoint = normalizeFast2SmsEndpoint(runtime?.endpoint);
 
@@ -515,12 +513,8 @@ export async function sendFast2SmsOtp(params: {
         detail: 'Fast2SMS DLT Sender ID (FAST2SMS_SENDER_ID) must be 3–11 alphanumeric characters.',
       };
     }
-    const otpEnvHint =
-      params.purpose === 'PORTAL_LOGIN_OTP'
-        ? 'FAST2SMS_TPL_PORTAL_LOGIN_OTP / FAST2SMS_TPL_LOGIN_OTP (or FAST2SMS_TEMPLATE_ID)'
-        : 'FAST2SMS_TPL_LOGIN_OTP (or FAST2SMS_TEMPLATE_ID)';
-    if (!templateId) {
-      const missingTplMsg = `Fast2SMS DLT route (${senderId}) requires ${otpEnvHint} with your Fast2SMS DLT approved Template Message ID. Configure it in server environment variables or Master Settings → API Integrations (Quick SMS (q) is only for non-DLT accounts).`;
+    if (!templateId || !isValidDltTemplateId(templateId)) {
+      const missingTplMsg = `Fast2SMS DLT route (${senderId}) requires FAST2SMS_TEMPLATE_ID (your Fast2SMS DLT approved Template Message ID). Enter it in Master Settings → API Integrations, or switch Fast2SMS Route to Quick SMS (q) if you do not have DLT approved yet.`;
       if (isProviderErrorSandboxFallbackAllowed()) {
         return {
           sent: true,
@@ -537,26 +531,6 @@ export async function sendFast2SmsOtp(params: {
         sandboxMode: false,
         routeUsed: route,
         detail: missingTplMsg,
-      };
-    }
-    if (!isValidDltTemplateId(templateId)) {
-      const invalidTplMsg = `Fast2SMS DLT template ID for ${params.purpose || 'LOGIN_OTP'} (${otpEnvHint}) is invalid. It must be 3–40 alphanumeric, underscore, or hyphen characters.`;
-      if (isProviderErrorSandboxFallbackAllowed()) {
-        return {
-          sent: true,
-          providerConfigured: true,
-          sandboxMode: true,
-          sandboxOtpPreview: params.otp,
-          routeUsed: route,
-          detail: `${invalidTplMsg} Sandbox OTP preview active (ALLOW_SANDBOX_OTP=true).`,
-        };
-      }
-      return {
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        routeUsed: route,
-        detail: invalidTplMsg,
       };
     }
   }
@@ -700,49 +674,17 @@ export async function sendFast2SmsTemplateMessage(params: {
     .filter((v) => v.length > 0)
     .join('|');
 
-  const expectedEnvVars = FAST2SMS_TEMPLATE_ENV_KEYS[params.purpose].join(' / ');
-
-  if (route === 'dlt' || route === 'dlt_manual') {
-    if (!isValidDltSenderId(senderId)) {
-      return {
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        routeUsed: route,
-        detail: 'Fast2SMS DLT Sender ID (FAST2SMS_SENDER_ID) must be 3–11 alphanumeric characters.',
-      };
-    }
-    if (!templateId) {
-      return {
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        routeUsed: route,
-        detail: `Fast2SMS DLT template ID is missing for ${params.purpose}. Configure ${expectedEnvVars} on the server or in Master Settings → API Integrations.`,
-      };
-    }
-    if (!isValidDltTemplateId(templateId)) {
-      return {
-        sent: false,
-        providerConfigured: true,
-        sandboxMode: false,
-        routeUsed: route,
-        detail: `Fast2SMS DLT template ID for ${params.purpose} (${expectedEnvVars}) is invalid. It must be 3–40 alphanumeric, underscore, or hyphen characters.`,
-      };
-    }
-  }
-
-  if (route === 'otp' && !templateId) {
+  if ((route === 'dlt' || route === 'dlt_manual') && !templateId) {
     return {
       sent: false,
       providerConfigured: true,
       sandboxMode: false,
-      routeUsed: 'dlt',
-      detail: `Fast2SMS DLT template ID is missing for ${params.purpose}. Configure ${expectedEnvVars} to send DLT notifications.`,
+      routeUsed: route,
+      detail: `Fast2SMS DLT template ID is missing for ${params.purpose}.`,
     };
   }
 
-  const activeRoute: Fast2SmsRoute = route === 'otp' ? 'dlt' : route;
+  const activeRoute: Fast2SmsRoute = route === 'otp' ? (templateId ? 'dlt' : 'q') : route;
   const payload: Record<string, string | number> =
     activeRoute === 'dlt'
       ? {

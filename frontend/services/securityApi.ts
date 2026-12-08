@@ -2,21 +2,13 @@ import { ApiResponseEnvelope } from '../modules/types';
 import {
   getAuthToken,
   getCsrfToken,
-  isBackendSessionActive,
   resolveApiUrl,
+  setApiSessionAuthenticated,
   setAuthToken,
-  setBackendSessionActive,
   setCsrfToken,
 } from './authTokenStorage';
 
-export {
-  getAuthToken,
-  getCsrfToken,
-  isBackendSessionActive,
-  setAuthToken,
-  setBackendSessionActive,
-  setCsrfToken,
-};
+export { getAuthToken, getCsrfToken, setAuthToken, setCsrfToken };
 
 export function isExpressBackendOffline(): boolean {
   return false;
@@ -474,9 +466,9 @@ export async function securityRequest<T>(
     }
 
     if (response.status === 401 && shouldAttemptSessionRefresh && !lastRefreshFailureTransient) {
+      setApiSessionAuthenticated(false);
       setAuthToken(null);
       setCsrfToken(null);
-      setBackendSessionActive(false);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('mun:auth-expired', { detail: payload.message }));
       }

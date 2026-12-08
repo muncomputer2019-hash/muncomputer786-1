@@ -25,6 +25,7 @@ import {
   sanitizeText,
   sha256,
   verifyPassword,
+  verifyPasswordAsync,
 } from '../crypto.js';
 import {
   encryptBackupSnapshot,
@@ -497,6 +498,20 @@ export class Phase08Store {
   public checkPasswordAgainstHistory(userId: string, newPassword: string): boolean {
     const recent = this.passwordHistory.get(userId) ?? [];
     return recent.slice(0, this.settings.passwordHistoryCount).some((h) => verifyPassword(newPassword, h));
+  }
+
+  public async checkPasswordAgainstHistoryAsync(
+    userId: string,
+    newPassword: string,
+    skipHashes?: ReadonlySet<string>
+  ): Promise<boolean> {
+    const recent = this.passwordHistory.get(userId) ?? [];
+    const candidates = recent
+      .slice(0, this.settings.passwordHistoryCount)
+      .filter((h) => Boolean(h) && !skipHashes?.has(h));
+    if (candidates.length === 0) return false;
+    const matches = await Promise.all(candidates.map((h) => verifyPasswordAsync(newPassword, h)));
+    return matches.some(Boolean);
   }
 
   public pushPasswordHistory(userId: string, newHash: string): void {

@@ -344,19 +344,19 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
           <button
             type="button"
             onClick={() => {
-              if (cloudSync.status === 'error' || !cloudSync.userUid) {
+              if (cloudSync.status === 'error') {
                 void connectCloudDatabaseInteractive(user).catch(() => {});
               }
             }}
             title={
-              cloudSync.status === 'connected' && cloudSync.userUid
-                ? 'Cloud Auth Active — Real-time Cloud Firestore synchronization connected'
+              cloudSync.status === 'connected'
+                ? 'Cloud Session Active — Authenticated backend & Firestore synchronization active'
                 : cloudSync.status === 'syncing'
                   ? 'Synchronizing changes with Cloud Firestore'
                   : cloudSync.errorMessage || 'Connecting to Cloud Firestore'
             }
             className={`h-8 px-2.5 inline-flex items-center gap-1.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-              cloudSync.status === 'connected' && cloudSync.userUid
+              cloudSync.status === 'connected'
                 ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
                 : cloudSync.status === 'syncing' || cloudSync.status === 'connecting'
                   ? 'border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
@@ -383,9 +383,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                       ? 'Config Needed'
                       : cloudSync.status === 'error'
                         ? 'Sync Error'
-                        : cloudSync.userUid
-                          ? 'Cloud Auth Active'
-                          : 'Connecting...'}
+                        : 'Cloud Sync Active'}
             </span>
           </button>
         )}
